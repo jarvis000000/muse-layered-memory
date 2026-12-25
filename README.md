@@ -99,3 +99,9 @@ MIT — reuse, adapt, and share improvements.
 ### 许可证
 
 MIT——欢迎复用、改造与分享改进。
+
+## Acknowledgements / 致谢
+
+本项目认可并感谢 [LINUX DO](https://linux.do/) 社区，欢迎在 LINUX DO 进行开源推广与交流。
+
+This project acknowledges and thanks the [LINUX DO](https://linux.do/) community; open-source promotion and discussion there are welcome.
