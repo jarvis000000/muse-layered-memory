@@ -122,3 +122,7 @@ Deploy the attached Muse Layered Memory scheme for me in four steps, verifying e
 ---
 
 *Scheme version: generic layered memory (L0–L3 core + optional extensions) + Memory Management space, 2026-12-25.*
+
+## Space source and skill reuse
+
+`space/` in the repo is the desensitized source of the memory management space (personal examples, forms of address, dates and timezone replaced with generic values); `skills/memory-management/SKILL.md` is the companion skill. To reuse: copy the skill to `~/workspace/custom-skills/memory-management/SKILL.md`, build the layered files and rules per this guide, build the space from `space/` (adjust slug, timezone and hook times) or rebuild from the spec, then deploy the audit/cleanup hooks and daily snapshot refresh. Organize includes duplicate/conflict/outdated passes with structured, auditable replies and optional push of conclusions to the main chat; restriction-copy scan with a user-confirmed whitelist is included.

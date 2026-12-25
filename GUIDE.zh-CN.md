@@ -621,3 +621,6 @@ Actions 清单（实测版）：
 ---
 
 *方案版本：通用分层记忆（L0–L3 核心 + 可选扩展）+ 记忆管理空间最终版，2026-12-25。*
+### 空间源码与 skill 复用
+
+仓库 `space/` 为记忆管理空间脱敏源码（个人示例、称呼、日期、时区已替换为通用值），`skills/memory-management/SKILL.md` 为配套 skill。复用步骤：1) 把 skill 复制到 `~/workspace/custom-skills/memory-management/SKILL.md`；2) 按本指南建分层文件与守则；3) 用 `space/` 源码建空间（改 slug、时区、钩子时刻为自己的），或按 §4 规格让 Muse 重建；4) 部署审计/清理钩子与每日快照刷新。装好后任何聊天说整理/审计/记录/激活记忆都会先加载 skill 按协议执行。
