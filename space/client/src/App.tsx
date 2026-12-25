@@ -4576,38 +4576,44 @@ function RunStatusChip({ status }: { status: string }) {
   );
 }
 
-/* 推送回执状态：勾选了「结论推送到主聊天」的轮次才显示。已推送显示
-   时间；未推送醒目提示，系统会自动补推重试（最多 2 次），用户无需
-   操作，没有手动补推按钮；重试耗尽才只显示失败原因。未勾选不显示。 */
+/* 推送状态：勾选了「结论推送到主聊天」的轮次才显示。任务环境没有
+   发送工具、任务自己推不了：结论完成回写时进待推送队列，由主代理
+   领取推送到主聊天并回写回执。界面如实显示三态——待推送（已排队）/
+   已推送（带时间）/推送失败（带原因，队列保留、主代理下次检查自动
+   重试）；用户全程无需操作，没有手动重试按钮。未勾选不显示。 */
 function PushReceipt({ run }: { run: Run }) {
-  if (!run.pushToMain) return null;
-  if (run.pushedToMain) {
+  if (!run.pushToMain || run.pushState === "none") return null;
+  if (run.pushState === "pushed") {
     return (
       <p className="mt-1.5 text-xs font-medium text-[var(--ok)]" role="status">
         已推送主聊天{run.pushedAt && ` · ${run.pushedAt}`}
       </p>
     );
   }
-  if (run.status === "running" || run.repushRunning) {
+  if (run.pushState === "waiting") {
     return (
       <p className="mt-1.5 text-xs text-[var(--dim)]" role="status">
-        {run.kind === "repush" || run.repushRunning
-          ? "正在自动补推到主聊天…"
-          : "完成后自动推送到主聊天"}
+        完成后结论自动排队推送到主聊天
       </p>
     );
   }
-  const exhausted = run.repushAttempts >= 2;
+  if (run.pushState === "pending") {
+    return (
+      <p className="mt-1.5 text-xs font-medium text-[var(--warn)]" role="status">
+        待推送到主聊天 · 已排队，主代理将自动推送，无需你操作
+        {run.pushAttempts > 0 && `（已尝试 ${run.pushAttempts} 次）`}
+      </p>
+    );
+  }
   return (
     <div
       role="alert"
       className="mt-2 rounded-md border border-[var(--accent)] bg-[var(--surface-alt)] px-3 py-2"
     >
-      <p className="text-sm font-semibold text-[var(--accent)]">未推送到主聊天</p>
+      <p className="text-sm font-semibold text-[var(--accent)]">推送主聊天失败</p>
       <p className="mt-0.5 break-words text-xs leading-relaxed text-[var(--dim)]">
-        {exhausted
-          ? run.pushError || "自动补推 2 次仍未推送。"
-          : `${run.pushError ? `${run.pushError}。` : ""}系统会自动补推重试（最多 2 次${run.repushAttempts > 0 ? `，已重试 ${run.repushAttempts} 次` : ""}），无需你操作。`}
+        {run.pushError ? `${run.pushError}。` : ""}
+        结论仍在待推送队列里，主代理下次检查时会自动重试推送，无需你操作。
       </p>
     </div>
   );
@@ -4654,16 +4660,15 @@ function RunsPanel({
           className="scroll-thin mt-2 min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain pr-1"
         >
           {sessions.map((session) => {
-            // Push receipt for the card: worst state wins (unpushed
-            // finished turn), else the latest checked turn.
+            // Push state for the card: worst state wins
+            // (failed > pending > waiting > pushed), latest turn first
+            // within the same state.
             const checkedTurns = session.turns.filter((t) => t.pushToMain);
-            const receiptRun =
-              [...checkedTurns]
-                .reverse()
-                .find((t) => !t.pushedToMain && t.status !== "running") ??
-              checkedTurns[checkedTurns.length - 1];
-            const pushWarning =
-              !!receiptRun && !receiptRun.pushedToMain && receiptRun.status !== "running";
+            const pushRank = { failed: 3, pending: 2, waiting: 1, pushed: 0, none: -1 };
+            const receiptRun = [...checkedTurns]
+              .reverse()
+              .sort((a, b) => pushRank[b.pushState] - pushRank[a.pushState])[0];
+            const pushWarning = receiptRun?.pushState === "failed";
             return (
             <li
               key={session.sessionId}
@@ -5234,7 +5239,7 @@ function WakeDialog({
               )}
               <Tip
                 label="结论推送到主聊天"
-                text="勾选后，任务完成时结论摘要与待决询问（编号选项）会自动推送到主聊天并回写回执，你在主聊天直接回复编号（如「1A 2B」）即可决策；若未推送成功，系统会自动补推重试（最多 2 次），无需你操作，仍失败才在空间显示失败原因。空间里仍保留完整结构化回复与历史。勾选状态按会话保持，新建聊天默认不勾。"
+                text="勾选后，任务完成时结论会排队，由主代理自动推送到主聊天并回写回执：结论摘要只作开头，全部待决项原文（编号、冲突/过时内容、文件行号、每个选项）完整带上，你在主聊天看完直接回复编号（如「1A 2B」）即可决策，无需回空间查看；任务本身没有发送工具、推不了，所以走主代理通道，空间如实显示待推送/已推送/推送失败，失败会保留队列自动重试，全程无需你操作。空间里仍保留完整结构化回复与历史。勾选状态按会话保持，新建聊天默认不勾。"
                 mobileNote="none"
                 bare
               >

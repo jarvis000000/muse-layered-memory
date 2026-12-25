@@ -13,22 +13,24 @@ export const taskRuns = sqliteTable("task_runs", {
     .notNull()
     .default("running"),
   summary: text("summary").notNull().default(""),
-  /** User checked 「结论推送到主聊天」 for this turn: the spawned agent
-      pushes the conclusion + numbered decisions to the main chat and
-      still writes the full reply back here. Kept per turn so restoring
-      a session restores its checkbox state from the last turn. */
+  /** User checked 「结论推送到主聊天」 for this turn: on finish the
+      server queues the conclusion in pending_pushes and the main agent
+      (the channel that can actually send) pushes it to the main chat.
+      Kept per turn so restoring a session restores its checkbox state
+      from the last turn. */
   pushToMain: integer("push_to_main").notNull().default(0),
-  /** Push receipt written back via saveTaskResult: 1 only when the agent
-      confirms chat.send_message to the main chat actually succeeded.
-      pushToMain=1 with pushedToMain=0 after finishing means the push was
-      missed or failed — the UI warns and offers 补推. Legacy checked runs
-      default to 0 (no receipt ever existed), which is the honest state. */
+  /** Push receipt: 1 only after the main agent pushed the queued
+      conclusion to the main chat and confirmed via markPushed.
+      pushToMain=1 with pushedToMain=0 after finishing means the push is
+      still queued (pending_pushes) or failed — the UI shows that state
+      honestly; the user never retries manually. */
   pushedToMain: integer("pushed_to_main").notNull().default(0),
   pushedAt: integer("pushed_at", { mode: "timestamp_ms" }),
-  /** Why the push did not happen (agent-reported, or missing receipt). */
+  /** Why the last main-agent push attempt failed (markPushed error). */
   pushError: text("push_error").notNull().default(""),
-  /** For kind='repush' turns: the original run whose conclusion is being
-      re-pushed; its receipt is updated when the repush writes back. */
+  /** Legacy kind='repush' turns (pre-queue auto-repush): the original
+      run whose conclusion they tried to re-push. No new repush turns
+      are created; the queue replaced that mechanism. */
   repushOfRunId: integer("repush_of_run_id"),
   /** Unguessable per-run callback token; only the spawned agent sees it. */
   token: text("token").notNull().default(""),
@@ -77,6 +79,41 @@ export const restrictionWhitelist = sqliteTable("restriction_whitelist", {
   addedAt: integer("added_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
+});
+
+/**
+ * Pending main-chat push queue. The spawned wake-task environment has no
+ * chat.send_message tool (only chat.list / chat.read_messages), so a task
+ * can never push its own conclusion — instructing it to do so failed
+ * every time, auto-repush included. Instead, when a push-checked run
+ * finishes, the server queues its conclusion here (pushText = composed
+ * 摘要 + 待决编号询问 + sessionId, summary = full structured reply) and
+ * the main agent — the one with a real send channel — claims entries via
+ * listPendingPushes, pushes them to the main chat, and writes the receipt
+ * back via markPushed. status: pending (queued) / pushed / failed (last
+ * attempt failed; stays claimable so the next main-agent check retries).
+ * One row per run (run_id unique): re-queueing never duplicates a push.
+ */
+export const pendingPushes = sqliteTable("pending_pushes", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  runId: integer("run_id").notNull().unique(),
+  sessionId: text("session_id").notNull().default(""),
+  kind: text("kind").notNull().default(""),
+  title: text("title").notNull().default(""),
+  pushText: text("push_text").notNull().default(""),
+  summary: text("summary").notNull().default(""),
+  status: text("status", { enum: ["pending", "pushed", "failed"] })
+    .notNull()
+    .default("pending"),
+  attempts: integer("attempts").notNull().default(0),
+  error: text("error").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  pushedAt: integer("pushed_at", { mode: "timestamp_ms" }),
 });
 
 /** Daily-refresh snapshot (counts + hook last scans) as a labeled fallback. */

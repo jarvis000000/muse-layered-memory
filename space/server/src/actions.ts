@@ -64,14 +64,18 @@ const runOut = z.object({
   status: z.string(),
   summary: z.string(),
   pushToMain: z.boolean(),
-  /** Receipt: true only when the agent confirmed the main-chat push. */
+  /** Receipt: true only after the main agent pushed the queued
+      conclusion to the main chat and confirmed via markPushed. */
   pushedToMain: z.boolean(),
   pushedAt: z.string(),
   pushError: z.string(),
-  /** Automatic repush attempts made for this turn (max 2). */
-  repushAttempts: z.number(),
-  /** An automatic repush for this turn is currently running. */
-  repushRunning: z.boolean(),
+  /** Push queue state for checked turns: waiting (still running) /
+      pending (queued for the main agent) / pushed / failed (last
+      main-agent attempt failed, still queued for retry). "none" when
+      the push box was never checked. */
+  pushState: z.enum(["none", "waiting", "pending", "pushed", "failed"]),
+  /** Main-agent push attempts recorded for this turn. */
+  pushAttempts: z.number(),
   createdAt: z.string(),
   finishedAt: z.string(),
 });
@@ -105,36 +109,41 @@ function fmtTime(d: Date | null): string {
 
 async function loadRuns(ctx: Ctx) {
   const db = ctx.db<typeof schema>();
-  const rows = await db
-    .select()
-    .from(schema.taskRuns)
-    .orderBy(desc(schema.taskRuns.id))
-    .limit(500);
-  const attemptsByTarget = new Map<number, number>();
-  const runningTargets = new Set<number>();
-  for (const r of rows) {
-    if (r.kind === "repush" && r.repushOfRunId) {
-      attemptsByTarget.set(r.repushOfRunId, (attemptsByTarget.get(r.repushOfRunId) ?? 0) + 1);
-      if (r.status === "running") runningTargets.add(r.repushOfRunId);
-    }
-  }
-  return rows.map((r) => ({
-    id: r.id,
-    sessionId: r.sessionId || `legacy-${r.id}`,
-    kind: r.kind,
-    kindLabel: KIND_LABELS[r.kind] ?? r.kind,
-    input: r.input,
-    status: r.status,
-    summary: r.summary,
-    pushToMain: r.pushToMain === 1,
-    pushedToMain: r.pushedToMain === 1,
-    pushedAt: fmtTime(r.pushedAt),
-    pushError: r.pushError,
-    repushAttempts: attemptsByTarget.get(r.repushOfRunId ?? r.id) ?? 0,
-    repushRunning: runningTargets.has(r.repushOfRunId ?? r.id),
-    createdAt: fmtTime(r.createdAt),
-    finishedAt: fmtTime(r.finishedAt),
-  }));
+  const [rows, pushes] = await Promise.all([
+    db.select().from(schema.taskRuns).orderBy(desc(schema.taskRuns.id)).limit(500),
+    db.select().from(schema.pendingPushes).orderBy(desc(schema.pendingPushes.id)).limit(500),
+  ]);
+  const pushByRun = new Map(pushes.map((p) => [p.runId, p]));
+  return rows.map((r) => {
+    const queued = pushByRun.get(r.repushOfRunId ?? r.id);
+    const pushState =
+      r.pushToMain !== 1
+        ? ("none" as const)
+        : r.pushedToMain === 1 || queued?.status === "pushed"
+          ? ("pushed" as const)
+          : queued
+            ? queued.status
+            : r.status === "running"
+              ? ("waiting" as const)
+              : ("failed" as const);
+    return {
+      id: r.id,
+      sessionId: r.sessionId || `legacy-${r.id}`,
+      kind: r.kind,
+      kindLabel: KIND_LABELS[r.kind] ?? r.kind,
+      input: r.input,
+      status: r.status,
+      summary: r.summary,
+      pushToMain: r.pushToMain === 1,
+      pushedToMain: r.pushedToMain === 1 || queued?.status === "pushed",
+      pushedAt: fmtTime(r.pushedAt ?? queued?.pushedAt ?? null),
+      pushError: queued?.status === "failed" ? queued.error || r.pushError : r.pushError,
+      pushState,
+      pushAttempts: queued?.attempts ?? 0,
+      createdAt: fmtTime(r.createdAt),
+      finishedAt: fmtTime(r.finishedAt),
+    };
+  });
 }
 
 /** One file in ~/workspace/memory-tools/backups/. Backups are made before
@@ -303,9 +312,10 @@ async function maybeAutoRefresh(ctx: Ctx, snapshot: Snapshot | null) {
 
 async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>> {
   if (!isOwner(ctx)) return EMPTY_OVERVIEW;
-  // Checked-but-unpushed runs (incl. pre-receipt legacy ones) are
-  // auto-repushed on open; the user never has to retry manually.
-  await sweepMissedPushes(ctx);
+  // Checked-but-unpushed runs (incl. pre-queue legacy ones whose
+  // in-task push necessarily failed) are queued for the main agent on
+  // open; the user never has to retry manually.
+  await sweepPendingPushes(ctx);
   const db = ctx.db<typeof schema>();
   const [desiredRows, metaRows, runs, snapshot, whitelistRows] = await Promise.all([
     db.select().from(schema.hookDesired),
@@ -440,7 +450,7 @@ function contextTurnText(row: TaskRunRow, turnNo: number): string {
     (row.pushToMain === 1
       ? row.pushedToMain === 1
         ? "（勾选了结论推送到主聊天，已推送）"
-        : "（勾选了结论推送到主聊天，未推送）"
+        : "（勾选了结论推送到主聊天，待主代理推送）"
       : "");
   const reply = row.summary.trim()
     ? row.summary
@@ -555,7 +565,6 @@ function wakeMessage(
   context = "",
   pushToMain = false,
 ): string {
-  const kindLabel = KIND_LABELS[kind] ?? kind;
   const common = [
     `用户在「记忆管理」空间里点了按钮，请执行后把结果通过 saveTaskResult 动作写回空间（runId=${runId}，sessionId=${sessionId}，token=${token}，summary 按下方结构化格式写中文回复）。sessionId 是本次对话的会话 ID，必须原样传回，回复会归入该会话。`,
     "协议入口：先打开并遵循 ~/workspace/custom-skills/memory-management/SKILL.md（memory-management skill，整理/审计/修改/检索记忆的统一协议），再按它指向的 ~/MEMORY.md 路由与 ~/memory/topics/memory-architecture.md 执行；聊天里新开旁聊让你整理/审计记忆时也走同一 skill。",
@@ -563,11 +572,10 @@ function wakeMessage(
     structuredReplyInstruction(kind),
     pushToMain
       ? [
-          "【必做步骤 · 推送到主聊天】用户勾选了「结论推送到主聊天」，推送不是可选项，漏推会被空间回执校验发现。严格按顺序执行：",
-          `1. 先完成任务并写好结构化 summary；2. 在调用 saveTaskResult 之前，必须先用 chat.list 找到主聊天（main chat），再用 chat.send_message 把结论推送到主聊天；3. 推送内容结构化、用户可直接回复编号决策，只含：标题（记忆管理 · ${kindLabel}结论）、一句话结论与关键计数、待决事项的编号与选项（与空间回复同一套编号，没有待决就写「无待决事项」），并写明「直接回复编号（如 1A 2B）即可决策，完整回复在记忆管理空间（会话 ${sessionId}），决策后请按 memory-management skill 执行并把结果同步回该空间会话」；不要把完整清单/日志推到主聊天。`,
-          "4. 只有 chat.send_message 真正返回成功后，才能调用 saveTaskResult 并传 pushedToMain=true（空间据此显示「已推送主聊天」与推送时间），summary 末尾也注明「已推送主聊天」。推送失败（找不到主聊天、发送报错等）时传 pushedToMain=false 并在 pushError 里写明失败原因，summary 末尾同样如实写明；不传回执或假装已推送都会被空间判定为「未推送到主聊天」，系统会自动补推重试（最多 2 次），用户无需操作。空间内仍保留完整结构化回复与历史。",
+          "【推送到主聊天 · 你不用推送】用户勾选了「结论推送到主聊天」，但推送不由你执行：唤醒任务环境没有 chat.send_message（chat 命名空间只有 chat.list / chat.read_messages），此前让任务自己推送必然失败、自动补推同理。不要尝试发送聊天消息，不要在 summary 里声称已推送，也不要传任何推送回执。",
+          `你只需把结构化 summary 通过 saveTaskResult 写回空间：服务端会把结论（摘要 + 待决编号询问 + 会话 ${sessionId}）存入待推送队列，由有发送能力的主代理领取、推送到主聊天并回写回执（markPushed），空间据此显示待推送/已推送/推送失败。推送口径：结论摘要只作开头，全部待决项原文（编号、冲突/过时内容、文件行号、每个选项）会完整推到主聊天，使用户看完即可回复编号决策、无需回空间查看。所以 summary 的「结论」节必须一句话讲清结论与关键计数，待决事项必须逐项写全原文要点、文件:行号、编号与每个选项（1A/1B…，没有待决就明确写「无待决事项」），不要只写「详见空间」之类省略——推送内容就是这份 summary 全文。空间内仍保留完整结构化回复与历史。`,
         ].join("\n")
-      : "用户未勾选推送：不要给用户发聊天消息，只把结构化回复写回空间，saveTaskResult 传 pushedToMain=false。",
+      : "用户未勾选推送：不要给用户发聊天消息，只把结构化回复写回空间。",
     snapshotPushInstruction(token),
   ];
   let instruction: string;
@@ -903,137 +911,177 @@ async function pruneStaleWhitelist(
   return { pruned, syncOk: sync.syncOk, syncError: sync.syncError };
 }
 
-/* ---------------- 推送主聊天：回执校验 + 全自动补推 ----------------
-   此前推送只是派发指令里的一句话，无校验无回执，执行者漏推也无人
-   发现（用户勾选了却没收到）。现在：勾选的任务回写时必须带
-   pushedToMain 回执；回执未推送/失败时系统自动再次唤醒补推（只推
-   结论与待决询问，不重跑原任务），最多自动重试 2 次，仍失败才在
-   空间显示失败原因。用户全程无需操作，没有手动补推按钮。 */
+/* ---------------- 推送主聊天：待推送队列 + 主代理通道 ----------------
+   根因（ 实测）：唤醒任务环境没有 chat.send_message，chat
+   命名空间只有 chat.list / chat.read_messages。让任务自己推送必然
+   失败，自动补推唤醒的还是同一环境、同理失败（已实测补推 2 次仍未
+   推送）。换通道：任务只回写结论；勾选推送的轮次完成回写时，服务端
+   把待推送结论（摘要 + 待决编号询问 + sessionId）存入 pending_pushes
+   队列；推送由有发送能力的主代理执行——主代理用 listPendingPushes
+   领取、推送到主聊天、再用 markPushed 回写回执。入队时、每次
+   saveSnapshot 后、每日刷新 cron（refreshMemory）时都会唤醒一次
+   「待推送提醒」把队列内容呈给主代理检查；界面按队列如实显示
+   待推送/已推送/推送失败，用户全程无需操作、没有手动重试。 */
 
-const MAX_AUTO_REPUSH = 2;
+type PendingPushRow = typeof schema.pendingPushes.$inferSelect;
 
-async function repushAttempts(ctx: Ctx, targetId: number): Promise<TaskRunRow[]> {
+/** Compose the ready-to-send push text from a structured summary.
+    口径（修正）：推送到主聊天的不能只是摘要——结论摘要
+    只作开头，其后必须包含全部待决项原文（编号、冲突/过时内容、文件
+    行号、每个选项），使用户在主聊天看完即可回复编号决策，无需回空间
+    查看。所以 pushText 带完整结构化回复原文，不截断待决清单；主代理
+    推送时同样不得只推摘要或删减待决项。 */
+function composePushText(
+  run: { kind: string; sessionId: string; id?: number },
+  summary: string,
+): string {
+  const kindLabel = KIND_LABELS[run.kind] ?? run.kind;
+  const sessionId = run.sessionId || `legacy-${run.id ?? 0}`;
+  return [
+    `记忆管理 · ${kindLabel}结论`,
+    "",
+    summary.trim(),
+    "",
+    `以上为全部待决项原文。直接回复编号（如 1A 2B）即可决策，无需回空间查看；主代理收到编号后按 memory-management skill 执行，并把结果同步回记忆管理空间会话（${sessionId}）。`,
+  ].join("\n");
+}
+
+/**
+ * Queue a finished checked run's conclusion for the main agent.
+ * Idempotent per run (run_id unique): an already-queued/pushed entry is
+ * left untouched, so duplicate write-backs never double-push.
+ */
+async function enqueuePendingPush(
+  ctx: Ctx,
+  run: TaskRunRow,
+  summary: string,
+): Promise<PendingPushRow | null> {
+  if (run.pushToMain !== 1 || run.pushedToMain === 1 || !summary.trim()) return null;
+  const db = ctx.db<typeof schema>();
+  const kindLabel = KIND_LABELS[run.kind] ?? run.kind;
+  const now = new Date();
+  const inserted = await db
+    .insert(schema.pendingPushes)
+    .values({
+      runId: run.id,
+      sessionId: run.sessionId || `legacy-${run.id}`,
+      kind: run.kind,
+      title: `记忆管理 · ${kindLabel}结论`,
+      pushText: composePushText(run, summary),
+      summary: summary.slice(0, 24000),
+      status: "pending",
+      // Preserve why the old in-task channel failed, for honesty in UI/API.
+      error: run.pushError || "",
+      createdAt: now,
+      updatedAt: now,
+    })
+    .onConflictDoNothing({ target: schema.pendingPushes.runId })
+    .returning();
+  const row = inserted[0] ?? null;
+  if (row && run.pushError) {
+    // Queued now: the run itself is no longer "failed", it is pending.
+    await db
+      .update(schema.taskRuns)
+      .set({ pushError: "" })
+      .where(eq(schema.taskRuns.id, run.id));
+  }
+  return row;
+}
+
+async function claimablePushes(ctx: Ctx): Promise<PendingPushRow[]> {
   const db = ctx.db<typeof schema>();
   const rows = await db
     .select()
-    .from(schema.taskRuns)
-    .where(eq(schema.taskRuns.repushOfRunId, targetId))
-    .orderBy(desc(schema.taskRuns.id));
-  return rows;
-}
-
-/** Spawn one automatic repush turn for a checked-but-unpushed run. */
-async function startAutoRepush(ctx: Ctx, target: TaskRunRow, attempt: number) {
-  const db = ctx.db<typeof schema>();
-  const sessionId = target.sessionId || `legacy-${target.id}`;
-  const kindLabel = KIND_LABELS[target.kind] ?? target.kind;
-  const token = crypto.randomUUID();
-  const [run] = await db
-    .insert(schema.taskRuns)
-    .values({
-      kind: "repush",
-      sessionId,
-      input: `自动补推「${kindLabel}」结论到主聊天（第 ${attempt}/${MAX_AUTO_REPUSH} 次，原任务未推送）`,
-      status: "running",
-      token,
-      pushToMain: 1,
-      repushOfRunId: target.id,
-    })
-    .returning();
-  if (!run) return;
-  const message = [
-    `【自动补推到主聊天 · 必做步骤】用户此前在「记忆管理」空间勾选了「结论推送到主聊天」，但下面这轮「${kindLabel}」任务结束时没有推送成功（回执：未推送${target.pushError ? `，原因：${target.pushError}` : ""}）。这是系统自动补推的第 ${attempt}/${MAX_AUTO_REPUSH} 次，用户无需任何操作。只补推，不要重跑原任务、不要改动任何记忆文件。`,
-    "严格按顺序执行：1. 用 chat.list 找到主聊天（main chat）；2. 用 chat.send_message 把下面原回复的结论摘要与待决编号询问推送到主聊天，内容结构化、用户可直接回复编号决策，只含：标题（记忆管理 · 补推结论）、一句话结论与关键计数、待决事项的编号与选项（与原回复同一套编号，没有待决就写「无待决事项」），并写明「这是自动补推：原任务结束时未推送成功。直接回复编号（如 1A 2B）即可决策，完整回复在记忆管理空间（会话 " +
-      sessionId +
-      "），决策后请按 memory-management skill 执行并把结果同步回该空间会话」；不要把完整清单/日志推到主聊天。3. 只有 chat.send_message 真正返回成功后，才调用 saveTaskResult 并传 pushedToMain=true，summary 写「已自动补推到主聊天」并复述推送的结论一句话；推送失败传 pushedToMain=false 并在 pushError 写明失败原因，summary 如实写明。回执会同时更新原任务的推送状态；仍失败时系统会自动再重试（上限内）。",
-    `原回复全文如下（从中提取结论与待决编号，不要改编号）：\n${target.summary.slice(0, 12000)}`,
-    `完成后通过 saveTaskResult 写回空间（runId=${run.id}，sessionId=${sessionId}，token=${token}），sessionId 必须原样传回。`,
-  ].join("\n");
-  const result = await ctx.agent.spawnTask(message, {
-    expectsAction: "saveTaskResult",
-    dedupeKey: `memory-repush-${run.id}`,
-  });
-  if (!result.ok) {
-    await db
-      .update(schema.taskRuns)
-      .set({
-        status: "failed",
-        summary: `自动补推唤醒失败：${result.error}`,
-        finishedAt: new Date(),
-        pushError: `自动补推唤醒失败：${result.error}`,
-      })
-      .where(eq(schema.taskRuns.id, run.id));
-    await db
-      .update(schema.taskRuns)
-      .set({ pushError: `自动补推唤醒失败：${result.error}` })
-      .where(eq(schema.taskRuns.id, target.id));
-  }
-  ctx.invalidateQueries();
+    .from(schema.pendingPushes)
+    .orderBy(schema.pendingPushes.id)
+    .limit(100);
+  return rows.filter((r) => r.status !== "pushed");
 }
 
 /**
- * If this checked run finished without a push receipt, automatically
- * repush (up to MAX_AUTO_REPUSH attempts). Returns true when a repush
- * was spawned. No user action involved.
+ * Wake the main-agent channel to check the queue. The spawned relay task
+ * itself still cannot send (same environment), so it must not attempt or
+ * claim a push: its job is only to surface the queued content to the main
+ * agent, which claims via listPendingPushes, pushes to the main chat and
+ * confirms via markPushed. Deduped per queue contents per day so
+ * saveSnapshot/open-page triggers don't spam; the daily refresh re-wakes
+ * the next day if entries are still queued.
  */
-async function maybeAutoRepush(ctx: Ctx, targetId: number): Promise<boolean> {
-  const db = ctx.db<typeof schema>();
-  const [target] = await db
-    .select()
-    .from(schema.taskRuns)
-    .where(eq(schema.taskRuns.id, targetId));
-  if (
-    !target ||
-    target.kind === "repush" ||
-    target.pushToMain !== 1 ||
-    target.pushedToMain === 1 ||
-    target.status === "running" ||
-    !target.summary.trim()
-  ) {
+async function wakePushRelay(ctx: Ctx, reason: string): Promise<boolean> {
+  try {
+    const pending = await claimablePushes(ctx);
+    if (pending.length === 0) return false;
+    const day = new Date().toLocaleDateString("en-CA", { timeZone: "UTC" });
+    const listing = pending
+      .map(
+        (p) =>
+          `【待推送 #${p.id} · ${p.title} · 会话 ${p.sessionId} · 状态 ${p.status}${p.attempts > 0 ? ` · 已尝试 ${p.attempts} 次` : ""}${p.error ? ` · 上次失败：${p.error}` : ""}】\n${p.pushText}`,
+      )
+      .join("\n\n")
+      .slice(0, 64000);
+    const message = [
+      `【待推送提醒 · 给主代理】「记忆管理」空间有 ${pending.length} 条结论勾选了「结论推送到主聊天」、已排队待推送（触发：${reason}）。唤醒任务环境没有 chat.send_message，任务自己推送必然失败，所以推送必须由有发送能力的主代理完成。`,
+      "主代理请这样处理：调用本空间的 listPendingPushes 领取待推送条目，把每条推送到主聊天。推送内容口径：结论摘要只作开头，必须包含全部待决项原文（编号、冲突/过时内容、文件行号、每个选项），使用户在主聊天看完即可回复编号决策、无需回空间查看——不得只推摘要、不得删减或改写待决项与编号；pushText 已按此口径组装，可原样发送。推送成功后调用 markPushed {id, ok:true} 回写回执；推送失败调用 markPushed {id, ok:false, error:原因}，条目会保留在队列里下次自动重试。用户在主聊天回复编号后，主代理按 memory-management skill 执行并把结果同步回空间会话。用户无需任何操作。",
+      "如果你是被唤醒的后台任务、没有发送消息的工具：不要尝试推送、不要声称已推送、不要调用 markPushed；只需在最终回复里把下面待推送内容完整呈给主代理，并注明「待主代理推送到主聊天后回写 markPushed」。不要改动任何记忆文件，不要重跑原任务。",
+      listing,
+    ].join("\n\n");
+    const result = await ctx.agent.spawnTask(message, {
+      dedupeKey: `memory-push-relay-${pending.map((p) => p.id).join("-")}-${day}`,
+    });
+    return result.ok;
+  } catch {
     return false;
   }
-  const attempts = await repushAttempts(ctx, target.id);
-  if (attempts.some((r) => r.status === "running")) return false;
-  if (attempts.length >= MAX_AUTO_REPUSH) {
-    // Retries exhausted: settle the failure reason shown in the space.
-    const reason = target.pushError || "执行者未回写推送回执（可能漏推）";
-    if (!reason.startsWith("自动补推")) {
-      await db
-        .update(schema.taskRuns)
-        .set({ pushError: `自动补推 ${MAX_AUTO_REPUSH} 次仍未推送：${reason}` })
-        .where(eq(schema.taskRuns.id, target.id));
-    }
-    return false;
-  }
-  await startAutoRepush(ctx, target, attempts.length + 1);
-  return true;
 }
 
 /**
- * Legacy sweep on page open: runs checked before receipts existed (or
- * whose auto-repush spawn failed) get picked up automatically — only
- * the most recent missed push within 7 days, so stale conclusions are
- * never suddenly pushed to the main chat.
+ * Legacy sweep on page open: checked runs finished before the queue
+ * existed (their in-task push necessarily failed, auto-repush included)
+ * are queued for the main agent — only recent ones (7 days, at most 5),
+ * so stale conclusions are never suddenly pushed to the main chat.
+ * Already-queued entries just re-wake the relay (deduped per day).
  */
-async function sweepMissedPushes(ctx: Ctx) {
+async function sweepPendingPushes(ctx: Ctx) {
   try {
     const db = ctx.db<typeof schema>();
-    const rows = await db
-      .select()
-      .from(schema.taskRuns)
-      .orderBy(desc(schema.taskRuns.id))
-      .limit(500);
+    const [rows, pushes] = await Promise.all([
+      db.select().from(schema.taskRuns).orderBy(desc(schema.taskRuns.id)).limit(500),
+      db.select({ runId: schema.pendingPushes.runId }).from(schema.pendingPushes),
+    ]);
+    const queuedRunIds = new Set(pushes.map((p) => p.runId));
     const weekAgo = Date.now() - 7 * 24 * 3600_000;
-    const candidate = rows.find(
-      (r) =>
-        r.kind !== "repush" &&
-        r.pushToMain === 1 &&
-        r.pushedToMain !== 1 &&
-        r.status !== "running" &&
-        r.summary.trim() &&
-        (r.finishedAt ?? r.createdAt).getTime() >= weekAgo,
-    );
-    if (candidate) await maybeAutoRepush(ctx, candidate.id);
+    const candidates = rows
+      .filter(
+        (r) =>
+          r.kind !== "repush" &&
+          r.pushToMain === 1 &&
+          r.pushedToMain !== 1 &&
+          r.status !== "running" &&
+          r.summary.trim() &&
+          !queuedRunIds.has(r.id) &&
+          (r.finishedAt ?? r.createdAt).getTime() >= weekAgo,
+      )
+      .slice(0, 5);
+    for (const run of candidates) {
+      await enqueuePendingPush(ctx, run, run.summary);
+    }
+    // Entries queued under the old summary-only口径 get their pushText
+    // recomposed to carry the full pending list verbatim.
+    for (const p of await claimablePushes(ctx)) {
+      if (p.summary.trim() && !p.pushText.includes(p.summary.trim())) {
+        await db
+          .update(schema.pendingPushes)
+          .set({
+            pushText: composePushText(
+              { kind: p.kind, sessionId: p.sessionId, id: p.runId },
+              p.summary,
+            ),
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.pendingPushes.id, p.id));
+      }
+    }
+    await wakePushRelay(ctx, candidates.length > 0 ? "打开空间时发现此前漏推的结论已入队" : "打开空间时检查待推送队列");
   } catch {
     // Overview must never fail because of the sweep.
   }
@@ -1365,7 +1413,7 @@ export const Actions = {
   }),
 
   wakeMuse: defineAction({
-    description: "唤醒 Muse 执行整理/修改/检索记忆、运行审计或立即旁聊清理扫描（派发指令引用 ~/workspace/custom-skills/memory-management/SKILL.md 作为整理/审计协议入口）；整理内置重复/冲突/过时条目整理（明确重复合并正本、冲突与无法核实/需删除的过时编号列出待用户回复编号决策、过时能核实的原地更新标注日期，历史流水不因旧而删），整理与审计的 input 为可选补充提示词（不填按默认指令，也可填上一轮待决项的编号回复如「1A 2B」）；回复强制结构化（结论先行、重复/冲突待决/过时/其他变更分节、每条文件+行号+处理结果或待决问题、待决项编号带选项，禁止原始日志倾倒）；pushToMain=true 时推送是派发指令的必做步骤：回写 saveTaskResult 前必须先用 chat.list 找主聊天并 chat.send_message 推送结论摘要与待决编号询问，成功才回写 pushedToMain=true 回执，失败/漏推时系统自动补推重试（最多 2 次，用户无需操作），仍失败才在空间显示「未推送到主聊天」与失败原因（空间仍保留完整回复）；同一对话框多次发送共用一个 sessionId，每次发送是该会话下的一轮，派发时自动附带该会话最近 20 轮上下文（约 3 万字上限，截断会声明），结果回写到空间的任务记录。",
+    description: "唤醒 Muse 执行整理/修改/检索记忆、运行审计或立即旁聊清理扫描（派发指令引用 ~/workspace/custom-skills/memory-management/SKILL.md 作为整理/审计协议入口）；整理内置重复/冲突/过时条目整理（明确重复合并正本、冲突与无法核实/需删除的过时编号列出待用户回复编号决策、过时能核实的原地更新标注日期，历史流水不因旧而删），整理与审计的 input 为可选补充提示词（不填按默认指令，也可填上一轮待决项的编号回复如「1A 2B」）；回复强制结构化（结论先行、重复/冲突待决/过时/其他变更分节、每条文件+行号+处理结果或待决问题、待决项编号带选项，禁止原始日志倾倒）；pushToMain=true 时任务本身不推送（唤醒任务环境没有 chat.send_message，让任务自己推送必然失败）：任务只回写结构化结论，服务端把结论（摘要+待决编号询问+sessionId）存入待推送队列，由有发送能力的主代理用 listPendingPushes 领取、推送到主聊天并用 markPushed 回写回执；入队、saveSnapshot 与每日刷新都会唤醒主代理检查队列，空间如实显示待推送/已推送/推送失败，用户无需操作（空间仍保留完整回复）；同一对话框多次发送共用一个 sessionId，每次发送是该会话下的一轮，派发时自动附带该会话最近 20 轮上下文（约 3 万字上限，截断会声明），结果回写到空间的任务记录。",
     request: z.object({
       kind: z.enum(["organize", "modify", "search", "audit", "cleanup"]),
       input: z.string().max(2000).default(""),
@@ -1440,7 +1488,7 @@ export const Actions = {
   }),
 
   saveTaskResult: defineAction({
-    description: "唤醒任务完成后由 Muse 调用，把执行结果摘要写回空间的任务记录；必须带 sessionId，回复归入该会话。用户勾选了结论推送到主聊天时，必须先用 chat.send_message 推送成功再传 pushedToMain=true 作为回执；推送失败传 pushedToMain=false 并在 pushError 写明原因，不传回执会被判定为未推送。",
+    description: "唤醒任务完成后由 Muse 调用，把执行结果摘要写回空间的任务记录；必须带 sessionId，回复归入该会话。用户勾选了结论推送到主聊天时，任务不要自己推送（任务环境没有 chat.send_message）：只回写 summary，服务端自动把结论存入待推送队列，由主代理领取推送到主聊天并回写 markPushed 回执。",
     request: z.object({
       runId: z.number().int().positive(),
       sessionId: z.string().trim().min(1).max(100),
@@ -1449,9 +1497,10 @@ export const Actions = {
       // long; 8000 chars truncated them mid-list.
       summary: z.string().min(1).max(24000),
       failed: z.boolean().default(false),
-      /** Push receipt: true only after chat.send_message to the main
-          chat actually succeeded. Missing/false on a checked run is
-          recorded as 未推送 (with pushError), never silently assumed. */
+      /** Deprecated, ignored: tasks cannot push (no chat.send_message in
+          the task environment), so a task-reported receipt is never
+          trusted. Kept accepted so in-flight old dispatches don't break;
+          the real receipt comes from the main agent via markPushed. */
       pushedToMain: z.boolean().default(false),
       pushError: z.string().trim().max(500).default(""),
     }),
@@ -1472,42 +1521,29 @@ export const Actions = {
         return { ok: false };
       }
       const now = new Date();
-      // Receipt only applies when the user checked the push box; an
-      // unchecked run never shows a 未推送 warning.
-      const checked = run.pushToMain === 1;
-      const pushed = checked && args.pushedToMain;
-      const pushError = !checked || pushed
-        ? ""
-        : args.pushError || "执行者未回写推送回执（可能漏推）";
       await db
         .update(schema.taskRuns)
         .set({
           status: args.failed ? "failed" : "done",
           summary: args.summary,
           finishedAt: now,
-          pushedToMain: pushed ? 1 : 0,
-          pushedAt: pushed ? now : null,
-          pushError,
         })
         .where(eq(schema.taskRuns.id, args.runId));
-      // An auto-repush turn also settles the original run's receipt, so
-      // its 未推送 warning clears (or updates with the new reason).
-      if (run.kind === "repush" && run.repushOfRunId) {
-        await db
-          .update(schema.taskRuns)
-          .set({
-            pushedToMain: pushed ? 1 : 0,
-            pushedAt: pushed ? now : null,
-            pushError,
-          })
-          .where(eq(schema.taskRuns.id, run.repushOfRunId));
-      }
-      // Checked but not pushed: automatically repush (max 2 attempts),
-      // no manual retry for the user. Exhaustion settles the reason.
-      if (checked && !pushed) {
-        const targetId =
-          run.kind === "repush" && run.repushOfRunId ? run.repushOfRunId : run.id;
-        await maybeAutoRepush(ctx, targetId);
+      // Checked 「结论推送到主聊天」: queue the conclusion for the main
+      // agent (the only channel that can actually send) and wake it to
+      // check the queue. A legacy repush turn queues its original run's
+      // conclusion instead of its own. Unchecked runs never queue.
+      if (run.pushToMain === 1 && run.pushedToMain !== 1) {
+        let target: TaskRunRow = { ...run, summary: args.summary };
+        if (run.kind === "repush" && run.repushOfRunId) {
+          const [original] = await db
+            .select()
+            .from(schema.taskRuns)
+            .where(eq(schema.taskRuns.id, run.repushOfRunId));
+          if (original) target = original;
+        }
+        await enqueuePendingPush(ctx, target, target.summary);
+        await wakePushRelay(ctx, "勾选推送的任务刚完成，结论已入队");
       }
       ctx.invalidateQueries();
       return { ok: true };
@@ -1515,7 +1551,7 @@ export const Actions = {
   }),
 
   saveSnapshot: defineAction({
-    description: "保存 Muse 从本机采集的真实记忆快照（文件清单与内容、审计结果、钩子触发记录），供页面在实时读取不可用时展示；空数据会被拒绝；保存后自动清理原文已修改/删除的失效限制文案白名单记录并同步旁聊钩子。",
+    description: "保存 Muse 从本机采集的真实记忆快照（文件清单与内容、审计结果、钩子触发记录），供页面在实时读取不可用时展示；空数据会被拒绝；保存后自动清理原文已修改/删除的失效限制文案白名单记录并同步旁聊钩子；若有勾选推送的结论在待推送队列里，同时唤醒主代理领取推送到主聊天。",
     request: z.object({
       stateBase64: z.string().min(100).max(12_000_000),
       token: z.string().max(100).default(""),
@@ -1568,6 +1604,9 @@ export const Actions = {
         .insert(schema.meta)
         .values({ id: 1, snapshot: summary, refreshedAt: parsed.capturedAt })
         .onConflictDoUpdate({ target: schema.meta.id, set: { snapshot: summary, refreshedAt: parsed.capturedAt } });
+      // Snapshot landed: if conclusions are queued for the main chat,
+      // wake the main-agent channel to claim and push them.
+      await wakePushRelay(ctx, "同步快照完成时检查待推送队列");
       ctx.invalidateQueries();
       return { ok: true, summary, error: "", prunedWhitelist: prune.pruned };
     },
@@ -1885,8 +1924,96 @@ export const Actions = {
     },
   }),
 
+  listPendingPushes: defineAction({
+    description: "主代理领取待推送队列：列出勾选了「结论推送到主聊天」、已完成但尚未推送到主聊天的结论（pushText 为可直接原样推送的全文：结论摘要作开头+全部待决项原文（编号、冲突/过时内容、文件行号、每个选项）+sessionId，summary 为完整结构化回复）。唤醒任务环境没有 chat.send_message、任务自己推不了，推送必须由有发送能力的主代理执行：领取后把每条完整推送到主聊天，不得只推摘要、不得删减待决项，使用户看完即可回复编号决策；成功后调用 markPushed {id, ok:true}，失败调用 markPushed {id, ok:false, error:原因} 保留队列自动重试。用户回复编号后主代理按 memory-management skill 执行并同步回空间会话。仅用户/主代理可见。",
+    request: z.object({}),
+    response: z.object({
+      pushes: z.array(
+        z.object({
+          id: z.number(),
+          runId: z.number(),
+          sessionId: z.string(),
+          kind: z.string(),
+          kindLabel: z.string(),
+          title: z.string(),
+          pushText: z.string(),
+          summary: z.string(),
+          status: z.string(),
+          attempts: z.number(),
+          error: z.string(),
+          createdAt: z.string(),
+        }),
+      ),
+      error: z.string(),
+    }),
+    async handler(ctx) {
+      if (!isOwner(ctx)) return { pushes: [], error: "只有用户/主代理能领取待推送队列。" };
+      const rows = await claimablePushes(ctx);
+      return {
+        pushes: rows.map((p) => ({
+          id: p.id,
+          runId: p.runId,
+          sessionId: p.sessionId,
+          kind: p.kind,
+          kindLabel: KIND_LABELS[p.kind] ?? p.kind,
+          title: p.title,
+          pushText: p.pushText,
+          summary: p.summary,
+          status: p.status,
+          attempts: p.attempts,
+          error: p.error,
+          createdAt: fmtTimeFull(p.createdAt),
+        })),
+        error: "",
+      };
+    },
+  }),
+
+  markPushed: defineAction({
+    description: "主代理推送回执：把 listPendingPushes 领取的条目推送到主聊天后调用。ok=true 表示已真正推送成功，空间显示「已推送主聊天」与时间；ok=false 并传 error 原因，条目保留在队列（状态推送失败）等主代理下次检查自动重试，用户无需操作。不要在未真正发送时传 ok=true。",
+    request: z.object({
+      id: z.number().int().positive(),
+      ok: z.boolean(),
+      error: z.string().trim().max(500).default(""),
+    }),
+    response: z.object({ ok: z.boolean(), status: z.string(), error: z.string() }),
+    async handler(ctx, args) {
+      if (!isOwner(ctx)) return { ok: false, status: "", error: "只有用户/主代理能回写推送回执。" };
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select()
+        .from(schema.pendingPushes)
+        .where(eq(schema.pendingPushes.id, args.id));
+      if (!row) return { ok: false, status: "", error: "待推送条目不存在（可能已被处理）。" };
+      if (row.status === "pushed") return { ok: true, status: "pushed", error: "" };
+      const now = new Date();
+      const status = args.ok ? ("pushed" as const) : ("failed" as const);
+      const error = args.ok ? "" : args.error || "主代理推送失败（未注明原因）";
+      await db
+        .update(schema.pendingPushes)
+        .set({
+          status,
+          attempts: row.attempts + 1,
+          error,
+          updatedAt: now,
+          pushedAt: args.ok ? now : row.pushedAt,
+        })
+        .where(eq(schema.pendingPushes.id, args.id));
+      await db
+        .update(schema.taskRuns)
+        .set({
+          pushedToMain: args.ok ? 1 : 0,
+          pushedAt: args.ok ? now : null,
+          pushError: error,
+        })
+        .where(eq(schema.taskRuns.id, row.runId));
+      ctx.invalidateQueries();
+      return { ok: true, status, error: "" };
+    },
+  }),
+
   refreshMemory: defineAction({
-    description: "唤醒 Muse 采集本机真实记忆文件与钩子记录并推送快照到空间（每日定时与手动同步都走这里）；只报告是否成功唤醒，不把空数据报成刷新成功。",
+    description: "唤醒 Muse 采集本机真实记忆文件与钩子记录并推送快照到空间（每日定时与手动同步都走这里）；同时检查待推送队列，有勾选推送的结论排队时唤醒主代理领取推送到主聊天并回写 markPushed；只报告是否成功唤醒，不把空数据报成刷新成功。",
     request: z.object({}),
     response: z.object({ ok: z.boolean(), snapshotAt: z.string(), summary: z.string() }),
     async handler(ctx) {
@@ -1897,6 +2024,9 @@ export const Actions = {
       }
       const snapshot = await loadSnapshot(ctx);
       const { ok } = await startSnapshotRefresh(ctx, "手动/定时同步快照");
+      // Daily cron lands here: queued main-chat pushes get their daily
+      // main-agent wake even if no snapshot sync happened in between.
+      await wakePushRelay(ctx, "每日刷新/手动同步时检查待推送队列");
       return {
         ok,
         snapshotAt: snapshot?.capturedAt ?? "",
