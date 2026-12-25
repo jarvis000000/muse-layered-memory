@@ -64,6 +64,14 @@ const runOut = z.object({
   status: z.string(),
   summary: z.string(),
   pushToMain: z.boolean(),
+  /** Receipt: true only when the agent confirmed the main-chat push. */
+  pushedToMain: z.boolean(),
+  pushedAt: z.string(),
+  pushError: z.string(),
+  /** Automatic repush attempts made for this turn (max 2). */
+  repushAttempts: z.number(),
+  /** An automatic repush for this turn is currently running. */
+  repushRunning: z.boolean(),
   createdAt: z.string(),
   finishedAt: z.string(),
 });
@@ -80,6 +88,7 @@ const KIND_LABELS: Record<string, string> = {
   backup: "备份管理",
   restrict: "删除限制文案",
   "whitelist-sync": "白名单同步（旁聊钩子）",
+  repush: "补推主聊天",
 };
 
 function fmtTime(d: Date | null): string {
@@ -101,6 +110,14 @@ async function loadRuns(ctx: Ctx) {
     .from(schema.taskRuns)
     .orderBy(desc(schema.taskRuns.id))
     .limit(500);
+  const attemptsByTarget = new Map<number, number>();
+  const runningTargets = new Set<number>();
+  for (const r of rows) {
+    if (r.kind === "repush" && r.repushOfRunId) {
+      attemptsByTarget.set(r.repushOfRunId, (attemptsByTarget.get(r.repushOfRunId) ?? 0) + 1);
+      if (r.status === "running") runningTargets.add(r.repushOfRunId);
+    }
+  }
   return rows.map((r) => ({
     id: r.id,
     sessionId: r.sessionId || `legacy-${r.id}`,
@@ -110,6 +127,11 @@ async function loadRuns(ctx: Ctx) {
     status: r.status,
     summary: r.summary,
     pushToMain: r.pushToMain === 1,
+    pushedToMain: r.pushedToMain === 1,
+    pushedAt: fmtTime(r.pushedAt),
+    pushError: r.pushError,
+    repushAttempts: attemptsByTarget.get(r.repushOfRunId ?? r.id) ?? 0,
+    repushRunning: runningTargets.has(r.repushOfRunId ?? r.id),
     createdAt: fmtTime(r.createdAt),
     finishedAt: fmtTime(r.finishedAt),
   }));
@@ -281,6 +303,9 @@ async function maybeAutoRefresh(ctx: Ctx, snapshot: Snapshot | null) {
 
 async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>> {
   if (!isOwner(ctx)) return EMPTY_OVERVIEW;
+  // Checked-but-unpushed runs (incl. pre-receipt legacy ones) are
+  // auto-repushed on open; the user never has to retry manually.
+  await sweepMissedPushes(ctx);
   const db = ctx.db<typeof schema>();
   const [desiredRows, metaRows, runs, snapshot, whitelistRows] = await Promise.all([
     db.select().from(schema.hookDesired),
@@ -412,7 +437,11 @@ function contextTurnText(row: TaskRunRow, turnNo: number): string {
         ? `（点击「${kindLabel}」）补充要求：${row.input}`
         : row.input
       : `（点击「${kindLabel}」，无文字输入）`) +
-    (row.pushToMain === 1 ? "（勾选了结论推送到主聊天）" : "");
+    (row.pushToMain === 1
+      ? row.pushedToMain === 1
+        ? "（勾选了结论推送到主聊天，已推送）"
+        : "（勾选了结论推送到主聊天，未推送）"
+      : "");
   const reply = row.summary.trim()
     ? row.summary
     : row.status === "running"
@@ -533,8 +562,12 @@ function wakeMessage(
     "遵守 ~/AGENTS.md 的 side-chat-no-memory:v1 规则与 ~/memory/topics/memory-architecture.md 的 v3 规范：MEMORY.md 只放路由索引、正文进主题文件；秘密永不入记忆；清理类报告只报数量与文件位置、不复述被清理内容。",
     structuredReplyInstruction(kind),
     pushToMain
-      ? `用户勾选了「结论推送到主聊天」：任务完成后，先用 chat.send_message 把结论推送到主聊天（main chat；如需 chat_id，先用 chat.list 找到主聊天），再通过 saveTaskResult 写回空间。推送内容只含：任务类型（${kindLabel}）、一句话结论与关键计数、待决事项的编号与选项（与空间回复同一套编号），并写明「直接回复编号（如 1A 2B）即可决策，完整回复在记忆管理空间（会话 ${sessionId}），决策后请按 memory-management skill 执行并把结果同步回该空间会话」；不要把完整清单/日志推到主聊天。推送成功后在 summary 末尾注明「已推送主聊天」；推送失败也要如实写进 summary 末尾（写明失败原因），不要假装已推送。空间内仍保留完整结构化回复与历史。`
-      : "用户未勾选推送：不要给用户发聊天消息，只把结构化回复写回空间。",
+      ? [
+          "【必做步骤 · 推送到主聊天】用户勾选了「结论推送到主聊天」，推送不是可选项，漏推会被空间回执校验发现。严格按顺序执行：",
+          `1. 先完成任务并写好结构化 summary；2. 在调用 saveTaskResult 之前，必须先用 chat.list 找到主聊天（main chat），再用 chat.send_message 把结论推送到主聊天；3. 推送内容结构化、用户可直接回复编号决策，只含：标题（记忆管理 · ${kindLabel}结论）、一句话结论与关键计数、待决事项的编号与选项（与空间回复同一套编号，没有待决就写「无待决事项」），并写明「直接回复编号（如 1A 2B）即可决策，完整回复在记忆管理空间（会话 ${sessionId}），决策后请按 memory-management skill 执行并把结果同步回该空间会话」；不要把完整清单/日志推到主聊天。`,
+          "4. 只有 chat.send_message 真正返回成功后，才能调用 saveTaskResult 并传 pushedToMain=true（空间据此显示「已推送主聊天」与推送时间），summary 末尾也注明「已推送主聊天」。推送失败（找不到主聊天、发送报错等）时传 pushedToMain=false 并在 pushError 里写明失败原因，summary 末尾同样如实写明；不传回执或假装已推送都会被空间判定为「未推送到主聊天」，系统会自动补推重试（最多 2 次），用户无需操作。空间内仍保留完整结构化回复与历史。",
+        ].join("\n")
+      : "用户未勾选推送：不要给用户发聊天消息，只把结构化回复写回空间，saveTaskResult 传 pushedToMain=false。",
     snapshotPushInstruction(token),
   ];
   let instruction: string;
@@ -870,6 +903,142 @@ async function pruneStaleWhitelist(
   return { pruned, syncOk: sync.syncOk, syncError: sync.syncError };
 }
 
+/* ---------------- 推送主聊天：回执校验 + 全自动补推 ----------------
+   此前推送只是派发指令里的一句话，无校验无回执，执行者漏推也无人
+   发现（用户勾选了却没收到）。现在：勾选的任务回写时必须带
+   pushedToMain 回执；回执未推送/失败时系统自动再次唤醒补推（只推
+   结论与待决询问，不重跑原任务），最多自动重试 2 次，仍失败才在
+   空间显示失败原因。用户全程无需操作，没有手动补推按钮。 */
+
+const MAX_AUTO_REPUSH = 2;
+
+async function repushAttempts(ctx: Ctx, targetId: number): Promise<TaskRunRow[]> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.taskRuns)
+    .where(eq(schema.taskRuns.repushOfRunId, targetId))
+    .orderBy(desc(schema.taskRuns.id));
+  return rows;
+}
+
+/** Spawn one automatic repush turn for a checked-but-unpushed run. */
+async function startAutoRepush(ctx: Ctx, target: TaskRunRow, attempt: number) {
+  const db = ctx.db<typeof schema>();
+  const sessionId = target.sessionId || `legacy-${target.id}`;
+  const kindLabel = KIND_LABELS[target.kind] ?? target.kind;
+  const token = crypto.randomUUID();
+  const [run] = await db
+    .insert(schema.taskRuns)
+    .values({
+      kind: "repush",
+      sessionId,
+      input: `自动补推「${kindLabel}」结论到主聊天（第 ${attempt}/${MAX_AUTO_REPUSH} 次，原任务未推送）`,
+      status: "running",
+      token,
+      pushToMain: 1,
+      repushOfRunId: target.id,
+    })
+    .returning();
+  if (!run) return;
+  const message = [
+    `【自动补推到主聊天 · 必做步骤】用户此前在「记忆管理」空间勾选了「结论推送到主聊天」，但下面这轮「${kindLabel}」任务结束时没有推送成功（回执：未推送${target.pushError ? `，原因：${target.pushError}` : ""}）。这是系统自动补推的第 ${attempt}/${MAX_AUTO_REPUSH} 次，用户无需任何操作。只补推，不要重跑原任务、不要改动任何记忆文件。`,
+    "严格按顺序执行：1. 用 chat.list 找到主聊天（main chat）；2. 用 chat.send_message 把下面原回复的结论摘要与待决编号询问推送到主聊天，内容结构化、用户可直接回复编号决策，只含：标题（记忆管理 · 补推结论）、一句话结论与关键计数、待决事项的编号与选项（与原回复同一套编号，没有待决就写「无待决事项」），并写明「这是自动补推：原任务结束时未推送成功。直接回复编号（如 1A 2B）即可决策，完整回复在记忆管理空间（会话 " +
+      sessionId +
+      "），决策后请按 memory-management skill 执行并把结果同步回该空间会话」；不要把完整清单/日志推到主聊天。3. 只有 chat.send_message 真正返回成功后，才调用 saveTaskResult 并传 pushedToMain=true，summary 写「已自动补推到主聊天」并复述推送的结论一句话；推送失败传 pushedToMain=false 并在 pushError 写明失败原因，summary 如实写明。回执会同时更新原任务的推送状态；仍失败时系统会自动再重试（上限内）。",
+    `原回复全文如下（从中提取结论与待决编号，不要改编号）：\n${target.summary.slice(0, 12000)}`,
+    `完成后通过 saveTaskResult 写回空间（runId=${run.id}，sessionId=${sessionId}，token=${token}），sessionId 必须原样传回。`,
+  ].join("\n");
+  const result = await ctx.agent.spawnTask(message, {
+    expectsAction: "saveTaskResult",
+    dedupeKey: `memory-repush-${run.id}`,
+  });
+  if (!result.ok) {
+    await db
+      .update(schema.taskRuns)
+      .set({
+        status: "failed",
+        summary: `自动补推唤醒失败：${result.error}`,
+        finishedAt: new Date(),
+        pushError: `自动补推唤醒失败：${result.error}`,
+      })
+      .where(eq(schema.taskRuns.id, run.id));
+    await db
+      .update(schema.taskRuns)
+      .set({ pushError: `自动补推唤醒失败：${result.error}` })
+      .where(eq(schema.taskRuns.id, target.id));
+  }
+  ctx.invalidateQueries();
+}
+
+/**
+ * If this checked run finished without a push receipt, automatically
+ * repush (up to MAX_AUTO_REPUSH attempts). Returns true when a repush
+ * was spawned. No user action involved.
+ */
+async function maybeAutoRepush(ctx: Ctx, targetId: number): Promise<boolean> {
+  const db = ctx.db<typeof schema>();
+  const [target] = await db
+    .select()
+    .from(schema.taskRuns)
+    .where(eq(schema.taskRuns.id, targetId));
+  if (
+    !target ||
+    target.kind === "repush" ||
+    target.pushToMain !== 1 ||
+    target.pushedToMain === 1 ||
+    target.status === "running" ||
+    !target.summary.trim()
+  ) {
+    return false;
+  }
+  const attempts = await repushAttempts(ctx, target.id);
+  if (attempts.some((r) => r.status === "running")) return false;
+  if (attempts.length >= MAX_AUTO_REPUSH) {
+    // Retries exhausted: settle the failure reason shown in the space.
+    const reason = target.pushError || "执行者未回写推送回执（可能漏推）";
+    if (!reason.startsWith("自动补推")) {
+      await db
+        .update(schema.taskRuns)
+        .set({ pushError: `自动补推 ${MAX_AUTO_REPUSH} 次仍未推送：${reason}` })
+        .where(eq(schema.taskRuns.id, target.id));
+    }
+    return false;
+  }
+  await startAutoRepush(ctx, target, attempts.length + 1);
+  return true;
+}
+
+/**
+ * Legacy sweep on page open: runs checked before receipts existed (or
+ * whose auto-repush spawn failed) get picked up automatically — only
+ * the most recent missed push within 7 days, so stale conclusions are
+ * never suddenly pushed to the main chat.
+ */
+async function sweepMissedPushes(ctx: Ctx) {
+  try {
+    const db = ctx.db<typeof schema>();
+    const rows = await db
+      .select()
+      .from(schema.taskRuns)
+      .orderBy(desc(schema.taskRuns.id))
+      .limit(500);
+    const weekAgo = Date.now() - 7 * 24 * 3600_000;
+    const candidate = rows.find(
+      (r) =>
+        r.kind !== "repush" &&
+        r.pushToMain === 1 &&
+        r.pushedToMain !== 1 &&
+        r.status !== "running" &&
+        r.summary.trim() &&
+        (r.finishedAt ?? r.createdAt).getTime() >= weekAgo,
+    );
+    if (candidate) await maybeAutoRepush(ctx, candidate.id);
+  } catch {
+    // Overview must never fail because of the sweep.
+  }
+}
+
 export const Actions = {
   getOverview: defineAction({
     description: "返回记忆空间总览：VM 上全部可读的记忆相关文件盘点（L0 常驻含 system_prompt.md、路由主题、人物页、每日流水，以及系统文档/对齐综合/自我改进/技能/目标/钩子状态/配置/Hermes 等各自成类，全部可编辑，密钥不纳入）、审计结果、两个记忆钩子的触发记录与最近唤醒任务（仅用户可见）。",
@@ -1196,7 +1365,7 @@ export const Actions = {
   }),
 
   wakeMuse: defineAction({
-    description: "唤醒 Muse 执行整理/修改/检索记忆、运行审计或立即旁聊清理扫描（派发指令引用 ~/workspace/custom-skills/memory-management/SKILL.md 作为整理/审计协议入口）；整理内置重复/冲突/过时条目整理（明确重复合并正本、冲突与无法核实/需删除的过时编号列出待用户回复编号决策、过时能核实的原地更新标注日期，历史流水不因旧而删），整理与审计的 input 为可选补充提示词（不填按默认指令，也可填上一轮待决项的编号回复如「1A 2B」）；回复强制结构化（结论先行、重复/冲突待决/过时/其他变更分节、每条文件+行号+处理结果或待决问题、待决项编号带选项，禁止原始日志倾倒）；pushToMain=true 时任务结论与待决编号询问还会通过 chat.send_message 推送到主聊天（空间仍保留完整回复，推送失败如实写进回复）；同一对话框多次发送共用一个 sessionId，每次发送是该会话下的一轮，派发时自动附带该会话最近 20 轮上下文（约 3 万字上限，截断会声明），结果回写到空间的任务记录。",
+    description: "唤醒 Muse 执行整理/修改/检索记忆、运行审计或立即旁聊清理扫描（派发指令引用 ~/workspace/custom-skills/memory-management/SKILL.md 作为整理/审计协议入口）；整理内置重复/冲突/过时条目整理（明确重复合并正本、冲突与无法核实/需删除的过时编号列出待用户回复编号决策、过时能核实的原地更新标注日期，历史流水不因旧而删），整理与审计的 input 为可选补充提示词（不填按默认指令，也可填上一轮待决项的编号回复如「1A 2B」）；回复强制结构化（结论先行、重复/冲突待决/过时/其他变更分节、每条文件+行号+处理结果或待决问题、待决项编号带选项，禁止原始日志倾倒）；pushToMain=true 时推送是派发指令的必做步骤：回写 saveTaskResult 前必须先用 chat.list 找主聊天并 chat.send_message 推送结论摘要与待决编号询问，成功才回写 pushedToMain=true 回执，失败/漏推时系统自动补推重试（最多 2 次，用户无需操作），仍失败才在空间显示「未推送到主聊天」与失败原因（空间仍保留完整回复）；同一对话框多次发送共用一个 sessionId，每次发送是该会话下的一轮，派发时自动附带该会话最近 20 轮上下文（约 3 万字上限，截断会声明），结果回写到空间的任务记录。",
     request: z.object({
       kind: z.enum(["organize", "modify", "search", "audit", "cleanup"]),
       input: z.string().max(2000).default(""),
@@ -1271,7 +1440,7 @@ export const Actions = {
   }),
 
   saveTaskResult: defineAction({
-    description: "唤醒任务完成后由 Muse 调用，把执行结果摘要写回空间的任务记录；必须带 sessionId，回复归入该会话。",
+    description: "唤醒任务完成后由 Muse 调用，把执行结果摘要写回空间的任务记录；必须带 sessionId，回复归入该会话。用户勾选了结论推送到主聊天时，必须先用 chat.send_message 推送成功再传 pushedToMain=true 作为回执；推送失败传 pushedToMain=false 并在 pushError 写明原因，不传回执会被判定为未推送。",
     request: z.object({
       runId: z.number().int().positive(),
       sessionId: z.string().trim().min(1).max(100),
@@ -1280,6 +1449,11 @@ export const Actions = {
       // long; 8000 chars truncated them mid-list.
       summary: z.string().min(1).max(24000),
       failed: z.boolean().default(false),
+      /** Push receipt: true only after chat.send_message to the main
+          chat actually succeeded. Missing/false on a checked run is
+          recorded as 未推送 (with pushError), never silently assumed. */
+      pushedToMain: z.boolean().default(false),
+      pushError: z.string().trim().max(500).default(""),
     }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
@@ -1297,14 +1471,44 @@ export const Actions = {
       ) {
         return { ok: false };
       }
+      const now = new Date();
+      // Receipt only applies when the user checked the push box; an
+      // unchecked run never shows a 未推送 warning.
+      const checked = run.pushToMain === 1;
+      const pushed = checked && args.pushedToMain;
+      const pushError = !checked || pushed
+        ? ""
+        : args.pushError || "执行者未回写推送回执（可能漏推）";
       await db
         .update(schema.taskRuns)
         .set({
           status: args.failed ? "failed" : "done",
           summary: args.summary,
-          finishedAt: new Date(),
+          finishedAt: now,
+          pushedToMain: pushed ? 1 : 0,
+          pushedAt: pushed ? now : null,
+          pushError,
         })
         .where(eq(schema.taskRuns.id, args.runId));
+      // An auto-repush turn also settles the original run's receipt, so
+      // its 未推送 warning clears (or updates with the new reason).
+      if (run.kind === "repush" && run.repushOfRunId) {
+        await db
+          .update(schema.taskRuns)
+          .set({
+            pushedToMain: pushed ? 1 : 0,
+            pushedAt: pushed ? now : null,
+            pushError,
+          })
+          .where(eq(schema.taskRuns.id, run.repushOfRunId));
+      }
+      // Checked but not pushed: automatically repush (max 2 attempts),
+      // no manual retry for the user. Exhaustion settles the reason.
+      if (checked && !pushed) {
+        const targetId =
+          run.kind === "repush" && run.repushOfRunId ? run.repushOfRunId : run.id;
+        await maybeAutoRepush(ctx, targetId);
+      }
       ctx.invalidateQueries();
       return { ok: true };
     },

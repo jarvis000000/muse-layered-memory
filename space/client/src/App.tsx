@@ -4576,6 +4576,43 @@ function RunStatusChip({ status }: { status: string }) {
   );
 }
 
+/* 推送回执状态：勾选了「结论推送到主聊天」的轮次才显示。已推送显示
+   时间；未推送醒目提示，系统会自动补推重试（最多 2 次），用户无需
+   操作，没有手动补推按钮；重试耗尽才只显示失败原因。未勾选不显示。 */
+function PushReceipt({ run }: { run: Run }) {
+  if (!run.pushToMain) return null;
+  if (run.pushedToMain) {
+    return (
+      <p className="mt-1.5 text-xs font-medium text-[var(--ok)]" role="status">
+        已推送主聊天{run.pushedAt && ` · ${run.pushedAt}`}
+      </p>
+    );
+  }
+  if (run.status === "running" || run.repushRunning) {
+    return (
+      <p className="mt-1.5 text-xs text-[var(--dim)]" role="status">
+        {run.kind === "repush" || run.repushRunning
+          ? "正在自动补推到主聊天…"
+          : "完成后自动推送到主聊天"}
+      </p>
+    );
+  }
+  const exhausted = run.repushAttempts >= 2;
+  return (
+    <div
+      role="alert"
+      className="mt-2 rounded-md border border-[var(--accent)] bg-[var(--surface-alt)] px-3 py-2"
+    >
+      <p className="text-sm font-semibold text-[var(--accent)]">未推送到主聊天</p>
+      <p className="mt-0.5 break-words text-xs leading-relaxed text-[var(--dim)]">
+        {exhausted
+          ? run.pushError || "自动补推 2 次仍未推送。"
+          : `${run.pushError ? `${run.pushError}。` : ""}系统会自动补推重试（最多 2 次${run.repushAttempts > 0 ? `，已重试 ${run.repushAttempts} 次` : ""}），无需你操作。`}
+      </p>
+    </div>
+  );
+}
+
 function RunsPanel({
   runs,
   onWake,
@@ -4616,10 +4653,21 @@ function RunsPanel({
           onScroll={handleScroll}
           className="scroll-thin mt-2 min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain pr-1"
         >
-          {sessions.map((session) => (
+          {sessions.map((session) => {
+            // Push receipt for the card: worst state wins (unpushed
+            // finished turn), else the latest checked turn.
+            const checkedTurns = session.turns.filter((t) => t.pushToMain);
+            const receiptRun =
+              [...checkedTurns]
+                .reverse()
+                .find((t) => !t.pushedToMain && t.status !== "running") ??
+              checkedTurns[checkedTurns.length - 1];
+            const pushWarning =
+              !!receiptRun && !receiptRun.pushedToMain && receiptRun.status !== "running";
+            return (
             <li
               key={session.sessionId}
-              className={`${CARD} overflow-hidden px-3 py-3 text-sm md:max-h-28 md:py-2`}
+              className={`${CARD} overflow-hidden px-3 py-3 text-sm md:py-2 ${pushWarning ? "" : "md:max-h-28"}`}
             >
               <div className="flex flex-wrap items-center gap-2">
                 <span className="font-medium">{session.kindLabel}</span>
@@ -4672,8 +4720,10 @@ function RunsPanel({
               ) : session.status === "running" ? (
                 <p className="mt-0.5 text-[var(--dim)]">Muse 执行中…</p>
               ) : null}
+              {receiptRun && <PushReceipt run={receiptRun} />}
             </li>
-          ))}
+            );
+          })}
         </ul>
       )}
     </section>
@@ -4907,6 +4957,7 @@ function WakeDialog({
         ) : (
           <p className="text-sm text-[var(--dim)]">（无回复内容）</p>
         )}
+        <PushReceipt run={run} />
         <p className="mt-1.5 text-[11px] text-[var(--dim)]">
           Muse
           {run.finishedAt && ` · ${run.finishedAt}`}
@@ -5183,7 +5234,7 @@ function WakeDialog({
               )}
               <Tip
                 label="结论推送到主聊天"
-                text="勾选后，任务完成时结论摘要与待决询问（编号选项）会自动推送到主聊天，你在主聊天直接回复编号（如「1A 2B」）即可决策；空间里仍保留完整结构化回复与历史，推送失败会如实写进空间回复。勾选状态按会话保持，新建聊天默认不勾。"
+                text="勾选后，任务完成时结论摘要与待决询问（编号选项）会自动推送到主聊天并回写回执，你在主聊天直接回复编号（如「1A 2B」）即可决策；若未推送成功，系统会自动补推重试（最多 2 次），无需你操作，仍失败才在空间显示失败原因。空间里仍保留完整结构化回复与历史。勾选状态按会话保持，新建聊天默认不勾。"
                 mobileNote="none"
                 bare
               >
