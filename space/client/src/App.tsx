@@ -1019,7 +1019,6 @@ export function App() {
               <WhitelistPanel
                 onOpenFile={openFile}
                 onScan={() => selectCategory(RESTRICT)}
-                invalidate={invalidate}
                 initialScroll={panelScroll.current}
                 onScrollChange={(y) => {
                   panelScroll.current = y;
@@ -1446,7 +1445,7 @@ function CategoryNav({
     {
       id: RUNS,
       label: "任务记录",
-      tip: "从空间唤醒 Muse 的全部任务与对话记录，含整理/修改/检索/审计/清理、白名单同步、备份管理等内部任务。按会话（session_id）统计：同一对话框多次发送只算一条，点开可看全部轮次并恢复对话继续发送。",
+      tip: "从空间唤醒 Muse 的全部任务与对话记录，含整理/修改/检索/审计/清理、备份管理等内部任务（旧版白名单同步记录也保留在此；现在白名单增删由服务端直写文件，不再产生任务记录）。按会话（session_id）统计：同一对话框多次发送只算一条，点开可看全部轮次并恢复对话继续发送。",
       sub: runningCount > 0 ? `${runningCount} 个会话执行中` : "",
       count: runSessions.length,
     },
@@ -3874,6 +3873,18 @@ const RESTRICTION_PATTERN_INFO: Array<{ label: string; desc: string }> = [
   },
 ];
 
+/** Patch the sidebar whitelist count in place from a mutation/scan/list
+    response — whitelist add/remove/prune never invalidate the overview
+    query, so the page does not refresh/reload for them. */
+function patchWhitelistCount(
+  queryClient: ReturnType<typeof useQueryClient>,
+  count: number,
+) {
+  queryClient.setQueryData<Overview>(["overview"], (old) =>
+    old && old.whitelistCount !== count ? { ...old, whitelistCount: count } : old,
+  );
+}
+
 function RestrictPanel({
   data,
   scanState,
@@ -3894,6 +3905,7 @@ function RestrictPanel({
   onScrollChange: (y: number) => void;
 }) {
   const { scrollRef, handleScroll } = useScrollRestore(initialScroll, onScrollChange);
+  const queryClient = useQueryClient();
   const [labelFilter, setLabelFilter] = useState<string[]>([]);
   const [textFilter, setTextFilter] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -3913,11 +3925,11 @@ function RestrictPanel({
         selected: prev.selected.filter((h) => r.hits.some((hit) => hit.hash === h)),
         error:
           r.prunedWhitelist > 0 && !r.pruneSyncOk
-            ? `失效白名单已清理，但同步到旁聊钩子失败：${r.pruneSyncError}（扫描侧已生效，钩子侧未同步）。`
+            ? `失效白名单已清理，但直写旁聊钩子白名单文件失败：${r.pruneSyncError}（扫描侧已生效，钩子侧未同步；打开白名单页会自动重试直写）。`
             : "",
         notice: `扫描完成：${r.scannedFiles} 个文件命中 ${r.totalHits} 条，已排除白名单 ${r.excludedWhitelist} 条（快照 ${r.snapshotAt}；索引缓存命中 ${r.cachedFiles} 个未变文件、重扫 ${r.rescannedFiles} 个）。${r.prunedWhitelist > 0 ? `已清理失效白名单 ${r.prunedWhitelist} 条。` : ""}`,
       }));
-      if (r.prunedWhitelist > 0) invalidate();
+      patchWhitelistCount(queryClient, r.whitelistCount);
     },
     onError: (e) =>
       setScanState((prev) => ({
@@ -3949,12 +3961,12 @@ function RestrictPanel({
             }
           : prev.result,
         selected: prev.selected.filter((h) => !gone.has(h)),
-        error: r.syncOk ? "" : `白名单已更新，但同步到旁聊钩子失败：${r.syncError}（扫描排除已生效，钩子侧未同步，请稍后在白名单页增删一条重试或看任务记录）。`,
+        error: r.syncOk ? "" : `白名单已更新，但直写旁聊钩子白名单文件失败：${r.syncError}（扫描排除已生效，钩子侧未同步；打开白名单页会自动重试直写）。`,
         notice: r.syncOk
-          ? `已把 ${r.added} 条加入白名单，扫描与旁聊清理都自动排除；已唤醒 Muse 同步白名单到钩子，进度见任务记录「白名单同步」。`
+          ? `已把 ${r.added} 条加入白名单，扫描与旁聊清理都自动排除（服务端已直写钩子白名单文件，纯脚本完成）。`
           : `已把 ${r.added} 条加入白名单。`,
       }));
-      invalidate();
+      patchWhitelistCount(queryClient, r.whitelistCount);
     },
     onError: (e) =>
       setScanState((prev) => ({
@@ -4384,13 +4396,11 @@ function RestrictPanel({
 function WhitelistPanel({
   onOpenFile,
   onScan,
-  invalidate,
   initialScroll,
   onScrollChange,
 }: {
   onOpenFile: (path: string, highlight?: { keyword: string; line: number } | null) => void;
   onScan: () => void;
-  invalidate: () => void;
   initialScroll: number;
   onScrollChange: (y: number) => void;
 }) {
@@ -4410,19 +4420,25 @@ function WhitelistPanel({
   const [pruneNotice, setPruneNotice] = useState("");
   const items = query.data?.items ?? [];
 
-  // 打开本页时服务端已自动清理失效记录：短暂提示条数并刷新左侧计数，
-  // 无失效时不打扰。提示存本地状态，后续 refetch 返回 0 不会把它冲掉。
+  // 打开本页时服务端已自动清理失效记录并直写钩子白名单文件（纯脚本
+  // 零 AI）：短暂提示清理条数、左侧计数原地更新，绝不刷新/重载页面；
+  // 无失效且直写成功时不打扰。提示存本地状态，后续数据变化不冲掉它。
   const prunedWhitelist = query.data?.prunedWhitelist ?? 0;
   const pruneSyncOk = query.data?.pruneSyncOk ?? true;
   const pruneSyncError = query.data?.pruneSyncError ?? "";
+  const whitelistCount = query.data?.whitelistCount;
   useEffect(() => {
-    if (prunedWhitelist <= 0) return;
-    setPruneNotice(
-      `已清理失效白名单 ${prunedWhitelist} 条（原文已修改或删除）。${
-        pruneSyncOk ? "" : `同步到旁聊钩子失败：${pruneSyncError}（扫描侧已生效，钩子侧未同步）。`
-      }`,
-    );
-    invalidate();
+    if (whitelistCount !== undefined) patchWhitelistCount(queryClient, whitelistCount);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [whitelistCount]);
+  useEffect(() => {
+    if (!pruneSyncOk) {
+      setPruneNotice(
+        `${prunedWhitelist > 0 ? `已清理失效白名单 ${prunedWhitelist} 条（原文已修改或删除）。` : ""}直写旁聊钩子白名单文件失败：${pruneSyncError}（扫描侧已生效，钩子侧未同步；重新打开本页会自动重试直写）。`,
+      );
+    } else if (prunedWhitelist > 0) {
+      setPruneNotice(`已清理失效白名单 ${prunedWhitelist} 条（原文已修改或删除）。`);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [prunedWhitelist, pruneSyncOk, pruneSyncError]);
   useEffect(() => {
@@ -4431,13 +4447,9 @@ function WhitelistPanel({
     return () => clearTimeout(timer);
   }, [pruneNotice]);
 
-  const refresh = () => {
-    queryClient.invalidateQueries({ queryKey: ["whitelist"] });
-    invalidate();
-  };
   const remove = useMutation({
     mutationFn: (args: { hashes: string[]; all: boolean }) => api.removeFromWhitelist(args),
-    onSuccess: (r) => {
+    onSuccess: (r, args) => {
       setConfirm(null);
       if (!r.ok) {
         setError(r.error || "移除失败。");
@@ -4446,14 +4458,27 @@ function WhitelistPanel({
       setError(
         r.syncOk
           ? ""
-          : `白名单已更新，但同步到旁聊钩子失败：${r.syncError}（扫描侧已生效，钩子侧未同步）。`,
+          : `白名单已更新，但直写旁聊钩子白名单文件失败：${r.syncError}（扫描侧已生效，钩子侧未同步；重新打开本页会自动重试直写）。`,
       );
       setMsg(
         r.syncOk
-          ? `已移除 ${r.removed} 条，下次扫描会重新出现；已唤醒 Muse 同步白名单到钩子，进度见任务记录「白名单同步」。`
+          ? `已移除 ${r.removed} 条，下次扫描会重新出现（服务端已直写钩子白名单文件，纯脚本完成）。`
           : `已移除 ${r.removed} 条，下次扫描会重新出现。`,
       );
-      refresh();
+      // In-place update only: drop the removed rows from the cached list
+      // and patch the sidebar count — no refetch, no page refresh/reload.
+      const gone = new Set(args.hashes);
+      queryClient.setQueryData(["whitelist"], (old: typeof query.data) =>
+        old
+          ? {
+              ...old,
+              items: args.all ? [] : old.items.filter((it) => !gone.has(it.hash)),
+              whitelistCount: r.whitelistCount,
+              prunedWhitelist: 0,
+            }
+          : old,
+      );
+      patchWhitelistCount(queryClient, r.whitelistCount);
     },
     onError: (e) => {
       setConfirm(null);
@@ -4466,7 +4491,7 @@ function WhitelistPanel({
       <div className="flex shrink-0 flex-wrap items-baseline gap-x-2 gap-y-1">
         <Tip
           label="白名单规则"
-          text={"这里是你主动确认保留的拒绝/限制文案：「扫描限制文案」与旁聊清理钩子共用同一白名单，两边都自动排除并显示排除条数。只有你主动加入的才算确认，条目里带「授权」字样不算。白名单只在扫描时排除，不保护条目本身：原文被修改或删除（包括冲突清理时改删）后记录失效，会在扫描、打开本页、同步快照时自动清理并同步钩子，不用手动移除。增删后会唤醒 Muse 把白名单哈希同步到 ~/workspace/memory-tools/restriction-whitelist.json 供钩子读取，同步结果在任务记录里。手动移除后下次扫描会重新出现，可再决定删除或保留。"}
+          text={"这里是你主动确认保留的拒绝/限制文案：「扫描限制文案」与旁聊清理钩子共用同一白名单，两边都自动排除并显示排除条数。只有你主动加入的才算确认，条目里带「授权」字样不算。白名单只在扫描时排除，不保护条目本身：原文被修改或删除（包括冲突清理时改删）后记录失效，会在扫描、打开本页、同步快照时自动清理，不用手动移除。增删与失效清理都由服务端直接把白名单写入 ~/workspace/memory-tools/restriction-whitelist.json 供钩子读取——纯脚本完成，不唤醒 AI、不产生任务记录，界面原地更新不刷新。手动移除后下次扫描会重新出现，可再决定删除或保留。"}
         >
           <h2 className="font-serif-cn text-base font-semibold">限制文案白名单</h2>
         </Tip>

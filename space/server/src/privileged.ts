@@ -191,6 +191,26 @@ export const Contracts = definePrivilegedContracts({
       error: z.string(),
     }),
   },
+  // Restriction-whitelist mirror for the side-chat cleanup hook. The
+  // server writes the full user-confirmed whitelist straight to
+  // ~/workspace/memory-tools/restriction-whitelist.json through this
+  // script channel on every add/remove/prune — zero AI, no wake task,
+  // no task record. Atomic tmp+rename with readback verification.
+  writeRestrictionWhitelist: {
+    request: z.object({
+      entries: z.array(z.object({
+        hash: z.string().min(1).max(100),
+        path: z.string().min(1).max(200),
+        line: z.number().int().min(0),
+        snippet: z.string().max(500),
+      })).max(2000),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string(),
+      count: z.number(),
+    }),
+  },
   searchMemoryFiles: {
     request: z.object({ keyword: z.string().min(1).max(100) }),
     response: z.object({
@@ -1274,6 +1294,50 @@ export const handlers = definePrivilegedHandlers(Contracts, {
       backupDir: str(data.backupDir) || BACKUP_DIR_DISPLAY,
       error: "",
     };
+  },
+
+  writeRestrictionWhitelist: async ({ entries }) => {
+    const home = await resolveHome();
+    try {
+      const dir = join(home, "workspace/memory-tools");
+      await mkdir(dir, { recursive: true });
+      const target = join(dir, "restriction-whitelist.json");
+      const tmp = join(dir, `.restriction-whitelist.json.tmp-${process.pid}`);
+      const payload = {
+        version: 1,
+        source: "memory-manager restriction whitelist (user-confirmed in UI)",
+        updatedAt: new Date().toISOString(),
+        count: entries.length,
+        hashes: entries.map((e) => e.hash),
+        entries,
+      };
+      await writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+      await rename(tmp, target);
+      // Readback verification: valid JSON, count/hashes/entries agree
+      // with what was written. A mismatch is reported, never hidden.
+      const back = JSON.parse(await readFile(target, "utf8")) as {
+        count?: unknown;
+        hashes?: unknown;
+        entries?: unknown;
+      };
+      const hashes = Array.isArray(back.hashes) ? back.hashes : [];
+      const backEntries = Array.isArray(back.entries) ? back.entries : [];
+      const verified =
+        back.count === entries.length &&
+        hashes.length === entries.length &&
+        backEntries.length === entries.length &&
+        entries.every((e, i) => hashes[i] === e.hash);
+      if (!verified) {
+        return { ok: false, error: "白名单文件回读验证不一致。", count: entries.length };
+      }
+      return { ok: true, error: "", count: entries.length };
+    } catch (e) {
+      return {
+        ok: false,
+        error: `白名单文件直写失败：${e instanceof Error ? e.message : String(e)}`,
+        count: entries.length,
+      };
+    }
   },
 
   searchMemoryFiles: async ({ keyword }) => {

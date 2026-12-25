@@ -1,5 +1,5 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { count, desc, eq } from "drizzle-orm";
+import { count, desc, eq, inArray } from "drizzle-orm";
 import { Contracts } from "@space/privileged";
 import * as schema from "./schema";
 
@@ -887,78 +887,53 @@ const whitelistItemOut = z.object({
   addedAt: z.string(),
 });
 
-const WHITELIST_SYNC_PATH = "~/workspace/memory-tools/restriction-whitelist.json";
-
 /**
- * Strong link space <-> side-chat hook: after every whitelist change,
- * wake Muse to write the full whitelist (hashes + entries) to
- * restriction-whitelist.json, which the cleanup hook reads to exclude
- * the same entries the restriction scan excludes. The DB change itself
- * already succeeded when this runs; a spawn failure is reported back
- * honestly (syncOk=false) instead of pretending the hook is in sync.
+ * Strong link space <-> side-chat hook, zero AI ( user:
+ * 添加白名单不需要 AI 介入，这就是直接脚本可以操作的；而且不要刷新
+ * 导致空间重新加载）. After every whitelist change (add / remove /
+ * clear / stale prune — batch adds merge into this ONE write) the
+ * server writes the full whitelist (hashes + entries) straight to
+ * ~/workspace/memory-tools/restriction-whitelist.json through the
+ * privileged script channel, which the cleanup hook reads to exclude
+ * the same entries the restriction scan excludes. No agent is woken,
+ * no task_runs record is created, and queries are NOT invalidated —
+ * the client patches its whitelist count in place from the returned
+ * whitelistCount. The DB change itself already succeeded when this
+ * runs; a write failure is reported back honestly (syncOk=false)
+ * instead of pretending the hook is in sync. Historical
+ * kind='whitelist-sync' task records from the old wake-AI channel
+ * stay in 任务记录 as history; no new ones are ever created.
  */
-async function syncWhitelistToHook(
+async function writeWhitelistFile(
   ctx: Ctx,
-  changeDesc: string,
-): Promise<{ syncOk: boolean; syncError: string; syncRunId: number }> {
+): Promise<{ syncOk: boolean; syncError: string; whitelistCount: number }> {
   const db = ctx.db<typeof schema>();
   const rows = await db
     .select()
     .from(schema.restrictionWhitelist)
     .orderBy(desc(schema.restrictionWhitelist.addedAt))
     .limit(2000);
-  const payload = {
-    version: 1,
-    source: "memory-manager restriction whitelist (user-confirmed in UI)",
-    updatedAt: new Date().toISOString(),
-    count: rows.length,
-    hashes: rows.map((r) => r.hash),
-    entries: rows.map((r) => ({
-      hash: r.hash,
-      path: r.path,
-      line: r.lineNo,
-      snippet: r.snippet,
-    })),
-  };
-  const token = crypto.randomUUID();
-  const sessionId = crypto.randomUUID();
-  const [run] = await db
-    .insert(schema.taskRuns)
-    .values({
-      kind: "whitelist-sync",
-      sessionId,
-      input: `${changeDesc}，同步白名单到旁聊钩子（共 ${rows.length} 条）`,
-      status: "running",
-      token,
-    })
-    .returning();
-  if (!run) return { syncOk: false, syncError: "创建同步任务记录失败", syncRunId: 0 };
-  const message = [
-    `用户在「记忆管理」空间${changeDesc}。请把下面这份限制文案白名单原样写入 ${WHITELIST_SYNC_PATH}（目录不存在先创建），供旁聊清理钩子 side-chat-memory-daily-cleanup 读取排除：白名单条目在「扫描限制文案」与旁聊候选两边都排除，行内「授权」字样不算确认、只有这份用户主动确认的白名单算。`,
-    "写入后回读验证：文件是合法 JSON、count 与 hashes 长度一致、hashes 与下面完全一致。不要改动任何记忆文件，不要给用户发聊天消息。",
-    `完成后通过 saveTaskResult 写回（runId=${run.id}，sessionId=${sessionId}，token=${token}，summary 以「白名单同步结果：」开头，写写入路径、条数、回读验证是否一致），失败也要写回原因（failed=true）。`,
-    "-----BEGIN WHITELIST JSON-----",
-    JSON.stringify(payload),
-    "-----END WHITELIST JSON-----",
-  ].join("\n");
-  const result = await ctx.agent.spawnTask(message, {
-    expectsAction: "saveTaskResult",
-    dedupeKey: `memory-whitelist-sync-${run.id}`,
-  });
-  if (!result.ok) {
-    await db
-      .update(schema.taskRuns)
-      .set({
-        status: "failed",
-        summary: `白名单同步失败：唤醒 Muse 失败：${result.error}`,
-        finishedAt: new Date(),
-      })
-      .where(eq(schema.taskRuns.id, run.id));
-    ctx.invalidateQueries();
-    return { syncOk: false, syncError: result.error, syncRunId: run.id };
+  try {
+    const result = await ctx.executePrivileged(Contracts.writeRestrictionWhitelist, {
+      entries: rows.map((r) => ({
+        hash: r.hash,
+        path: r.path,
+        line: r.lineNo,
+        snippet: r.snippet.slice(0, 500),
+      })),
+    });
+    return {
+      syncOk: result.ok,
+      syncError: result.ok ? "" : result.error || "白名单文件直写失败。",
+      whitelistCount: rows.length,
+    };
+  } catch (e) {
+    return {
+      syncOk: false,
+      syncError: `白名单文件直写失败：${e instanceof Error ? e.message : String(e)}`,
+      whitelistCount: rows.length,
+    };
   }
-  ctx.invalidateQueries();
-  return { syncOk: true, syncError: "", syncRunId: run.id };
 }
 
 /**
@@ -971,7 +946,7 @@ async function syncWhitelistToHook(
  * snapshot: still-valid iff some line in the same file hashes to the
  * record's hash (line-number moves don't invalidate). Records whose
  * file is gone or whose line no longer exists are deleted outright,
- * then the hook JSON is re-synced. Guards against deleting a record
+ * then the hook JSON is direct-written by script (zero AI). Guards
  * that is actually still valid: no snapshot -> prune nothing; a file
  * whose snapshot content is truncated -> keep its unmatched records
  * (the line may sit in the part that was not carried in). Checks the
@@ -1020,20 +995,15 @@ async function pruneStaleWhitelist(
   });
   if (stale.length === 0) return { pruned: 0, syncOk: true, syncError: "" };
 
-  let pruned = 0;
-  for (const r of stale) {
-    const gone = await db
-      .delete(schema.restrictionWhitelist)
-      .where(eq(schema.restrictionWhitelist.hash, r.hash))
-      .returning({ hash: schema.restrictionWhitelist.hash });
-    pruned += gone.length;
-  }
+  const gone = await db
+    .delete(schema.restrictionWhitelist)
+    .where(inArray(schema.restrictionWhitelist.hash, stale.map((r) => r.hash)))
+    .returning({ hash: schema.restrictionWhitelist.hash });
+  const pruned = gone.length;
   if (pruned === 0) return { pruned: 0, syncOk: true, syncError: "" };
-  const sync = await syncWhitelistToHook(
-    ctx,
-    `自动清理 ${pruned} 条失效白名单记录（原文已修改或删除）`,
-  );
-  ctx.invalidateQueries();
+  // Direct script write of the hook JSON — no AI wake, no task record,
+  // no query invalidation (the client patches its count in place).
+  const sync = await writeWhitelistFile(ctx);
   return { pruned, syncOk: sync.syncOk, syncError: sync.syncError };
 }
 
@@ -1248,7 +1218,7 @@ export const Actions = {
     description: "返回记忆空间总览：VM 上全部可读的记忆相关文件盘点（L0 常驻含 system_prompt.md、路由主题、人物页、每日流水，以及系统文档/对齐综合/自我改进/技能/目标/钩子状态/配置/Hermes 等各自成类，全部可编辑，密钥不纳入）、审计结果、四个记忆钩子（旁聊清理/架构审计/每分钟待推送检查/每日纯脚本快照采集与维护）的触发记录与最近唤醒任务（仅用户可见）。",
     request: z.object({}),
     response: overviewResponse,
-    privileged: [Contracts.readMemoryState, Contracts.writePendingMirror, Contracts.readCollectedSnapshot],
+    privileged: [Contracts.readMemoryState, Contracts.writePendingMirror, Contracts.readCollectedSnapshot, Contracts.writeRestrictionWhitelist],
     async handler(ctx) {
       return loadOverview(ctx);
     },
@@ -1724,7 +1694,7 @@ export const Actions = {
   }),
 
   saveSnapshot: defineAction({
-    description: "保存 Muse 从本机采集的真实记忆快照（文件清单与内容、审计结果、钩子触发记录），供页面在实时读取不可用时展示；空数据会被拒绝；按 contentHash 增量合并（未变化文件可不带内容、保留已存内容）；保存后自动清理原文已修改/删除的失效限制文案白名单记录并同步旁聊钩子；若有勾选推送的结论在待推送队列里，同时唤醒主代理领取推送到主聊天。每日快照由纯脚本钩子采集、打开空间时零 AI 增量导入，本动作是手动/兜底通道。",
+    description: "保存 Muse 从本机采集的真实记忆快照（文件清单与内容、审计结果、钩子触发记录），供页面在实时读取不可用时展示；空数据会被拒绝；按 contentHash 增量合并（未变化文件可不带内容、保留已存内容）；保存后自动清理原文已修改/删除的失效限制文案白名单记录并服务端直写 restriction-whitelist.json 同步旁聊钩子（零 AI、不产生任务记录）；若有勾选推送的结论在待推送队列里，同时唤醒主代理领取推送到主聊天。每日快照由纯脚本钩子采集、打开空间时零 AI 增量导入，本动作是手动/兜底通道。",
     request: z.object({
       stateBase64: z.string().min(100).max(12_000_000),
       token: z.string().max(100).default(""),
@@ -1735,7 +1705,7 @@ export const Actions = {
       error: z.string(),
       prunedWhitelist: z.number(),
     }),
-    privileged: [Contracts.writePendingMirror],
+    privileged: [Contracts.writePendingMirror, Contracts.writeRestrictionWhitelist],
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       // Owner, or the spawned agent carrying a running run's token.
@@ -1786,7 +1756,7 @@ export const Actions = {
   }),
 
   scanRestrictions: defineAction({
-    description: "扫描全部记忆文件（含 L0、主题、每日流水、人物页与用户自定义记忆，脚本与守卫默认不扫）里的拒绝/限制话术，逐行列出命中供用户勾选删除或加入白名单；带索引缓存：文件 contentHash 未变时复用上次命中、不重扫（白名单过滤在缓存之后，白名单增删不使缓存失效），返回 cachedFiles/rescannedFiles；白名单条目自动排除并计数，原文已修改/删除的失效白名单记录自动清理并同步旁聊钩子，授权标记不算确认、永不自动删除命中行。",
+    description: "扫描全部记忆文件（含 L0、主题、每日流水、人物页与用户自定义记忆，脚本与守卫默认不扫）里的拒绝/限制话术，逐行列出命中供用户勾选删除或加入白名单；带索引缓存：文件 contentHash 未变时复用上次命中、不重扫（白名单过滤在缓存之后，白名单增删不使缓存失效），返回 cachedFiles/rescannedFiles；白名单条目自动排除并计数，原文已修改/删除的失效白名单记录自动清理并服务端直写 restriction-whitelist.json 同步旁聊钩子（零 AI、不产生任务记录、不刷新页面，返回 whitelistCount 供界面原地更新计数），授权标记不算确认、永不自动删除命中行。",
     request: z.object({ includeScripts: z.boolean().default(false) }),
     response: z.object({
       hits: z.array(restrictionHitOut),
@@ -1800,10 +1770,12 @@ export const Actions = {
       prunedWhitelist: z.number(),
       pruneSyncOk: z.boolean(),
       pruneSyncError: z.string(),
+      whitelistCount: z.number(),
       cachedFiles: z.number(),
       rescannedFiles: z.number(),
       error: z.string(),
     }),
+    privileged: [Contracts.writeRestrictionWhitelist],
     async handler(ctx, args) {
       const patterns = RESTRICTION_PATTERNS.map((p) => ({ label: p.label, desc: p.desc }));
       const empty = {
@@ -1818,6 +1790,7 @@ export const Actions = {
         prunedWhitelist: 0,
         pruneSyncOk: true,
         pruneSyncError: "",
+        whitelistCount: 0,
         cachedFiles: 0,
         rescannedFiles: 0,
       };
@@ -1926,6 +1899,7 @@ export const Actions = {
         prunedWhitelist: prune.pruned,
         pruneSyncOk: prune.syncOk,
         pruneSyncError: prune.syncError,
+        whitelistCount: whitelist.size,
         cachedFiles,
         rescannedFiles,
         error: "",
@@ -1934,15 +1908,17 @@ export const Actions = {
   }),
 
   listWhitelist: defineAction({
-    description: "列出限制文案白名单：用户主动确认保留、下次扫描自动排除的条目（文件、行号、片段、加入时间）；打开时先按当前快照自动清理原文已修改/删除的失效记录并同步旁聊钩子，返回清理条数。",
+    description: "列出限制文案白名单：用户主动确认保留、下次扫描自动排除的条目（文件、行号、片段、加入时间）；打开时先按当前快照自动清理原文已修改/删除的失效记录，并服务端直写 ~/workspace/memory-tools/restriction-whitelist.json 同步旁聊钩子（纯脚本零 AI、不唤醒 Muse、不产生任务记录、不刷新页面），返回清理条数与 whitelistCount 供界面原地更新计数。",
     request: z.object({}),
     response: z.object({
       items: z.array(whitelistItemOut),
       prunedWhitelist: z.number(),
       pruneSyncOk: z.boolean(),
       pruneSyncError: z.string(),
+      whitelistCount: z.number(),
       error: z.string(),
     }),
+    privileged: [Contracts.writeRestrictionWhitelist],
     async handler(ctx) {
       if (!isOwner(ctx))
         return {
@@ -1950,9 +1926,18 @@ export const Actions = {
           prunedWhitelist: 0,
           pruneSyncOk: true,
           pruneSyncError: "",
+          whitelistCount: 0,
           error: "只有用户能查看限制文案白名单。",
         };
       const prune = await pruneStaleWhitelist(ctx, await loadSnapshot(ctx));
+      // One direct script write per open (prune already wrote when it
+      // removed records): keeps the hook JSON converged with the DB even
+      // if an older sync left it stale. Zero AI, no task record, and no
+      // query invalidation — the page never reloads for this.
+      const sync =
+        prune.pruned > 0
+          ? { syncOk: prune.syncOk, syncError: prune.syncError }
+          : await writeWhitelistFile(ctx);
       const db = ctx.db<typeof schema>();
       const rows = await db
         .select()
@@ -1968,15 +1953,16 @@ export const Actions = {
           addedAt: fmtTimeFull(r.addedAt),
         })),
         prunedWhitelist: prune.pruned,
-        pruneSyncOk: prune.syncOk,
-        pruneSyncError: prune.syncError,
+        pruneSyncOk: sync.syncOk,
+        pruneSyncError: sync.syncError,
+        whitelistCount: rows.length,
         error: "",
       };
     },
   }),
 
   addToWhitelist: defineAction({
-    description: "把用户在扫描结果里勾选确认保留的限制文案加入白名单，下次扫描自动排除，并唤醒 Muse 把白名单哈希同步到 ~/workspace/memory-tools/restriction-whitelist.json 供旁聊清理钩子共用排除；只有用户主动确认才加入，行内的授权标记不算确认。",
+    description: "把用户在扫描结果里勾选确认保留的限制文案加入白名单（批量合并一次写入），下次扫描自动排除；服务端直写 ~/workspace/memory-tools/restriction-whitelist.json 供旁聊清理钩子共用排除，纯脚本零 AI、不唤醒 Muse、不产生任务记录、不刷新页面，返回 whitelistCount 供界面原地更新计数；只有用户主动确认才加入，行内的授权标记不算确认。",
     request: z.object({
       items: z
         .array(
@@ -1996,14 +1982,20 @@ export const Actions = {
       error: z.string(),
       syncOk: z.boolean(),
       syncError: z.string(),
-      syncRunId: z.number(),
+      whitelistCount: z.number(),
     }),
+    privileged: [Contracts.writeRestrictionWhitelist],
     async handler(ctx, args) {
       if (!isOwner(ctx))
-        return { ok: false, added: 0, error: "只有用户能管理限制文案白名单。", syncOk: false, syncError: "", syncRunId: 0 };
-      const valid = args.items.filter((it) => restrictionHash(it.path, it.text) === it.hash);
+        return { ok: false, added: 0, error: "只有用户能管理限制文案白名单。", syncOk: false, syncError: "", whitelistCount: 0 };
+      const seen = new Set<string>();
+      const valid = args.items.filter((it) => {
+        if (restrictionHash(it.path, it.text) !== it.hash || seen.has(it.hash)) return false;
+        seen.add(it.hash);
+        return true;
+      });
       if (valid.length === 0) {
-        return { ok: false, added: 0, error: "条目校验失败（内容与扫描结果不一致），请重新扫描后再加入白名单。", syncOk: false, syncError: "", syncRunId: 0 };
+        return { ok: false, added: 0, error: "条目校验失败（内容与扫描结果不一致），请重新扫描后再加入白名单。", syncOk: false, syncError: "", whitelistCount: 0 };
       }
       const db = ctx.db<typeof schema>();
       for (const it of valid) {
@@ -2015,14 +2007,15 @@ export const Actions = {
             set: { lineNo: it.line, snippet: it.text.slice(0, 500) },
           });
       }
-      const sync = await syncWhitelistToHook(ctx, `把 ${valid.length} 条加入限制文案白名单`);
-      ctx.invalidateQueries();
+      // Batch add merges into ONE direct script write of the hook JSON:
+      // no AI wake, no task record, no query invalidation / page reload.
+      const sync = await writeWhitelistFile(ctx);
       return { ok: true, added: valid.length, error: "", ...sync };
     },
   }),
 
   removeFromWhitelist: defineAction({
-    description: "从限制文案白名单移除选中条目，或清空全部（all=true）；移除后下次扫描会重新出现，并唤醒 Muse 把更新后的白名单哈希同步到 ~/workspace/memory-tools/restriction-whitelist.json 供旁聊清理钩子共用。",
+    description: "从限制文案白名单移除选中条目，或清空全部（all=true）；移除后下次扫描会重新出现；服务端直写更新后的 ~/workspace/memory-tools/restriction-whitelist.json 供旁聊清理钩子共用，纯脚本零 AI、不唤醒 Muse、不产生任务记录、不刷新页面，返回 whitelistCount 供界面原地更新计数。",
     request: z.object({
       hashes: z.array(z.string().min(1).max(100)).max(2000).default([]),
       all: z.boolean().default(false),
@@ -2033,13 +2026,14 @@ export const Actions = {
       error: z.string(),
       syncOk: z.boolean(),
       syncError: z.string(),
-      syncRunId: z.number(),
+      whitelistCount: z.number(),
     }),
+    privileged: [Contracts.writeRestrictionWhitelist],
     async handler(ctx, args) {
       if (!isOwner(ctx))
-        return { ok: false, removed: 0, error: "只有用户能管理限制文案白名单。", syncOk: false, syncError: "", syncRunId: 0 };
+        return { ok: false, removed: 0, error: "只有用户能管理限制文案白名单。", syncOk: false, syncError: "", whitelistCount: 0 };
       if (!args.all && args.hashes.length === 0) {
-        return { ok: false, removed: 0, error: "没有选中要移除的白名单条目。", syncOk: false, syncError: "", syncRunId: 0 };
+        return { ok: false, removed: 0, error: "没有选中要移除的白名单条目。", syncOk: false, syncError: "", whitelistCount: 0 };
       }
       const db = ctx.db<typeof schema>();
       let removed = 0;
@@ -2048,19 +2042,15 @@ export const Actions = {
         removed = rows.length;
         await db.delete(schema.restrictionWhitelist);
       } else {
-        for (const hash of [...new Set(args.hashes)]) {
-          const gone = await db
-            .delete(schema.restrictionWhitelist)
-            .where(eq(schema.restrictionWhitelist.hash, hash))
-            .returning({ hash: schema.restrictionWhitelist.hash });
-          removed += gone.length;
-        }
+        const gone = await db
+          .delete(schema.restrictionWhitelist)
+          .where(inArray(schema.restrictionWhitelist.hash, [...new Set(args.hashes)]))
+          .returning({ hash: schema.restrictionWhitelist.hash });
+        removed = gone.length;
       }
-      const sync = await syncWhitelistToHook(
-        ctx,
-        args.all ? "清空限制文案白名单" : `从限制文案白名单移除 ${removed} 条`,
-      );
-      ctx.invalidateQueries();
+      // One direct script write of the hook JSON: no AI wake, no task
+      // record, no query invalidation / page reload.
+      const sync = await writeWhitelistFile(ctx);
       return { ok: true, removed, error: "", ...sync };
     },
   }),
@@ -2248,7 +2238,7 @@ export const Actions = {
       mode: z.enum(["auto", "manual"]).default("auto"),
     }),
     response: z.object({ ok: z.boolean(), snapshotAt: z.string(), summary: z.string() }),
-    privileged: [Contracts.writePendingMirror, Contracts.readCollectedSnapshot],
+    privileged: [Contracts.writePendingMirror, Contracts.readCollectedSnapshot, Contracts.writeRestrictionWhitelist],
     async handler(ctx, args) {
       // Scheduled and post-submit runs arrive as the owner's delegate
       // (isOwner true); a missing or non-owner viewer is never authorized.
