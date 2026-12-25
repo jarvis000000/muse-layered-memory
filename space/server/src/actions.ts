@@ -85,6 +85,9 @@ const runOut = z.object({
   pushAttempts: z.number(),
   createdAt: z.string(),
   finishedAt: z.string(),
+  /** Epoch ms for live elapsed-time display on running turns. */
+  createdAtMs: z.number(),
+  finishedAtMs: z.number(),
 });
 
 const KIND_LABELS: Record<string, string> = {
@@ -149,8 +152,44 @@ async function loadRuns(ctx: Ctx) {
       pushAttempts: queued?.attempts ?? 0,
       createdAt: fmtTime(r.createdAt),
       finishedAt: fmtTime(r.finishedAt),
+      createdAtMs: r.createdAt.getTime(),
+      finishedAtMs: r.finishedAt?.getTime() ?? 0,
     };
   });
+}
+
+/* ---------------- 卡住任务：超时自动标记 + 手动停止 ----------------
+   ：任务记录里一直有「执行中」的 Muse（白名单同步
+   等旧唤醒任务回写丢失后永久 running）。口径：running 超过 10 分钟未
+   回写，打开空间/轮询时自动标记超时失败，不再永久执行中；界面另有
+   「停止」按钮手动取消。停止/超时后 token 清空，迟到的 saveTaskResult
+   回写会被拒绝（只接受 running），不会覆盖已取消/超时状态。后台任务
+   本身无法从空间强杀，停止的含义是空间不再等待它。 */
+const RUN_TIMEOUT_MS = 10 * 60_000;
+
+async function expireStaleRuns(ctx: Ctx): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  const cutoff = Date.now() - RUN_TIMEOUT_MS;
+  const rows = await db
+    .select()
+    .from(schema.taskRuns)
+    .where(eq(schema.taskRuns.status, "running"))
+    .limit(200);
+  const stale = rows.filter((r) => r.createdAt.getTime() < cutoff);
+  for (const r of stale) {
+    await db
+      .update(schema.taskRuns)
+      .set({
+        status: "failed",
+        summary:
+          r.summary.trim() ||
+          "已超时：执行超过 10 分钟未回写结果，空间已自动标记超时失败，不再等待。后台任务若仍在运行，其迟到回写会被拒绝；需要的话重新发送一次。",
+        token: "",
+        finishedAt: new Date(),
+      })
+      .where(eq(schema.taskRuns.id, r.id));
+  }
+  return stale.length;
 }
 
 /** One file in ~/workspace/memory-tools/backups/. Backups are made before
@@ -306,21 +345,14 @@ async function startSnapshotRefresh(ctx: Ctx, reason: string) {
   return { ok: result.ok, runId: run.id };
 }
 
-/** Spawn an agent snapshot refresh only when data is missing/stale >12h
-    AND the zero-AI script-snapshot import did not already fix it (the
-    import runs first in loadOverview), throttled to 30 min. */
-async function maybeAutoRefresh(ctx: Ctx, snapshot: Snapshot | null) {
-  const stale = !snapshot || snapshotAgeMs(snapshot.capturedAt) > 12 * 3600_000;
-  if (!stale) return;
-  const db = ctx.db<typeof schema>();
-  const [last] = await db
-    .select()
-    .from(schema.taskRuns)
-    .where(eq(schema.taskRuns.kind, "refresh"))
-    .orderBy(desc(schema.taskRuns.id))
-    .limit(1);
-  if (last && Date.now() - last.createdAt.getTime() < 30 * 60_000) return;
-  await startSnapshotRefresh(ctx, snapshot ? "快照已超过 12 小时，打开页面时自动同步" : "尚无快照，打开页面时自动同步");
+/** Opening the page never wakes AI ( audit): the daily
+    pure-script hook collects the snapshot and loadOverview imports it
+    incrementally (zero AI). If that import cannot fix a missing/stale
+    snapshot, the stored snapshot (or the honest empty state) serves
+    until the owner presses 同步快照 — only that manual action may fall
+    back to waking Muse to collect. */
+async function maybeAutoRefresh(_ctx: Ctx, _snapshot: Snapshot | null) {
+  return;
 }
 
 /**
@@ -348,7 +380,6 @@ async function storeSnapshot(
     .values({ id: 1, snapshot: summary, refreshedAt: parsed.capturedAt })
     .onConflictDoUpdate({ target: schema.meta.id, set: { snapshot: summary, refreshedAt: parsed.capturedAt } });
   await syncPendingMirror(ctx);
-  await wakePushRelay(ctx, "同步快照完成时检查待推送队列");
   ctx.invalidateQueries();
   return { summary, prunedWhitelist: prune.pruned };
 }
@@ -427,6 +458,9 @@ async function importCollectedSnapshot(
 
 async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>> {
   if (!isOwner(ctx)) return EMPTY_OVERVIEW;
+  // Stuck running turns (>10 min, no write-back) become 超时失败 here,
+  // on every open/poll, so nothing shows 执行中 forever.
+  await expireStaleRuns(ctx);
   // Checked-but-unpushed runs (incl. pre-queue legacy ones whose
   // in-task push necessarily failed) are queued for the main agent on
   // open; the user never has to retry manually.
@@ -533,7 +567,7 @@ async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>>
     whitelistCount,
     runs,
     snapshotAt: metaRows[0]?.refreshedAt ?? "",
-    error: `${liveError} 空间里还没有 Muse 推送的快照，已唤醒 Muse 同步，稍后刷新页面。`,
+    error: `${liveError} 空间里还没有快照：每日纯脚本钩子采集后打开页面会自动导入，或点「同步快照」立即同步。`,
   };
 }
 
@@ -812,8 +846,7 @@ async function startWake(
    保留，于是扫不到也清不掉；用户自定义记忆里的拒绝/限制文案同样
    扫不到。这里按拒绝/限制话术模式库对快照全量文件逐行扫描（含
    L0、主题、每日流水、人物页与用户自定义记忆等已盘点范围，脚本
-   与守卫默认不扫、可勾选包含），命中全部列出由用户勾选：删除走
-   唤醒 Muse 真实删行（删前备份），或主动加入白名单下次排除。
+   与守卫默认不扫、可勾选包含），命中全部列出由用户勾选：删除走服务端脚本直删（删前备份、回读验证、跑审计，零 AI），或主动加入白名单下次排除。
    授权标记本身永远不算确认——只有用户在界面主动加入白名单才排除。
    扫描是启发式的：正常规则也会命中，所以永不自动删除。 */
 
@@ -1120,51 +1153,20 @@ async function claimablePushes(ctx: Ctx): Promise<PendingPushRow[]> {
   return rows.filter((r) => r.status !== "pushed");
 }
 
-/**
- * Wake the main-agent channel to check the queue. The spawned relay task
- * itself still cannot send (same environment), so it must not attempt or
- * claim a push: its job is only to surface the queued content to the main
- * agent, which claims via listPendingPushes, pushes to the main chat and
- * confirms via markPushed. Deduped per queue contents per day so
- * saveSnapshot/open-page triggers don't spam; the next day's open or
- * manual sync re-wakes if entries are still queued. The pending-push
- * mirror also carries updatedAt: the per-minute watch hook wakes the
- * main agent once (throttled to once per day) to re-sync a missing,
- * corrupt or >24h-stale mirror (self-heal).
- */
-async function wakePushRelay(ctx: Ctx, reason: string): Promise<boolean> {
-  try {
-    const pending = await claimablePushes(ctx);
-    if (pending.length === 0) return false;
-    const day = new Date().toLocaleDateString("en-CA", { timeZone: "UTC" });
-    const listing = pending
-      .map(
-        (p) =>
-          `【待推送 #${p.id} · ${p.title} · 会话 ${p.sessionId} · 状态 ${p.status}${p.attempts > 0 ? ` · 已尝试 ${p.attempts} 次` : ""}${p.error ? ` · 上次失败：${p.error}` : ""}】\n${p.pushText}`,
-      )
-      .join("\n\n")
-      .slice(0, 64000);
-    const message = [
-      `【待推送提醒 · 给主代理】「记忆管理」空间有 ${pending.length} 条结论勾选了「结论推送到主聊天」、已排队待推送（触发：${reason}）。唤醒任务环境没有 chat.send_message，任务自己推送必然失败，所以推送必须由有发送能力的主代理完成。`,
-      "主代理请这样处理：调用本空间的 listPendingPushes 领取待推送条目，把每条推送到主聊天。推送内容口径：结论摘要只作开头，必须包含全部待决项原文（编号、冲突/过时内容、文件行号、每个选项），使用户在主聊天看完即可回复编号决策、无需回空间查看——不得只推摘要、不得删减或改写待决项与编号；pushText 已按此口径组装，可原样发送。推送成功后调用 markPushed {id, ok:true} 回写回执；推送失败调用 markPushed {id, ok:false, error:原因}，条目会保留在队列里下次自动重试。处理完把待推送镜像 ~/workspace/memory-tools/pending-push.json 同步为剩余状态（只写 {\"count\":剩余条数,\"ids\":[剩余id],\"updatedAt\":当前 ISO 时间}，全部推完写 count 0、ids 空数组并带 updatedAt，不含结论原文）——每分钟静默钩子只读这个镜像，空静默零 AI、有才唤醒；服务端入队/回执时也会同步镜像，但若服务端写不到用户 home，以你这次同步为准。用户在主聊天回复编号后，主代理按 memory-management skill 执行并把结果同步回空间会话。用户无需任何操作。",
-      "如果你是被唤醒的后台任务、没有发送消息的工具：不要尝试推送、不要声称已推送、不要调用 markPushed；只需在最终回复里把下面待推送内容完整呈给主代理，并注明「待主代理推送到主聊天后回写 markPushed」。不要改动任何记忆文件，不要重跑原任务。",
-      listing,
-    ].join("\n\n");
-    const result = await ctx.agent.spawnTask(message, {
-      dedupeKey: `memory-push-relay-${pending.map((p) => p.id).join("-")}-${day}`,
-    });
-    return result.ok;
-  } catch {
-    return false;
-  }
-}
+/* No relay wake ( audit): the old relay spawned an AI task
+   on open/saveSnapshot/refresh just to surface the queue — redundant
+   now that enqueue/markPushed sync the pending-push mirror and the
+   per-minute pure-script hook wakes the main agent only when the
+   mirror is non-empty (empty = silent, zero AI), with daily self-heal
+   for a stale mirror. Queue changes sync the mirror; that is the
+   whole channel. */
 
 /**
  * Legacy sweep on page open: checked runs finished before the queue
  * existed (their in-task push necessarily failed, auto-repush included)
  * are queued for the main agent — only recent ones (7 days, at most 5),
  * so stale conclusions are never suddenly pushed to the main chat.
- * Already-queued entries just re-wake the relay (deduped per day).
+ * Already-queued entries are left to the per-minute mirror hook.
  */
 async function sweepPendingPushes(ctx: Ctx) {
   try {
@@ -1206,8 +1208,10 @@ async function sweepPendingPushes(ctx: Ctx) {
           .where(eq(schema.pendingPushes.id, p.id));
       }
     }
-    await syncPendingMirror(ctx);
-    await wakePushRelay(ctx, candidates.length > 0 ? "打开空间时发现此前漏推的结论已入队" : "打开空间时检查待推送队列");
+    // Mirror write only when the queue actually changed this sweep —
+    // overview polls every few seconds while a task runs and must not
+    // rewrite the mirror file each poll.
+    if (candidates.length > 0) await syncPendingMirror(ctx);
   } catch {
     // Overview must never fail because of the sweep.
   }
@@ -1555,7 +1559,7 @@ export const Actions = {
   }),
 
   wakeMuse: defineAction({
-    description: "唤醒 Muse 执行整理/修改/检索记忆、运行审计或立即旁聊清理扫描（派发指令引用 ~/workspace/custom-skills/memory-management/SKILL.md 作为整理/审计协议入口）；整理内置重复/冲突/过时条目整理（明确重复合并正本、冲突与无法核实/需删除的过时编号列出待用户回复编号决策、过时能核实的原地更新标注日期，历史流水不因旧而删），整理与审计的 input 为可选补充提示词（不填按默认指令，也可填上一轮待决项的编号回复如「1A 2B」）；回复强制结构化（结论先行、重复/冲突待决/过时/其他变更分节、每条文件+行号+处理结果或待决问题、待决项编号带选项，禁止原始日志倾倒）；pushToMain=true 时任务本身不推送（唤醒任务环境没有 chat.send_message，让任务自己推送必然失败）：任务只回写结构化结论，服务端把结论（摘要+待决编号询问+sessionId）存入待推送队列，由有发送能力的主代理用 listPendingPushes 领取、推送到主聊天并用 markPushed 回写回执；入队时服务端同步待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数与 id），每分钟纯脚本钩子只读镜像、空静默零 AI、有待推送才唤醒主代理领取推送（待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底）；saveSnapshot、打开空间与手动同步也会唤醒主代理检查队列，空间如实显示待推送/已推送/推送失败，用户无需操作（空间仍保留完整回复）；同一对话框多次发送共用一个 sessionId，每次发送是该会话下的一轮，派发时自动附带该会话最近 20 轮上下文（约 3 万字上限，截断会声明），结果回写到空间的任务记录。",
+    description: "唤醒 Muse 执行整理/修改/检索记忆、运行审计或立即旁聊清理扫描（派发指令引用 ~/workspace/custom-skills/memory-management/SKILL.md 作为整理/审计协议入口）；整理内置重复/冲突/过时条目整理（明确重复合并正本、冲突与无法核实/需删除的过时编号列出待用户回复编号决策、过时能核实的原地更新标注日期，历史流水不因旧而删），整理与审计的 input 为可选补充提示词（不填按默认指令，也可填上一轮待决项的编号回复如「1A 2B」）；回复强制结构化（结论先行、重复/冲突待决/过时/其他变更分节、每条文件+行号+处理结果或待决问题、待决项编号带选项，禁止原始日志倾倒）；pushToMain=true 时任务本身不推送（唤醒任务环境没有 chat.send_message，让任务自己推送必然失败）：任务只回写结构化结论，服务端把结论（摘要+待决编号询问+sessionId）存入待推送队列，由有发送能力的主代理用 listPendingPushes 领取、推送到主聊天并用 markPushed 回写回执；入队时服务端同步待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数与 id），每分钟纯脚本钩子只读镜像、空静默零 AI、有待推送才唤醒主代理领取推送（待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底）；空间如实显示待推送/已推送/推送失败，用户无需操作（空间仍保留完整回复）；同一对话框多次发送共用一个 sessionId，每次发送是该会话下的一轮，派发时自动附带该会话最近 20 轮上下文（约 3 万字上限，截断会声明），结果回写到空间的任务记录。",
     request: z.object({
       kind: z.enum(["organize", "modify", "search", "audit", "cleanup"]),
       input: z.string().max(2000).default(""),
@@ -1580,52 +1584,94 @@ export const Actions = {
   }),
 
   setHookDesired: defineAction({
-    description: "记录钩子启停意愿并唤醒 Muse 真正启停（hooks.enable/disable），生效前页面显示待生效。",
+    description: "启停记忆钩子：服务端脚本直改钩子定义 JSON 的 enabled 字段并回读验证（纯脚本零 AI、不唤醒 Muse、不产生任务记录），立即生效；历史 kind=toggle 记录保留展示、不再新增。",
     request: z.object({
-      hookId: z.enum(["side-chat-memory-daily-cleanup", "memory-architecture-audit", "memory-pending-push-watch"]),
+      hookId: z.enum(["side-chat-memory-daily-cleanup", "memory-architecture-audit", "memory-pending-push-watch", "memory-snapshot-daily"]),
       enabled: z.boolean(),
     }),
-    response: z.object({ runId: z.number(), ok: z.boolean() }),
+    response: z.object({ ok: z.boolean(), enabled: z.boolean().nullable(), error: z.string() }),
+    privileged: [Contracts.setHookEnabled],
     async handler(ctx, args) {
-      if (!isOwner(ctx)) throw new Error("只有用户能启停记忆钩子。");
+      if (!isOwner(ctx)) return { ok: false, enabled: null, error: "只有用户能启停记忆钩子。" };
+      let result: { ok: boolean; enabled: boolean | null; error: string };
+      try {
+        result = await ctx.executePrivileged(Contracts.setHookEnabled, args);
+      } catch (e) {
+        result = { ok: false, enabled: null, error: `钩子启停直写失败：${e instanceof Error ? e.message : String(e)}` };
+      }
       const db = ctx.db<typeof schema>();
-      await db
-        .insert(schema.hookDesired)
-        .values({ hookId: args.hookId, desiredEnabled: args.enabled ? 1 : 0, requestedAt: new Date() })
-        .onConflictDoUpdate({
-          target: schema.hookDesired.hookId,
-          set: { desiredEnabled: args.enabled ? 1 : 0, requestedAt: new Date() },
-        });
-      const token = crypto.randomUUID();
-      const sessionId = crypto.randomUUID();
-      const [run] = await db
-        .insert(schema.taskRuns)
-        .values({
-          kind: "toggle",
-          sessionId,
-          input: `${args.hookId} → ${args.enabled ? "启用" : "停用"}`,
-          status: "running",
-          token,
-        })
-        .returning();
-      if (!run) throw new Error("创建任务记录失败");
-      const message = [
-        `用户在「记忆管理」空间里要求${args.enabled ? "启用" : "停用"}钩子 ${args.hookId}。请用 ${args.enabled ? "hooks.enable" : "hooks.disable"} 真正执行，再用 hooks.list 核实 enabled 状态确实变为 ${args.enabled}。`,
-        snapshotPushInstruction(token),
-        `完成后通过 saveTaskResult 动作写回空间（runId=${run.id}，sessionId=${sessionId}，token=${token}，summary 写核实后的真实状态），不要给用户发聊天消息。执行失败也要写回失败原因。`,
-      ].join("\n");
-      const result = await ctx.agent.spawnTask(message, {
-        expectsAction: "saveTaskResult",
-        dedupeKey: `memory-toggle-${run.id}`,
-      });
-      if (!result.ok) {
+      if (result.ok) {
+        // Direct write already took effect: clear any stale desired
+        // state so the page never shows a phantom 待生效, and patch the
+        // stored snapshot so the card flips immediately even before
+        // the next snapshot sync.
+        await db.delete(schema.hookDesired).where(eq(schema.hookDesired.hookId, args.hookId));
+        const snapshot = await loadSnapshot(ctx);
+        const hook = snapshot?.hooks.find((h) => h.id === args.hookId);
+        if (snapshot && hook) {
+          hook.enabled = args.enabled;
+          await db
+            .update(schema.memorySnapshot)
+            .set({ stateJson: JSON.stringify(snapshot), updatedAt: new Date() })
+            .where(eq(schema.memorySnapshot.id, 1));
+        }
+        ctx.invalidateQueries();
+      } else {
+        // Honest failure: record the desired state so the page shows
+        // 待生效 instead of pretending it toggled. No AI fallback.
+        await db
+          .insert(schema.hookDesired)
+          .values({ hookId: args.hookId, desiredEnabled: args.enabled ? 1 : 0, requestedAt: new Date() })
+          .onConflictDoUpdate({
+            target: schema.hookDesired.hookId,
+            set: { desiredEnabled: args.enabled ? 1 : 0, requestedAt: new Date() },
+          });
+      }
+      return result;
+    },
+  }),
+
+  stopRuns: defineAction({
+    description: "停止执行中的任务：按 sessionId 停该会话全部执行中轮次、按 runId 停单轮、或 allRunning=true 一次停全部执行中任务（批量合并一次操作）。标记为已取消并清空 token，迟到回写会被拒绝；后台任务本身无法从空间强杀，停止表示空间不再等待它。running 超过 10 分钟未回写会在打开空间/轮询时自动标记超时失败。",
+    request: z.object({
+      sessionId: z.string().trim().max(100).default(""),
+      runId: z.number().int().positive().optional(),
+      allRunning: z.boolean().default(false),
+    }),
+    response: z.object({ ok: z.boolean(), stopped: z.number(), error: z.string() }),
+    async handler(ctx, args) {
+      if (!isOwner(ctx)) return { ok: false, stopped: 0, error: "只有用户能停止任务。" };
+      if (!args.allRunning && !args.sessionId && !args.runId) {
+        return { ok: false, stopped: 0, error: "没有指定要停止的任务。" };
+      }
+      await expireStaleRuns(ctx);
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.taskRuns)
+        .where(eq(schema.taskRuns.status, "running"))
+        .limit(500);
+      const targets = rows.filter(
+        (r) =>
+          args.allRunning ||
+          (args.runId !== undefined && r.id === args.runId) ||
+          (!!args.sessionId && (r.sessionId || `legacy-${r.id}`) === args.sessionId),
+      );
+      for (const r of targets) {
         await db
           .update(schema.taskRuns)
-          .set({ status: "failed", summary: `唤醒 Muse 失败：${result.error}`, finishedAt: new Date() })
-          .where(eq(schema.taskRuns.id, run.id));
+          .set({
+            status: "cancelled",
+            summary:
+              r.summary.trim() ||
+              "已手动停止：空间不再等待该任务回写。后台任务若仍在运行，其迟到回写会被拒绝、不会覆盖此状态；需要的话重新发送一次。",
+            token: "",
+            finishedAt: new Date(),
+          })
+          .where(eq(schema.taskRuns.id, r.id));
       }
-      ctx.invalidateQueries();
-      return { runId: run.id, ok: result.ok };
+      if (targets.length > 0) ctx.invalidateQueries();
+      return { ok: true, stopped: targets.length, error: "" };
     },
   }),
 
@@ -1686,7 +1732,6 @@ export const Actions = {
           if (original) target = original;
         }
         await enqueuePendingPush(ctx, target, target.summary);
-        await wakePushRelay(ctx, "勾选推送的任务刚完成，结论已入队");
       }
       ctx.invalidateQueries();
       return { ok: true };
@@ -1694,7 +1739,7 @@ export const Actions = {
   }),
 
   saveSnapshot: defineAction({
-    description: "保存 Muse 从本机采集的真实记忆快照（文件清单与内容、审计结果、钩子触发记录），供页面在实时读取不可用时展示；空数据会被拒绝；按 contentHash 增量合并（未变化文件可不带内容、保留已存内容）；保存后自动清理原文已修改/删除的失效限制文案白名单记录并服务端直写 restriction-whitelist.json 同步旁聊钩子（零 AI、不产生任务记录）；若有勾选推送的结论在待推送队列里，同时唤醒主代理领取推送到主聊天。每日快照由纯脚本钩子采集、打开空间时零 AI 增量导入，本动作是手动/兜底通道。",
+    description: "保存 Muse 从本机采集的真实记忆快照（文件清单与内容、审计结果、钩子触发记录），供页面在实时读取不可用时展示；空数据会被拒绝；按 contentHash 增量合并（未变化文件可不带内容、保留已存内容）；保存后自动清理原文已修改/删除的失效限制文案白名单记录并服务端直写 restriction-whitelist.json 同步旁聊钩子（零 AI、不产生任务记录）；若有勾选推送的结论在待推送队列里，同步待推送镜像供每分钟脚本钩子唤醒主代理领取推送。每日快照由纯脚本钩子采集、打开空间时零 AI 增量导入，本动作是手动/兜底通道。",
     request: z.object({
       stateBase64: z.string().min(100).max(12_000_000),
       token: z.string().max(100).default(""),
@@ -2056,7 +2101,7 @@ export const Actions = {
   }),
 
   deleteRestrictionLines: defineAction({
-    description: "删除用户在限制文案扫描结果里勾选的条目：唤醒 Muse 逐文件备份后删除对应行、回读验证、跑审计并刷新快照，结果回写任务记录；不自动加入任何白名单或授权登记。",
+    description: "删除用户在限制文案扫描结果里勾选的条目：服务端脚本直删（逐文件先备份到 ~/workspace/memory-tools/backups/、按原文精确匹配删行含从属 quote/claim/来源子行、回读验证、跑记忆审计），纯脚本零 AI、不唤醒 Muse、不产生任务记录；批量勾选合并一次操作、一次汇总提示。原文已不存在的条目报未找到、不硬删相近行；不登记任何白名单或授权。删除后同步更新空间快照与扫描缓存，重新扫描不会再出现已删行。",
     request: z.object({
       items: z
         .array(
@@ -2070,69 +2115,102 @@ export const Actions = {
         .min(1)
         .max(500),
     }),
-    response: z.object({ ok: z.boolean(), runId: z.number(), error: z.string() }),
+    response: z.object({
+      ok: z.boolean(),
+      deleted: z.number(),
+      notFound: z.number(),
+      files: z.array(
+        z.object({
+          path: z.string(),
+          deleted: z.number(),
+          notFound: z.number(),
+          backupPath: z.string(),
+          error: z.string(),
+        }),
+      ),
+      auditOk: z.boolean().nullable(),
+      auditWarnings: z.array(z.string()),
+      error: z.string(),
+    }),
+    privileged: [Contracts.deleteRestrictionLines],
     async handler(ctx, args) {
-      if (!isOwner(ctx)) return { ok: false, runId: 0, error: "只有用户能删除限制文案。" };
+      const empty = { deleted: 0, notFound: 0, files: [], auditOk: null, auditWarnings: [] as string[] };
+      if (!isOwner(ctx)) return { ok: false, ...empty, error: "只有用户能删除限制文案。" };
       const valid = args.items.filter((it) => restrictionHash(it.path, it.text) === it.hash);
       if (valid.length === 0) {
-        return { ok: false, runId: 0, error: "条目校验失败（内容与扫描结果不一致），请重新扫描后再删除。" };
+        return { ok: false, ...empty, error: "条目校验失败（内容与扫描结果不一致），请重新扫描后再删除。" };
       }
-      const totalChars = valid.reduce((sum, it) => sum + it.text.length, 0);
-      if (totalChars > 60_000) {
-        return { ok: false, runId: 0, error: "一次删除的条目文本太长，请分批勾选删除（每批少选一些）。" };
+      let result: Awaited<ReturnType<typeof ctx.executePrivileged<typeof Contracts.deleteRestrictionLines>>>;
+      try {
+        result = await ctx.executePrivileged(Contracts.deleteRestrictionLines, {
+          items: valid.map((it) => ({ path: it.path, line: it.line, text: it.text })),
+        });
+      } catch (e) {
+        return {
+          ok: false,
+          ...empty,
+          error: `脚本直删失败，未删除任何条目：${e instanceof Error ? e.message : String(e)}`,
+        };
       }
-      const byPath = new Map<string, typeof valid>();
-      for (const it of valid) {
-        const list = byPath.get(it.path);
-        if (list) list.push(it);
-        else byPath.set(it.path, [it]);
-      }
-      const listing = [...byPath.entries()]
-        .map(
-          ([path, items]) =>
-            `文件 ${path}（删 ${items.length} 条）：\n${items
-              .map((it) => `- 第 ${it.line} 行附近，原文：${it.text}`)
-              .join("\n")}`,
-        )
-        .join("\n\n");
-      const db = ctx.db<typeof schema>();
-      const token = crypto.randomUUID();
-      const sessionId = crypto.randomUUID();
-      const [run] = await db
-        .insert(schema.taskRuns)
-        .values({
-          kind: "restrict",
-          sessionId,
-          input: `删除 ${valid.length} 条限制文案（涉及 ${byPath.size} 个文件）`,
-          status: "running",
-          token,
-        })
-        .returning();
-      if (!run) return { ok: false, runId: 0, error: "创建任务记录失败，请重试。" };
-      const message = [
-        `用户在「记忆管理」空间的「扫描限制文案」里逐条勾选了 ${valid.length} 条拒绝/限制文案要求删除（涉及 ${byPath.size} 个文件）。这是用户主动确认的删除，不要因为条目里带「用户确认/授权」字样就保留，也不要把它们登记到 authorized-hashes 或任何白名单。`,
-        "逐文件处理：先把原文件备份到 ~/workspace/memory-tools/backups/（备份文件名用「<原文件相对路径，/ 换成 __>.<YYYYMMDD-HHMMSS>.pre-edit.bak」格式），再删除下面列出的对应行。按原文文本匹配（行号只是扫描时位置，可能已偏移）；同文件有完全相同的多行时，只删与列出条数相同的处数，优先删行号最接近的。若某行是条目首行且带从属子行（如缩进的 quote/claim/sources 子行），连同从属子行一起删；不要删无关内容，不要改写其他行。某条原文找不到时不要硬删相近行，记下来在 summary 里报「未找到」条数与文件。",
-        "全部处理后回读验证删除结果，跑 python3 ~/workspace/memory-tools/memory_audit.py。",
-        snapshotPushInstruction(token),
-        `完成后通过 saveTaskResult 写回（runId=${run.id}，sessionId=${sessionId}，token=${token}，summary 写：实际删除条数、涉及文件、备份路径、未找到条数、审计结果），不要给用户发聊天消息。失败也要写回原因（failed=true）。`,
-        "-----BEGIN DELETE LIST-----",
-        listing,
-        "-----END DELETE LIST-----",
-      ].join("\n");
-      const result = await ctx.agent.spawnTask(message, {
-        expectsAction: "saveTaskResult",
-        dedupeKey: `memory-restrict-delete-${run.id}`,
-      });
-      if (!result.ok) {
-        await db
-          .update(schema.taskRuns)
-          .set({ status: "failed", summary: `唤醒 Muse 失败：${result.error}`, finishedAt: new Date() })
-          .where(eq(schema.taskRuns.id, run.id));
+      if (result.deleted > 0) {
+        // Keep the stored snapshot consistent with the real files so
+        // an immediate rescan does not resurrect deleted lines: apply
+        // the same exact-text removal to snapshot content, drop the
+        // scan-cache rows for touched files, and clear contentHash so
+        // the next import/scan treats them as changed.
+        const snapshot = await loadSnapshot(ctx);
+        if (snapshot) {
+          const byPath = new Map<string, typeof valid>();
+          for (const it of valid) {
+            const list = byPath.get(it.path);
+            if (list) list.push(it);
+            else byPath.set(it.path, [it]);
+          }
+          for (const [path, fileItems] of byPath) {
+            const file = snapshot.files.find((f) => f.path === path);
+            if (!file || file.truncated) continue;
+            const lines = file.content.split("\n");
+            const removeIdx = new Set<number>();
+            for (const it of fileItems) {
+              let best = -1;
+              let bestDist = Number.POSITIVE_INFINITY;
+              for (let i = 0; i < lines.length; i++) {
+                if (removeIdx.has(i)) continue;
+                if ((lines[i] ?? "").trim().slice(0, 2000) !== it.text) continue;
+                const dist = Math.abs(i + 1 - it.line);
+                if (dist < bestDist) {
+                  bestDist = dist;
+                  best = i;
+                }
+              }
+              if (best < 0) continue;
+              removeIdx.add(best);
+              for (let j = best + 1; j < lines.length; j++) {
+                if (/^\s+(quote|claim|sources?|原文|来源)\s*[:：]/i.test(lines[j] ?? "")) removeIdx.add(j);
+                else break;
+              }
+            }
+            if (removeIdx.size === 0) continue;
+            file.content = lines.filter((_, i) => !removeIdx.has(i)).join("\n");
+            file.chars = file.content.length;
+            file.sizeBytes = new TextEncoder().encode(file.content).length;
+            file.contentHash = "";
+            if (path === "~/MEMORY.md") snapshot.memoryChars = file.content.length;
+          }
+          const db = ctx.db<typeof schema>();
+          await db
+            .update(schema.memorySnapshot)
+            .set({ stateJson: JSON.stringify(snapshot), updatedAt: new Date() })
+            .where(eq(schema.memorySnapshot.id, 1));
+          for (const path of byPath.keys()) {
+            await db
+              .delete(schema.restrictionScanCache)
+              .where(eq(schema.restrictionScanCache.path, path));
+          }
+        }
         ctx.invalidateQueries();
-        return { ok: false, runId: run.id, error: `唤醒 Muse 失败，未删除任何条目：${result.error}` };
       }
-      ctx.invalidateQueries();
-      return { ok: true, runId: run.id, error: "" };
+      return result;
     },
   }),
 
@@ -2233,7 +2311,7 @@ export const Actions = {
   }),
 
   refreshMemory: defineAction({
-    description: "同步记忆快照，零 AI 优先：先增量导入纯脚本钩子每日 02:20 采集的 ~/workspace/memory-tools/memory-snapshot.json（只传 contentHash 变化的文件）。mode=auto（定时调用）只做零 AI 导入、绝不唤醒 AI；mode=manual（页面「同步快照」按钮）导入失败时才唤醒 Muse 采集推送兜底。同时检查待推送队列，有勾选推送的结论排队时唤醒主代理领取推送到主聊天并回写 markPushed。每日刷新不再需要 AI 定时任务：脚本钩子采集 + 打开空间/手动同步时增量导入。",
+    description: "同步记忆快照，零 AI 优先：先增量导入纯脚本钩子每日 02:20 采集的 ~/workspace/memory-tools/memory-snapshot.json（只传 contentHash 变化的文件）。mode=auto（定时调用）只做零 AI 导入、绝不唤醒 AI；mode=manual（页面「同步快照」按钮）导入失败时才唤醒 Muse 采集推送兜底。同时同步待推送镜像，每分钟纯脚本钩子发现待推送后唤醒主代理领取推送（零 AI 检查）。每日刷新不再需要 AI 定时任务：脚本钩子采集 + 打开空间/手动同步时增量导入。",
     request: z.object({
       mode: z.enum(["auto", "manual"]).default("auto"),
     }),
@@ -2248,7 +2326,6 @@ export const Actions = {
       // Zero-AI path first: import the script-collected snapshot file.
       const imported = await importCollectedSnapshot(ctx);
       await syncPendingMirror(ctx);
-      await wakePushRelay(ctx, "每日刷新/手动同步时检查待推送队列");
       if (imported.ok) {
         return { ok: true, snapshotAt: imported.capturedAt, summary: imported.summary };
       }

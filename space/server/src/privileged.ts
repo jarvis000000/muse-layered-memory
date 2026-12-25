@@ -221,6 +221,67 @@ export const Contracts = definePrivilegedContracts({
       error: z.string(),
     }),
   },
+  // Hook enable/disable straight to the definition JSON — zero AI
+  // ( audit: toggling a hook is a one-field file edit, it
+  // never needed an agent wake + task record). Only the four memory
+  // hooks are toggleable from this space; atomic tmp+rename with
+  // readback verification of the enabled flag.
+  setHookEnabled: {
+    request: z.object({
+      hookId: z.enum([
+        "side-chat-memory-daily-cleanup",
+        "memory-architecture-audit",
+        "memory-pending-push-watch",
+        "memory-snapshot-daily",
+      ]),
+      enabled: z.boolean(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      enabled: z.boolean().nullable(),
+      error: z.string(),
+    }),
+  },
+  // Delete user-selected restriction lines straight from the files —
+  // zero AI ( audit: backup + delete exact lines + verify
+  // is mechanical; only judgment work wakes Muse). Per file: backup
+  // to backups/ first, delete lines whose trimmed text matches the
+  // selected text (closest to the scanned line number when a text
+  // repeats, one occurrence per selected item), plus conservative
+  // subordinate quote/claim/source sub-lines; atomic write, readback
+  // verification, then the architecture audit script. Lines that no
+  // longer exist are reported as notFound, never guessed at.
+  deleteRestrictionLines: {
+    request: z.object({
+      items: z
+        .array(
+          z.object({
+            path: z.string().min(1).max(200),
+            line: z.number().int().min(1),
+            text: z.string().min(1).max(2000),
+          }),
+        )
+        .min(1)
+        .max(500),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      deleted: z.number(),
+      notFound: z.number(),
+      files: z.array(
+        z.object({
+          path: z.string(),
+          deleted: z.number(),
+          notFound: z.number(),
+          backupPath: z.string(),
+          error: z.string(),
+        }),
+      ),
+      auditOk: z.boolean().nullable(),
+      auditWarnings: z.array(z.string()),
+      error: z.string(),
+    }),
+  },
 });
 
 
@@ -1338,6 +1399,139 @@ export const handlers = definePrivilegedHandlers(Contracts, {
         count: entries.length,
       };
     }
+  },
+
+  setHookEnabled: async ({ hookId, enabled }) => {
+    const home = await resolveHome();
+    try {
+      const target = join(home, `hooks/definitions/${hookId}.json`);
+      const raw = JSON.parse(await readFile(target, "utf8")) as Record<string, unknown>;
+      if (raw.id !== hookId) {
+        return { ok: false, enabled: null, error: `钩子定义 id 不匹配（${String(raw.id)}），未改动。` };
+      }
+      raw.enabled = enabled;
+      raw.updated_at_ms = Date.now();
+      const tmp = join(home, `hooks/definitions/.${hookId}.json.tmp-${process.pid}`);
+      await writeFile(tmp, `${JSON.stringify(raw, null, 2)}\n`, "utf8");
+      await rename(tmp, target);
+      const back = JSON.parse(await readFile(target, "utf8")) as Record<string, unknown>;
+      if (back.enabled !== enabled) {
+        return { ok: false, enabled: typeof back.enabled === "boolean" ? back.enabled : null, error: "钩子定义回读验证不一致。" };
+      }
+      return { ok: true, enabled, error: "" };
+    } catch (e) {
+      return { ok: false, enabled: null, error: `钩子启停直写失败：${e instanceof Error ? e.message : String(e)}` };
+    }
+  },
+
+  deleteRestrictionLines: async ({ items }) => {
+    const home = await resolveHome();
+    const byPath = new Map<string, typeof items>();
+    for (const it of items) {
+      const list = byPath.get(it.path);
+      if (list) list.push(it);
+      else byPath.set(it.path, [it]);
+    }
+    const files: Array<{ path: string; deleted: number; notFound: number; backupPath: string; error: string }> = [];
+    let deletedTotal = 0;
+    let notFoundTotal = 0;
+    for (const [path, fileItems] of byPath) {
+      const rel = path.replace(/^~\//, "");
+      if (!isInventoried(rel)) {
+        files.push({ path, deleted: 0, notFound: fileItems.length, backupPath: "", error: "不在记忆管理范围内，未删除。" });
+        notFoundTotal += fileItems.length;
+        continue;
+      }
+      try {
+        const abs = join(home, rel);
+        const original = await readFile(abs, "utf8");
+        const lines = original.split("\n");
+        const removeIdx = new Set<number>();
+        let deleted = 0;
+        let notFound = 0;
+        for (const it of fileItems) {
+          // Exact trimmed-text match (scan text is trim+slice(2000));
+          // repeats resolve to the occurrence nearest the scanned line.
+          let best = -1;
+          let bestDist = Number.POSITIVE_INFINITY;
+          for (let i = 0; i < lines.length; i++) {
+            if (removeIdx.has(i)) continue;
+            const line = lines[i] ?? "";
+            if (line.trim().slice(0, 2000) !== it.text) continue;
+            const dist = Math.abs(i + 1 - it.line);
+            if (dist < bestDist) {
+              bestDist = dist;
+              best = i;
+            }
+          }
+          if (best < 0) {
+            notFound += 1;
+            continue;
+          }
+          removeIdx.add(best);
+          deleted += 1;
+          // Conservative subordinate lines only: indented
+          // quote/claim/source continuations directly below.
+          for (let j = best + 1; j < lines.length; j++) {
+            const sub = lines[j] ?? "";
+            if (/^\s+(quote|claim|sources?|原文|来源)\s*[:：]/i.test(sub)) removeIdx.add(j);
+            else break;
+          }
+        }
+        if (deleted === 0) {
+          files.push({ path, deleted: 0, notFound, backupPath: "", error: "" });
+          notFoundTotal += notFound;
+          continue;
+        }
+        const backupDir = join(home, BACKUP_DIR_REL);
+        await mkdir(backupDir, { recursive: true });
+        const stamp = new Date()
+          .toLocaleString("sv-SE", { timeZone: "UTC", hour12: false })
+          .replace(/[-: ]/g, "")
+          .replace(/^(\d{8})(\d{6})$/, "$1-$2");
+        const backupName = `${rel.replaceAll("/", "__")}.${stamp}.pre-edit.bak`;
+        await writeFile(join(backupDir, backupName), original, "utf8");
+        const kept = lines.filter((_, i) => !removeIdx.has(i));
+        const tmp = `${abs}.tmp-${process.pid}`;
+        await writeFile(tmp, kept.join("\n"), "utf8");
+        await rename(tmp, abs);
+        // Readback verification: each deleted text's occurrence count
+        // must drop by exactly the number deleted for that text.
+        const back = await readFile(abs, "utf8");
+        const countOf = (text: string, target: string) =>
+          text.split("\n").filter((l) => l.trim().slice(0, 2000) === target).length;
+        const perText = new Map<string, number>();
+        for (const it of fileItems) perText.set(it.text, (perText.get(it.text) ?? 0) + 1);
+        let verified = true;
+        for (const [text, wanted] of perText) {
+          const gone = countOf(original, text) - countOf(back, text);
+          if (gone < 0 || gone > wanted) verified = false;
+        }
+        files.push({
+          path,
+          deleted,
+          notFound,
+          backupPath: `~/workspace/memory-tools/backups/${backupName}`,
+          error: verified ? "" : "回读验证异常：删除后原文计数不符合预期，请查看备份核对。",
+        });
+        deletedTotal += deleted;
+        notFoundTotal += notFound;
+      } catch (e) {
+        files.push({ path, deleted: 0, notFound: fileItems.length, backupPath: "", error: `删除失败：${e instanceof Error ? e.message : String(e)}` });
+        notFoundTotal += fileItems.length;
+      }
+    }
+    const audit = deletedTotal > 0 ? await runAudit(home) : { ok: null, output: "", warnings: [] as string[] };
+    const anyError = files.some((f) => f.error);
+    return {
+      ok: deletedTotal > 0 || !anyError,
+      deleted: deletedTotal,
+      notFound: notFoundTotal,
+      files,
+      auditOk: audit.ok,
+      auditWarnings: audit.warnings,
+      error: anyError && deletedTotal === 0 ? "未能删除任何条目，详见各文件结果。" : "",
+    };
   },
 
   searchMemoryFiles: async ({ keyword }) => {

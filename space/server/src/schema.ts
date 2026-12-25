@@ -9,7 +9,11 @@ export const taskRuns = sqliteTable("task_runs", {
       as single-turn sessions ('legacy-<id>') by migration 0005. */
   sessionId: text("session_id").notNull().default(""),
   input: text("input").notNull().default(""),
-  status: text("status", { enum: ["running", "done", "failed"] })
+  // cancelled = owner pressed 停止 (or the session was stopped); the
+  // column is plain TEXT, so no migration is needed for the new value.
+  // Late saveTaskResult write-backs for cancelled/timed-out runs are
+  // rejected (only running runs accept results).
+  status: text("status", { enum: ["running", "done", "failed", "cancelled"] })
     .notNull()
     .default("running"),
   summary: text("summary").notNull().default(""),

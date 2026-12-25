@@ -228,6 +228,27 @@ function plainSummary(text: string): string {
   return flat.length > 160 ? `${flat.slice(0, 160)}…` : flat;
 }
 
+/** 已运行时长文案（执行中任务）：秒级跳动，超 10 分钟服务端自动超时。 */
+function elapsedText(createdAtMs: number, now: number): string {
+  const secs = Math.max(0, Math.floor((now - createdAtMs) / 1000));
+  if (secs < 60) return `已运行 ${secs} 秒`;
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `已运行 ${mins} 分 ${secs % 60} 秒`;
+  return `已运行 ${Math.floor(mins / 60)} 小时 ${mins % 60} 分`;
+}
+
+/** 1s tick while anything is running (elapsed display); idle otherwise. */
+function useNowTick(active: boolean): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    setNow(Date.now());
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [active]);
+  return now;
+}
+
 /* ---------------- 会话口径：以 session_id 为基准 ----------------
    一次发送 = 一条轮次记录（task_runs 一行）；同一对话框内多次发送共用
    一个 session_id。历史记录、任务记录与所有统计都按会话数算，不按发送
@@ -363,7 +384,7 @@ const BUILTIN_TIP_TEXT =
 const OWN_TIP_TEXT =
   "你自己的记忆内容：MEMORY.md 路由的业务/生活主题、人物页、系统文档、自我改进笔记、自定义技能、目标定义、Hermes 记忆、配置与状态等。未知的新分类默认归到这里。点根节点收起/展开。";
 const SESSION_TIP_TEXT =
-  "按会话（session_id）统计与展示：同一对话框里多次发送是同一会话的多轮，只算一条；点「新建聊天」才开始新会话。详情与恢复展示该会话全部轮次，恢复后继续发送仍追加到同一会话，Muse 能对上此前指代。";
+  "按会话（session_id）统计与展示：同一对话框里多次发送是同一会话的多轮，只算一条；点「新建聊天」才开始新会话。详情与恢复展示该会话全部轮次，恢复后继续发送仍追加到同一会话，Muse 能对上此前指代。执行中可点「停止」（空间不再等待回写，迟到回写被拒绝）；执行超 10 分钟未回写自动标记超时失败，不会永久显示执行中。只有需要判断的整理/修改/检索/审计/清理才唤醒 AI，白名单、钩子启停、删除限制文案、同步快照等机械操作都由服务端脚本直写完成。";
 
 function Tip({
   label,
@@ -1026,6 +1047,7 @@ export function App() {
               />
             ) : category === RUNS ? (
               <RunsPanel
+                invalidate={invalidate}
                 runs={data.runs}
                 onWake={openWake}
                 initialScroll={panelScroll.current}
@@ -1438,14 +1460,14 @@ function CategoryNav({
     {
       id: HOOKS,
       label: "定时任务",
-      tip: "三个记忆钩子的排班与状态：旁聊清理与架构审计每小时轮询、到正式窗口才真正扫描；待推送检查每分钟纯脚本只读镜像、空静默零 AI、有待推送才唤醒主代理（仅脚本钩子检查，无 AI 定时检查兜底）。点开看上次触发、结果、下次预计和最近触发记录，可启停（先记录意愿、唤醒 Muse 生效）。",
+      tip: "三个记忆钩子的排班与状态：旁聊清理与架构审计每小时轮询、到正式窗口才真正扫描；待推送检查每分钟纯脚本只读镜像、空静默零 AI、有待推送才唤醒主代理（仅脚本钩子检查，无 AI 定时检查兜底）。点开看上次触发、结果、下次预计和最近触发记录，可启停（服务端脚本直改定义、立即生效，不唤醒 AI）。",
       sub: "",
       count: data.hooks.length,
     },
     {
       id: RUNS,
       label: "任务记录",
-      tip: "从空间唤醒 Muse 的全部任务与对话记录，含整理/修改/检索/审计/清理、备份管理等内部任务（旧版白名单同步记录也保留在此；现在白名单增删由服务端直写文件，不再产生任务记录）。按会话（session_id）统计：同一对话框多次发送只算一条，点开可看全部轮次并恢复对话继续发送。",
+      tip: "从空间唤醒 Muse 的全部任务与对话记录，含整理/修改/检索/审计/清理等需要判断的任务（旧版白名单同步/钩子启停/删除限制文案记录也保留在此；现在这些都由服务端脚本直写完成，不再唤醒 AI、不再产生任务记录）。执行中显示已运行时长并可停止，超 10 分钟未回写自动标记超时失败，不会永久执行中。按会话（session_id）统计：同一对话框多次发送只算一条，点开可看全部轮次并恢复对话继续发送。",
       sub: runningCount > 0 ? `${runningCount} 个会话执行中` : "",
       count: runSessions.length,
     },
@@ -3103,7 +3125,7 @@ function HookPanel({
   return (
     <section aria-label="定时任务" className="mt-2 flex min-h-0 flex-1 flex-col md:mt-0">
       <div className="flex shrink-0 flex-wrap items-baseline gap-x-2">
-        <Tip label="定时任务说明" text={"旁聊清理、架构审计与每日快照采集每小时轮询一次（上次自动触发），到正式窗口才真正执行：00:30 / 01:10 / 02:20（UTC），下次预计是下一个正式窗口。每日快照采集是纯脚本零 AI：采集快照文件、执行备份保留（每源留最近 5 份、超 30 天清理、最新永不删）与钩子日志轮转（保留最近 500 行），成功静默、失败才唤醒；打开空间或手动同步时增量导入，只传变化文件，每日刷新不需要 AI 定时任务。\n待推送检查每分钟纯脚本只读待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数与 id、不含结论原文）：空静默零 AI、不耗性能，有待推送才唤醒主代理领取推送到主聊天，同一批 10 分钟内不重复唤醒；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底；镜像带时间戳，缺失/损坏/超过 24 小时未更新时钩子每天至多唤醒一次主代理自愈同步。\n启停先记录意愿并唤醒 Muse 生效，生效前显示「待生效」；真实状态以钩子定义为准。\n旁聊清理与限制文案扫描共用同一白名单：白名单条目两边都排除，行内「授权」字样不算确认。"}>
+        <Tip label="定时任务说明" text={"旁聊清理、架构审计与每日快照采集每小时轮询一次（上次自动触发），到正式窗口才真正执行：00:30 / 01:10 / 02:20（UTC），下次预计是下一个正式窗口。每日快照采集是纯脚本零 AI：采集快照文件、执行备份保留（每源留最近 5 份、超 30 天清理、最新永不删）与钩子日志轮转（保留最近 500 行），成功静默、失败才唤醒；打开空间或手动同步时增量导入，只传变化文件，每日刷新不需要 AI 定时任务。\n待推送检查每分钟纯脚本只读待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数与 id、不含结论原文）：空静默零 AI、不耗性能，有待推送才唤醒主代理领取推送到主聊天，同一批 10 分钟内不重复唤醒；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底；镜像带时间戳，缺失/损坏/超过 24 小时未更新时钩子每天至多唤醒一次主代理自愈同步。\n启停由服务端脚本直改钩子定义并回读验证，立即生效、不唤醒 AI、不产生任务记录；直写失败才显示「待生效」并如实报错。\n旁聊清理与限制文案扫描共用同一白名单：白名单条目两边都排除，行内「授权」字样不算确认。"}>
           <h2 className="font-serif-cn text-base font-semibold">定时任务</h2>
         </Tip>
         <span className="min-w-0 md:truncate text-xs text-[var(--dim)]" role="status">
@@ -3191,11 +3213,16 @@ function HookDetail({
         hookId: hook.id as
           | "side-chat-memory-daily-cleanup"
           | "memory-architecture-audit"
-          | "memory-pending-push-watch",
+          | "memory-pending-push-watch"
+          | "memory-snapshot-daily",
         enabled,
       }),
-    onSuccess: (_r, enabled) => {
-      setNotice(`已记录${enabled ? "启用" : "停用"}「${hook.name}」的意愿，并唤醒 Muse 执行生效。`);
+    onSuccess: (r, enabled) => {
+      setNotice(
+        r.ok
+          ? `已${enabled ? "启用" : "停用"}「${hook.name}」（服务端脚本直改钩子定义并回读验证，立即生效，未唤醒 AI）。`
+          : `启停失败：${r.error || "直写钩子定义失败"}（已记录意愿，页面显示待生效）。`,
+      );
       invalidate();
     },
     onError: (e) => setNotice(e instanceof Error ? e.message : "操作失败，请重试。"),
@@ -3228,7 +3255,7 @@ function HookDetail({
         <div className="mt-2 flex flex-wrap items-center gap-2">
             <Tip
               label={hook.name}
-              text={hook.kind === "push" ? `${hook.triggerDesc}。上次自动触发是最近一次每分钟检查（空静默零 AI），上次唤醒是有待推送时唤醒主代理的那次；启停先记录意愿并唤醒 Muse 生效，生效前显示「待生效」，真实状态以钩子定义为准。待推送检查仅靠这个脚本钩子，无 AI 定时检查兜底。` : `${hook.triggerDesc}。上次自动触发是每小时轮询的时间，上次正式扫描是真正执行并产出结果的那次；启停先记录意愿并唤醒 Muse 生效，生效前显示「待生效」，真实状态以钩子定义为准。`}
+              text={hook.kind === "push" ? `${hook.triggerDesc}。上次自动触发是最近一次每分钟检查（空静默零 AI），上次唤醒是有待推送时唤醒主代理的那次；启停由服务端脚本直改钩子定义、立即生效，不唤醒 AI；直写失败才显示「待生效」。待推送检查仅靠这个脚本钩子，无 AI 定时检查兜底。` : `${hook.triggerDesc}。上次自动触发是每小时轮询的时间，上次正式扫描是真正执行并产出结果的那次；启停由服务端脚本直改钩子定义、立即生效，不唤醒 AI；直写失败才显示「待生效」。`}
               mobileNote="none"
               bare
             >
@@ -3236,7 +3263,7 @@ function HookDetail({
             </Tip>
           <HookStatusChips hook={hook} />
           <div className="flex w-full gap-2 md:ml-auto md:w-auto">
-            {hook.kind !== "push" && (
+            {(hook.id === "side-chat-memory-daily-cleanup" || hook.id === "memory-architecture-audit") && (
               <button
                 type="button"
                 onClick={hook.id === "side-chat-memory-daily-cleanup" ? onWakeCleanup : onWakeAudit}
@@ -3304,7 +3331,7 @@ function HookDetail({
 
         {relatedRuns.length > 0 && (
           <div className={`mt-2 ${CARD} px-3 py-3`}>
-            <h3 className="text-sm font-semibold text-[var(--dim)]">启停操作记录</h3>
+            <h3 className="text-sm font-semibold text-[var(--dim)]">历史启停记录（旧版唤醒 AI 时的记录；现在启停由脚本直写，不再新增）</h3>
             <ul className="mt-2 space-y-2 text-sm">
               {relatedRuns.map((r) => (
                 <li key={r.id}>
@@ -3856,7 +3883,7 @@ function BackupDetail({
    旁聊清理钩子只扫旁聊标记条目、见授权字样就保留，助手拒绝/限制
    话术被记进记忆后扫不到也清不掉。这里对全部记忆文件（含用户自
    定义记忆）按拒绝/限制模式库逐行扫描，命中全部列出由用户勾选：
-   删除选中（确认后唤醒 Muse 真实删行、删前备份、结果回写）或
+   删除选中（确认后服务端脚本直删：删前备份、回读验证、跑审计，零 AI）或
    加入白名单（用户主动确认保留，下次扫描自动排除）。行内带「用
    户确认/授权」字样不算确认；扫描是启发式的，正常规则也会命中，
    永不自动删除。 */
@@ -3983,18 +4010,25 @@ function RestrictPanel({
       }),
     onSuccess: (r, items) => {
       setConfirmDelete(false);
-      if (!r.ok) {
-        // 删除没真正启动：列表原样保留，如实报错。
+      if (!r.ok && r.deleted === 0) {
+        // 没删成：列表原样保留，如实报错。
         setScanState((prev) => ({ ...prev, error: r.error || "删除失败，未删除任何条目。", notice: "" }));
         return;
       }
+      // 批量合并一次操作、一条汇总提示；服务端脚本直删已完成
+      // （备份+删行+回读验证+审计），立即重扫确认。
+      const backups = r.files.filter((f) => f.backupPath).length;
+      const fileErrors = r.files.filter((f) => f.error);
       setScanState((prev) => ({
         ...prev,
-        pendingRunId: r.runId,
-        error: "",
-        notice: `已唤醒 Muse 删除选中的 ${items.length} 条（逐文件先备份到记忆备份目录），完成后自动重新扫描；进度见任务记录。`,
+        selected: [],
+        error: fileErrors.length
+          ? fileErrors.map((f) => `${f.path}：${f.error}`).join("；")
+          : "",
+        notice: `已删除 ${r.deleted} 条（涉及 ${r.files.filter((f) => f.deleted > 0).length} 个文件，逐文件已备份 ${backups} 份到记忆备份目录${r.notFound > 0 ? `；${r.notFound} 条原文已不存在、未硬删` : ""}；审计${r.auditOk === true ? "干净" : r.auditOk === false ? `告警 ${r.auditWarnings.length} 条` : "未知"}）。服务端脚本直删完成、未唤醒 AI，正在重新扫描…（共勾选 ${items.length} 条）`,
       }));
       invalidate();
+      scan.mutate(scanState.includeScripts);
     },
     onError: (e) => {
       setConfirmDelete(false);
@@ -4005,35 +4039,6 @@ function RestrictPanel({
       }));
     },
   });
-
-  // 删除任务完成后自动重扫（快照已被 Muse 刷新）；失败则保留列表报错。
-  const pendingRun = scanState.pendingRunId
-    ? data.runs.find((r) => r.id === scanState.pendingRunId)
-    : undefined;
-  useEffect(() => {
-    if (!pendingRun || pendingRun.status === "running") return;
-    if (scanState.handledRunId === pendingRun.id) return;
-    if (pendingRun.status === "done") {
-      setScanState((prev) => ({
-        ...prev,
-        pendingRunId: null,
-        handledRunId: pendingRun.id,
-        selected: [],
-        error: "",
-        notice: `删除完成：${pendingRun.summary || "已删除选中条目。"} 正在重新扫描…`,
-      }));
-      scan.mutate(scanState.includeScripts);
-    } else {
-      setScanState((prev) => ({
-        ...prev,
-        pendingRunId: null,
-        handledRunId: pendingRun.id,
-        error: `删除失败，列表已保留：${pendingRun.summary || "Muse 未能完成删除。"}`,
-        notice: "",
-      }));
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pendingRun?.id, pendingRun?.status]);
 
   const labelCounts = useMemo(() => {
     const map = new Map<string, number>();
@@ -4081,14 +4086,14 @@ function RestrictPanel({
   const setSelected = (hashes: string[]) =>
     setScanState((prev) => ({ ...prev, selected: hashes }));
   const busy = scan.isPending || addWhitelist.isPending || deleteLines.isPending;
-  const deleting = scanState.pendingRunId !== null;
+  const deleting = deleteLines.isPending;
 
   return (
     <section aria-label="扫描限制文案" className="mt-2 flex min-h-0 flex-1 flex-col md:mt-0">
       <div className="flex shrink-0 flex-wrap items-baseline gap-x-2 gap-y-1">
         <Tip
           label="扫描说明"
-          text={`扫描范围：快照里全部记忆文件（含 L0 常驻、主题、每日流水、人物页与用户自定义记忆；脚本与守卫默认不扫，可勾选包含）。命中是启发式的——你自己定的正常规则也会命中，所以永不自动删除，只列出来由你勾选：「删除选中」唤醒 Muse 逐文件备份后真实删行；「加入白名单」是你主动确认保留，下次扫描与旁聊清理都自动排除；白名单只在扫描时排除，条目原文被修改或删除后记录失效，会在扫描、打开白名单页、同步快照时自动清理，不用手动移除。条目里带「用户确认/授权」字样不算确认，照样列出。带索引缓存：文件未变时复用上次命中不重扫，白名单增删不使缓存失效。删除前先点「同步快照」确保扫的是最新内容。各模式词表：${RESTRICTION_PATTERN_INFO.map((p) => `${p.label}（${p.desc}）`).join("；")}。`}
+          text={`扫描范围：快照里全部记忆文件（含 L0 常驻、主题、每日流水、人物页与用户自定义记忆；脚本与守卫默认不扫，可勾选包含）。命中是启发式的——你自己定的正常规则也会命中，所以永不自动删除，只列出来由你勾选：「删除选中」由服务端脚本逐文件备份后直删对应行并回读验证（零 AI、不产生任务记录）；「加入白名单」是你主动确认保留，下次扫描与旁聊清理都自动排除；白名单只在扫描时排除，条目原文被修改或删除后记录失效，会在扫描、打开白名单页、同步快照时自动清理，不用手动移除。条目里带「用户确认/授权」字样不算确认，照样列出。带索引缓存：文件未变时复用上次命中不重扫，白名单增删不使缓存失效。删除前先点「同步快照」确保扫的是最新内容。各模式词表：${RESTRICTION_PATTERN_INFO.map((p) => `${p.label}（${p.desc}）`).join("；")}。`}
         >
           <h2 className="font-serif-cn text-base font-semibold">扫描限制文案</h2>
         </Tip>
@@ -4154,7 +4159,7 @@ function RestrictPanel({
       )}
       {deleting && (
         <p role="status" className="mt-2 shrink-0 rounded-md bg-[var(--surface-alt)] px-3 py-1.5 text-sm">
-          Muse 正在备份并删除选中条目…完成后自动重新扫描。
+          正在备份并删除选中条目（服务端脚本直删）…完成后自动重新扫描。
         </p>
       )}
 
@@ -4382,7 +4387,7 @@ function RestrictPanel({
           title={`删除选中的 ${selectedHits.length} 条限制文案？`}
           body={`涉及 ${selectedFiles.length} 个文件：${selectedFiles
             .map(([path, n]) => `${path}（${n} 条）`)
-            .join("、")}。Muse 会逐文件先备份到记忆备份目录再删除对应行，删完回读验证并刷新快照；备份可在「记忆备份」里恢复。`}
+            .join("、")}。服务端脚本会逐文件先备份到记忆备份目录再直删对应行，删完回读验证并跑审计（纯脚本完成，不唤醒 AI、不产生任务记录）；备份可在「记忆备份」里恢复。`}
           confirmLabel="确认删除"
           busy={deleteLines.isPending}
           onCancel={() => setConfirmDelete(false)}
@@ -4621,7 +4626,7 @@ function RunStatusChip({ status }: { status: string }) {
               : "var(--warn)",
       }}
     >
-      {status === "done" ? "已完成" : status === "failed" ? "失败" : "执行中…"}
+      {status === "done" ? "已完成" : status === "failed" ? "失败" : status === "cancelled" ? "已停止" : "执行中…"}
     </span>
   );
 }
@@ -4672,11 +4677,13 @@ function PushReceipt({ run }: { run: Run }) {
 function RunsPanel({
   runs,
   onWake,
+  invalidate,
   initialScroll,
   onScrollChange,
 }: {
   runs: Run[];
   onWake: (kind: WakeKind, sessionId?: string) => void;
+  invalidate: () => void;
   initialScroll: number;
   onScrollChange: (y: number) => void;
 }) {
@@ -4684,9 +4691,36 @@ function RunsPanel({
   const { scrollRef, handleScroll } = useScrollRestore(initialScroll, onScrollChange);
   // 按会话统计与展示：一个 session_id 一条，多次发送只是它的轮次。
   const sessions = useMemo(() => groupSessions(runs), [runs]);
-  const running = sessions.filter((x) => x.status === "running").length;
-  const done = sessions.filter((x) => x.status === "done").length;
-  const failed = sessions.filter((x) => x.status === "failed").length;
+  const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [notice, setNotice] = useState("");
+  const counts = useMemo(() => {
+    const c: Record<string, number> = { all: sessions.length, running: 0, done: 0, failed: 0, cancelled: 0 };
+    for (const x of sessions) c[x.status] = (c[x.status] ?? 0) + 1;
+    return c;
+  }, [sessions]);
+  const running = counts.running ?? 0;
+  const now = useNowTick(running > 0);
+  const visible = statusFilter === "all" ? sessions : sessions.filter((x) => x.status === statusFilter);
+  const stop = useMutation({
+    mutationFn: (args: { sessionId?: string; allRunning?: boolean }) =>
+      api.stopRuns({ sessionId: args.sessionId ?? "", allRunning: args.allRunning ?? false }),
+    onSuccess: (r, args) => {
+      setNotice(
+        r.stopped > 0
+          ? `已停止 ${r.stopped} 个执行中任务${args.allRunning ? "（全部执行中，合并一次操作）" : ""}：空间不再等待回写，迟到回写会被拒绝。`
+          : "没有执行中的任务需要停止（可能刚完成或已超时自动标记）。",
+      );
+      invalidate();
+    },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "停止失败，请重试。"),
+  });
+  const filters: Array<{ key: string; label: string }> = [
+    { key: "all", label: "全部" },
+    { key: "running", label: "执行中" },
+    { key: "done", label: "已完成" },
+    { key: "failed", label: "失败" },
+    { key: "cancelled", label: "已停止" },
+  ];
   return (
     <section aria-label="任务记录" className="mt-2 flex min-h-0 flex-1 flex-col md:mt-0">
       <div className="flex shrink-0 flex-wrap items-baseline gap-x-2">
@@ -4694,14 +4728,54 @@ function RunsPanel({
             <h2 className="font-serif-cn text-base font-semibold">任务记录</h2>
           </Tip>
         <span className="min-w-0 md:truncate text-xs text-[var(--dim)]" role="status">
-          最近 {sessions.length} 个会话 · 已完成 {done}
+          最近 {sessions.length} 个会话 · 已完成 {counts.done ?? 0}
           {running > 0 && ` · 执行中 ${running}`}
-          {failed > 0 && ` · 失败 ${failed}`}
+          {(counts.failed ?? 0) > 0 && ` · 失败 ${counts.failed}`}
+          {(counts.cancelled ?? 0) > 0 && ` · 已停止 ${counts.cancelled}`}
         </span>
+        {running > 1 && (
+          <button
+            type="button"
+            disabled={stop.isPending}
+            onClick={() => stop.mutate({ allRunning: true })}
+            aria-label={`停止全部 ${running} 个执行中会话`}
+            className="ml-auto rounded-md border border-[var(--accent)] px-3 py-2 text-sm font-medium text-[var(--accent)] transition-colors hover:bg-[var(--surface-alt)] md:px-2.5 md:py-1 md:text-xs"
+          >
+            {stop.isPending ? "停止中…" : `停止全部执行中（${running}）`}
+          </button>
+        )}
       </div>
+      <div className="mt-2 flex shrink-0 flex-wrap gap-1.5" role="group" aria-label="按状态筛选任务记录">
+        {filters.map((f) => (
+          <button
+            key={f.key}
+            type="button"
+            aria-pressed={statusFilter === f.key}
+            aria-label={`只看${f.label}任务（${counts[f.key] ?? 0}）`}
+            onClick={() => setStatusFilter(f.key)}
+            className={`rounded-full border px-3 py-1.5 text-xs transition-colors md:py-1 ${
+              statusFilter === f.key
+                ? "border-[var(--accent)] bg-[var(--accent)] font-medium text-[var(--on-accent)]"
+                : "border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-alt)]"
+            }`}
+          >
+            {f.label} {counts[f.key] ?? 0}
+          </button>
+        ))}
+        <span className="self-center text-xs text-[var(--dim)]">执行超 10 分钟未回写自动标记超时失败</span>
+      </div>
+      {notice && (
+        <p role="status" className="mt-2 shrink-0 rounded-md bg-[var(--surface-alt)] px-3 py-1.5 text-sm">
+          {notice}
+        </p>
+      )}
       {sessions.length === 0 ? (
         <p className={`mt-2 flex min-h-0 flex-1 items-center justify-center ${CARD} px-4 py-6 text-center text-sm text-[var(--dim)]`}>
           还没有任务记录，点上方按钮唤醒 Muse 试试。
+        </p>
+      ) : visible.length === 0 ? (
+        <p className={`mt-2 flex min-h-0 flex-1 items-center justify-center ${CARD} px-4 py-6 text-center text-sm text-[var(--dim)]`}>
+          这个状态下没有任务记录。
         </p>
       ) : (
         <ul
@@ -4709,20 +4783,18 @@ function RunsPanel({
           onScroll={handleScroll}
           className="scroll-thin mt-2 min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain pr-1"
         >
-          {sessions.map((session) => {
-            // Push state for the card: worst state wins
-            // (failed > pending > waiting > pushed), latest turn first
-            // within the same state.
+          {visible.map((session) => {
             const checkedTurns = session.turns.filter((t) => t.pushToMain);
             const pushRank = { failed: 3, pending: 2, waiting: 1, pushed: 0, none: -1 };
             const receiptRun = [...checkedTurns]
               .reverse()
               .sort((a, b) => pushRank[b.pushState] - pushRank[a.pushState])[0];
             const pushWarning = receiptRun?.pushState === "failed";
+            const runningTurn = [...session.turns].reverse().find((t) => t.status === "running");
             return (
             <li
               key={session.sessionId}
-              className={`${CARD} overflow-hidden px-3 py-3 text-sm md:py-2 ${pushWarning ? "" : "md:max-h-28"}`}
+              className={`${CARD} overflow-hidden px-3 py-3 text-sm md:py-2 ${pushWarning || session.status === "running" ? "" : "md:max-h-28"}`}
             >
               <div className="flex flex-wrap items-center gap-2">
                 <span className="font-medium">{session.kindLabel}</span>
@@ -4734,16 +4806,34 @@ function RunsPanel({
                   共 {session.turns.length} 轮
                 </span>
                 <span className="text-xs text-[var(--dim)]">{session.updatedAt}</span>
-                {wakeKinds.includes(session.kind as WakeKind) && (
-                  <button
-                    type="button"
-                    onClick={() => onWake(session.kind as WakeKind, session.sessionId)}
-                    aria-label={`打开对话：${session.first.input || session.kindLabel}（共 ${session.turns.length} 轮）`}
-                    className="ml-auto rounded-md border border-[var(--border)] px-3 py-2 text-sm transition-colors hover:bg-[var(--surface-alt)] md:px-2.5 md:py-1 md:text-xs"
-                  >
-                    打开对话
-                  </button>
+                {runningTurn && (
+                  <span className="text-xs font-medium text-[var(--warn)]" role="status">
+                    {elapsedText(runningTurn.createdAtMs, now)}
+                  </span>
                 )}
+                <span className="ml-auto flex gap-1.5">
+                  {session.status === "running" && (
+                    <button
+                      type="button"
+                      disabled={stop.isPending}
+                      onClick={() => stop.mutate({ sessionId: session.sessionId })}
+                      aria-label={`停止执行中的${session.kindLabel}会话`}
+                      className="rounded-md border border-[var(--accent)] px-3 py-2 text-sm font-medium text-[var(--accent)] transition-colors hover:bg-[var(--surface-alt)] md:px-2.5 md:py-1 md:text-xs"
+                    >
+                      停止
+                    </button>
+                  )}
+                  {wakeKinds.includes(session.kind as WakeKind) && (
+                    <button
+                      type="button"
+                      onClick={() => onWake(session.kind as WakeKind, session.sessionId)}
+                      aria-label={`打开对话：${session.first.input || session.kindLabel}（共 ${session.turns.length} 轮）`}
+                      className="rounded-md border border-[var(--border)] px-3 py-2 text-sm transition-colors hover:bg-[var(--surface-alt)] md:px-2.5 md:py-1 md:text-xs"
+                    >
+                      打开对话
+                    </button>
+                  )}
+                </span>
               </div>
               {session.first.input && (
                 <p
@@ -4773,7 +4863,9 @@ function RunsPanel({
                   {plainSummary(session.last.summary)}
                 </p>
               ) : session.status === "running" ? (
-                <p className="mt-0.5 text-[var(--dim)]">Muse 执行中…</p>
+                <p className="mt-0.5 text-[var(--dim)]">
+                  Muse 执行中…{runningTurn && `（${elapsedText(runningTurn.createdAtMs, now)}，超 10 分钟自动超时）`}
+                </p>
               ) : null}
               {receiptRun && <PushReceipt run={receiptRun} />}
             </li>
@@ -4855,6 +4947,12 @@ function WakeDialog({
     [runs, currentSessionId],
   );
   const anyRunning = currentTurns.some((r) => r.status === "running");
+  const nowTick = useNowTick(anyRunning);
+  const stopCurrent = useMutation({
+    mutationFn: () => api.stopRuns({ sessionId: currentSessionId, allRunning: false }),
+    onSuccess: () => invalidate(),
+    onError: (e) => setInputError(e instanceof Error ? e.message : "停止失败，请重试。"),
+  });
   const selectedSession = sessions.find((x) => x.sessionId === selectedSessionId);
 
   const wake = useMutation({
@@ -5005,7 +5103,7 @@ function WakeDialog({
               aria-hidden="true"
               className="inline-block h-2 w-2 animate-pulse rounded-full bg-[var(--warn)]"
             />
-            Muse 执行中，完成后回复会出现在这里…
+            Muse 执行中（{elapsedText(run.createdAtMs, nowTick)}，超 10 分钟自动超时），完成后回复会出现在这里…
           </p>
         ) : run.summary ? (
           <Markdown text={run.summary} resolvePath={resolvePath} onOpenPath={onOpenPath} />
@@ -5017,6 +5115,7 @@ function WakeDialog({
           Muse
           {run.finishedAt && ` · ${run.finishedAt}`}
           {run.status === "failed" && " · 执行失败"}
+          {run.status === "cancelled" && " · 已停止"}
         </p>
       </div>
     </div>
@@ -5361,7 +5460,20 @@ function WakeDialog({
               ) : (
                 <div className="flex items-center justify-end gap-2 pb-2">
                   {anyRunning && (
-                    <p className="flex-1 text-sm text-[var(--dim)]">已有任务执行中…</p>
+                    <>
+                      <p className="flex-1 text-sm text-[var(--dim)]">
+                        已有任务执行中（{elapsedText(currentTurns.find((r) => r.status === "running")?.createdAtMs ?? Date.now(), nowTick)}）…
+                      </p>
+                      <button
+                        type="button"
+                        disabled={stopCurrent.isPending}
+                        onClick={() => stopCurrent.mutate()}
+                        aria-label="停止当前会话执行中的任务"
+                        className="shrink-0 rounded-md border border-[var(--accent)] px-4 py-3 text-sm font-medium text-[var(--accent)] transition-colors hover:bg-[var(--surface-alt)] md:py-2.5"
+                      >
+                        {stopCurrent.isPending ? "停止中…" : "停止"}
+                      </button>
+                    </>
                   )}
                   <button
                     type="button"
