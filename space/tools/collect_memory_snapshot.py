@@ -1,0 +1,527 @@
+#!/usr/bin/env python3
+"""Collect the real memory state on this machine into one JSON snapshot.
+
+Run by Muse (who can read ~/MEMORY.md etc.) and pushed into the
+记忆管理 space via its saveSnapshot action, because the space runtime
+itself cannot read the owner's home files. Usage:
+
+    python3 collect_memory_snapshot.py > /tmp/memory-snapshot.json
+
+Then call saveSnapshot with stateBase64={"$file": "/tmp/memory-snapshot.json"}
+and the run token from the wake message. Exits non-zero and prints no
+snapshot when MEMORY.md is unreadable, so an empty state can never be
+pushed as if it were real data.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+
+HOME = os.path.expanduser("~")
+SH = timezone(timedelta(hours=8))
+
+HOOKS = [
+    {
+        "id": "side-chat-memory-daily-cleanup",
+        "name": "旁聊默认不记忆 + 每日清理",
+        "triggerDesc": "每小时纯脚本轮询 · 每天 00:30（UTC）后正式扫一次 · 无异常静默零 AI，有候选才唤醒 Muse 核实清理",
+        "scriptPath": "~/hooks/scripts/side-chat-memory-daily-cleanup.sh",
+        "extraPaths": [
+            "~/workspace/side-chat-memory-guard/README.md",
+            "~/workspace/side-chat-memory-guard/authorized-hashes.txt",
+            "~/hooks/logs/side-chat-memory-daily-cleanup.jsonl",
+        ],
+        "formalHour": 0,
+        "formalMinute": 30,
+    },
+    {
+        "id": "memory-architecture-audit",
+        "name": "记忆架构审计",
+        "triggerDesc": "每小时纯脚本轮询 · 每天 01:10（UTC）后正式扫一次 · 跑 memory_audit.py，干净静默，有新告警才唤醒 Muse",
+        "scriptPath": "~/hooks/scripts/memory-architecture-audit.sh",
+        "extraPaths": [
+            "~/workspace/memory-tools/memory_audit.py",
+            "~/hooks/logs/memory-architecture-audit.jsonl",
+        ],
+        "formalHour": 1,
+        "formalMinute": 10,
+    },
+]
+
+SCRIPT_EXTRA = [
+    "hooks/scripts/side-chat-memory-daily-cleanup.sh",
+    "hooks/scripts/memory-architecture-audit.sh",
+    "workspace/memory-tools/memory_audit.py",
+    "workspace/side-chat-memory-guard/README.md",
+    "workspace/side-chat-memory-guard/authorized-hashes.txt",
+]
+
+# Full VM inventory of readable memory-related files ( owner asked
+# why ~/workspace/system/system_prompt.md was not in L0 and whether every
+# readable memory-related file is listed). Each kind gets its own category.
+# Everything listed here is EDITABLE in the space (owner explicitly asked:
+# do not block editing just because the runtime/background jobs may restore
+# or overwrite a file; the page warns about that and every save backs the
+# original up first). The only exclusion is secrets/credentials, which are
+# never collected. Keep this list in sync with privileged.ts.
+# (group, scene, [glob patterns relative to home])
+EXTRA_CATEGORIES = [
+    ("常驻偏好与心跳", "心跳检查清单 / 主动消息偏好（常驻文件）",
+     ["HEARTBEAT.md", "PROACTIVE_PREFERENCES.md"]),
+    ("系统文档", "Muse 系统文档（运行时可能覆盖，修改前自动备份）",
+     ["docs/**/*.md", "assets/onboarding_tour/memory_import.md"]),
+    ("对齐综合与证据", "dreams 对齐综合与证据（后台生成，可能被覆盖，修改前自动备份）",
+     ["dreams/**/*.md"]),
+    ("自我改进笔记", "后台自我改进笔记（可能被后台任务覆盖，修改前自动备份）",
+     ["workspace/self_improvement/*/NOTES.md"]),
+    ("自定义技能", "自定义技能定义（程序性记忆，修改前自动备份）",
+     ["workspace/custom-skills/*/SKILL.md",
+      "workspace/custom-skills/*/skill.yaml"]),
+    ("目标定义", "目标 GOAL.md（修改前自动备份）",
+     ["workspace/goals/*/GOAL.md"]),
+    ("钩子定义与状态", "记忆钩子定义/日志/状态（运行时可能覆盖，修改前自动备份）",
+     ["hooks/definitions/side-chat-memory-daily-cleanup.json",
+      "hooks/definitions/memory-architecture-audit.json",
+      "hooks/logs/side-chat-memory-daily-cleanup.jsonl",
+      "hooks/logs/memory-architecture-audit.jsonl",
+      "hooks/state/baseline-hashes.txt",
+      "hooks/state/candidates.json",
+      "hooks/state/last-scan-date"]),
+    ("定时任务定义（记忆相关）", "记忆相关定时任务定义（调度器可能覆盖，修改前自动备份）",
+     ["workspace/cron.d/minutely/heartbeat*.md",
+      "workspace/cron.d/daily/memory-manager-*.md"]),
+    ("Hermes 记忆", "Hermes 自己的记忆文件（VM 上另一套独立 agent，非 Muse 记忆层；没有 Hermes 的 VM 无此分类。可能被 Hermes 覆盖，修改前自动备份）",
+     [".hermes/memories/MEMORY.md", ".hermes/memories/USER.md",
+      ".hermes/SOUL.md", ".hermes/pending/memory/*.json"]),
+    ("配置与状态", "运行配置与状态（运行时可能覆盖，修改前自动备份）",
+     ["config/skills.yaml", "config/home.yaml",
+      "config/workspace-state.json", "user/voice_lifecycle.json"]),
+    ("遗留草稿", "遗留的 MEMORY 草稿（修改前自动备份）",
+     [".MEMORY.md.new"]),
+    ("记忆方案与采集工具", "记忆方案文档与快照采集脚本（修改前自动备份）",
+     ["workspace/your_files/memory-system-reuse-guide.md",
+      "workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py"]),
+]
+
+# A file larger than this is listed with truncated content and cannot be
+# edited in the space (editing truncated content would destroy the rest);
+# everything at or under it is fully editable.
+CONTENT_CAP = 950_000
+
+
+def fmt(epoch_ms):
+    if not epoch_ms:
+        return ""
+    return datetime.fromtimestamp(epoch_ms / 1000, SH).strftime("%Y/%m/%d %H:%M:%S")
+
+
+def read_text(rel):
+    with open(os.path.join(HOME, rel), encoding="utf8") as f:
+        return f.read()
+
+
+def file_info(rel, group, scene, readonly=False, with_content=True):
+    abs_path = os.path.join(HOME, rel)
+    try:
+        st = os.stat(abs_path)
+        if not os.path.isfile(abs_path):
+            return None
+        with open(abs_path, encoding="utf8", errors="replace") as f:
+            raw = f.read() if with_content else ""
+    except OSError:
+        return None
+    truncated = len(raw) > CONTENT_CAP
+    if truncated:
+        marker = f"\n\n[空间快照截断：全文 {len(raw)} 字，只带入部分内容，此文件不能在空间里编辑，以免保存时丢失其余部分。]\n"
+        if rel.endswith(".jsonl"):
+            content = marker + raw[-CONTENT_CAP:]
+        else:
+            content = raw[:CONTENT_CAP] + marker
+    else:
+        content = raw
+    return {
+        "path": "~/" + rel,
+        "group": group,
+        "scene": scene,
+        "sizeBytes": st.st_size,
+        "chars": len(raw),
+        "modifiedAt": fmt(st.st_mtime * 1000),
+        "readonly": readonly,
+        "truncated": truncated,
+        "content": content,
+    }
+
+
+def parse_routing(memory_text):
+    routes = {}
+    group_order = []
+    group = ""
+    for raw in memory_text.split("\n"):
+        line = raw.strip()
+        heading = re.match(r"^##\s+(.+)$", line)
+        if heading:
+            group = heading.group(1).strip()
+            if group not in group_order:
+                group_order.append(group)
+            continue
+        row = re.match(r"^\|\s*([^|]+?)\s*\|\s*(.+?)\s*\|$", line)
+        if not row or row.group(1) == "场景" or re.match(r"^-+$", row.group(1)):
+            continue
+        for p in re.findall(r"~/([\w./-]+\.md)", row.group(2)):
+            if p not in routes:
+                routes[p] = {"group": group, "scene": row.group(1).strip()}
+    return routes, group_order
+
+
+def list_dir(rel, pattern=None):
+    try:
+        names = sorted(os.listdir(os.path.join(HOME, rel)))
+    except OSError:
+        return []
+    if pattern:
+        names = [n for n in names if re.match(pattern, n)]
+    return names
+
+
+def collect_files(memory_text):
+    routes, group_order = parse_routing(memory_text)
+    files = []
+    seen = set()
+
+    def add(rel, group, scene):
+        if rel in seen:
+            return
+        seen.add(rel)
+        info = file_info(rel, group, scene)
+        if info:
+            files.append(info)
+
+    add("MEMORY.md", "路由索引", "纯路由索引：什么场景打开哪个记忆文件（不放正文）")
+    # L0: standing identity/rules injected every chat, plus TOOLS.md and the
+    # system base-prompt snapshot. system_prompt.md is system-generated and
+    # may be restored/overwritten by the runtime, but the owner edits it, so
+    # it is editable like everything else (save backs the original up first).
+    for rel in ["IDENTITY.md", "USER.md", "SOUL.md", "AGENTS.md", "TOOLS.md",
+                "workspace/system/system_prompt.md"]:
+        route = routes.get(rel)
+        add(rel, route["group"] if route else "常驻身份与守则（L0，自动注入）",
+            route["scene"] if route else rel)
+
+    topics = [n for n in list_dir("memory/topics") if n.endswith(".md")]
+    for name in topics:
+        rel = "memory/topics/" + name
+        route = routes.get(rel)
+        add(rel, route["group"] if route else "未路由主题（审计会告警）",
+            route["scene"] if route else "未在 MEMORY.md 路由中出现")
+
+    for rel, route in routes.items():
+        add(rel, route["group"], route["scene"])
+
+    people = [n for n in list_dir("memory/people") if n.endswith(".md")]
+    for name in people:
+        if name != "INDEX.md":
+            add("memory/people/" + name, "人物页", "已联系人物（一人一页）")
+
+    daily = sorted(
+        [n for n in list_dir("memory") if re.match(r"^\d{4}-\d{2}-\d{2}\.md$", n)],
+        reverse=True,
+    )
+    for name in daily:
+        add("memory/" + name, "每日流水", "当天事件与来源")
+
+    import glob as glob_mod
+    for group, scene, patterns in EXTRA_CATEGORIES:
+        rels = []
+        for pattern in patterns:
+            for abs_path in glob_mod.glob(os.path.join(HOME, pattern),
+                                          recursive=True):
+                if os.path.isfile(abs_path):
+                    rels.append(os.path.relpath(abs_path, HOME))
+        for rel in sorted(set(rels)):
+            add(rel, group, scene)
+
+    for rel in SCRIPT_EXTRA:
+        add(rel, "脚本与守卫",
+            "记忆清理/审计脚本与守卫（可编辑；改坏会影响定时清理与审计，修改前自动备份）")
+
+    order = ["路由索引"] + group_order + [
+        "人物页", "每日流水", "未路由主题（审计会告警）",
+    ] + [group for group, _scene, _patterns in EXTRA_CATEGORIES] + ["脚本与守卫"]
+    present = [g for g in order if any(f["group"] == g for f in files)]
+    for f in files:
+        if f["group"] not in present:
+            present.append(f["group"])
+    files.sort(key=lambda f: present.index(f["group"]))
+    return files, present, len(topics), len(daily), len([n for n in people if n != "INDEX.md"])
+
+
+BACKUP_DIR_REL = "workspace/memory-tools/backups"
+# Backup contents ride along so the space can preview/restore them, but
+# capped: one huge backup must not blow the snapshot size limit.
+BACKUP_CONTENT_PER_FILE = 200_000
+BACKUP_CONTENT_TOTAL = 1_000_000
+
+
+def guess_source_name(name):
+    """Original filename guessed from a backup name, or '' if unknown.
+
+    example-preferences.md.pre-edit.bak -> example-preferences.md
+    MEMORY-backup.md -> MEMORY.md
+    MEMORY-backup.md -> MEMORY.md
+    """
+    m = re.match(r"^(.+)\.\d{8}-\d{6}\..+$", name)
+    if m:
+        # New naming encodes the full relative path with "__" so same-named
+        # files (NOTES.md / SKILL.md / GOAL.md ...) stay distinguishable:
+        # example-file.md.pre-edit.bak
+        return m.group(1).replace("__", "/")
+    m = re.match(r"^(.+)-\d{4}-\d{2}-\d{2}(?:-\d{2}-\d{2}-\d{2})?-page-edit\.md$", name)
+    if m:
+        return m.group(1) + ".md"
+    m = re.match(r"^(.+)-\d{4}-\d{2}-\d{2}-.+\.md$", name)
+    if m:
+        return m.group(1) + ".md"
+    m = re.match(r"^(.+)-\d{4}-\d{2}-\d{2}\.md$", name)
+    if m:
+        return m.group(1) + ".md"
+    return ""
+
+
+def collect_backups(managed_paths):
+    """List ~/workspace/memory-tools/backups/ newest first.
+
+    Backups are created before every page edit / organize / modify and
+    are never auto-cleared; the space's 记忆备份 nav manages them.
+    """
+    backup_dir = os.path.join(HOME, BACKUP_DIR_REL)
+    try:
+        names = os.listdir(backup_dir)
+    except OSError:
+        return []
+    by_basename = {}
+    by_rel = {}
+    for p in managed_paths:
+        by_basename.setdefault(os.path.basename(p), []).append(p)
+        by_rel[p.removeprefix("~/")] = p
+    entries = []
+    for name in names:
+        if not re.match(r"^\.?[\w][\w.-]*$", name) or ".." in name:
+            continue
+        abs_path = os.path.join(backup_dir, name)
+        try:
+            st = os.stat(abs_path)
+        except OSError:
+            continue
+        if not os.path.isfile(abs_path):
+            continue
+        guessed = guess_source_name(name)
+        matches = ([by_rel[guessed]] if guessed in by_rel
+                   else by_basename.get(guessed, []))
+        entries.append({
+            "name": name,
+            "sizeBytes": st.st_size,
+            "modifiedAt": fmt(st.st_mtime * 1000),
+            "sourcePath": matches[0] if len(matches) == 1 else "",
+            "_mtime": st.st_mtime,
+            "_abs": abs_path,
+        })
+    entries.sort(key=lambda e: -e["_mtime"])
+    budget = BACKUP_CONTENT_TOTAL
+    backups = []
+    for e in entries:
+        content = ""
+        truncated = False
+        try:
+            with open(e["_abs"], encoding="utf8", errors="replace") as f:
+                raw = f.read()
+        except OSError:
+            raw = ""
+        if len(raw) <= BACKUP_CONTENT_PER_FILE and len(raw) <= budget:
+            content = raw
+            budget -= len(raw)
+        else:
+            truncated = True
+        backups.append({
+            "name": e["name"],
+            "sizeBytes": e["sizeBytes"],
+            "modifiedAt": e["modifiedAt"],
+            "sourcePath": e["sourcePath"],
+            "content": content,
+            "truncated": truncated,
+        })
+    return backups
+
+
+def run_audit():
+    script = os.path.join(HOME, "workspace/memory-tools/memory_audit.py")
+    if not os.path.isfile(script):
+        return None, "审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）", []
+    try:
+        proc = subprocess.run(
+            [sys.executable, script], capture_output=True, text=True, timeout=30,
+        )
+    except Exception as e:  # noqa: BLE001
+        return None, f"审计脚本运行失败：{e}", []
+    output = (proc.stdout + proc.stderr).strip()
+    warnings = [l.strip()[2:] for l in output.split("\n") if l.strip().startswith("- ")]
+    return proc.returncode == 0, output, warnings
+
+
+def classify(hook_id, row):
+    payload = row.get("payload") or {}
+    messages = [str(l.get("message", "")) for l in (row.get("script_logs") or [])]
+    is_formal_log = any(re.search(r"daily scan|daily audit|baseline established", m) for m in messages)
+    has_candidates = isinstance(payload.get("candidates"), (int, list))
+    has_warnings = isinstance(payload.get("warnings"), int)
+    formal = is_formal_log or has_candidates or has_warnings or row.get("outcome") == "wake"
+
+    result = ""
+    if hook_id == "side-chat-memory-daily-cleanup":
+        cands = payload.get("candidates")
+        count = len(cands) if isinstance(cands, list) else cands if isinstance(cands, int) else None
+        if isinstance(payload.get("baselined_candidates"), int):
+            result = f"建立基线 {payload['baselined_candidates']} 条（部署前条目不回溯清理）"
+        elif count is not None:
+            result = ("无疑似未授权旁聊记忆候选" if count == 0
+                      else f"发现 {count} 条候选，已唤醒 Muse 核实（结果见任务记录/主聊天，只报数量与位置）")
+        if payload.get("rule_ok") is False:
+            result += "；AGENTS.md 规则节丢失"
+        elif payload.get("rule_ok") is True and formal:
+            result += "；规则节在位"
+    else:
+        if isinstance(payload.get("warnings"), int):
+            result = ("审计干净，告警 0" if payload["warnings"] == 0
+                      else f"审计告警 {payload['warnings']} 条，已唤醒 Muse 处理")
+
+    if row.get("outcome") == "admission_refused":
+        label = "触发被拒"
+    elif row.get("dry_run"):
+        label = "手动测试（正式扫描逻辑）" if formal else "手动测试轮询"
+    elif formal:
+        label = "正式扫描 · 已唤醒 Muse" if row.get("outcome") == "wake" else "正式扫描"
+    else:
+        label = "自动轮询"
+
+    if not result:
+        reason_map = {
+            "already scanned today": "今天已正式扫过，本轮跳过",
+            "before daily scan window": "未到正式扫描时间，本轮跳过",
+            "baseline established; pre-existing entries not retroactively cleaned": "已建立基线，部署前条目不回溯清理",
+            "no unauthorized side-chat memory candidates": "无疑似未授权旁聊记忆候选",
+            "memory architecture audit clean": "审计干净，告警 0",
+            "side-chat memory cleanup candidates found": "发现候选，已唤醒 Muse 核实",
+            "memory architecture audit warnings": "审计有告警，已唤醒 Muse 处理",
+        }
+        result = reason_map.get(row.get("reason", ""), row.get("reason") or row.get("outcome") or "")
+        if row.get("outcome") == "admission_refused" and row.get("reason"):
+            result = row["reason"]
+    return label, result, formal
+
+
+def next_formal(hour, minute, last_formal_ms):
+    now = datetime.now(SH)
+    candidate = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    formal_today = (
+        last_formal_ms
+        and datetime.fromtimestamp(last_formal_ms / 1000, SH).date() == now.date()
+    )
+    if candidate <= now or formal_today:
+        candidate += timedelta(days=1)
+    return candidate.strftime("%Y/%m/%d %H:%M:%S")
+
+
+def collect_hook(defn):
+    enabled = None
+    poll = 3600
+    try:
+        raw = json.loads(read_text(f"hooks/definitions/{defn['id']}.json"))
+        if isinstance(raw.get("enabled"), bool):
+            enabled = raw["enabled"]
+        if isinstance(raw.get("poll_interval_secs"), int):
+            poll = raw["poll_interval_secs"]
+    except (OSError, ValueError):
+        pass
+
+    rows = []
+    try:
+        lines = read_text(f"hooks/logs/{defn['id']}.jsonl").strip().split("\n")
+        for line in lines[-300:]:
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                continue
+    except OSError:
+        rows = []
+
+    classified = []
+    for row in rows:
+        label, result, formal = classify(defn["id"], row)
+        classified.append({"row": row, "label": label, "result": result, "formal": formal})
+    auto = [c for c in classified if not c["row"].get("dry_run") and c["row"].get("outcome") != "admission_refused"]
+    last_poll = auto[-1] if auto else None
+    formal_rows = [c for c in auto if c["formal"]]
+    last_formal = formal_rows[-1] if formal_rows else None
+
+    return {
+        "id": defn["id"],
+        "name": defn["name"],
+        "enabled": enabled,
+        "pollIntervalSecs": poll,
+        "triggerDesc": defn["triggerDesc"],
+        "scriptPath": defn["scriptPath"],
+        "extraPaths": defn["extraPaths"],
+        "lastPollAt": fmt(last_poll["row"].get("started_at_ms")) if last_poll else "",
+        "lastFormalAt": fmt(last_formal["row"].get("started_at_ms")) if last_formal else "",
+        "lastFormalResult": last_formal["result"] if last_formal else "",
+        "nextFormalAt": "" if enabled is False else next_formal(
+            defn["formalHour"], defn["formalMinute"],
+            last_formal["row"].get("started_at_ms", 0) if last_formal else 0,
+        ),
+        "records": [
+            {
+                "at": fmt(c["row"].get("started_at_ms")),
+                "label": c["label"],
+                "result": c["result"],
+                "dryRun": c["row"].get("dry_run") is True,
+            }
+            for c in reversed(classified[-30:])
+        ],
+    }
+
+
+def main():
+    try:
+        memory_text = read_text("MEMORY.md")
+    except OSError as e:
+        print(f"读不到 ~/MEMORY.md（{e}），拒绝生成空快照。", file=sys.stderr)
+        return 1
+    if not memory_text.strip():
+        print("~/MEMORY.md 为空，拒绝生成空快照。", file=sys.stderr)
+        return 1
+
+    files, group_order, topic_count, daily_count, people_count = collect_files(memory_text)
+    audit_ok, audit_output, audit_warnings = run_audit()
+    snapshot = {
+        "files": files,
+        "groupOrder": group_order,
+        "memoryChars": len(memory_text),
+        "topicCount": topic_count,
+        "dailyCount": daily_count,
+        "peopleCount": people_count,
+        "auditOk": audit_ok,
+        "auditOutput": audit_output,
+        "auditWarnings": audit_warnings,
+        "hooks": [collect_hook(h) for h in HOOKS],
+        "backups": collect_backups([f["path"] for f in files]),
+        "backupDir": "~/" + BACKUP_DIR_REL + "/",
+        "capturedAt": datetime.now(SH).strftime("%Y/%m/%d %H:%M:%S"),
+    }
+    json.dump(snapshot, sys.stdout, ensure_ascii=False)
+    print()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,1017 @@
+import {
+  definePrivilegedContracts,
+  definePrivilegedHandlers,
+  z,
+} from "@hatch/space-sdk";
+import { execFile } from "node:child_process";
+import { access, mkdir, readFile, readdir, stat, unlink, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, join } from "node:path";
+
+// Live, zero-AI access to the user's memory files and the two memory hooks
+// on this machine. Paths are whitelist-checked here; the client can only
+// ever name a file in the inventory below. Everything in the inventory is
+// editable (owner's explicit call: do not block editing just because the
+// runtime/background jobs may restore or overwrite a file — the page warns
+// about that and every save backs the original up first). The only
+// exclusion is secrets/credentials, which are never listed. Keep the
+// inventory in sync with tools/collect_memory_snapshot.py.
+
+export const Contracts = definePrivilegedContracts({
+  readMemoryState: {
+    request: z.object({}),
+    response: z.object({
+      files: z.array(z.object({
+        path: z.string(),
+        group: z.string(),
+        scene: z.string(),
+        sizeBytes: z.number(),
+        chars: z.number(),
+        modifiedAt: z.string(),
+        readonly: z.boolean(),
+        truncated: z.boolean(),
+      })),
+      groupOrder: z.array(z.string()),
+      memoryChars: z.number(),
+      topicCount: z.number(),
+      dailyCount: z.number(),
+      peopleCount: z.number(),
+      auditOk: z.boolean().nullable(),
+      auditOutput: z.string(),
+      auditWarnings: z.array(z.string()),
+      hooks: z.array(z.object({
+        id: z.string(),
+        name: z.string(),
+        enabled: z.boolean().nullable(),
+        pollIntervalSecs: z.number(),
+        triggerDesc: z.string(),
+        scriptPath: z.string(),
+        extraPaths: z.array(z.string()),
+        lastPollAt: z.string(),
+        lastFormalAt: z.string(),
+        lastFormalResult: z.string(),
+        nextFormalAt: z.string(),
+        records: z.array(
+          z.object({
+            at: z.string(),
+            label: z.string(),
+            result: z.string(),
+            dryRun: z.boolean(),
+          }),
+        ),
+      })),
+      backups: z.array(z.object({
+        name: z.string(),
+        sizeBytes: z.number(),
+        modifiedAt: z.string(),
+        sourcePath: z.string(),
+      })),
+      backupDir: z.string(),
+      readAt: z.string(),
+      error: z.string(),
+    }),
+  },
+  readBackupFile: {
+    request: z.object({ name: z.string().max(200) }),
+    response: z.object({
+      name: z.string(),
+      content: z.string(),
+      sizeBytes: z.number(),
+      modifiedAt: z.string(),
+      sourcePath: z.string(),
+      error: z.string(),
+    }),
+  },
+  deleteBackupFiles: {
+    request: z.object({
+      names: z.array(z.string().max(200)).max(500),
+      all: z.boolean(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      deleted: z.array(z.string()),
+      failed: z.array(z.string()),
+      error: z.string(),
+    }),
+  },
+  readMemoryFile: {
+    request: z.object({ path: z.string().max(200) }),
+    response: z.object({
+      path: z.string(),
+      content: z.string(),
+      sizeBytes: z.number(),
+      modifiedAt: z.string(),
+      readonly: z.boolean(),
+      error: z.string(),
+    }),
+  },
+  writeMemoryFile: {
+    request: z.object({
+      path: z.string().max(200),
+      content: z.string().max(1_000_000),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      backupPath: z.string(),
+      sizeBytes: z.number(),
+      modifiedAt: z.string(),
+      error: z.string(),
+    }),
+  },
+  searchMemoryFiles: {
+    request: z.object({ keyword: z.string().min(1).max(100) }),
+    response: z.object({
+      hits: z.array(
+        z.object({ path: z.string(), line: z.number(), snippet: z.string() }),
+      ),
+      total: z.number(),
+      error: z.string(),
+    }),
+  },
+});
+
+
+
+/**
+ * The privileged runtime's homedir() may not be the owner's home (and "~"
+ * is never expanded by fs). Try each candidate and use the first one that
+ * actually contains MEMORY.md; fall back to homedir() so errors stay honest.
+ */
+async function resolveHome(): Promise<string> {
+  const candidates = [homedir(), process.env.HOME ?? "", "/home/hatch"].filter(
+    (v, i, a) => v && a.indexOf(v) === i,
+  );
+  for (const candidate of candidates) {
+    try {
+      await access(join(candidate, "MEMORY.md"));
+      return candidate;
+    } catch {
+      // try next candidate
+    }
+  }
+  return candidates[0] ?? homedir();
+}
+
+type FileOut = {
+  path: string; group: string; scene: string; sizeBytes: number;
+  chars: number; modifiedAt: string; readonly: boolean; truncated: boolean;
+};
+
+/** Files larger than this are listed truncated and cannot be edited in the
+    space (editing truncated content would destroy the rest). */
+const CONTENT_CAP = 950_000;
+type HookOut = {
+  id: string; name: string; enabled: boolean | null; pollIntervalSecs: number;
+  triggerDesc: string; scriptPath: string; extraPaths: string[];
+  lastPollAt: string; lastFormalAt: string; lastFormalResult: string;
+  nextFormalAt: string;
+  records: Array<{ at: string; label: string; result: string; dryRun: boolean }>;
+};
+
+const MANAGED_ROOT = [
+  "MEMORY.md",
+  "IDENTITY.md",
+  "USER.md",
+  "SOUL.md",
+  "AGENTS.md",
+  "HEARTBEAT.md",
+  "TOOLS.md",
+  "PROACTIVE_PREFERENCES.md",
+];
+const SCRIPT_EXTRA = [
+  "hooks/scripts/side-chat-memory-daily-cleanup.sh",
+  "hooks/scripts/memory-architecture-audit.sh",
+  "workspace/memory-tools/memory_audit.py",
+  "workspace/side-chat-memory-guard/README.md",
+  "workspace/side-chat-memory-guard/authorized-hashes.txt",
+];
+
+/** Exact extra inventory files (glob categories are matched by pattern). */
+const EXTRA_EXACT = [
+  "workspace/system/system_prompt.md",
+  "assets/onboarding_tour/memory_import.md",
+  "hooks/definitions/side-chat-memory-daily-cleanup.json",
+  "hooks/definitions/memory-architecture-audit.json",
+  "hooks/logs/side-chat-memory-daily-cleanup.jsonl",
+  "hooks/logs/memory-architecture-audit.jsonl",
+  "hooks/state/baseline-hashes.txt",
+  "hooks/state/candidates.json",
+  "hooks/state/last-scan-date",
+  ".hermes/memories/MEMORY.md",
+  ".hermes/memories/USER.md",
+  ".hermes/SOUL.md",
+  "config/skills.yaml",
+  "config/home.yaml",
+  "config/workspace-state.json",
+  "user/voice_lifecycle.json",
+  ".MEMORY.md.new",
+  "workspace/your_files/memory-system-reuse-guide.md",
+  "workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py",
+];
+
+const EXTRA_PATTERNS: RegExp[] = [
+  /^docs\/[\w./-]+\.md$/,
+  /^dreams\/[\w./-]+\.md$/,
+  /^workspace\/self_improvement\/[\w.-]+\/NOTES\.md$/,
+  /^workspace\/custom-skills\/[\w.-]+\/(SKILL\.md|skill\.yaml)$/,
+  /^workspace\/goals\/[\w.-]+\/GOAL\.md$/,
+  /^workspace\/cron\.d\/minutely\/heartbeat[\w@.:-]*\.md$/,
+  /^workspace\/cron\.d\/daily\/memory-manager-[\w@.:-]*\.md$/,
+  /^\.hermes\/pending\/memory\/[\w.-]+\.json$/,
+];
+
+function isManagedMd(rel: string): boolean {
+  if (MANAGED_ROOT.includes(rel)) return true;
+  if (/^memory\/topics\/[\w.-]+\.md$/.test(rel)) return true;
+  if (/^memory\/people\/[\w.-]+\.md$/.test(rel)) return true;
+  if (/^memory\/groups\/[\w.-]+\.md$/.test(rel)) return true;
+  if (/^memory\/\d{4}-\d{2}-\d{2}\.md$/.test(rel)) return true;
+  return false;
+}
+
+/** Every inventoried file is readable AND editable in the space. */
+function isInventoried(rel: string): boolean {
+  if (rel.includes("..")) return false;
+  if (isManagedMd(rel)) return true;
+  if (SCRIPT_EXTRA.includes(rel) || EXTRA_EXACT.includes(rel)) return true;
+  return EXTRA_PATTERNS.some((re) => re.test(rel));
+}
+
+/* ---------------- 记忆备份：~/workspace/memory-tools/backups/ ----------------
+   Every page edit / organize / modify backs the original file up here
+   first. Nothing ever auto-clears this directory — it only grows until
+   the owner deletes or clears backups from the space. Backup names carry
+   the original relative path ("/" encoded as "__", so same-named files
+   like NOTES.md/SKILL.md/GOAL.md stay distinguishable) + timestamp:
+     example-file.md.pre-edit.bak
+     example-preferences.md.pre-edit.bak (older naming)
+     example-topic.md.page-edit.bak
+     MEMORY-backup.md
+     MEMORY-backup.md (older page-edit naming) */
+
+const BACKUP_DIR_REL = "workspace/memory-tools/backups";
+export const BACKUP_DIR_DISPLAY = `~/${BACKUP_DIR_REL}/`;
+
+type BackupOut = {
+  name: string; sizeBytes: number; modifiedAt: string; sourcePath: string;
+};
+
+function isBackupName(name: string): boolean {
+  return /^\.?[\w][\w.-]*$/.test(name) && !name.includes("..");
+}
+
+/** Original filename guessed from a backup name, or "" when unrecognized. */
+function guessSourceName(name: string): string {
+  const patterns: Array<[RegExp, (m: RegExpExecArray) => string]> = [
+    [/^(.+)\.\d{8}-\d{6}\..+$/, (m) => (m[1] ?? "").replaceAll("__", "/")],
+    [/^(.+)-\d{4}-\d{2}-\d{2}(?:-\d{2}-\d{2}-\d{2})?-page-edit\.md$/, (m) => `${m[1]}.md`],
+    [/^(.+)-\d{4}-\d{2}-\d{2}-.+\.md$/, (m) => `${m[1]}.md`],
+    [/^(.+)-\d{4}-\d{2}-\d{2}\.md$/, (m) => `${m[1]}.md`],
+  ];
+  for (const [re, build] of patterns) {
+    const m = re.exec(name);
+    if (m) return build(m);
+  }
+  return "";
+}
+
+/** Managed path for a guessed source name, only when the basename is unique. */
+function matchSourcePath(sourceName: string, managedPaths: string[]): string {
+  if (!sourceName) return "";
+  const exact = managedPaths.find((p) => p === `~/${sourceName}`);
+  if (exact) return exact;
+  const matches = managedPaths.filter((p) => basename(p) === sourceName);
+  return matches.length === 1 ? (matches[0] ?? "") : "";
+}
+
+async function listBackups(home: string, managedPaths: string[]): Promise<BackupOut[]> {
+  let names: string[] = [];
+  try {
+    names = await readdir(join(home, BACKUP_DIR_REL));
+  } catch {
+    return [];
+  }
+  const entries: Array<BackupOut & { mtimeMs: number }> = [];
+  for (const name of names) {
+    if (!isBackupName(name)) continue;
+    try {
+      const s = await stat(join(home, BACKUP_DIR_REL, name));
+      if (!s.isFile()) continue;
+      entries.push({
+        name,
+        sizeBytes: s.size,
+        modifiedAt: fmtShanghai(s.mtimeMs),
+        sourcePath: matchSourcePath(guessSourceName(name), managedPaths),
+        mtimeMs: s.mtimeMs,
+      });
+    } catch {
+      // Vanished between readdir and stat; skip it.
+    }
+  }
+  entries.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return entries.map(({ mtimeMs: _mtimeMs, ...rest }) => rest);
+}
+
+function fmtShanghai(epochMs: number): string {
+  if (!epochMs) return "";
+  return new Date(epochMs).toLocaleString("zh-CN", {
+    timeZone: "UTC",
+    hour12: false,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+async function fileInfo(
+  home: string,
+  rel: string,
+  group: string,
+  scene: string,
+  readonly = false,
+): Promise<FileOut | null> {
+  try {
+    const abs = join(home, rel);
+    const s = await stat(abs);
+    if (!s.isFile()) return null;
+    const chars = (await readFile(abs, "utf8")).length;
+    return {
+      path: `~/${rel}`,
+      group,
+      scene,
+      sizeBytes: s.size,
+      chars,
+      modifiedAt: fmtShanghai(s.mtimeMs),
+      readonly,
+      truncated: chars > CONTENT_CAP,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Parse MEMORY.md routing tables: ## group headings + | scene | `~/path` | rows. */
+function parseRouting(memoryText: string) {
+  const routes = new Map<string, { group: string; scene: string }>();
+  const groupOrder: string[] = [];
+  let group = "";
+  for (const line of memoryText.split("\n")) {
+    const heading = /^##\s+(.+)$/.exec(line.trim());
+    if (heading?.[1]) {
+      group = heading[1].trim();
+      if (!groupOrder.includes(group)) groupOrder.push(group);
+      continue;
+    }
+    const row = /^\|\s*([^|]+?)\s*\|\s*(.+?)\s*\|$/.exec(line.trim());
+    if (!row?.[1] || !row[2] || row[1] === "场景" || /^-+$/.test(row[1])) {
+      continue;
+    }
+    const paths = [...row[2].matchAll(/~\/([\w./-]+\.md)/g)].map((m) => m[1]);
+    for (const p of paths) {
+      if (p && !routes.has(p)) routes.set(p, { group, scene: row[1].trim() });
+    }
+  }
+  return { routes, groupOrder };
+}
+
+function runAudit(home: string): Promise<{ ok: boolean | null; output: string; warnings: string[] }> {
+  return new Promise((resolve) => {
+    execFile(
+      "python3",
+      [join(home, "workspace/memory-tools/memory_audit.py")],
+      { timeout: 20_000 },
+      (err, stdout, stderr) => {
+        const output = `${stdout ?? ""}${stderr ?? ""}`.trim();
+        if (!output && err) {
+          resolve({ ok: null, output: `审计脚本运行失败：${err.message}`, warnings: [] });
+          return;
+        }
+        if (/can't open file|No such file/.test(output)) {
+          resolve({ ok: null, output: "审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）", warnings: [] });
+          return;
+        }
+        const warnings = output
+          .split("\n")
+          .map((l) => l.trim())
+          .filter((l) => l.startsWith("- "))
+          .map((l) => l.slice(2));
+        resolve({ ok: !err, output, warnings });
+      },
+    );
+  });
+}
+
+type LogRow = {
+  started_at_ms?: number;
+  outcome?: string;
+  reason?: string;
+  dry_run?: boolean;
+  payload?: Record<string, unknown>;
+  script_logs?: Array<Record<string, unknown>>;
+};
+
+const HOOKS = [
+  {
+    id: "side-chat-memory-daily-cleanup",
+    name: "旁聊默认不记忆 + 每日清理",
+    triggerDesc: "每小时纯脚本轮询 · 每天 00:30（UTC）后正式扫一次 · 无异常静默零 AI，有候选才唤醒 Muse 核实清理",
+    scriptPath: "~/hooks/scripts/side-chat-memory-daily-cleanup.sh",
+    extraPaths: [
+      "~/workspace/side-chat-memory-guard/README.md",
+      "~/workspace/side-chat-memory-guard/authorized-hashes.txt",
+      "~/hooks/logs/side-chat-memory-daily-cleanup.jsonl",
+    ],
+    formalHour: 0,
+    formalMinute: 30,
+  },
+  {
+    id: "memory-architecture-audit",
+    name: "记忆架构审计",
+    triggerDesc: "每小时纯脚本轮询 · 每天 01:10（UTC）后正式扫一次 · 跑 memory_audit.py，干净静默，有新告警才唤醒 Muse",
+    scriptPath: "~/hooks/scripts/memory-architecture-audit.sh",
+    extraPaths: [
+      "~/workspace/memory-tools/memory_audit.py",
+      "~/hooks/logs/memory-architecture-audit.jsonl",
+    ],
+    formalHour: 1,
+    formalMinute: 10,
+  },
+] as const;
+
+function classifyRecord(hookId: string, row: LogRow): { label: string; result: string; formal: boolean } {
+  const payload = row.payload ?? {};
+  const messages = (row.script_logs ?? []).map((l) => String(l.message ?? ""));
+  const isFormalLog = messages.some((m) =>
+    /daily scan|daily audit|baseline established/.test(m),
+  );
+  const hasCandidates = typeof payload.candidates === "number" || Array.isArray(payload.candidates);
+  const hasWarnings = typeof payload.warnings === "number";
+  const formal = isFormalLog || hasCandidates || hasWarnings || row.outcome === "wake";
+
+  let result = "";
+  if (hookId === "side-chat-memory-daily-cleanup") {
+    const count = Array.isArray(payload.candidates)
+      ? payload.candidates.length
+      : typeof payload.candidates === "number"
+        ? payload.candidates
+        : null;
+    if (typeof payload.baselined_candidates === "number") {
+      result = `建立基线 ${payload.baselined_candidates} 条（部署前条目不回溯清理）`;
+    } else if (count !== null) {
+      result =
+        count === 0
+          ? "无疑似未授权旁聊记忆候选"
+          : `发现 ${count} 条候选，已唤醒 Muse 核实（结果见任务记录/主聊天，只报数量与位置）`;
+    }
+    if (payload.rule_ok === false) result += "；AGENTS.md 规则节丢失";
+    else if (payload.rule_ok === true && formal) result += "；规则节在位";
+  } else {
+    if (typeof payload.warnings === "number") {
+      result = payload.warnings === 0 ? "审计干净，告警 0" : `审计告警 ${payload.warnings} 条，已唤醒 Muse 处理`;
+    }
+  }
+
+  let label: string;
+  if (row.outcome === "admission_refused") label = "触发被拒";
+  else if (row.dry_run) label = formal ? "手动测试（正式扫描逻辑）" : "手动测试轮询";
+  else if (formal) label = row.outcome === "wake" ? "正式扫描 · 已唤醒 Muse" : "正式扫描";
+  else label = "自动轮询";
+  if (!result) {
+    const reasonMap: Record<string, string> = {
+      "already scanned today": "今天已正式扫过，本轮跳过",
+      "before daily scan window": "未到正式扫描时间，本轮跳过",
+      "baseline established; pre-existing entries not retroactively cleaned": "已建立基线，部署前条目不回溯清理",
+      "no unauthorized side-chat memory candidates": "无疑似未授权旁聊记忆候选",
+      "memory architecture audit clean": "审计干净，告警 0",
+      "side-chat memory cleanup candidates found": "发现候选，已唤醒 Muse 核实",
+      "memory architecture audit warnings": "审计有告警，已唤醒 Muse 处理",
+    };
+    result = reasonMap[row.reason ?? ""] ?? row.reason ?? row.outcome ?? "";
+    if (row.outcome === "admission_refused" && row.reason) result = row.reason;
+  }
+  return { label, result, formal };
+}
+
+function nextFormalAt(hour: number, minute: number, lastFormalMs: number): string {
+  const OFFSET = 8 * 3600_000;
+  const now = Date.now();
+  const sh = new Date(now + OFFSET);
+  let candidate =
+    Date.UTC(sh.getUTCFullYear(), sh.getUTCMonth(), sh.getUTCDate(), hour, minute) - OFFSET;
+  const lastSh = lastFormalMs ? new Date(lastFormalMs + OFFSET) : null;
+  const formalToday =
+    lastSh !== null &&
+    lastSh.getUTCFullYear() === sh.getUTCFullYear() &&
+    lastSh.getUTCMonth() === sh.getUTCMonth() &&
+    lastSh.getUTCDate() === sh.getUTCDate();
+  if (candidate <= now || formalToday) candidate += 86400_000;
+  return fmtShanghai(candidate);
+}
+
+async function readHook(home: string, def: (typeof HOOKS)[number]): Promise<HookOut> {
+  let enabled: boolean | null = null;
+  let pollIntervalSecs = 3600;
+  try {
+    const raw = JSON.parse(
+      await readFile(join(home, `hooks/definitions/${def.id}.json`), "utf8"),
+    ) as Record<string, unknown>;
+    if (typeof raw.enabled === "boolean") enabled = raw.enabled;
+    if (typeof raw.poll_interval_secs === "number") pollIntervalSecs = raw.poll_interval_secs;
+  } catch {
+    // Definition unreadable: enabled stays null, page says so honestly.
+  }
+
+  let rows: LogRow[] = [];
+  try {
+    const text = await readFile(join(home, `hooks/logs/${def.id}.jsonl`), "utf8");
+    rows = text
+      .split("\n")
+      .filter(Boolean)
+      .slice(-300)
+      .flatMap((line) => {
+        try {
+          return [JSON.parse(line) as LogRow];
+        } catch {
+          return [];
+        }
+      });
+  } catch {
+    rows = [];
+  }
+
+  const classified = rows.map((row) => ({ row, ...classifyRecord(def.id, row) }));
+  const autoRows = classified.filter((c) => !c.row.dry_run && c.row.outcome !== "admission_refused");
+  const lastPoll = autoRows[autoRows.length - 1];
+  const formalRows = autoRows.filter((c) => c.formal);
+  const lastFormal = formalRows[formalRows.length - 1];
+
+  return {
+    id: def.id,
+    name: def.name,
+    enabled,
+    pollIntervalSecs,
+    triggerDesc: def.triggerDesc,
+    scriptPath: def.scriptPath,
+    extraPaths: [...def.extraPaths],
+    lastPollAt: lastPoll?.row.started_at_ms ? fmtShanghai(lastPoll.row.started_at_ms) : "",
+    lastFormalAt: lastFormal?.row.started_at_ms ? fmtShanghai(lastFormal.row.started_at_ms) : "",
+    lastFormalResult: lastFormal?.result ?? "",
+    nextFormalAt: enabled === false ? "" : nextFormalAt(def.formalHour, def.formalMinute, lastFormal?.row.started_at_ms ?? 0),
+    records: [...classified]
+      .reverse()
+      .slice(0, 30)
+      .map((c) => ({
+        at: c.row.started_at_ms ? fmtShanghai(c.row.started_at_ms) : "",
+        label: c.label,
+        result: c.result,
+        dryRun: c.row.dry_run === true,
+      })),
+  };
+}
+
+async function listManagedFiles(home: string) {
+  let memoryText = "";
+  try {
+    memoryText = await readFile(join(home, "MEMORY.md"), "utf8");
+  } catch {
+    memoryText = "";
+  }
+  const { routes, groupOrder } = parseRouting(memoryText);
+  const files: Array<FileOut> = [];
+  const seen = new Set<string>();
+
+  async function add(rel: string, group: string, scene: string) {
+    if (seen.has(rel)) return;
+    seen.add(rel);
+    const info = await fileInfo(home, rel, group, scene);
+    if (info) files.push(info);
+  }
+
+  await add("MEMORY.md", "路由索引", "纯路由索引：什么场景打开哪个记忆文件（不放正文）");
+  // L0: standing identity/rules injected every chat, plus TOOLS.md and the
+  // system base-prompt snapshot (system-generated, may be restored by the
+  // runtime, but editable — save backs the original up first).
+  for (const rel of [
+    "IDENTITY.md", "USER.md", "SOUL.md", "AGENTS.md", "TOOLS.md",
+    "workspace/system/system_prompt.md",
+  ]) {
+    const route = routes.get(rel);
+    await add(rel, route?.group ?? "常驻身份与守则（L0，自动注入）", route?.scene ?? rel);
+  }
+
+  let topics: string[] = [];
+  try {
+    topics = (await readdir(join(home, "memory/topics"))).filter((f) => f.endsWith(".md")).sort();
+  } catch {
+    topics = [];
+  }
+  for (const name of topics) {
+    const rel = `memory/topics/${name}`;
+    const route = routes.get(rel);
+    await add(rel, route?.group ?? "未路由主题（审计会告警）", route?.scene ?? "未在 MEMORY.md 路由中出现");
+  }
+
+  // Routed files outside topics/L0 (people INDEX, groups INDEX, ...).
+  for (const [rel, route] of routes) {
+    await add(rel, route.group, route.scene);
+  }
+
+  let people: string[] = [];
+  try {
+    people = (await readdir(join(home, "memory/people"))).filter((f) => f.endsWith(".md")).sort();
+  } catch {
+    people = [];
+  }
+  for (const name of people) {
+    if (name === "INDEX.md") continue;
+    await add(`memory/people/${name}`, "人物页", "已联系人物（一人一页）");
+  }
+
+  let daily: string[] = [];
+  try {
+    daily = (await readdir(join(home, "memory")))
+      .filter((f) => /^\d{4}-\d{2}-\d{2}\.md$/.test(f))
+      .sort()
+      .reverse();
+  } catch {
+    daily = [];
+  }
+  for (const name of daily) {
+    await add(`memory/${name}`, "每日流水", "当天事件与来源");
+  }
+
+  // Extra inventory categories — mirror of EXTRA_CATEGORIES in
+  // tools/collect_memory_snapshot.py. Each kind gets its own category;
+  // everything is editable, secrets are never listed.
+  async function walkMd(relDir: string): Promise<string[]> {
+    const out: string[] = [];
+    async function rec(dir: string) {
+      let entries;
+      try {
+        entries = await readdir(join(home, dir), { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const e of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+        const rel = `${dir}/${e.name}`;
+        if (e.isDirectory()) await rec(rel);
+        else if (e.isFile() && e.name.endsWith(".md")) out.push(rel);
+      }
+    }
+    await rec(relDir);
+    return out.sort();
+  }
+  async function subFiles(
+    relDir: string,
+    names: string[],
+  ): Promise<string[]> {
+    let subs: string[] = [];
+    try {
+      subs = (await readdir(join(home, relDir), { withFileTypes: true }))
+        .filter((e) => e.isDirectory())
+        .map((e) => e.name)
+        .sort();
+    } catch {
+      return [];
+    }
+    return subs.flatMap((sub) => names.map((n) => `${relDir}/${sub}/${n}`));
+  }
+  async function dirFiles(
+    relDir: string,
+    keep: (name: string) => boolean,
+  ): Promise<string[]> {
+    try {
+      return (await readdir(join(home, relDir)))
+        .filter(keep)
+        .sort()
+        .map((n) => `${relDir}/${n}`);
+    } catch {
+      return [];
+    }
+  }
+
+  const extraCategories: Array<{
+    group: string;
+    scene: string;
+    rels: string[];
+  }> = [
+    {
+      group: "常驻偏好与心跳",
+      scene: "心跳检查清单 / 主动消息偏好（常驻文件）",
+      rels: ["HEARTBEAT.md", "PROACTIVE_PREFERENCES.md"],
+    },
+    {
+      group: "系统文档",
+      scene: "Muse 系统文档（运行时可能覆盖，修改前自动备份）",
+      rels: [...(await walkMd("docs")), "assets/onboarding_tour/memory_import.md"],
+    },
+    {
+      group: "对齐综合与证据",
+      scene: "dreams 对齐综合与证据（后台生成，可能被覆盖，修改前自动备份）",
+      rels: await walkMd("dreams"),
+    },
+    {
+      group: "自我改进笔记",
+      scene: "后台自我改进笔记（可能被后台任务覆盖，修改前自动备份）",
+      rels: await subFiles("workspace/self_improvement", ["NOTES.md"]),
+    },
+    {
+      group: "自定义技能",
+      scene: "自定义技能定义（程序性记忆，修改前自动备份）",
+      rels: await subFiles("workspace/custom-skills", ["SKILL.md", "skill.yaml"]),
+    },
+    {
+      group: "目标定义",
+      scene: "目标 GOAL.md（修改前自动备份）",
+      rels: await subFiles("workspace/goals", ["GOAL.md"]),
+    },
+    {
+      group: "钩子定义与状态",
+      scene: "记忆钩子定义/日志/状态（运行时可能覆盖，修改前自动备份）",
+      rels: [
+        "hooks/definitions/side-chat-memory-daily-cleanup.json",
+        "hooks/definitions/memory-architecture-audit.json",
+        "hooks/logs/side-chat-memory-daily-cleanup.jsonl",
+        "hooks/logs/memory-architecture-audit.jsonl",
+        "hooks/state/baseline-hashes.txt",
+        "hooks/state/candidates.json",
+        "hooks/state/last-scan-date",
+      ],
+    },
+    {
+      group: "定时任务定义（记忆相关）",
+      scene: "记忆相关定时任务定义（调度器可能覆盖，修改前自动备份）",
+      rels: [
+        ...(await dirFiles(
+          "workspace/cron.d/minutely",
+          (n) => n.startsWith("heartbeat") && n.endsWith(".md"),
+        )),
+        ...(await dirFiles(
+          "workspace/cron.d/daily",
+          (n) => n.startsWith("memory-manager-") && n.endsWith(".md"),
+        )),
+      ],
+    },
+    {
+      group: "Hermes 记忆",
+      scene:
+        "Hermes 自己的记忆文件（VM 上另一套独立 agent，非 Muse 记忆层；没有 Hermes 的 VM 无此分类。可能被 Hermes 覆盖，修改前自动备份）",
+      rels: [
+        ".hermes/memories/MEMORY.md",
+        ".hermes/memories/USER.md",
+        ".hermes/SOUL.md",
+        ...(await dirFiles(".hermes/pending/memory", (n) => n.endsWith(".json"))),
+      ],
+    },
+    {
+      group: "配置与状态",
+      scene: "运行配置与状态（运行时可能覆盖，修改前自动备份）",
+      rels: [
+        "config/skills.yaml",
+        "config/home.yaml",
+        "config/workspace-state.json",
+        "user/voice_lifecycle.json",
+      ],
+    },
+    {
+      group: "遗留草稿",
+      scene: "遗留的 MEMORY 草稿（修改前自动备份）",
+      rels: [".MEMORY.md.new"],
+    },
+    {
+      group: "记忆方案与采集工具",
+      scene: "记忆方案文档与快照采集脚本（修改前自动备份）",
+      rels: [
+        "workspace/your_files/memory-system-reuse-guide.md",
+        "workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py",
+      ],
+    },
+    {
+      group: "脚本与守卫",
+      scene: "记忆清理/审计脚本与守卫（可编辑；改坏会影响定时清理与审计，修改前自动备份）",
+      rels: SCRIPT_EXTRA,
+    },
+  ];
+  for (const cat of extraCategories) {
+    for (const rel of [...new Set(cat.rels)].sort()) {
+      await add(rel, cat.group, cat.scene);
+    }
+  }
+
+  const order = [
+    "路由索引", ...groupOrder, "人物页", "每日流水", "未路由主题（审计会告警）",
+    ...extraCategories.map((c) => c.group),
+  ];
+  const presentGroups = order.filter((g) => files.some((f) => f.group === g));
+  for (const f of files) {
+    if (!presentGroups.includes(f.group)) presentGroups.push(f.group);
+  }
+  files.sort((a, b) => presentGroups.indexOf(a.group) - presentGroups.indexOf(b.group));
+
+  return {
+    files,
+    groupOrder: presentGroups,
+    memoryChars: memoryText.length,
+    topicCount: topics.length,
+    dailyCount: daily.length,
+    peopleCount: people.filter((n) => n !== "INDEX.md").length,
+  };
+}
+
+export const handlers = definePrivilegedHandlers(Contracts, {
+  readMemoryState: async () => {
+    const home = await resolveHome();
+    try {
+      const listed = await listManagedFiles(home);
+      const [audit, hooks, backups] = await Promise.all([
+        runAudit(home),
+        Promise.all(HOOKS.map((h) => readHook(home, h))),
+        listBackups(home, listed.files.map((f) => f.path)),
+      ]);
+      return {
+        ...listed,
+        auditOk: audit.ok,
+        auditOutput: audit.output,
+        auditWarnings: audit.warnings,
+        hooks,
+        backups,
+        backupDir: BACKUP_DIR_DISPLAY,
+        readAt: fmtShanghai(Date.now()),
+        error:
+          listed.memoryChars === 0
+            ? "读不到 ~/MEMORY.md，本机记忆文件不可见（可能不在用户环境打开）。"
+            : "",
+      };
+    } catch (e) {
+      return {
+        files: [],
+        groupOrder: [],
+        memoryChars: 0,
+        topicCount: 0,
+        dailyCount: 0,
+        peopleCount: 0,
+        auditOk: null,
+        auditOutput: "",
+        auditWarnings: [],
+        hooks: [],
+        backups: [],
+        backupDir: BACKUP_DIR_DISPLAY,
+        readAt: fmtShanghai(Date.now()),
+        error: `读不到本机记忆文件：${e instanceof Error ? e.message : String(e)}`,
+      };
+    }
+  },
+
+  readMemoryFile: async ({ path }) => {
+    const home = await resolveHome();
+    const rel = path.replace(/^~\//, "");
+    if (!isInventoried(rel)) {
+      return { path, content: "", sizeBytes: 0, modifiedAt: "", readonly: true, error: "这个路径不在记忆管理范围内，不能打开。" };
+    }
+    try {
+      const abs = join(home, rel);
+      const [raw, s] = await Promise.all([readFile(abs, "utf8"), stat(abs)]);
+      const truncated = raw.length > CONTENT_CAP;
+      const marker = `\n\n[空间快照截断：全文 ${raw.length} 字，只带入部分内容，此文件不能在空间里编辑，以免保存时丢失其余部分。]\n`;
+      return {
+        path: `~/${rel}`,
+        content: truncated
+          ? rel.endsWith(".jsonl")
+            ? marker + raw.slice(-CONTENT_CAP)
+            : raw.slice(0, CONTENT_CAP) + marker
+          : raw,
+        sizeBytes: s.size,
+        modifiedAt: fmtShanghai(s.mtimeMs),
+        readonly: false,
+        error: "",
+      };
+    } catch (e) {
+      return { path, content: "", sizeBytes: 0, modifiedAt: "", readonly: false, error: `打开失败：${e instanceof Error ? e.message : String(e)}` };
+    }
+  },
+
+  writeMemoryFile: async ({ path, content }) => {
+    const home = await resolveHome();
+    const rel = path.replace(/^~\//, "");
+    if (!isInventoried(rel)) {
+      return { ok: false, backupPath: "", sizeBytes: 0, modifiedAt: "", error: "这个路径不在可编辑的记忆文件范围内。" };
+    }
+    try {
+      const abs = join(home, rel);
+      const backupDir = join(home, BACKUP_DIR_REL);
+      await mkdir(backupDir, { recursive: true });
+      // <原文件相对路径，/ 编码为 __>.<YYYYMMDD-HHMMSS>.pre-edit.bak — the
+      // space parses this back to the exact source file for 记忆备份/restore,
+      // so same-named files (NOTES.md/SKILL.md/GOAL.md) stay distinguishable.
+      const stamp = new Date()
+        .toLocaleString("sv-SE", { timeZone: "UTC", hour12: false })
+        .replace(/[-: ]/g, "")
+        .replace(/^(\d{8})(\d{6})$/, "$1-$2");
+      const backupName = `${rel.replaceAll("/", "__")}.${stamp}.pre-edit.bak`;
+      let backupPath = "";
+      try {
+        const old = await readFile(abs, "utf8");
+        await writeFile(join(backupDir, backupName), old, "utf8");
+        backupPath = `~/workspace/memory-tools/backups/${backupName}`;
+      } catch {
+        backupPath = "";
+      }
+      await writeFile(abs, content, "utf8");
+      const s = await stat(abs);
+      return { ok: true, backupPath, sizeBytes: s.size, modifiedAt: fmtShanghai(s.mtimeMs), error: "" };
+    } catch (e) {
+      return { ok: false, backupPath: "", sizeBytes: 0, modifiedAt: "", error: `保存失败：${e instanceof Error ? e.message : String(e)}` };
+    }
+  },
+
+  readBackupFile: async ({ name }) => {
+    const home = await resolveHome();
+    if (!isBackupName(name)) {
+      return { name, content: "", sizeBytes: 0, modifiedAt: "", sourcePath: "", error: "备份文件名不合法。" };
+    }
+    try {
+      const abs = join(home, BACKUP_DIR_REL, name);
+      const [content, s, listed] = await Promise.all([
+        readFile(abs, "utf8"),
+        stat(abs),
+        listManagedFiles(home),
+      ]);
+      return {
+        name,
+        content: content.slice(0, 1_000_000),
+        sizeBytes: s.size,
+        modifiedAt: fmtShanghai(s.mtimeMs),
+        sourcePath: matchSourcePath(
+          guessSourceName(name),
+          listed.files.map((f) => f.path),
+        ),
+        error: "",
+      };
+    } catch (e) {
+      return { name, content: "", sizeBytes: 0, modifiedAt: "", sourcePath: "", error: `打开备份失败：${e instanceof Error ? e.message : String(e)}` };
+    }
+  },
+
+  deleteBackupFiles: async ({ names, all }) => {
+    const home = await resolveHome();
+    try {
+      const targets = all
+        ? (await readdir(join(home, BACKUP_DIR_REL))).filter(isBackupName)
+        : names.filter(isBackupName);
+      const deleted: string[] = [];
+      const failed: string[] = [];
+      for (const name of targets) {
+        try {
+          const abs = join(home, BACKUP_DIR_REL, name);
+          const s = await stat(abs);
+          if (!s.isFile()) {
+            failed.push(name);
+            continue;
+          }
+          await unlink(abs);
+          deleted.push(name);
+        } catch {
+          failed.push(name);
+        }
+      }
+      return { ok: true, deleted, failed, error: "" };
+    } catch (e) {
+      return { ok: false, deleted: [], failed: [], error: `删除备份失败：${e instanceof Error ? e.message : String(e)}` };
+    }
+  },
+
+  searchMemoryFiles: async ({ keyword }) => {
+    const home = await resolveHome();
+    try {
+      const { files } = await listManagedFiles(home);
+      const needle = keyword.toLowerCase();
+      const hits: Array<{ path: string; line: number; snippet: string }> = [];
+      let total = 0;
+      for (const f of files) {
+        const rel = f.path.replace(/^~\//, "");
+        let text = "";
+        try {
+          text = await readFile(join(home, rel), "utf8");
+        } catch {
+          continue;
+        }
+        const lines = text.split("\n");
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i] ?? "";
+          if (line.toLowerCase().includes(needle)) {
+            total += 1;
+            if (hits.length < 80) {
+              hits.push({ path: f.path, line: i + 1, snippet: line.trim().slice(0, 180) });
+            }
+          }
+        }
+      }
+      return { hits, total, error: "" };
+    } catch (e) {
+      return { hits: [], total: 0, error: `检索失败：${e instanceof Error ? e.message : String(e)}` };
+    }
+  },
+});

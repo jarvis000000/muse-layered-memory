@@ -1,0 +1,55 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1798163250816,
+      "tag": "0001_initial",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1798163250816,
+      "tag": "0002_memory_management_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1798163387723,
+      "tag": "0003_task_run_callback_token",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1798163621296,
+      "tag": "0004_add_memory_snapshot_table",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1798168825549,
+      "tag": "0005_add_session_id_to_task_runs",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1798179086869,
+      "tag": "0006_add_restriction_whitelist",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1798187266213,
+      "tag": "0007_add_push_to_main_to_task_runs",
+      "breakpoints": true
+    }
+  ]
+}

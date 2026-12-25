@@ -1,0 +1,1 @@
+ALTER TABLE task_runs ADD COLUMN token TEXT NOT NULL DEFAULT '';

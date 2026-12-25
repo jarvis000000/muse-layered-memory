@@ -1,0 +1,8 @@
+{
+  "description": "A memory management space for the user's Muse memory files, organized by the MEMORY.md routing index, with click-to-open and edit for each markdown file, buttons to wake Muse to organize, modify or search memory, and management of the scheduled memory cleanup and audit tasks with their scripts, triggers and last trigger times.",
+  "entry": "client/dist/index.html",
+  "name": "记忆管理",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "memory-manager"
+}

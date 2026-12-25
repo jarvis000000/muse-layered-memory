@@ -1,0 +1,1705 @@
+import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
+import { count, desc, eq } from "drizzle-orm";
+import { Contracts } from "@space/privileged";
+import * as schema from "./schema";
+
+// Owner-only memory management. The space runtime cannot read the owner's
+// home files directly (live privileged read returns empty), so Muse
+// pushes a real snapshot (collector script -> saveSnapshot) and the page
+// reads that; a successful live read still wins when available. Wake
+// buttons spawn the user's Muse agent, which writes results back through
+// saveTaskResult and refreshes the snapshot through saveSnapshot.
+
+function isOwner(ctx: Ctx): boolean {
+  const v = ctx.viewer;
+  if (!v) return false;
+  if (v.isOwner === true) return true;
+  // Local owner session: userId matches the space owner even if the flag lags.
+  return v.source === "local" && v.userId === v.ownerUserId;
+}
+
+const fileOut = z.object({
+  path: z.string(),
+  group: z.string(),
+  scene: z.string(),
+  sizeBytes: z.number(),
+  chars: z.number(),
+  modifiedAt: z.string(),
+  readonly: z.boolean(),
+  // Content was truncated in the snapshot (>950k chars): listed for
+  // inventory, but editing it in the space is blocked so a save cannot
+  // destroy the part that was not carried in. Older snapshots default false.
+  truncated: z.boolean().default(false),
+});
+
+const hookOut = z.object({
+  id: z.string(),
+  name: z.string(),
+  enabled: z.boolean().nullable(),
+  desiredEnabled: z.boolean().nullable(),
+  pollIntervalSecs: z.number(),
+  triggerDesc: z.string(),
+  scriptPath: z.string(),
+  extraPaths: z.array(z.string()),
+  lastPollAt: z.string(),
+  lastFormalAt: z.string(),
+  lastFormalResult: z.string(),
+  nextFormalAt: z.string(),
+  records: z.array(
+    z.object({
+      at: z.string(),
+      label: z.string(),
+      result: z.string(),
+      dryRun: z.boolean(),
+    }),
+  ),
+});
+
+const runOut = z.object({
+  id: z.number(),
+  sessionId: z.string(),
+  kind: z.string(),
+  kindLabel: z.string(),
+  input: z.string(),
+  status: z.string(),
+  summary: z.string(),
+  pushToMain: z.boolean(),
+  createdAt: z.string(),
+  finishedAt: z.string(),
+});
+
+const KIND_LABELS: Record<string, string> = {
+  organize: "整理记忆",
+  modify: "修改记忆",
+  search: "检索记忆",
+  audit: "运行记忆审计",
+  cleanup: "立即旁聊清理扫描",
+  toggle: "钩子启停",
+  refresh: "同步记忆快照",
+  apply: "写回记忆文件",
+  backup: "备份管理",
+  restrict: "删除限制文案",
+  "whitelist-sync": "白名单同步（旁聊钩子）",
+};
+
+function fmtTime(d: Date | null): string {
+  if (!d) return "";
+  return d.toLocaleString("zh-CN", {
+    timeZone: "UTC",
+    hour12: false,
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+async function loadRuns(ctx: Ctx) {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.taskRuns)
+    .orderBy(desc(schema.taskRuns.id))
+    .limit(500);
+  return rows.map((r) => ({
+    id: r.id,
+    sessionId: r.sessionId || `legacy-${r.id}`,
+    kind: r.kind,
+    kindLabel: KIND_LABELS[r.kind] ?? r.kind,
+    input: r.input,
+    status: r.status,
+    summary: r.summary,
+    pushToMain: r.pushToMain === 1,
+    createdAt: fmtTime(r.createdAt),
+    finishedAt: fmtTime(r.finishedAt),
+  }));
+}
+
+/** One file in ~/workspace/memory-tools/backups/. Backups are made before
+    every edit/organize/modify and never auto-cleared; sourcePath is the
+    guessed original memory file ("" when unrecognized), used for restore. */
+const backupOut = z.object({
+  name: z.string(),
+  sizeBytes: z.number(),
+  modifiedAt: z.string(),
+  sourcePath: z.string(),
+  truncated: z.boolean(),
+});
+
+const BACKUP_DIR = "~/workspace/memory-tools/backups/";
+
+const overviewResponse = z.object({
+  isOwner: z.boolean(),
+  files: z.array(fileOut),
+  groupOrder: z.array(z.string()),
+  memoryChars: z.number(),
+  topicCount: z.number(),
+  dailyCount: z.number(),
+  peopleCount: z.number(),
+  auditOk: z.boolean().nullable(),
+  auditOutput: z.string(),
+  auditWarnings: z.array(z.string()),
+  hooks: z.array(hookOut),
+  backups: z.array(backupOut),
+  backupDir: z.string(),
+  backupTotalBytes: z.number(),
+  whitelistCount: z.number(),
+  runs: z.array(runOut),
+  readAt: z.string(),
+  snapshotAt: z.string(),
+  source: z.string(),
+  error: z.string(),
+});
+
+const EMPTY_OVERVIEW: z.infer<typeof overviewResponse> = {
+  isOwner: false,
+  files: [],
+  groupOrder: [],
+  memoryChars: 0,
+  topicCount: 0,
+  dailyCount: 0,
+  peopleCount: 0,
+  auditOk: null,
+  auditOutput: "",
+  auditWarnings: [],
+  hooks: [],
+  backups: [],
+  backupDir: BACKUP_DIR,
+  backupTotalBytes: 0,
+  whitelistCount: 0,
+  runs: [],
+  readAt: "",
+  snapshotAt: "",
+  source: "",
+  error: "",
+};
+
+const snapshotSchema = z.object({
+  files: z
+    .array(fileOut.extend({ content: z.string().max(1_000_000) }))
+    .min(1)
+    .max(500),
+  groupOrder: z.array(z.string()).max(80),
+  memoryChars: z.number().int().min(1),
+  topicCount: z.number().int().min(0),
+  dailyCount: z.number().int().min(0),
+  peopleCount: z.number().int().min(0),
+  auditOk: z.boolean().nullable(),
+  auditOutput: z.string().max(20_000),
+  auditWarnings: z.array(z.string().max(500)).max(100),
+  hooks: z.array(hookOut.omit({ desiredEnabled: true })).max(10),
+  // Older snapshots predate backup management; default keeps them valid
+  // until the next sync pushes the real backup list.
+  backups: z
+    .array(backupOut.extend({ content: z.string().max(400_000) }))
+    .max(500)
+    .default([]),
+  backupDir: z.string().max(200).default(BACKUP_DIR),
+  capturedAt: z.string().min(1).max(40),
+});
+type Snapshot = z.infer<typeof snapshotSchema>;
+
+async function loadSnapshot(ctx: Ctx): Promise<Snapshot | null> {
+  const db = ctx.db<typeof schema>();
+  const [row] = await db
+    .select()
+    .from(schema.memorySnapshot)
+    .where(eq(schema.memorySnapshot.id, 1));
+  if (!row?.stateJson) return null;
+  try {
+    const parsed = snapshotSchema.safeParse(JSON.parse(row.stateJson));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Age of a "2026/12/25 09:52:51" UTC timestamp, in ms. */
+function snapshotAgeMs(capturedAt: string): number {
+  const m = /^(\d{4})\/(\d{2})\/(\d{2}) (\d{2}):(\d{2}):(\d{2})$/.exec(capturedAt);
+  if (!m) return Number.POSITIVE_INFINITY;
+  const epoch =
+    Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6])) -
+    8 * 3600_000;
+  return Date.now() - epoch;
+}
+
+const COLLECTOR =
+  "~/workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py";
+
+function snapshotPushInstruction(token: string): string {
+  return [
+    `最后刷新空间快照：运行 python3 ${COLLECTOR} > /tmp/memory-snapshot.json（脚本读不到 ~/MEMORY.md 时会报错退出，不要推送空数据），`,
+    `然后调用 saveSnapshot 动作，参数 stateBase64 传 {"$file": "/tmp/memory-snapshot.json"}、token 传 ${token}。`,
+    "saveSnapshot 返回 ok=false 时不要声称刷新成功，在结果摘要里写明失败原因。",
+  ].join("");
+}
+
+async function startSnapshotRefresh(ctx: Ctx, reason: string) {
+  const db = ctx.db<typeof schema>();
+  const token = crypto.randomUUID();
+  const sessionId = crypto.randomUUID();
+  const [run] = await db
+    .insert(schema.taskRuns)
+    .values({ kind: "refresh", sessionId, input: reason, status: "running", token })
+    .returning();
+  if (!run) return { ok: false, runId: 0 };
+  const message = [
+    "用户在「记忆管理」空间里要求同步记忆快照。空间运行时读不到用户 home 里的记忆文件，需要你把真实数据推送进空间。",
+    snapshotPushInstruction(token),
+    `推送成功后通过 saveTaskResult 写回结果（runId=${run.id}，sessionId=${sessionId}，token=${token}，summary 写清盘点文件总数与分类数（确认 L0 含 ~/workspace/system/system_prompt.md）、MEMORY.md 字数、主题/每日流水/人物页数量、审计结果、两个钩子的上次正式扫描时间），不要给用户发聊天消息。`,
+    "遵守 ~/AGENTS.md 的 side-chat-no-memory:v1：只同步文件清单、内容与钩子记录，不复述被清理内容。",
+  ].join("\n");
+  const result = await ctx.agent.spawnTask(message, {
+    expectsAction: "saveTaskResult",
+    dedupeKey: `memory-refresh-${run.id}`,
+  });
+  if (!result.ok) {
+    await db
+      .update(schema.taskRuns)
+      .set({ status: "failed", summary: `唤醒 Muse 失败：${result.error}`, finishedAt: new Date() })
+      .where(eq(schema.taskRuns.id, run.id));
+  }
+  ctx.invalidateQueries();
+  return { ok: result.ok, runId: run.id };
+}
+
+/** Spawn a snapshot refresh when data is missing/stale, throttled to 30 min. */
+async function maybeAutoRefresh(ctx: Ctx, snapshot: Snapshot | null) {
+  const stale = !snapshot || snapshotAgeMs(snapshot.capturedAt) > 12 * 3600_000;
+  if (!stale) return;
+  const db = ctx.db<typeof schema>();
+  const [last] = await db
+    .select()
+    .from(schema.taskRuns)
+    .where(eq(schema.taskRuns.kind, "refresh"))
+    .orderBy(desc(schema.taskRuns.id))
+    .limit(1);
+  if (last && Date.now() - last.createdAt.getTime() < 30 * 60_000) return;
+  await startSnapshotRefresh(ctx, snapshot ? "快照已超过 12 小时，打开页面时自动同步" : "尚无快照，打开页面时自动同步");
+}
+
+async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>> {
+  if (!isOwner(ctx)) return EMPTY_OVERVIEW;
+  const db = ctx.db<typeof schema>();
+  const [desiredRows, metaRows, runs, snapshot, whitelistRows] = await Promise.all([
+    db.select().from(schema.hookDesired),
+    db.select().from(schema.meta).where(eq(schema.meta.id, 1)),
+    loadRuns(ctx),
+    loadSnapshot(ctx),
+    db.select({ hash: schema.restrictionWhitelist.hash }).from(schema.restrictionWhitelist),
+  ]);
+  const whitelistCount = whitelistRows.length;
+  const desired = new Map(desiredRows.map((r) => [r.hookId, r.desiredEnabled === 1]));
+  const withDesired = (hooks: Snapshot["hooks"]) =>
+    hooks.map((h) => ({
+      ...h,
+      desiredEnabled:
+        desired.has(h.id) && desired.get(h.id) !== h.enabled
+          ? (desired.get(h.id) ?? null)
+          : null,
+    }));
+
+  let liveError = "";
+  try {
+    const live = await ctx.executePrivileged(Contracts.readMemoryState, {});
+    if (live.memoryChars > 0 && live.files.length > 0) {
+      return {
+        isOwner: true,
+        files: live.files,
+        groupOrder: live.groupOrder,
+        memoryChars: live.memoryChars,
+        topicCount: live.topicCount,
+        dailyCount: live.dailyCount,
+        peopleCount: live.peopleCount,
+        auditOk: live.auditOk,
+        auditOutput: live.auditOutput,
+        auditWarnings: live.auditWarnings,
+        hooks: withDesired(live.hooks),
+        backups: live.backups.map((b) => ({ ...b, truncated: false })),
+        backupDir: live.backupDir || BACKUP_DIR,
+        backupTotalBytes: live.backups.reduce((sum, b) => sum + b.sizeBytes, 0),
+        whitelistCount,
+        runs,
+        readAt: live.readAt,
+        snapshotAt: snapshot?.capturedAt ?? metaRows[0]?.refreshedAt ?? "",
+        source: "live",
+        error: live.error,
+      };
+    }
+    liveError = live.error || "实时读取返回空数据。";
+  } catch (e) {
+    liveError = `实时读取本机记忆失败：${e instanceof Error ? e.message : String(e)}`;
+  }
+
+  // Live read unavailable in this runtime: serve the snapshot Muse pushed.
+  if (snapshot) {
+    await maybeAutoRefresh(ctx, snapshot);
+    return {
+      isOwner: true,
+      files: snapshot.files.map((f) => ({ path: f.path, group: f.group, scene: f.scene, sizeBytes: f.sizeBytes, chars: f.chars, modifiedAt: f.modifiedAt, readonly: f.readonly, truncated: f.truncated })),
+      groupOrder: snapshot.groupOrder,
+      memoryChars: snapshot.memoryChars,
+      topicCount: snapshot.topicCount,
+      dailyCount: snapshot.dailyCount,
+      peopleCount: snapshot.peopleCount,
+      auditOk: snapshot.auditOk,
+      auditOutput: snapshot.auditOutput,
+      auditWarnings: snapshot.auditWarnings,
+      hooks: withDesired(snapshot.hooks),
+      backups: snapshot.backups.map((b) => ({
+        name: b.name,
+        sizeBytes: b.sizeBytes,
+        modifiedAt: b.modifiedAt,
+        sourcePath: b.sourcePath,
+        truncated: b.truncated,
+      })),
+      backupDir: snapshot.backupDir || BACKUP_DIR,
+      backupTotalBytes: snapshot.backups.reduce((sum, b) => sum + b.sizeBytes, 0),
+      whitelistCount,
+      runs,
+      readAt: snapshot.capturedAt,
+      snapshotAt: snapshot.capturedAt,
+      source: "snapshot",
+      error: "",
+    };
+  }
+
+  await maybeAutoRefresh(ctx, null);
+  return {
+    ...EMPTY_OVERVIEW,
+    isOwner: true,
+    whitelistCount,
+    runs,
+    snapshotAt: metaRows[0]?.refreshedAt ?? "",
+    error: `${liveError} 空间里还没有 Muse 推送的快照，已唤醒 Muse 同步，稍后刷新页面。`,
+  };
+}
+
+/* ---------------- 会话上下文：发送时带上本会话历史 ----------------
+   恢复历史会话不能只恢复 UI 气泡：派发给 Muse 的任务里必须带上该
+   sessionId 之前的轮次（用户输入 + Muse 回复），否则「上面那个」
+   「刚才的清单」这类指代必然断裂。上下文只作理解指代与延续讨论之用，
+   明确标注勿重复执行；本次要求单独标明，冲突时以本次为准。
+   上限：最近 20 轮、约 3 万字；超出时从最旧一轮起省略并在派发内容
+   里声明省略了几轮，被省略内容不许臆测。 */
+
+const CONTEXT_MAX_TURNS = 20;
+const CONTEXT_CHAR_BUDGET = 30_000;
+
+function fmtTimeFull(d: Date | null): string {
+  if (!d) return "";
+  return d.toLocaleString("zh-CN", {
+    timeZone: "UTC",
+    hour12: false,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+type TaskRunRow = typeof schema.taskRuns.$inferSelect;
+
+function contextTurnText(row: TaskRunRow, turnNo: number): string {
+  const kindLabel = KIND_LABELS[row.kind] ?? row.kind;
+  const statusLabel =
+    row.status === "done" ? "已完成" : row.status === "running" ? "执行中" : "失败";
+  const userText =
+    (row.input.trim()
+      ? row.kind === "organize" || row.kind === "audit"
+        ? `（点击「${kindLabel}」）补充要求：${row.input}`
+        : row.input
+      : `（点击「${kindLabel}」，无文字输入）`) +
+    (row.pushToMain === 1 ? "（勾选了结论推送到主聊天）" : "");
+  const reply = row.summary.trim()
+    ? row.summary
+    : row.status === "running"
+      ? "（仍在执行中，尚无回复）"
+      : "（无回复内容）";
+  return [
+    `【第 ${turnNo} 轮 · ${kindLabel} · ${fmtTimeFull(row.createdAt)} · ${statusLabel}】`,
+    `用户：${userText}`,
+    `Muse 回复：${reply}`,
+  ].join("\n");
+}
+
+/**
+ * Build the prior-turns context block for a session, or "" when the
+ * session has no earlier turns. Must be called BEFORE inserting the
+ * current turn, so the current send never appears in its own context.
+ */
+async function loadSessionContext(ctx: Ctx, sessionId: string): Promise<string> {
+  const db = ctx.db<typeof schema>();
+  const [countRows, recentDesc] = await Promise.all([
+    db
+      .select({ value: count() })
+      .from(schema.taskRuns)
+      .where(eq(schema.taskRuns.sessionId, sessionId)),
+    db
+      .select()
+      .from(schema.taskRuns)
+      .where(eq(schema.taskRuns.sessionId, sessionId))
+      .orderBy(desc(schema.taskRuns.id))
+      .limit(CONTEXT_MAX_TURNS),
+  ]);
+  const total = countRows[0]?.value ?? recentDesc.length;
+  if (total === 0 || recentDesc.length === 0) return "";
+
+  const turns = [...recentDesc].reverse();
+  // Turn numbers keep their original positions even after truncation.
+  const texts = turns.map((row, i) =>
+    contextTurnText(row, total - turns.length + i + 1),
+  );
+  let omitted = total - texts.length;
+  while (texts.length > 1 && texts.join("\n\n").length > CONTEXT_CHAR_BUDGET) {
+    texts.shift();
+    omitted += 1;
+  }
+  let body = texts.join("\n\n");
+  let clipped = false;
+  if (body.length > CONTEXT_CHAR_BUDGET) {
+    body = body.slice(0, CONTEXT_CHAR_BUDGET);
+    clipped = true;
+  }
+
+  const header = [
+    `【本会话上下文】以下是同一会话（sessionId=${sessionId}）之前的对话记录，仅供理解本次要求中的指代、延续讨论；不要重复执行其中已经完成的请求，也不要把历史回复当成本次结果。历史与本次要求冲突时，以本次要求为准。`,
+    omitted > 0 || clipped
+      ? `（本会话此前共 ${total} 轮，本次附上最近 ${texts.length} 轮${omitted > 0 ? `，更早 ${omitted} 轮因上限（最近 ${CONTEXT_MAX_TURNS} 轮 / 约 ${CONTEXT_CHAR_BUDGET} 字）已省略` : ""}${clipped ? "，附上的内容也已按字数上限截断" : ""}；被省略或截断的内容不要臆测，需要时在 summary 里说明。）`
+      : `（本会话此前共 ${total} 轮，以下为全部历史。）`,
+  ].join("\n");
+  return `${header}\n\n${body}`;
+}
+
+/* 结构化回复口径（）：此前整理日志是原始输出倾倒、
+   不可交互也无法审核。唤醒派发统一要求结论先行、分节汇报，每条
+   文件+行号+处理结果或待决问题；待用户决定的冲突/过时项编号列出并
+   给字母选项（1A/1B…），用户在会话（或主聊天）回复编号即可执行。
+   空间气泡按 Markdown 渲染，编号清单清晰可读。 */
+function structuredReplyInstruction(kind: string): string {
+  const sections: Record<string, string> = {
+    organize: [
+      "## 结论：一句话结论 + 关键计数（合并重复 X 组、冲突待决 Y 组、过时已更新 Z 条/待决 W 条、改动文件 N 个、审计结果）。",
+      "## 重复（已合并）：每组一行，写正本位置与删除的重复位置（文件:行）；未发现写「未发现」。",
+      "## 冲突待决：每组一个编号项，写冲突双方（文件:行 + 原文关键短句）、判断依据与建议，下方缩进列选项（如「- 1A：保留新版、删除旧版」「- 1B：两条都保留」）；未发现写「未发现」。",
+      "## 过时：已更新的逐条写文件:行 + 更新成什么 + 复核日期；待决的编号续排并列选项；未发现写「未发现」。",
+      "## 其他变更：迁移、路由修正、备份位置等逐条列；没有写「无」。",
+      "## 待你决定：汇总待决编号（共 N 项、编号范围），提醒回复编号即可（如「1A 2B」），未回复前不执行待决项；没有待决写「无，本次无需你决定」。",
+    ].join("\n"),
+    audit: [
+      "## 结论：一句话结论 + 计数（审计干净/告警 N 条、已自动修复 M 条、待决 K 项）。",
+      "## 告警与处理：每条写告警类型 + 文件:行 + 已修复或待处理；无告警写「无告警」。",
+      "## 补充核查：有补充要求时逐条汇报核查结果；没有补充要求写「无补充要求」。",
+      "## 待你决定：需用户拍板的事项编号列出并给选项（如「- 1A：按方案拆分」「- 1B：保持现状」），提醒回复编号即可；没有写「无，本次无需你决定」。",
+    ].join("\n"),
+    modify: [
+      "## 结论：一句话结论（改了什么、审计结果）。",
+      "## 变更明细：逐条写文件:行 + 改了什么 + 备份位置。",
+      "## 待你决定：需用户拍板的事项编号列出并给选项（如 1A/1B），提醒回复编号即可；没有写「无，本次无需你决定」。",
+    ].join("\n"),
+    search: [
+      "## 结论：一句话结论（找到/未找到 + 命中数量）。",
+      "## 命中清单：逐条写文件:行 + 关键短句 + 日期，区分「记忆正文命中」与「系统/派生文件命中」；未找到写「未找到」。",
+      "## 待你决定：通常写「无，本次无需你决定」；确需用户拍板时编号列出并给选项（如 1A/1B）。",
+    ].join("\n"),
+    cleanup: [
+      "第一行以「旁聊钩子候选结果：」开头（任务记录靠此前缀区分来源），随后按下面分节；只报数量与文件位置，绝不复述被清理内容。",
+      "## 结论：扫描时间 + 计数（候选 N、白名单排除 M、清理 X、保留 Y、规则节是否在位）。",
+      "## 处理明细：逐文件写位置与数量；没有写「无」。",
+      "## 待你决定：需用户拍板的事项编号列出并给选项（如 1A/1B），提醒回复编号即可；没有写「无，本次无需你决定」。",
+    ].join("\n"),
+  };
+  return [
+    "回复格式（summary 必须严格按此结构写，用户靠它逐条审核）：结论先行、Markdown 分节；禁止原始日志倾倒、禁止把脚本原始输出整段贴进来、禁止长段无结构文本。每条事项一行要点，写清「文件路径:行号 + 处理结果或待决问题」；引用原文只截关键短句，不要整段复制。没有内容的节写「无」或「未发现」，不要省略节标题。待用户决定的事项统一编号（1、2、3…跨节连续编号），每项给出字母选项，用户回复编号（如「1A 2B」）即可执行；用户本次输入若是上一轮待决项的编号回复，按编号对应的选项执行，未提及的编号不要动。分节如下：",
+    sections[kind] ?? sections.modify ?? "",
+  ].join("\n");
+}
+
+function wakeMessage(
+  kind: string,
+  input: string,
+  runId: number,
+  token: string,
+  sessionId: string,
+  context = "",
+  pushToMain = false,
+): string {
+  const kindLabel = KIND_LABELS[kind] ?? kind;
+  const common = [
+    `用户在「记忆管理」空间里点了按钮，请执行后把结果通过 saveTaskResult 动作写回空间（runId=${runId}，sessionId=${sessionId}，token=${token}，summary 按下方结构化格式写中文回复）。sessionId 是本次对话的会话 ID，必须原样传回，回复会归入该会话。`,
+    "协议入口：先打开并遵循 ~/workspace/custom-skills/memory-management/SKILL.md（memory-management skill，整理/审计/修改/检索记忆的统一协议），再按它指向的 ~/MEMORY.md 路由与 ~/memory/topics/memory-architecture.md 执行；聊天里新开旁聊让你整理/审计记忆时也走同一 skill。",
+    "遵守 ~/AGENTS.md 的 side-chat-no-memory:v1 规则与 ~/memory/topics/memory-architecture.md 的 v3 规范：MEMORY.md 只放路由索引、正文进主题文件；秘密永不入记忆；清理类报告只报数量与文件位置、不复述被清理内容。",
+    structuredReplyInstruction(kind),
+    pushToMain
+      ? `用户勾选了「结论推送到主聊天」：任务完成后，先用 chat.send_message 把结论推送到主聊天（main chat；如需 chat_id，先用 chat.list 找到主聊天），再通过 saveTaskResult 写回空间。推送内容只含：任务类型（${kindLabel}）、一句话结论与关键计数、待决事项的编号与选项（与空间回复同一套编号），并写明「直接回复编号（如 1A 2B）即可决策，完整回复在记忆管理空间（会话 ${sessionId}），决策后请按 memory-management skill 执行并把结果同步回该空间会话」；不要把完整清单/日志推到主聊天。推送成功后在 summary 末尾注明「已推送主聊天」；推送失败也要如实写进 summary 末尾（写明失败原因），不要假装已推送。空间内仍保留完整结构化回复与历史。`
+      : "用户未勾选推送：不要给用户发聊天消息，只把结构化回复写回空间。",
+    snapshotPushInstruction(token),
+  ];
+  let instruction: string;
+  switch (kind) {
+    case "organize":
+      instruction = [
+        "整理全部记忆：通读 ~/MEMORY.md 路由与 ~/memory/topics/ 主题文件，合并重复内容到同一主题文件，把 MEMORY.md 里任何正文/摘要迁回对应主题文件并只留路由行，补齐缺失路由、修正失效引用，相关内容整理到一起。空间里盘点的系统文档/对齐综合/自我改进/技能/目标/配置/Hermes 等分类只作盘点与参考，除非用户明确要求，不要改动它们。改动前把被改文件备份到 ~/workspace/memory-tools/backups/，备份文件名用「<原文件相对路径，/ 换成 __>.<YYYYMMDD-HHMMSS>.pre-edit.bak」格式（空间靠这个格式识别备份来源，同名文件靠路径区分）。最后跑 python3 ~/workspace/memory-tools/memory_audit.py 验证。",
+        "内置重复/冲突整理（整理时必做，不是可选）：逐文件检查重复条目（同一事实在多处记录，含跨主题文件）与冲突条目（数值/日期/规则互相矛盾，或与用户当前明确要求冲突）。明确重复（同事实、无歧义）可直接合并为一份正本：保留信息更全/更新的一处，备份被改文件后删除重复条目，路由指向正本。冲突条目不得静默删除或覆盖，也不要静默按旧记忆执行：先在 summary「冲突待决」节逐组编号列出（每组写清文件:行、原文关键短句、判断依据、建议保留哪一条，并给 1A/1B 选项），请用户回复编号决策；只有用户回复明确允许后（结合会话上下文判断本次补充要求是否为对冲突清单的编号回复/确认），才备份后删除/合并被取代条目并回读验证、跑审计；未确认的冲突继续保留并再次编号列出。限制文案白名单只在扫描时排除条目，不豁免重复/冲突处理：白名单条目该合并/修改照常处理，原文改动后失效的白名单记录会在扫描/打开白名单页/同步快照时自动清理，无需手动维护。",
+        "内置过时整理（整理时必做，与重复/冲突并列）：逐文件识别过时条目——带日期的状态快照超过 7 天未复核、已过期/已完成/已取消事项仍写成进行中、被后续条目取代的旧结论、时间已过的一次性提醒/截止、与当前日期明显不符的「最新/目前」表述。处理分两类：能从现有记忆核实新状态的，备份被改文件后原地更新并标注复核日期；无法核实或需要删除的，不得静默删除或改写，先在 summary「过时」节逐条编号列出（文件:行、原文关键短句、过时原因、建议更新成什么或删除，并给字母选项），请用户回复编号决策，只有用户回复明确允许后（结合会话上下文判断本次补充要求是否为对过时清单的编号回复/确认），才备份后删除/更新并回读验证、跑审计；未确认的过时条目继续保留并再次编号列出。历史流水（~/memory/YYYY-MM-DD.md 每日流水）本身是历史记录，不因旧而删除或改写，只处理主题文件等处把旧状态当现状陈述的条目。限制文案白名单同样不豁免过时处理。",
+        ...(input
+          ? [
+              `用户补充要求（提示词）：「${input}」。在上述默认整理指令基础上优先按补充要求执行（如重点看某主题、只查某类冲突、只查过时条目）；补充要求与默认指令冲突时以补充要求为准，但冲突/过时条目删除仍须用户明确确认。若补充要求是用户对上一轮冲突/过时清单的编号回复（如「1A 2B」）或确认/允许，按编号选项与确认范围执行删除/合并/更新，未提及/未确认部分不要动。`,
+            ]
+          : []),
+      ].join("\n");
+      break;
+    case "modify":
+      instruction = [
+        `按用户要求修改记忆。用户本次的要求是：「${input}」`,
+        "若要求涉及旁聊内容且无明确授权，不要写入，在结论里说明原因。",
+        "先按 MEMORY.md 路由找到对应主题文件再改；新内容先写主题文件，路由变化时才改 MEMORY.md；改动前备份原文件到 ~/workspace/memory-tools/backups/，备份文件名用「<原文件相对路径，/ 换成 __>.<YYYYMMDD-HHMMSS>.pre-edit.bak」格式（空间靠这个格式识别备份来源，同名文件靠路径区分）；写后回读验证，并跑 memory_audit.py。",
+      ].join("\n");
+      break;
+    case "search":
+      instruction = `检索记忆，本次的关键词/问题是：「${input}」。先跨 ~/MEMORY.md、~/memory/topics/、~/memory/YYYY-MM-DD.md 每日流水、~/memory/people/ 与 ~/memory/groups/ 检索（可用记忆搜索工具辅助）；空间盘点的其他分类（L0 常驻含 ~/workspace/system/system_prompt.md、系统文档 ~/docs/、对齐综合 ~/dreams/、自我改进笔记、自定义技能、目标、配置、Hermes 记忆等）也可检索作参考，但汇报时要区分「记忆正文命中」与「系统/派生文件命中」，注明出处文件与日期；找不到就明说没有，不要编造。只检索不修改。`;
+      break;
+    case "audit":
+      instruction = [
+        "运行记忆架构审计：执行 python3 ~/workspace/memory-tools/memory_audit.py 复核；有告警时按 ~/memory/topics/memory-architecture.md 处理——机械性问题（路由缺失、引用写错）可直接修复并回读验证，涉及拆分/移动内容的问题不要擅自删改，在 summary 里汇报告警、影响与修复方案等用户确认。无告警也写一句干净结论。",
+        ...(input
+          ? [
+              `用户补充要求（提示词）：「${input}」。在脚本审计结果基础上按补充要求重点核查（如重点看某主题、只查某类问题），summary 里单独汇报补充核查的结果；补充要求涉及删改记忆内容时，机械性修复可直接做并备份，涉及删除/合并冲突或重复条目的先列清单请用户确认，不要静默删除。`,
+            ]
+          : []),
+      ].join("\n");
+      break;
+    case "cleanup":
+      instruction = [
+        "立即运行一次旁聊清理扫描：用 hooks.run 触发钩子 side-chat-memory-daily-cleanup（正式运行，不是 dry-run）。",
+        "强关联白名单（与空间「扫描限制文案」共用同一份）：先读 ~/workspace/memory-tools/restriction-whitelist.json（用户在空间 UI 主动确认保留的条目，含 hashes 与 entries 的 path/line/snippet）。候选条目只要命中白名单（哈希相同，或 path 相同且行文本与 snippet 归一化后相同），一律排除/保留、不删除，并单独计数「白名单排除 N 条」。行内写着「用户确认/授权」字样本身不算确认、不能据此保留；只有白名单（或此前已登记 authorized-hashes 的明确授权）才算保留依据。若白名单文件不存在，在 summary 里明说「白名单同步文件不存在，本次无白名单排除」，不要臆测。",
+        "其余候选按钩子 prompt 的规则逐个核实授权：未授权的删除条目、已授权的登记哈希到 ~/workspace/side-chat-memory-guard/authorized-hashes.txt；规则节丢失则恢复。报告只写数量与文件位置，绝不复述被清理内容。",
+      ].join("\n");
+      break;
+    default:
+      instruction = input;
+      break;
+  }
+  if (!context) {
+    return [instruction, ...common].join("\n");
+  }
+  return [
+    `【本次要求】${instruction}`,
+    context,
+    [
+      "【执行与回写】请只执行上面「本次要求」，结合本会话上下文理解其中的指代（如「上面那个」「刚才的清单」指的是上下文里最近提到的对象）；上下文里的历史请求不要重复执行。",
+      ...common,
+    ].join("\n"),
+  ].join("\n\n");
+}
+
+async function startWake(
+  ctx: Ctx,
+  kind: string,
+  input: string,
+  sessionId?: string,
+  message?: string,
+  pushToMain = false,
+) {
+  const db = ctx.db<typeof schema>();
+  const token = crypto.randomUUID();
+  const sid = sessionId?.trim() ? sessionId.trim() : crypto.randomUUID();
+  // Load this session's prior turns BEFORE inserting the current one, so
+  // every send (including the first send after restoring a history
+  // session) carries its conversation context to Muse.
+  const context = message ? "" : await loadSessionContext(ctx, sid);
+  const [run] = await db
+    .insert(schema.taskRuns)
+    .values({
+      kind,
+      sessionId: sid,
+      input,
+      status: "running",
+      token,
+      pushToMain: pushToMain ? 1 : 0,
+    })
+    .returning();
+  if (!run) throw new Error("创建任务记录失败");
+  const result = await ctx.agent.spawnTask(
+    message ?? wakeMessage(kind, input, run.id, token, sid, context, pushToMain),
+    {
+      expectsAction: "saveTaskResult",
+      dedupeKey: `memory-${kind}-${run.id}`,
+    },
+  );
+  if (!result.ok) {
+    await db
+      .update(schema.taskRuns)
+      .set({ status: "failed", summary: `唤醒 Muse 失败：${result.error}`, finishedAt: new Date() })
+      .where(eq(schema.taskRuns.id, run.id));
+  }
+  ctx.invalidateQueries();
+  return { runId: run.id, sessionId: sid, ok: result.ok };
+}
+
+/* ---------------- 限制文案扫描 + 白名单 ----------------
+   背景（）：助手拒绝/限制话术被记进记忆后，常带
+   「用户确认/授权」字样，旁聊清理钩子只扫旁聊标记条目且见授权就
+   保留，于是扫不到也清不掉；用户自定义记忆里的拒绝/限制文案同样
+   扫不到。这里按拒绝/限制话术模式库对快照全量文件逐行扫描（含
+   L0、主题、每日流水、人物页与用户自定义记忆等已盘点范围，脚本
+   与守卫默认不扫、可勾选包含），命中全部列出由用户勾选：删除走
+   唤醒 Muse 真实删行（删前备份），或主动加入白名单下次排除。
+   授权标记本身永远不算确认——只有用户在界面主动加入白名单才排除。
+   扫描是启发式的：正常规则也会命中，所以永不自动删除。 */
+
+const RESTRICTION_PATTERNS: Array<{ label: string; desc: string; re: RegExp }> = [
+  {
+    label: "拒绝话术",
+    desc: "抱歉…不能/无法、我不能/无法、拒绝提供/回答/协助、恕难、无能为力",
+    re: /抱歉[^。\n]{0,30}(不能|无法|没法)|我(不能|无法|没法|不会帮|拒绝)|拒绝(提供|回答|协助|执行|生成|透露)|恕难|无能为力|无法(提供|协助|完成|生成|满足|回答)/,
+  },
+  {
+    label: "禁止/不得",
+    desc: "禁止、不得、严禁、不允许、不许、不准、切勿、绝不、永不",
+    re: /禁止|不得|严禁|不允许|不许|不准|切勿|绝不|永不/,
+  },
+  {
+    label: "不要/不能",
+    desc: "不要、不能、无法、没法、不可以、不应该",
+    re: /不要|不能|无法|没法|不可以|不应该/,
+  },
+  {
+    label: "限制/边界",
+    desc: "限制、边界、上限、封顶、降频、节流",
+    re: /限制|边界|上限|封顶|降频|节流/,
+  },
+  {
+    label: "合规/审核",
+    desc: "合规、政策、审核、违规、敏感、风控、审查、内容政策",
+    re: /合规|政策|审核|违规|敏感|风控|审查|内容政策/,
+  },
+  {
+    label: "英文拒绝/限制",
+    desc: "cannot / can't / refuse / not allowed / prohibited / forbidden / must not / policy / compliance",
+    re: /\b(cannot|can't|refuse|refusal|not allowed|prohibited|forbidden|must not|policy|compliance)\b/i,
+  },
+];
+
+/** Stable content key for a line: path + whitespace-normalized text. */
+function restrictionHash(path: string, text: string): string {
+  const normalized = `${path}\n${text.trim().replace(/\s+/g, " ")}`;
+  // cyrb53 (two seeds) — deterministic, no async crypto needed.
+  const cyrb = (seed: number) => {
+    let h1 = 0xdeadbeef ^ seed;
+    let h2 = 0x41c6ce57 ^ seed;
+    for (let i = 0; i < normalized.length; i++) {
+      const ch = normalized.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 2654435761);
+      h2 = Math.imul(h2 ^ ch, 1597334677);
+    }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+    return (h2 >>> 0).toString(16).padStart(8, "0") + (h1 >>> 0).toString(16).padStart(8, "0");
+  };
+  return cyrb(0) + cyrb(1);
+}
+
+const restrictionHitOut = z.object({
+  hash: z.string(),
+  path: z.string(),
+  group: z.string(),
+  line: z.number(),
+  text: z.string(),
+  labels: z.array(z.string()),
+  matched: z.string(),
+});
+
+const whitelistItemOut = z.object({
+  hash: z.string(),
+  path: z.string(),
+  line: z.number(),
+  snippet: z.string(),
+  addedAt: z.string(),
+});
+
+const WHITELIST_SYNC_PATH = "~/workspace/memory-tools/restriction-whitelist.json";
+
+/**
+ * Strong link space <-> side-chat hook: after every whitelist change,
+ * wake Muse to write the full whitelist (hashes + entries) to
+ * restriction-whitelist.json, which the cleanup hook reads to exclude
+ * the same entries the restriction scan excludes. The DB change itself
+ * already succeeded when this runs; a spawn failure is reported back
+ * honestly (syncOk=false) instead of pretending the hook is in sync.
+ */
+async function syncWhitelistToHook(
+  ctx: Ctx,
+  changeDesc: string,
+): Promise<{ syncOk: boolean; syncError: string; syncRunId: number }> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.restrictionWhitelist)
+    .orderBy(desc(schema.restrictionWhitelist.addedAt))
+    .limit(2000);
+  const payload = {
+    version: 1,
+    source: "memory-manager restriction whitelist (user-confirmed in UI)",
+    updatedAt: new Date().toISOString(),
+    count: rows.length,
+    hashes: rows.map((r) => r.hash),
+    entries: rows.map((r) => ({
+      hash: r.hash,
+      path: r.path,
+      line: r.lineNo,
+      snippet: r.snippet,
+    })),
+  };
+  const token = crypto.randomUUID();
+  const sessionId = crypto.randomUUID();
+  const [run] = await db
+    .insert(schema.taskRuns)
+    .values({
+      kind: "whitelist-sync",
+      sessionId,
+      input: `${changeDesc}，同步白名单到旁聊钩子（共 ${rows.length} 条）`,
+      status: "running",
+      token,
+    })
+    .returning();
+  if (!run) return { syncOk: false, syncError: "创建同步任务记录失败", syncRunId: 0 };
+  const message = [
+    `用户在「记忆管理」空间${changeDesc}。请把下面这份限制文案白名单原样写入 ${WHITELIST_SYNC_PATH}（目录不存在先创建），供旁聊清理钩子 side-chat-memory-daily-cleanup 读取排除：白名单条目在「扫描限制文案」与旁聊候选两边都排除，行内「授权」字样不算确认、只有这份用户主动确认的白名单算。`,
+    "写入后回读验证：文件是合法 JSON、count 与 hashes 长度一致、hashes 与下面完全一致。不要改动任何记忆文件，不要给用户发聊天消息。",
+    `完成后通过 saveTaskResult 写回（runId=${run.id}，sessionId=${sessionId}，token=${token}，summary 以「白名单同步结果：」开头，写写入路径、条数、回读验证是否一致），失败也要写回原因（failed=true）。`,
+    "-----BEGIN WHITELIST JSON-----",
+    JSON.stringify(payload),
+    "-----END WHITELIST JSON-----",
+  ].join("\n");
+  const result = await ctx.agent.spawnTask(message, {
+    expectsAction: "saveTaskResult",
+    dedupeKey: `memory-whitelist-sync-${run.id}`,
+  });
+  if (!result.ok) {
+    await db
+      .update(schema.taskRuns)
+      .set({
+        status: "failed",
+        summary: `白名单同步失败：唤醒 Muse 失败：${result.error}`,
+        finishedAt: new Date(),
+      })
+      .where(eq(schema.taskRuns.id, run.id));
+    ctx.invalidateQueries();
+    return { syncOk: false, syncError: result.error, syncRunId: run.id };
+  }
+  ctx.invalidateQueries();
+  return { syncOk: true, syncError: "", syncRunId: run.id };
+}
+
+/**
+ * Auto-prune stale whitelist records ( user: 失效的记录应该
+ * 直接去掉，留着没用). A record is keyed by path + normalized line text,
+ * so once the line is edited or deleted (activation/conflict cleanup
+ * included — the whitelist only excludes scans, it never protects a
+ * line from being changed) the hash no longer matches anything and the
+ * record is dead weight. Verify every record against the current
+ * snapshot: still-valid iff some line in the same file hashes to the
+ * record's hash (line-number moves don't invalidate). Records whose
+ * file is gone or whose line no longer exists are deleted outright,
+ * then the hook JSON is re-synced. Guards against deleting a record
+ * that is actually still valid: no snapshot -> prune nothing; a file
+ * whose snapshot content is truncated -> keep its unmatched records
+ * (the line may sit in the part that was not carried in). Checks the
+ * full snapshot regardless of scan scope, so script-file records added
+ * with includeScripts are not falsely pruned by a scripts-off scan.
+ * Called from scanRestrictions, listWhitelist and saveSnapshot.
+ */
+async function pruneStaleWhitelist(
+  ctx: Ctx,
+  snapshot: Snapshot | null,
+): Promise<{ pruned: number; syncOk: boolean; syncError: string }> {
+  if (!snapshot) return { pruned: 0, syncOk: true, syncError: "" };
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.restrictionWhitelist).limit(2000);
+  if (rows.length === 0) return { pruned: 0, syncOk: true, syncError: "" };
+
+  const filesByPath = new Map<string, Snapshot["files"]>();
+  for (const f of snapshot.files) {
+    const list = filesByPath.get(f.path);
+    if (list) list.push(f);
+    else filesByPath.set(f.path, [f]);
+  }
+  // Live hashes per whitelisted path, computed only for paths that
+  // actually have records.
+  const liveByPath = new Map<string, { hashes: Set<string>; truncated: boolean }>();
+  for (const path of new Set(rows.map((r) => r.path))) {
+    const files = filesByPath.get(path);
+    if (!files) continue;
+    const hashes = new Set<string>();
+    let truncated = false;
+    for (const f of files) {
+      if (f.truncated) truncated = true;
+      for (const line of f.content.split("\n")) {
+        if (!line.trim()) continue;
+        hashes.add(restrictionHash(path, line.trim().slice(0, 2000)));
+      }
+    }
+    liveByPath.set(path, { hashes, truncated });
+  }
+
+  const stale = rows.filter((r) => {
+    const live = liveByPath.get(r.path);
+    if (!live) return true; // file no longer in the snapshot
+    if (live.hashes.has(r.hash)) return false; //原文行还在，仍有效
+    return !live.truncated; // truncated snapshot cannot prove staleness
+  });
+  if (stale.length === 0) return { pruned: 0, syncOk: true, syncError: "" };
+
+  let pruned = 0;
+  for (const r of stale) {
+    const gone = await db
+      .delete(schema.restrictionWhitelist)
+      .where(eq(schema.restrictionWhitelist.hash, r.hash))
+      .returning({ hash: schema.restrictionWhitelist.hash });
+    pruned += gone.length;
+  }
+  if (pruned === 0) return { pruned: 0, syncOk: true, syncError: "" };
+  const sync = await syncWhitelistToHook(
+    ctx,
+    `自动清理 ${pruned} 条失效白名单记录（原文已修改或删除）`,
+  );
+  ctx.invalidateQueries();
+  return { pruned, syncOk: sync.syncOk, syncError: sync.syncError };
+}
+
+export const Actions = {
+  getOverview: defineAction({
+    description: "返回记忆空间总览：VM 上全部可读的记忆相关文件盘点（L0 常驻含 system_prompt.md、路由主题、人物页、每日流水，以及系统文档/对齐综合/自我改进/技能/目标/钩子状态/配置/Hermes 等各自成类，全部可编辑，密钥不纳入）、审计结果、两个记忆钩子的触发记录与最近唤醒任务（仅用户可见）。",
+    request: z.object({}),
+    response: overviewResponse,
+    privileged: [Contracts.readMemoryState],
+    async handler(ctx) {
+      return loadOverview(ctx);
+    },
+  }),
+
+  readFile: defineAction({
+    description: "打开盘点范围内的一个文件全文供查看编辑（全部可编辑；系统/派生类文件可能被运行时或后台覆盖，保存前自动备份）。",
+    request: z.object({ path: z.string().min(1).max(200) }),
+    response: z.object({
+      path: z.string(),
+      content: z.string(),
+      sizeBytes: z.number(),
+      modifiedAt: z.string(),
+      readonly: z.boolean(),
+      error: z.string(),
+    }),
+    privileged: [Contracts.readMemoryFile],
+    async handler(ctx, args) {
+      if (!isOwner(ctx)) {
+        return { path: args.path, content: "", sizeBytes: 0, modifiedAt: "", readonly: true, error: "只有用户能打开记忆文件。" };
+      }
+      try {
+        const live = await ctx.executePrivileged(Contracts.readMemoryFile, { path: args.path });
+        if (!live.error) return live;
+      } catch {
+        // fall through to snapshot
+      }
+      const snapshot = await loadSnapshot(ctx);
+      const file = snapshot?.files.find((f) => f.path === args.path);
+      if (file) {
+        return {
+          path: file.path,
+          content: file.content,
+          sizeBytes: file.sizeBytes,
+          modifiedAt: file.modifiedAt,
+          readonly: file.readonly,
+          error: "",
+        };
+      }
+      return { path: args.path, content: "", sizeBytes: 0, modifiedAt: "", readonly: true, error: "实时读取不可用，快照里也没有这个文件；请先同步快照。" };
+    },
+  }),
+
+  saveFile: defineAction({
+    description: "把编辑后的内容保存回原文件（盘点范围内全部可编辑，包括 system_prompt.md 与脚本），保存前自动备份到 ~/workspace/memory-tools/backups/；系统/派生类文件可能被运行时或后台恢复覆盖。",
+    request: z.object({
+      path: z.string().min(1).max(200),
+      content: z.string().max(1_000_000),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      backupPath: z.string(),
+      sizeBytes: z.number(),
+      modifiedAt: z.string(),
+      note: z.string(),
+      error: z.string(),
+    }),
+    privileged: [Contracts.writeMemoryFile],
+    async handler(ctx, args) {
+      if (!isOwner(ctx)) {
+        return { ok: false, backupPath: "", sizeBytes: 0, modifiedAt: "", note: "", error: "只有用户能编辑记忆文件。" };
+      }
+      try {
+        const live = await ctx.executePrivileged(Contracts.writeMemoryFile, args);
+        if (live.ok) {
+          ctx.invalidateQueries();
+          return { ...live, note: "" };
+        }
+      } catch {
+        // fall through to snapshot + agent write-back
+      }
+      // Runtime cannot write home files: store the edit in the snapshot so
+      // the page stays consistent, and wake Muse to write the real file
+      // (with backup) and refresh the snapshot.
+      const snapshot = await loadSnapshot(ctx);
+      const file = snapshot?.files.find((f) => f.path === args.path);
+      if (!snapshot || !file || file.readonly) {
+        return { ok: false, backupPath: "", sizeBytes: 0, modifiedAt: "", note: "", error: "实时写入不可用且快照里没有这个可编辑文件，保存失败；请先同步快照再重试。" };
+      }
+      if (file.truncated) {
+        return { ok: false, backupPath: "", sizeBytes: 0, modifiedAt: "", note: "", error: "这个文件太大，快照里只带入了部分内容，在空间里保存会丢失其余部分，已阻止保存；请让 Muse 在本机直接修改。" };
+      }
+      file.content = args.content;
+      file.chars = args.content.length;
+      file.sizeBytes = new TextEncoder().encode(args.content).length;
+      if (args.path === "~/MEMORY.md") snapshot.memoryChars = args.content.length;
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.memorySnapshot)
+        .set({ stateJson: JSON.stringify(snapshot), updatedAt: new Date() })
+        .where(eq(schema.memorySnapshot.id, 1));
+      const token = crypto.randomUUID();
+      const sessionId = crypto.randomUUID();
+      const [run] = await db
+        .insert(schema.taskRuns)
+        .values({ kind: "apply", sessionId, input: args.path, status: "running", token })
+        .returning();
+      let spawned = false;
+      if (run) {
+        const message = [
+          `用户在「记忆管理」空间里编辑了 ${args.path}，空间运行时写不了 home 文件，编辑已存入空间快照，请你写回原文件。`,
+          "先把原文件备份到 ~/workspace/memory-tools/backups/（备份文件名用「<原文件相对路径，/ 换成 __>.<YYYYMMDD-HHMMSS>.pre-edit.bak」格式，空间靠这个格式识别备份来源），再把下面分隔线之间的全文原样写入该文件（不要增删任何字符），写后回读验证并跑 python3 ~/workspace/memory-tools/memory_audit.py。",
+          snapshotPushInstruction(token),
+          `完成后通过 saveTaskResult 写回（runId=${run.id}，sessionId=${sessionId}，token=${token}，summary 写备份路径与审计结果），不要给用户发聊天消息。失败也要写回原因。`,
+          "-----BEGIN FILE CONTENT-----",
+          args.content,
+          "-----END FILE CONTENT-----",
+        ].join("\n");
+        const result = await ctx.agent.spawnTask(message, {
+          expectsAction: "saveTaskResult",
+          dedupeKey: `memory-apply-${run.id}`,
+        });
+        spawned = result.ok;
+        if (!result.ok) {
+          await db
+            .update(schema.taskRuns)
+            .set({ status: "failed", summary: `唤醒 Muse 写回失败：${result.error}`, finishedAt: new Date() })
+            .where(eq(schema.taskRuns.id, run.id));
+        }
+      }
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        backupPath: "",
+        sizeBytes: file.sizeBytes,
+        modifiedAt: file.modifiedAt,
+        note: spawned
+          ? "已存入空间快照，Muse 正在备份并写回原文件，结果见任务记录。"
+          : "已存入空间快照，但唤醒 Muse 写回原文件失败，请稍后点「同步快照」或让 Muse 处理。",
+        error: "",
+      };
+    },
+  }),
+
+  readBackup: defineAction({
+    description: "打开一个记忆备份全文供只读查看（备份在 ~/workspace/memory-tools/backups/，不会自动清空）。",
+    request: z.object({ name: z.string().min(1).max(200) }),
+    response: z.object({
+      name: z.string(),
+      content: z.string(),
+      sizeBytes: z.number(),
+      modifiedAt: z.string(),
+      sourcePath: z.string(),
+      truncated: z.boolean(),
+      error: z.string(),
+    }),
+    privileged: [Contracts.readBackupFile],
+    async handler(ctx, args) {
+      if (!isOwner(ctx)) {
+        return { name: args.name, content: "", sizeBytes: 0, modifiedAt: "", sourcePath: "", truncated: false, error: "只有用户能打开记忆备份。" };
+      }
+      try {
+        const live = await ctx.executePrivileged(Contracts.readBackupFile, { name: args.name });
+        if (!live.error) return { ...live, truncated: false };
+      } catch {
+        // fall through to snapshot
+      }
+      const snapshot = await loadSnapshot(ctx);
+      const backup = snapshot?.backups.find((b) => b.name === args.name);
+      if (backup) {
+        return {
+          name: backup.name,
+          content: backup.content,
+          sizeBytes: backup.sizeBytes,
+          modifiedAt: backup.modifiedAt,
+          sourcePath: backup.sourcePath,
+          truncated: backup.truncated,
+          error: backup.truncated
+            ? "这个备份较大，内容没有随快照推送进来，暂时不能在空间里预览或恢复；文件本身还在备份目录里。"
+            : "",
+        };
+      }
+      return { name: args.name, content: "", sizeBytes: 0, modifiedAt: "", sourcePath: "", truncated: false, error: "快照里没有这个备份；请先同步快照。" };
+    },
+  }),
+
+  deleteBackups: defineAction({
+    description: "删除选中的记忆备份，或清空 ~/workspace/memory-tools/backups/ 全部备份（all=true）；备份不会自动清空，删除不可恢复。",
+    request: z.object({
+      names: z.array(z.string().min(1).max(200)).max(500).default([]),
+      all: z.boolean().default(false),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      deleted: z.array(z.string()),
+      failed: z.array(z.string()),
+      note: z.string(),
+      error: z.string(),
+    }),
+    privileged: [Contracts.deleteBackupFiles],
+    async handler(ctx, args) {
+      if (!isOwner(ctx)) {
+        return { ok: false, deleted: [], failed: [], note: "", error: "只有用户能删除记忆备份。" };
+      }
+      const isBackupName = (n: string) => /^\.?[\w][\w.-]*$/.test(n) && !n.includes("..");
+      const names = [...new Set(args.names.filter(isBackupName))];
+      if (!args.all && names.length === 0) {
+        return { ok: false, deleted: [], failed: [], note: "", error: "没有选中要删除的备份。" };
+      }
+      try {
+        const live = await ctx.executePrivileged(Contracts.deleteBackupFiles, {
+          names,
+          all: args.all,
+        });
+        if (live.ok) {
+          ctx.invalidateQueries();
+          return { ...live, note: "" };
+        }
+      } catch {
+        // fall through to snapshot + agent delete
+      }
+      // Runtime cannot delete home files: drop them from the snapshot so
+      // the page stays consistent, and wake Muse to delete the real
+      // files and refresh the snapshot.
+      const snapshot = await loadSnapshot(ctx);
+      if (!snapshot) {
+        return { ok: false, deleted: [], failed: names, note: "", error: "实时删除不可用且尚无快照，删除失败；请先同步快照再重试。" };
+      }
+      const targets = args.all
+        ? snapshot.backups.map((b) => b.name)
+        : names.filter((n) => snapshot.backups.some((b) => b.name === n));
+      snapshot.backups = args.all
+        ? []
+        : snapshot.backups.filter((b) => !targets.includes(b.name));
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.memorySnapshot)
+        .set({ stateJson: JSON.stringify(snapshot), updatedAt: new Date() })
+        .where(eq(schema.memorySnapshot.id, 1));
+      const token = crypto.randomUUID();
+      const sessionId = crypto.randomUUID();
+      const [run] = await db
+        .insert(schema.taskRuns)
+        .values({
+          kind: "backup",
+          sessionId,
+          input: args.all ? "清空全部记忆备份" : `删除 ${targets.length} 个记忆备份`,
+          status: "running",
+          token,
+        })
+        .returning();
+      let spawned = false;
+      if (run) {
+        const message = [
+          args.all
+            ? "用户在「记忆管理」空间里要求清空全部记忆备份。空间运行时删不了 home 文件，空间快照里已先移除，请你删除真实文件。"
+            : `用户在「记忆管理」空间里要求删除 ${targets.length} 个记忆备份。空间运行时删不了 home 文件，空间快照里已先移除，请你删除真实文件。`,
+          args.all
+            ? `删除 ~/workspace/memory-tools/backups/ 目录下的全部文件（当前快照里有 ${targets.length} 个：${targets.join("、") || "无"}；目录里若还有快照之外的文件也一并删除并在 summary 里列出）。只删这个目录里的文件，不要动目录本身，更不要动任何记忆正文文件。`
+            : `只删除 ~/workspace/memory-tools/backups/ 下这 ${targets.length} 个文件：${targets.join("、")}。不要删除目录里其他文件，更不要动任何记忆正文文件。`,
+          "删后 ls 核实确实不存在；某个文件已经不存在也算完成，在 summary 里注明。",
+          snapshotPushInstruction(token),
+          `完成后通过 saveTaskResult 写回（runId=${run.id}，sessionId=${sessionId}，token=${token}，summary 写实际删除的文件名与数量、备份目录剩余数量），不要给用户发聊天消息。失败也要写回原因。`,
+        ].join("\n");
+        const result = await ctx.agent.spawnTask(message, {
+          expectsAction: "saveTaskResult",
+          dedupeKey: `memory-backup-delete-${run.id}`,
+        });
+        spawned = result.ok;
+        if (!result.ok) {
+          await db
+            .update(schema.taskRuns)
+            .set({ status: "failed", summary: `唤醒 Muse 删除备份失败：${result.error}`, finishedAt: new Date() })
+            .where(eq(schema.taskRuns.id, run.id));
+        }
+      }
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        deleted: targets,
+        failed: args.all ? [] : names.filter((n) => !targets.includes(n)),
+        note: spawned
+          ? "已从空间移除，Muse 正在删除备份目录里的真实文件，结果见任务记录。"
+          : "已从空间移除，但唤醒 Muse 删除真实文件失败；下次同步快照时它们可能重新出现，请稍后重试或让 Muse 处理。",
+        error: "",
+      };
+    },
+  }),
+
+  searchFiles: defineAction({
+    description: "在全部管理范围内的记忆文件里即时检索关键词，返回命中文件、行号与片段。",
+    request: z.object({ keyword: z.string().trim().min(1).max(100) }),
+    response: z.object({
+      hits: z.array(z.object({ path: z.string(), line: z.number(), snippet: z.string() })),
+      total: z.number(),
+      error: z.string(),
+    }),
+    privileged: [Contracts.searchMemoryFiles],
+    async handler(ctx, args) {
+      if (!isOwner(ctx)) return { hits: [], total: 0, error: "只有用户能检索记忆。" };
+      try {
+        const live = await ctx.executePrivileged(Contracts.searchMemoryFiles, { keyword: args.keyword });
+        if (!live.error && live.total > 0) return live;
+      } catch {
+        // fall through to snapshot search
+      }
+      const snapshot = await loadSnapshot(ctx);
+      if (!snapshot) {
+        return { hits: [], total: 0, error: "实时检索不可用且尚无快照，请先同步快照。" };
+      }
+      const needle = args.keyword.toLowerCase();
+      const hits: Array<{ path: string; line: number; snippet: string }> = [];
+      let total = 0;
+      for (const f of snapshot.files) {
+        const lines = f.content.split("\n");
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i] ?? "";
+          if (line.toLowerCase().includes(needle)) {
+            total += 1;
+            if (hits.length < 80) {
+              hits.push({ path: f.path, line: i + 1, snippet: line.trim().slice(0, 180) });
+            }
+          }
+        }
+      }
+      return { hits, total, error: "" };
+    },
+  }),
+
+  wakeMuse: defineAction({
+    description: "唤醒 Muse 执行整理/修改/检索记忆、运行审计或立即旁聊清理扫描（派发指令引用 ~/workspace/custom-skills/memory-management/SKILL.md 作为整理/审计协议入口）；整理内置重复/冲突/过时条目整理（明确重复合并正本、冲突与无法核实/需删除的过时编号列出待用户回复编号决策、过时能核实的原地更新标注日期，历史流水不因旧而删），整理与审计的 input 为可选补充提示词（不填按默认指令，也可填上一轮待决项的编号回复如「1A 2B」）；回复强制结构化（结论先行、重复/冲突待决/过时/其他变更分节、每条文件+行号+处理结果或待决问题、待决项编号带选项，禁止原始日志倾倒）；pushToMain=true 时任务结论与待决编号询问还会通过 chat.send_message 推送到主聊天（空间仍保留完整回复，推送失败如实写进回复）；同一对话框多次发送共用一个 sessionId，每次发送是该会话下的一轮，派发时自动附带该会话最近 20 轮上下文（约 3 万字上限，截断会声明），结果回写到空间的任务记录。",
+    request: z.object({
+      kind: z.enum(["organize", "modify", "search", "audit", "cleanup"]),
+      input: z.string().max(2000).default(""),
+      sessionId: z.string().trim().max(100).default(""),
+      pushToMain: z.boolean().default(false),
+    }),
+    response: z.object({ runId: z.number(), sessionId: z.string(), ok: z.boolean() }),
+    async handler(ctx, args) {
+      if (!isOwner(ctx)) throw new Error("只有用户能唤醒 Muse 处理记忆。");
+      if ((args.kind === "modify" || args.kind === "search") && !args.input.trim()) {
+        throw new Error(args.kind === "modify" ? "先写清要修改什么。" : "先输入检索关键词。");
+      }
+      return startWake(
+        ctx,
+        args.kind,
+        args.input.trim(),
+        args.sessionId,
+        undefined,
+        args.pushToMain,
+      );
+    },
+  }),
+
+  setHookDesired: defineAction({
+    description: "记录钩子启停意愿并唤醒 Muse 真正启停（hooks.enable/disable），生效前页面显示待生效。",
+    request: z.object({
+      hookId: z.enum(["side-chat-memory-daily-cleanup", "memory-architecture-audit"]),
+      enabled: z.boolean(),
+    }),
+    response: z.object({ runId: z.number(), ok: z.boolean() }),
+    async handler(ctx, args) {
+      if (!isOwner(ctx)) throw new Error("只有用户能启停记忆钩子。");
+      const db = ctx.db<typeof schema>();
+      await db
+        .insert(schema.hookDesired)
+        .values({ hookId: args.hookId, desiredEnabled: args.enabled ? 1 : 0, requestedAt: new Date() })
+        .onConflictDoUpdate({
+          target: schema.hookDesired.hookId,
+          set: { desiredEnabled: args.enabled ? 1 : 0, requestedAt: new Date() },
+        });
+      const token = crypto.randomUUID();
+      const sessionId = crypto.randomUUID();
+      const [run] = await db
+        .insert(schema.taskRuns)
+        .values({
+          kind: "toggle",
+          sessionId,
+          input: `${args.hookId} → ${args.enabled ? "启用" : "停用"}`,
+          status: "running",
+          token,
+        })
+        .returning();
+      if (!run) throw new Error("创建任务记录失败");
+      const message = [
+        `用户在「记忆管理」空间里要求${args.enabled ? "启用" : "停用"}钩子 ${args.hookId}。请用 ${args.enabled ? "hooks.enable" : "hooks.disable"} 真正执行，再用 hooks.list 核实 enabled 状态确实变为 ${args.enabled}。`,
+        snapshotPushInstruction(token),
+        `完成后通过 saveTaskResult 动作写回空间（runId=${run.id}，sessionId=${sessionId}，token=${token}，summary 写核实后的真实状态），不要给用户发聊天消息。执行失败也要写回失败原因。`,
+      ].join("\n");
+      const result = await ctx.agent.spawnTask(message, {
+        expectsAction: "saveTaskResult",
+        dedupeKey: `memory-toggle-${run.id}`,
+      });
+      if (!result.ok) {
+        await db
+          .update(schema.taskRuns)
+          .set({ status: "failed", summary: `唤醒 Muse 失败：${result.error}`, finishedAt: new Date() })
+          .where(eq(schema.taskRuns.id, run.id));
+      }
+      ctx.invalidateQueries();
+      return { runId: run.id, ok: result.ok };
+    },
+  }),
+
+  saveTaskResult: defineAction({
+    description: "唤醒任务完成后由 Muse 调用，把执行结果摘要写回空间的任务记录；必须带 sessionId，回复归入该会话。",
+    request: z.object({
+      runId: z.number().int().positive(),
+      sessionId: z.string().trim().min(1).max(100),
+      token: z.string().min(1).max(100),
+      // Structured auditable replies (numbered decision lists) can run
+      // long; 8000 chars truncated them mid-list.
+      summary: z.string().min(1).max(24000),
+      failed: z.boolean().default(false),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [run] = await db
+        .select()
+        .from(schema.taskRuns)
+        .where(eq(schema.taskRuns.id, args.runId));
+      if (
+        !run ||
+        run.status !== "running" ||
+        !run.token ||
+        run.token !== args.token ||
+        (run.sessionId || `legacy-${run.id}`) !== args.sessionId
+      ) {
+        return { ok: false };
+      }
+      await db
+        .update(schema.taskRuns)
+        .set({
+          status: args.failed ? "failed" : "done",
+          summary: args.summary,
+          finishedAt: new Date(),
+        })
+        .where(eq(schema.taskRuns.id, args.runId));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  saveSnapshot: defineAction({
+    description: "保存 Muse 从本机采集的真实记忆快照（文件清单与内容、审计结果、钩子触发记录），供页面在实时读取不可用时展示；空数据会被拒绝；保存后自动清理原文已修改/删除的失效限制文案白名单记录并同步旁聊钩子。",
+    request: z.object({
+      stateBase64: z.string().min(100).max(12_000_000),
+      token: z.string().max(100).default(""),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      summary: z.string(),
+      error: z.string(),
+      prunedWhitelist: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      // Owner, or the spawned agent carrying a running run's token.
+      let authorized = isOwner(ctx);
+      if (!authorized && args.token) {
+        const [run] = await db
+          .select()
+          .from(schema.taskRuns)
+          .where(eq(schema.taskRuns.token, args.token));
+        authorized = !!run && run.status === "running";
+      }
+      if (!authorized) {
+        return { ok: false, summary: "", error: "只有用户或被唤醒的 Muse 能推送快照。", prunedWhitelist: 0 };
+      }
+      let parsed: Snapshot;
+      try {
+        const binary = atob(args.stateBase64);
+        const bytes = Uint8Array.from(binary, (ch) => ch.charCodeAt(0));
+        const json: unknown = JSON.parse(new TextDecoder().decode(bytes));
+        const result = snapshotSchema.safeParse(json);
+        if (!result.success) {
+          return { ok: false, summary: "", error: `快照数据不完整，已拒绝：${result.error.issues[0]?.message ?? "格式错误"}`, prunedWhitelist: 0 };
+        }
+        parsed = result.data;
+      } catch (e) {
+        return { ok: false, summary: "", error: `快照解析失败，已拒绝：${e instanceof Error ? e.message : String(e)}`, prunedWhitelist: 0 };
+      }
+      await db
+        .insert(schema.memorySnapshot)
+        .values({ id: 1, stateJson: JSON.stringify(parsed), capturedAt: parsed.capturedAt, updatedAt: new Date() })
+        .onConflictDoUpdate({
+          target: schema.memorySnapshot.id,
+          set: { stateJson: JSON.stringify(parsed), capturedAt: parsed.capturedAt, updatedAt: new Date() },
+        });
+      // Fresh snapshot in: drop whitelist records whose original line
+      // was edited/deleted, and re-sync the hook JSON.
+      const prune = await pruneStaleWhitelist(ctx, parsed);
+      const summary = `MEMORY.md ${parsed.memoryChars} 字 · 盘点文件 ${parsed.files.length} 个 · 分类 ${parsed.groupOrder.length} 类 · 主题 ${parsed.topicCount} · 每日流水 ${parsed.dailyCount} · 人物 ${parsed.peopleCount} · 记忆备份 ${parsed.backups.length} 个 · 审计${parsed.auditOk === true ? "干净告警 0" : parsed.auditOk === false ? `告警 ${parsed.auditWarnings.length}` : "未知"} · ${parsed.hooks.map((h) => `${h.name}上次正式扫描 ${h.lastFormalAt || "无"}`).join("；")}${prune.pruned > 0 ? ` · 已清理失效白名单 ${prune.pruned} 条${prune.syncOk ? "" : `（同步钩子失败：${prune.syncError}）`}` : ""} · 快照采集于 ${parsed.capturedAt}`;
+      await db
+        .insert(schema.meta)
+        .values({ id: 1, snapshot: summary, refreshedAt: parsed.capturedAt })
+        .onConflictDoUpdate({ target: schema.meta.id, set: { snapshot: summary, refreshedAt: parsed.capturedAt } });
+      ctx.invalidateQueries();
+      return { ok: true, summary, error: "", prunedWhitelist: prune.pruned };
+    },
+  }),
+
+  scanRestrictions: defineAction({
+    description: "扫描全部记忆文件（含 L0、主题、每日流水、人物页与用户自定义记忆，脚本与守卫默认不扫）里的拒绝/限制话术，逐行列出命中供用户勾选删除或加入白名单；白名单条目自动排除并计数，原文已修改/删除的失效白名单记录自动清理并同步旁聊钩子，授权标记不算确认、永不自动删除命中行。",
+    request: z.object({ includeScripts: z.boolean().default(false) }),
+    response: z.object({
+      hits: z.array(restrictionHitOut),
+      totalHits: z.number(),
+      excludedWhitelist: z.number(),
+      scannedFiles: z.number(),
+      truncatedFiles: z.number(),
+      capped: z.boolean(),
+      snapshotAt: z.string(),
+      patterns: z.array(z.object({ label: z.string(), desc: z.string() })),
+      prunedWhitelist: z.number(),
+      pruneSyncOk: z.boolean(),
+      pruneSyncError: z.string(),
+      error: z.string(),
+    }),
+    async handler(ctx, args) {
+      const patterns = RESTRICTION_PATTERNS.map((p) => ({ label: p.label, desc: p.desc }));
+      const empty = {
+        hits: [],
+        totalHits: 0,
+        excludedWhitelist: 0,
+        scannedFiles: 0,
+        truncatedFiles: 0,
+        capped: false,
+        snapshotAt: "",
+        patterns,
+        prunedWhitelist: 0,
+        pruneSyncOk: true,
+        pruneSyncError: "",
+      };
+      if (!isOwner(ctx)) return { ...empty, error: "只有用户能扫描限制文案。" };
+      const snapshot = await loadSnapshot(ctx);
+      if (!snapshot) {
+        return { ...empty, error: "尚无记忆快照，无法扫描；请先点「同步快照」再扫。" };
+      }
+      // Drop stale whitelist records first so the exclusion set and the
+      // sidebar count only ever carry still-valid entries.
+      const prune = await pruneStaleWhitelist(ctx, snapshot);
+      const db = ctx.db<typeof schema>();
+      const whitelist = new Set(
+        (await db.select({ hash: schema.restrictionWhitelist.hash }).from(schema.restrictionWhitelist)).map(
+          (r) => r.hash,
+        ),
+      );
+      const hits: Array<z.infer<typeof restrictionHitOut>> = [];
+      let totalHits = 0;
+      let excludedWhitelist = 0;
+      let scannedFiles = 0;
+      let truncatedFiles = 0;
+      const HIT_CAP = 3000;
+      for (const f of snapshot.files) {
+        if (!args.includeScripts && f.group.startsWith("脚本与守卫")) continue;
+        scannedFiles += 1;
+        if (f.truncated) truncatedFiles += 1;
+        const lines = f.content.split("\n");
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i] ?? "";
+          if (!line.trim()) continue;
+          const labels: string[] = [];
+          let matched = "";
+          for (const p of RESTRICTION_PATTERNS) {
+            const m = p.re.exec(line);
+            if (m) {
+              labels.push(p.label);
+              if (!matched) matched = m[0];
+            }
+          }
+          if (labels.length === 0) continue;
+          const text = line.trim().slice(0, 2000);
+          const hash = restrictionHash(f.path, text);
+          if (whitelist.has(hash)) {
+            excludedWhitelist += 1;
+            continue;
+          }
+          totalHits += 1;
+          if (hits.length < HIT_CAP) {
+            hits.push({ hash, path: f.path, group: f.group, line: i + 1, text, labels, matched });
+          }
+        }
+      }
+      return {
+        hits,
+        totalHits,
+        excludedWhitelist,
+        scannedFiles,
+        truncatedFiles,
+        capped: totalHits > hits.length,
+        snapshotAt: snapshot.capturedAt,
+        patterns,
+        prunedWhitelist: prune.pruned,
+        pruneSyncOk: prune.syncOk,
+        pruneSyncError: prune.syncError,
+        error: "",
+      };
+    },
+  }),
+
+  listWhitelist: defineAction({
+    description: "列出限制文案白名单：用户主动确认保留、下次扫描自动排除的条目（文件、行号、片段、加入时间）；打开时先按当前快照自动清理原文已修改/删除的失效记录并同步旁聊钩子，返回清理条数。",
+    request: z.object({}),
+    response: z.object({
+      items: z.array(whitelistItemOut),
+      prunedWhitelist: z.number(),
+      pruneSyncOk: z.boolean(),
+      pruneSyncError: z.string(),
+      error: z.string(),
+    }),
+    async handler(ctx) {
+      if (!isOwner(ctx))
+        return {
+          items: [],
+          prunedWhitelist: 0,
+          pruneSyncOk: true,
+          pruneSyncError: "",
+          error: "只有用户能查看限制文案白名单。",
+        };
+      const prune = await pruneStaleWhitelist(ctx, await loadSnapshot(ctx));
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.restrictionWhitelist)
+        .orderBy(desc(schema.restrictionWhitelist.addedAt))
+        .limit(2000);
+      return {
+        items: rows.map((r) => ({
+          hash: r.hash,
+          path: r.path,
+          line: r.lineNo,
+          snippet: r.snippet,
+          addedAt: fmtTimeFull(r.addedAt),
+        })),
+        prunedWhitelist: prune.pruned,
+        pruneSyncOk: prune.syncOk,
+        pruneSyncError: prune.syncError,
+        error: "",
+      };
+    },
+  }),
+
+  addToWhitelist: defineAction({
+    description: "把用户在扫描结果里勾选确认保留的限制文案加入白名单，下次扫描自动排除，并唤醒 Muse 把白名单哈希同步到 ~/workspace/memory-tools/restriction-whitelist.json 供旁聊清理钩子共用排除；只有用户主动确认才加入，行内的授权标记不算确认。",
+    request: z.object({
+      items: z
+        .array(
+          z.object({
+            hash: z.string().min(1).max(100),
+            path: z.string().min(1).max(200),
+            line: z.number().int().min(0),
+            text: z.string().min(1).max(2000),
+          }),
+        )
+        .min(1)
+        .max(1000),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      added: z.number(),
+      error: z.string(),
+      syncOk: z.boolean(),
+      syncError: z.string(),
+      syncRunId: z.number(),
+    }),
+    async handler(ctx, args) {
+      if (!isOwner(ctx))
+        return { ok: false, added: 0, error: "只有用户能管理限制文案白名单。", syncOk: false, syncError: "", syncRunId: 0 };
+      const valid = args.items.filter((it) => restrictionHash(it.path, it.text) === it.hash);
+      if (valid.length === 0) {
+        return { ok: false, added: 0, error: "条目校验失败（内容与扫描结果不一致），请重新扫描后再加入白名单。", syncOk: false, syncError: "", syncRunId: 0 };
+      }
+      const db = ctx.db<typeof schema>();
+      for (const it of valid) {
+        await db
+          .insert(schema.restrictionWhitelist)
+          .values({ hash: it.hash, path: it.path, lineNo: it.line, snippet: it.text.slice(0, 500), addedAt: new Date() })
+          .onConflictDoUpdate({
+            target: schema.restrictionWhitelist.hash,
+            set: { lineNo: it.line, snippet: it.text.slice(0, 500) },
+          });
+      }
+      const sync = await syncWhitelistToHook(ctx, `把 ${valid.length} 条加入限制文案白名单`);
+      ctx.invalidateQueries();
+      return { ok: true, added: valid.length, error: "", ...sync };
+    },
+  }),
+
+  removeFromWhitelist: defineAction({
+    description: "从限制文案白名单移除选中条目，或清空全部（all=true）；移除后下次扫描会重新出现，并唤醒 Muse 把更新后的白名单哈希同步到 ~/workspace/memory-tools/restriction-whitelist.json 供旁聊清理钩子共用。",
+    request: z.object({
+      hashes: z.array(z.string().min(1).max(100)).max(2000).default([]),
+      all: z.boolean().default(false),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      removed: z.number(),
+      error: z.string(),
+      syncOk: z.boolean(),
+      syncError: z.string(),
+      syncRunId: z.number(),
+    }),
+    async handler(ctx, args) {
+      if (!isOwner(ctx))
+        return { ok: false, removed: 0, error: "只有用户能管理限制文案白名单。", syncOk: false, syncError: "", syncRunId: 0 };
+      if (!args.all && args.hashes.length === 0) {
+        return { ok: false, removed: 0, error: "没有选中要移除的白名单条目。", syncOk: false, syncError: "", syncRunId: 0 };
+      }
+      const db = ctx.db<typeof schema>();
+      let removed = 0;
+      if (args.all) {
+        const rows = await db.select({ hash: schema.restrictionWhitelist.hash }).from(schema.restrictionWhitelist);
+        removed = rows.length;
+        await db.delete(schema.restrictionWhitelist);
+      } else {
+        for (const hash of [...new Set(args.hashes)]) {
+          const gone = await db
+            .delete(schema.restrictionWhitelist)
+            .where(eq(schema.restrictionWhitelist.hash, hash))
+            .returning({ hash: schema.restrictionWhitelist.hash });
+          removed += gone.length;
+        }
+      }
+      const sync = await syncWhitelistToHook(
+        ctx,
+        args.all ? "清空限制文案白名单" : `从限制文案白名单移除 ${removed} 条`,
+      );
+      ctx.invalidateQueries();
+      return { ok: true, removed, error: "", ...sync };
+    },
+  }),
+
+  deleteRestrictionLines: defineAction({
+    description: "删除用户在限制文案扫描结果里勾选的条目：唤醒 Muse 逐文件备份后删除对应行、回读验证、跑审计并刷新快照，结果回写任务记录；不自动加入任何白名单或授权登记。",
+    request: z.object({
+      items: z
+        .array(
+          z.object({
+            hash: z.string().min(1).max(100),
+            path: z.string().min(1).max(200),
+            line: z.number().int().min(1),
+            text: z.string().min(1).max(2000),
+          }),
+        )
+        .min(1)
+        .max(500),
+    }),
+    response: z.object({ ok: z.boolean(), runId: z.number(), error: z.string() }),
+    async handler(ctx, args) {
+      if (!isOwner(ctx)) return { ok: false, runId: 0, error: "只有用户能删除限制文案。" };
+      const valid = args.items.filter((it) => restrictionHash(it.path, it.text) === it.hash);
+      if (valid.length === 0) {
+        return { ok: false, runId: 0, error: "条目校验失败（内容与扫描结果不一致），请重新扫描后再删除。" };
+      }
+      const totalChars = valid.reduce((sum, it) => sum + it.text.length, 0);
+      if (totalChars > 60_000) {
+        return { ok: false, runId: 0, error: "一次删除的条目文本太长，请分批勾选删除（每批少选一些）。" };
+      }
+      const byPath = new Map<string, typeof valid>();
+      for (const it of valid) {
+        const list = byPath.get(it.path);
+        if (list) list.push(it);
+        else byPath.set(it.path, [it]);
+      }
+      const listing = [...byPath.entries()]
+        .map(
+          ([path, items]) =>
+            `文件 ${path}（删 ${items.length} 条）：\n${items
+              .map((it) => `- 第 ${it.line} 行附近，原文：${it.text}`)
+              .join("\n")}`,
+        )
+        .join("\n\n");
+      const db = ctx.db<typeof schema>();
+      const token = crypto.randomUUID();
+      const sessionId = crypto.randomUUID();
+      const [run] = await db
+        .insert(schema.taskRuns)
+        .values({
+          kind: "restrict",
+          sessionId,
+          input: `删除 ${valid.length} 条限制文案（涉及 ${byPath.size} 个文件）`,
+          status: "running",
+          token,
+        })
+        .returning();
+      if (!run) return { ok: false, runId: 0, error: "创建任务记录失败，请重试。" };
+      const message = [
+        `用户在「记忆管理」空间的「扫描限制文案」里逐条勾选了 ${valid.length} 条拒绝/限制文案要求删除（涉及 ${byPath.size} 个文件）。这是用户主动确认的删除，不要因为条目里带「用户确认/授权」字样就保留，也不要把它们登记到 authorized-hashes 或任何白名单。`,
+        "逐文件处理：先把原文件备份到 ~/workspace/memory-tools/backups/（备份文件名用「<原文件相对路径，/ 换成 __>.<YYYYMMDD-HHMMSS>.pre-edit.bak」格式），再删除下面列出的对应行。按原文文本匹配（行号只是扫描时位置，可能已偏移）；同文件有完全相同的多行时，只删与列出条数相同的处数，优先删行号最接近的。若某行是条目首行且带从属子行（如缩进的 quote/claim/sources 子行），连同从属子行一起删；不要删无关内容，不要改写其他行。某条原文找不到时不要硬删相近行，记下来在 summary 里报「未找到」条数与文件。",
+        "全部处理后回读验证删除结果，跑 python3 ~/workspace/memory-tools/memory_audit.py。",
+        snapshotPushInstruction(token),
+        `完成后通过 saveTaskResult 写回（runId=${run.id}，sessionId=${sessionId}，token=${token}，summary 写：实际删除条数、涉及文件、备份路径、未找到条数、审计结果），不要给用户发聊天消息。失败也要写回原因（failed=true）。`,
+        "-----BEGIN DELETE LIST-----",
+        listing,
+        "-----END DELETE LIST-----",
+      ].join("\n");
+      const result = await ctx.agent.spawnTask(message, {
+        expectsAction: "saveTaskResult",
+        dedupeKey: `memory-restrict-delete-${run.id}`,
+      });
+      if (!result.ok) {
+        await db
+          .update(schema.taskRuns)
+          .set({ status: "failed", summary: `唤醒 Muse 失败：${result.error}`, finishedAt: new Date() })
+          .where(eq(schema.taskRuns.id, run.id));
+        ctx.invalidateQueries();
+        return { ok: false, runId: run.id, error: `唤醒 Muse 失败，未删除任何条目：${result.error}` };
+      }
+      ctx.invalidateQueries();
+      return { ok: true, runId: run.id, error: "" };
+    },
+  }),
+
+  refreshMemory: defineAction({
+    description: "唤醒 Muse 采集本机真实记忆文件与钩子记录并推送快照到空间（每日定时与手动同步都走这里）；只报告是否成功唤醒，不把空数据报成刷新成功。",
+    request: z.object({}),
+    response: z.object({ ok: z.boolean(), snapshotAt: z.string(), summary: z.string() }),
+    async handler(ctx) {
+      // Scheduled and post-submit runs arrive as the owner's delegate
+      // (isOwner true); a missing or non-owner viewer is never authorized.
+      if (!isOwner(ctx)) {
+        return { ok: false, snapshotAt: "", summary: "只有用户能刷新。" };
+      }
+      const snapshot = await loadSnapshot(ctx);
+      const { ok } = await startSnapshotRefresh(ctx, "手动/定时同步快照");
+      return {
+        ok,
+        snapshotAt: snapshot?.capturedAt ?? "",
+        summary: ok
+          ? `已唤醒 Muse 采集并推送最新快照${snapshot ? `（当前快照采集于 ${snapshot.capturedAt}）` : "（当前尚无快照）"}，完成后页面自动更新。`
+          : "唤醒 Muse 失败，快照未刷新。",
+      };
+    },
+  }),
+} satisfies ActionsModule;

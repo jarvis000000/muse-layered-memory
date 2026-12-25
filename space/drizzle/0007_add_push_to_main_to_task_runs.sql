@@ -1,0 +1,1 @@
+ALTER TABLE task_runs ADD COLUMN push_to_main INTEGER NOT NULL DEFAULT 0;

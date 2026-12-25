@@ -1,0 +1,5276 @@
+import {
+  cloneElement,
+  isValidElement,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ReactElement,
+  type ReactNode,
+} from "react";
+import { createPortal } from "react-dom";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
+import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
+import type { Actions } from "../../server/src/actions";
+import { api, type ApiResponse } from "./api";
+import { Markdown, makePathResolver, type PathResolver } from "./markdown";
+
+const FIELDS = actionFields<typeof Actions>();
+
+type Overview = ApiResponse<typeof api, "getOverview">;
+type MemFile = Overview["files"][number];
+type Hook = Overview["hooks"][number];
+type Backup = Overview["backups"][number];
+type Run = Overview["runs"][number];
+type WakeKind = "organize" | "modify" | "search" | "audit" | "cleanup";
+type View =
+  | { type: "panel" }
+  | { type: "file"; path: string }
+  | { type: "hook"; id: string }
+  | { type: "backup"; name: string };
+type SortKey = "default" | "name" | "modified" | "size" | "chars";
+
+interface GrepResult {
+  keyword: string;
+  hits: Array<{ path: string; line: number; snippet: string }>;
+  total: number;
+  error: string;
+}
+
+type ScanResult = ApiResponse<typeof api, "scanRestrictions">;
+type ScanHit = ScanResult["hits"][number];
+
+/** 限制文案扫描状态由 App 持有：切换分类再回来，扫描结果与勾选不丢。 */
+interface ScanState {
+  result: ScanResult | null;
+  selected: string[];
+  includeScripts: boolean;
+  pendingRunId: number | null;
+  handledRunId: number | null;
+  notice: string;
+  error: string;
+}
+
+/** One step in the in-app navigation stack, restored by 返回上一页. */
+interface NavSnapshot {
+  view: View;
+  category: string;
+  dialogKind: WakeKind | null;
+  dialogVisible: boolean;
+  scrollY: number;
+}
+
+const ALL = "__all__";
+const HOOKS = "__hooks__";
+const RUNS = "__runs__";
+const BACKUPS = "__backups__";
+const INVENTORY = "__inventory__";
+const RESTRICT = "__restrict__";
+const WHITELIST = "__whitelist__";
+
+/* Small-radius button system (6px), used everywhere. */
+/* Phone-first touch targets: >=44px tall below md, compact on desktop. */
+const BTN_PRIMARY =
+  "rounded-md bg-[var(--accent)] px-3.5 py-2.5 text-sm font-medium text-[var(--on-accent)] transition-opacity hover:opacity-90 disabled:opacity-50 md:px-3 md:py-1.5";
+const BTN_GHOST =
+  "rounded-md border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 text-sm transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-50 md:px-3 md:py-1.5";
+const BTN_GHOST_SM =
+  "rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-50 md:px-2.5 md:py-1";
+const BTN_ICON =
+  "flex min-w-11 shrink-0 items-center justify-center rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-sm transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-50 md:min-w-0 md:px-2.5 md:py-1.5";
+const CHIP = "rounded px-1.5 py-0.5 text-xs font-medium";
+const CARD = "rounded-lg border border-[var(--border)] bg-[var(--surface)]";
+
+const WAKE: Record<
+  WakeKind,
+  {
+    label: string;
+    desc: string;
+    needsInput: boolean;
+    /** 可选补充提示词输入框（整理/审计）：不填按默认指令执行。 */
+    optionalInput: boolean;
+    placeholder: string;
+    ask: string;
+  }
+> = {
+  organize: {
+    label: "整理记忆",
+    desc: "通读 MEMORY.md 路由与全部主题文件：合并重复内容、把索引里的正文迁回主题文件、补齐缺失路由、修正失效引用，最后跑审计验证。内置重复/冲突/过时整理：逐文件查重复条目（同事实多处）、冲突条目（数值/规则矛盾、与你当前要求冲突）与过时条目（状态快照超 7 天未复核、已完成/已取消仍写进行中、被取代的旧结论、过期提醒、与当前日期不符的「最新/目前」），明确重复合并为一份正本，过时能核实的原地更新标注日期，冲突与无法核实/需删除的过时编号列出并给选项（如 1A 保留新版删旧版 / 1B 都保留），你回复编号（如「1A 2B」）后才删/改，不静默删除；历史流水不因旧而删。回复结论先行、按重复/冲突待决/过时/其他变更分节，每条带文件与行号，可逐条审核。可在弹窗里补充提示词指定重点，也可勾选「结论推送到主聊天」在主聊天回复编号决策。改动前自动备份。",
+    needsInput: false,
+    optionalInput: true,
+    placeholder: "补充要求（可选），如：重点看某主题 / 只查某类冲突 / 只查过时条目",
+    ask: "请整理全部记忆，相关内容合并到一起，MEMORY.md 只留路由索引，并整理重复/冲突/过时条目。",
+  },
+  modify: {
+    label: "修改记忆",
+    desc: "说清要改什么，Muse 会按 MEMORY.md 路由找到对应主题文件修改，备份原文件并跑审计。回复结论先行、变更逐条带文件与行号；可勾选「结论推送到主聊天」。",
+    needsInput: true,
+    optionalInput: false,
+    placeholder: "例如：把新信息记到对应主题里",
+    ask: "",
+  },
+  search: {
+    label: "检索记忆",
+    desc: "跨 MEMORY.md、主题文件、每日流水、人物页检索，Muse 按相关性整理命中并注明出处；发送后还会立刻给出全文即时命中。回复结论先行、命中逐条带文件与行号；可勾选「结论推送到主聊天」。",
+    needsInput: true,
+    optionalInput: false,
+    placeholder: "关键词或问题，例如：ExampleCorp",
+    ask: "",
+  },
+  audit: {
+    label: "运行记忆审计",
+    desc: "执行记忆架构审计脚本：机械性问题（路由缺失、引用写错）直接修复，涉及拆分/移动内容的编号列出并给选项等你回复编号决策。回复结论先行、告警逐条带文件与行号，可逐条审核。可在弹窗里补充提示词重点核查，也可勾选「结论推送到主聊天」在主聊天回复编号决策。",
+    needsInput: false,
+    optionalInput: true,
+    placeholder: "补充要求（可选），如：重点看某主题 / 只查某类冲突",
+    ask: "请运行记忆架构审计并汇报结果。",
+  },
+  cleanup: {
+    label: "立即旁聊清理扫描",
+    desc: "立即正式运行一次旁聊每日清理钩子（不是 dry-run）：核实候选授权，未授权的清理、已授权的登记。回复结论先行、只写数量与位置；可勾选「结论推送到主聊天」。",
+    needsInput: false,
+    optionalInput: false,
+    placeholder: "",
+    ask: "请立即运行一次旁聊清理扫描。",
+  },
+};
+
+function fmtSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
+}
+
+function fileName(path: string): string {
+  return path.split("/").pop() ?? path;
+}
+
+/** 脚本与守卫不是记忆正文：左侧单独成卡，不进「全部文件」（但可编辑）。 */
+function isScriptGroup(group: string): boolean {
+  return group.startsWith("脚本与守卫");
+}
+
+/* 盘点分类（ 补齐）：VM 上可读的记忆相关文件逐类单独成组，
+   全部可编辑。系统/派生/后台生成类文件可能被运行时或后台任务自动恢复
+   或覆盖——页面标注风险、保存前自动备份，但不禁止修改。唯一不纳入的
+   是密钥凭据文件。L0 含 ~/workspace/system/system_prompt.md（系统基础
+   提示词快照）与 TOOLS.md；此前漏掉是因为白名单只收 MEMORY.md 路由里
+   的 L0 四件套。 */
+const OVERWRITE_NOTE =
+  "可能被运行时/后台自动恢复或覆盖，修改前已自动备份；改完请回读确认是否生效。";
+
+/* Hermes 说明（）：Hermes 是这台 VM 上另外运行的一套
+   独立 agent（自己的网关与记忆目录 ~/.hermes/），不是 Muse 记忆方案的
+   一层，也不是每台 VM 都有。空间盘点时顺带收录它自己的记忆文件
+   （memories/MEMORY.md、USER.md、SOUL.md 与 pending 待确认记忆），方便
+   一处查看；没有装 Hermes 的 VM 上不存在 ~/.hermes/，这个分类不会
+   出现，也不需要为凑分类去新建。它的凭据（.env、auth.json 等）永不
+   纳入。改这里的文件只影响 Hermes，不影响 Muse 的逐层记忆，反之亦然；
+   Hermes 自己运行时也可能覆盖这些文件。 */
+const HERMES_GROUP = "Hermes 记忆";
+const HERMES_NOTE =
+  "Hermes 是这台 VM 上另外运行的一套独立 agent，不是 Muse 记忆的一层，也不是每台 VM 都有；这里收的是它自己的记忆文件（~/.hermes/memories/、SOUL.md 与 pending 待确认记忆），方便一处查看。没有 Hermes 的 VM 上不存在 ~/.hermes/，这个分类不会出现，也不用新建。改这里只影响 Hermes、不影响 Muse 的逐层记忆；Hermes 运行时也可能覆盖这些文件，修改前已自动备份。它的凭据文件（.env、auth.json 等）永不纳入空间。";
+
+/* 分类分两组（）：「方案内置」是记忆方案结构自带、
+   每套部署必有的分类（L0 常驻、L1 路由索引、记忆系统本身、L3 每日
+   流水、常驻偏好与心跳、钩子/定时定义、记忆方案与采集工具、脚本与
+   守卫），导航里展示在上面；其余都是「我的记忆」——用户自有内容
+   （MEMORY.md 路由的业务/生活主题分组、人物页、系统文档、对齐证据、
+   自我改进、自定义技能、目标定义、Hermes、配置与状态、遗留草稿、
+   未路由主题等），展示在下面。未知的新分类默认归「我的记忆」（多半是
+   新加的路由主题）。两组内都保持 groupOrder 原有顺序与计数。脚本与
+   守卫、定时任务、任务记录、记忆备份、盘点范围是方案内置的管理入口，
+   在桌面侧栏里是滚动区之外的独立卡片、始终完整可见。 */
+const BUILTIN_GROUPS = new Set([
+  "路由索引",
+  "记忆系统本身",
+  "每日流水",
+  "常驻偏好与心跳",
+  "钩子定义与状态",
+  "定时任务定义（记忆相关）",
+  "记忆方案与采集工具",
+]);
+
+function isBuiltinGroup(group: string): boolean {
+  return (
+    BUILTIN_GROUPS.has(group) ||
+    group.startsWith("常驻身份与守则") ||
+    isScriptGroup(group)
+  );
+}
+
+/** Split categories into 方案内置 (top) / 我的记忆 (below), order kept. */
+function splitCategoryGroups(groups: string[]): {
+  builtin: string[];
+  own: string[];
+} {
+  const builtin: string[] = [];
+  const own: string[] = [];
+  for (const g of groups) (isBuiltinGroup(g) ? builtin : own).push(g);
+  return { builtin, own };
+}
+
+/* 「全部文件」树状导航（）：两个根节点「方案内置」
+   与「我的记忆」各自带展开/收起箭头，默认都展开；点根节点行或箭头
+   切换，收起后只剩根节点行（带该组分类数/文件数），展开显示缩进
+   的分类子节点（带树状引导线）。展开状态由 App 持有、桌面侧栏与
+   手机分类抽屉共用：切换分类、关开抽屉都不重置，刷新恢复默认展开。 */
+type TreeRootId = "builtin" | "own";
+type TreeOpenState = Record<TreeRootId, boolean>;
+
+/** Preview text for history/run cards: markdown stripped, whitespace
+    collapsed and hard-capped so a card can never grow past 2 lines. */
+function plainSummary(text: string): string {
+  const flat = text.replace(/[#>*`]/g, "").replace(/\s+/g, " ").trim();
+  return flat.length > 160 ? `${flat.slice(0, 160)}…` : flat;
+}
+
+/* ---------------- 会话口径：以 session_id 为基准 ----------------
+   一次发送 = 一条轮次记录（task_runs 一行）；同一对话框内多次发送共用
+   一个 session_id。历史记录、任务记录与所有统计都按会话数算，不按发送
+   次数；详情与恢复展示该 session_id 下的全部轮次。存量旧记录已在迁移
+   里回填为单轮会话（legacy-<id>）。恢复不只是 UI：服务端每次发送都按
+   sessionId 查出此前轮次（最近 20 轮、约 3 万字上限）拼进派发内容，
+   恢复后第一句的指代也能对上。 */
+
+interface SessionGroup {
+  sessionId: string;
+  kind: string;
+  kindLabel: string;
+  /** All turns of this session, oldest first. */
+  turns: Run[];
+  first: Run;
+  last: Run;
+  /** running if any turn is running, else the last turn's status. */
+  status: string;
+  /** Last update time (last turn's finish, else its send time). */
+  updatedAt: string;
+}
+
+function groupSessions(runs: Run[]): SessionGroup[] {
+  const map = new Map<string, Run[]>();
+  for (const r of runs) {
+    const sid = r.sessionId || `legacy-${r.id}`;
+    const list = map.get(sid);
+    if (list) list.push(r);
+    else map.set(sid, [r]);
+  }
+  const sessions: SessionGroup[] = [];
+  for (const [sessionId, list] of map) {
+    const turns = [...list].sort((a, b) => a.id - b.id);
+    const first = turns[0] as Run;
+    const last = turns[turns.length - 1] as Run;
+    sessions.push({
+      sessionId,
+      kind: first.kind,
+      kindLabel: first.kindLabel,
+      turns,
+      first,
+      last,
+      status: turns.some((t) => t.status === "running") ? "running" : last.status,
+      updatedAt: last.finishedAt || last.createdAt,
+    });
+  }
+  return sessions.sort((a, b) => b.last.id - a.last.id);
+}
+
+function newSessionId(): string {
+  return globalThis.crypto?.randomUUID
+    ? globalThis.crypto.randomUUID()
+    : `s-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+/* ---------------- icons (inline SVG, stroke style) ---------------- */
+
+function IconBack() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="m12 19-7-7 7-7" />
+      <path d="M19 12H5" />
+    </svg>
+  );
+}
+function IconHome() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+      <path d="M9 22V12h6v10" />
+    </svg>
+  );
+}
+function IconSearch() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+      <circle cx="11" cy="11" r="7" />
+      <path d="m21 21-4.3-4.3" />
+    </svg>
+  );
+}
+function IconPlus() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+      <path d="M12 5v14M5 12h14" />
+    </svg>
+  );
+}
+function IconHistory() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+      <path d="M3 3v5h5" />
+      <path d="M12 7v5l3 2" />
+    </svg>
+  );
+}
+function IconChevron({ open }: { open: boolean }) {
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className={`transition-transform ${open ? "rotate-90" : ""}`}>
+      <path d="m9 6 6 6-6 6" />
+    </svg>
+  );
+}
+function IconSync({ spinning }: { spinning?: boolean }) {
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className={spinning ? "animate-spin" : undefined}>
+      <path d="M21 12a9 9 0 1 1-2.6-6.4L21 8" />
+      <path d="M21 3v5h-5" />
+    </svg>
+  );
+}
+
+/* ---------------- 元素悬浮说明 ----------------
+   ：桌面悬停延迟 1 秒才出现（停住才看、扫过
+   不触发，不太影响交互），移开延迟 0.5 秒消失，延迟内移入说明框
+   保持，说明框限高可滚动；每个元素单独绑定自己的说明，不合并、
+   不用 ? 图标。此前精简掉的说明（唤醒按钮、双搜索、管理卡、
+   审计/钩子时间、分组根节点、模式筛选等）已补回。手机端不长按：
+   原保留的六类（扫描限制文案、白名单、同步快照、盘点范围、备份
+   恢复、定时任务）旁有小字「说明」点按展开，补回的说明手机端
+   不新增入口（mobileNote="none"，仅桌面悬停/键盘聚焦）。
+   定位沿用原 portal + fixed 方式，不做位置避让。 */
+let activeTipHide: (() => void) | null = null;
+const TIP_SHOW_DELAY_MS = 1000;
+const TIP_HIDE_DELAY_MS = 500;
+const SCAN_TIP_TEXT =
+  "逐行扫描全部记忆文件里的拒绝/限制话术，勾选删除或加入白名单；行内带「授权」字样不算确认。";
+const SYNC_TIP_TEXT =
+  "唤醒 Muse 采集本机最新记忆文件与钩子记录推送到空间，完成后页面自动更新。";
+const BUILTIN_TIP_TEXT =
+  "记忆方案结构自带、每套部署必有的分类：路由索引、常驻身份与守则（L0）、记忆系统本身、每日流水、常驻偏好与心跳、钩子与定时定义、记忆方案与采集工具等。点根节点收起/展开。";
+const OWN_TIP_TEXT =
+  "你自己的记忆内容：MEMORY.md 路由的业务/生活主题、人物页、系统文档、自我改进笔记、自定义技能、目标定义、Hermes 记忆、配置与状态等。未知的新分类默认归到这里。点根节点收起/展开。";
+const SESSION_TIP_TEXT =
+  "按会话（session_id）统计与展示：同一对话框里多次发送是同一会话的多轮，只算一条；点「新建聊天」才开始新会话。详情与恢复展示该会话全部轮次，恢复后继续发送仍追加到同一会话，Muse 能对上此前指代。";
+
+function Tip({
+  label,
+  text,
+  mobileNote = "inline",
+  noteOnly = false,
+  wrapClassName = "",
+  bare = false,
+  showOnFocus = true,
+  children,
+}: {
+  label: string;
+  text: string;
+  /** "inline": a small 说明 tap target sits beside the trigger on
+      touch devices. "none": the caller places its own 说明 link
+      (noteOnly) elsewhere, e.g. under the toolbar grid. */
+  mobileNote?: "inline" | "none";
+  /** The child itself is the 说明 link; tapping toggles the tip. */
+  noteOnly?: boolean;
+  wrapClassName?: string;
+  /** No wrapper span: the trigger keeps its exact place in the layout
+      (sticky tree roots, grid cells, full-width nav rows). Only valid
+      with mobileNote="none" (no 说明 link to place). */
+  bare?: boolean;
+  /** Search inputs pass false: focusing to type must not pop the tip
+      over the list; hover still shows it. */
+  showOnFocus?: boolean;
+  children: ReactElement;
+}) {
+  const [open, setOpen] = useState(false);
+  const [pos, setPos] = useState<{
+    left: number;
+    width: number;
+    maxHeight: number;
+    top?: number;
+    bottom?: number;
+  } | null>(null);
+  const triggerRef = useRef<HTMLElement | null>(null);
+  const noteRef = useRef<HTMLElement | null>(null);
+  const showTimer = useRef<number | null>(null);
+  const hideTimer = useRef<number | null>(null);
+  const tipId = useId();
+
+  const cancelShow = useCallback(() => {
+    if (showTimer.current !== null) {
+      window.clearTimeout(showTimer.current);
+      showTimer.current = null;
+    }
+  }, []);
+  const cancelHide = useCallback(() => {
+    if (hideTimer.current !== null) {
+      window.clearTimeout(hideTimer.current);
+      hideTimer.current = null;
+    }
+  }, []);
+  const hideNow = useCallback(() => {
+    cancelShow();
+    cancelHide();
+    setOpen(false);
+    if (activeTipHide === hideNow) activeTipHide = null;
+  }, [cancelShow, cancelHide]);
+  const scheduleHide = useCallback(() => {
+    cancelShow();
+    cancelHide();
+    hideTimer.current = window.setTimeout(hideNow, TIP_HIDE_DELAY_MS);
+  }, [cancelShow, cancelHide, hideNow]);
+  const place = useCallback((anchor?: HTMLElement | null) => {
+    const el = anchor ?? triggerRef.current;
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const width = Math.min(330, window.innerWidth - 16);
+    const left = Math.max(8, Math.min(r.left, window.innerWidth - width - 8));
+    const spaceBelow = window.innerHeight - r.bottom - 14;
+    const spaceAbove = r.top - 14;
+    const above = spaceBelow < 260 && spaceAbove > spaceBelow;
+    const space = above ? spaceAbove : spaceBelow;
+    const maxHeight = Math.max(
+      120,
+      Math.min(416, window.innerHeight * 0.6, space),
+    );
+    setPos(
+      above
+        ? { left, width, maxHeight, bottom: window.innerHeight - r.top + 6 }
+        : { left, width, maxHeight, top: r.bottom + 6 },
+    );
+    return true;
+  }, []);
+  const show = useCallback(
+    (anchor?: HTMLElement | null) => {
+      cancelShow();
+      cancelHide();
+      // One tip at a time: moving to another element closes the
+      // previous one instead of letting two boxes overlap.
+      if (activeTipHide && activeTipHide !== hideNow) activeTipHide();
+      if (place(anchor)) {
+        activeTipHide = hideNow;
+        setOpen(true);
+      }
+    },
+    [cancelShow, cancelHide, hideNow, place],
+  );
+  const scheduleShow = useCallback(() => {
+    cancelHide();
+    cancelShow();
+    showTimer.current = window.setTimeout(() => show(), TIP_SHOW_DELAY_MS);
+  }, [cancelHide, cancelShow, show]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") hideNow();
+    };
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement;
+      if (target.closest("[data-tip-box]")) return;
+      if (triggerRef.current?.contains(target)) return;
+      if (noteRef.current?.contains(target)) return;
+      hideNow();
+    };
+    const onMove = () => place();
+    document.addEventListener("keydown", onKey);
+    document.addEventListener("pointerdown", onDown);
+    window.addEventListener("resize", onMove);
+    document.addEventListener("scroll", onMove, true);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("resize", onMove);
+      document.removeEventListener("scroll", onMove, true);
+    };
+  }, [open, hideNow, place]);
+
+  useEffect(
+    () => () => {
+      if (showTimer.current !== null) window.clearTimeout(showTimer.current);
+      if (hideTimer.current !== null) window.clearTimeout(hideTimer.current);
+      if (activeTipHide === hideNow) activeTipHide = null;
+    },
+    [hideNow],
+  );
+
+  if (!isValidElement(children)) return children;
+  const child = children as ReactElement<Record<string, unknown>>;
+  const childProps = child.props;
+  const hoverCapable = () => window.matchMedia("(hover: hover)").matches;
+  const callOriginal = (name: string, e: unknown) => {
+    const orig = childProps[name];
+    if (typeof orig === "function") (orig as (ev: unknown) => void)(e);
+  };
+  const isHeading = /^h[1-6]$/.test(String(child.type));
+
+  const trigger = cloneElement(child, {
+    ref: (node: HTMLElement | null) => {
+      triggerRef.current = node;
+    },
+    className: [
+      childProps.className,
+      isHeading && !noteOnly ? "[@media(hover:hover)]:cursor-help" : "",
+    ]
+      .filter(Boolean)
+      .join(" "),
+    tabIndex:
+      isHeading && childProps.tabIndex === undefined
+        ? 0
+        : (childProps.tabIndex as number | undefined),
+    "aria-describedby": open
+      ? tipId
+      : (childProps["aria-describedby"] as string | undefined),
+    "aria-description":
+      (childProps["aria-description"] as string | undefined) ?? text,
+    "aria-expanded": noteOnly
+      ? open
+      : (childProps["aria-expanded"] as boolean | undefined),
+    onMouseEnter: (e: unknown) => {
+      if (!noteOnly && hoverCapable()) scheduleShow();
+      callOriginal("onMouseEnter", e);
+    },
+    onMouseLeave: (e: unknown) => {
+      if (!noteOnly && hoverCapable()) scheduleHide();
+      callOriginal("onMouseLeave", e);
+    },
+    onFocus: (e: unknown) => {
+      if (!noteOnly && showOnFocus && hoverCapable()) scheduleShow();
+      callOriginal("onFocus", e);
+    },
+    onBlur: (e: unknown) => {
+      if (!noteOnly) scheduleHide();
+      callOriginal("onBlur", e);
+    },
+    onClick: (e: unknown) => {
+      if (noteOnly) {
+        // The 说明 link itself toggles the explanation.
+        if (open) hideNow();
+        else show(triggerRef.current);
+      } else {
+        // The element's own action runs now; don't leave its tip
+        // floating over whatever it opened.
+        hideNow();
+      }
+      callOriginal("onClick", e);
+    },
+  } as Record<string, unknown>);
+
+  const portal =
+    open &&
+    pos &&
+    createPortal(
+      <div
+        data-tip-box
+        id={tipId}
+        role="tooltip"
+        aria-label={label}
+        onMouseEnter={cancelHide}
+        onMouseLeave={scheduleHide}
+        className="scroll-thin fixed z-[100] overflow-y-auto overscroll-contain whitespace-pre-line rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-[13px] leading-relaxed text-[var(--text)] shadow-xl"
+        style={{
+          left: pos.left,
+          width: pos.width,
+          maxHeight: pos.maxHeight,
+          top: pos.top,
+          bottom: pos.bottom,
+        }}
+      >
+        <span className="mb-1 block font-medium">{label}</span>
+        {text}
+      </div>,
+      document.body,
+    );
+
+  if (bare) {
+    return (
+      <>
+        {trigger}
+        {portal}
+      </>
+    );
+  }
+
+  return (
+    <span
+      className={`inline-flex min-w-0 items-center gap-1 ${wrapClassName}`}
+    >
+      {trigger}
+      {!noteOnly && mobileNote === "inline" && (
+        <button
+          type="button"
+          ref={(node: HTMLButtonElement | null) => {
+            noteRef.current = node;
+          }}
+          aria-label={`${label}说明`}
+          aria-expanded={open}
+          aria-describedby={open ? tipId : undefined}
+          onClick={() => {
+            if (open) hideNow();
+            else show(noteRef.current);
+          }}
+          className="inline-flex min-h-11 shrink-0 items-center px-1 text-xs text-[var(--dim)] underline decoration-dotted underline-offset-2 [@media(hover:hover)]:hidden"
+        >
+          说明
+        </button>
+      )}
+      {portal}
+    </span>
+  );
+}
+
+/* ---------------- app shell + navigation stack ---------------- */
+
+export function App() {
+  const queryClient = useQueryClient();
+  const overview = useQuery({
+    queryKey: ["overview"],
+    queryFn: () => api.getOverview({}),
+    refetchInterval: (query) =>
+      query.state.data?.runs.some((r) => r.status === "running") ? 6000 : false,
+  });
+  const invalidate = () =>
+    queryClient.invalidateQueries({ queryKey: ["overview"] });
+
+  const [category, setCategory] = useState<string>(ALL);
+  const [view, setView] = useState<View>({ type: "panel" });
+  const [stack, setStack] = useState<NavSnapshot[]>([]);
+  // The wake dialog stays mounted (hidden) while navigating into a file,
+  // so 返回上一页 reopens the same conversation instead of a fresh one.
+  const [dialogKind, setDialogKind] = useState<WakeKind | null>(null);
+  const [dialogVisible, setDialogVisible] = useState(false);
+  // Session to restore when the dialog opens (from 任务记录「打开对话」);
+  // null means a brand-new session_id is generated on open.
+  const [dialogSessionId, setDialogSessionId] = useState<string | null>(null);
+  const [dialogNonce, setDialogNonce] = useState(0);
+  // Phone-only category picker sheet (desktop uses the left sidebar).
+  const [categorySheetOpen, setCategorySheetOpen] = useState(false);
+  // Tree roots （方案内置/我的记忆） default expanded; collapse state is
+  // kept for the page session (category switches and sheet reopen don't
+  // reset it), a refresh restores the default.
+  const [treeOpen, setTreeOpen] = useState<TreeOpenState>({
+    builtin: true,
+    own: true,
+  });
+  const toggleTreeRoot = (id: TreeRootId) =>
+    setTreeOpen((prev) => ({ ...prev, [id]: !prev[id] }));
+  const [notice, setNotice] = useState("");
+  // Dual search state lives here so back-navigation restores queries + hits:
+  // nameQuery filters the file list, contentQuery greps file contents.
+  const [nameQuery, setNameQuery] = useState("");
+  const [contentQuery, setContentQuery] = useState("");
+  const [sort, setSort] = useState<SortKey>("default");
+  const [grepResult, setGrepResult] = useState<GrepResult | null>(null);
+  // Content-search hit to locate/highlight when the file detail opens.
+  const [fileHighlight, setFileHighlight] = useState<{
+    path: string;
+    keyword: string;
+    line: number;
+  } | null>(null);
+  const [scanState, setScanState] = useState<ScanState>({
+    result: null,
+    selected: [],
+    includeScripts: false,
+    pendingRunId: null,
+    handledRunId: null,
+    notice: "",
+    error: "",
+  });
+  const detailScroll = useRef(new Map<string, number>());
+  // Scroll position of the panel list container (the page itself never
+  // scrolls), restored when 返回上一页 lands back on the panel.
+  const panelScroll = useRef(0);
+
+  const data = overview.data;
+  const resolvePath: PathResolver = useMemo(
+    () => makePathResolver((data?.files ?? []).map((f) => f.path)),
+    [data?.files],
+  );
+
+  const snapshotNow = (): NavSnapshot => ({
+    view,
+    category,
+    dialogKind,
+    dialogVisible,
+    scrollY: view.type === "panel" ? panelScroll.current : 0,
+  });
+
+  const openFile = (
+    path: string,
+    highlight?: { keyword: string; line: number } | null,
+  ) => {
+    if (view.type === "file" && view.path === path && !dialogVisible) return;
+    setStack((prev) => [...prev, snapshotNow()]);
+    setDialogVisible(false);
+    setFileHighlight(
+      highlight ? { path, keyword: highlight.keyword, line: highlight.line } : null,
+    );
+    const file = data?.files.find((f) => f.path === path);
+    if (file) setCategory(file.group);
+    setView({ type: "file", path });
+  };
+  const openHook = (id: string) => {
+    if (view.type === "hook" && view.id === id && !dialogVisible) return;
+    setStack((prev) => [...prev, snapshotNow()]);
+    setDialogVisible(false);
+    setCategory(HOOKS);
+    setView({ type: "hook", id });
+  };
+  const openBackup = (name: string) => {
+    if (view.type === "backup" && view.name === name && !dialogVisible) return;
+    setStack((prev) => [...prev, snapshotNow()]);
+    setDialogVisible(false);
+    setCategory(BACKUPS);
+    setView({ type: "backup", name });
+  };
+  const openWake = (kind: WakeKind, sessionId?: string) => {
+    setCategorySheetOpen(false);
+    setDialogKind(kind);
+    setDialogSessionId(sessionId ?? null);
+    setDialogNonce((n) => n + 1);
+    setDialogVisible(true);
+  };
+  const closeDialog = () => {
+    setDialogKind(null);
+    setDialogSessionId(null);
+    setDialogVisible(false);
+  };
+  const clearSearch = () => {
+    setNameQuery("");
+    setContentQuery("");
+    setGrepResult(null);
+    setFileHighlight(null);
+  };
+  /** Breadcrumb / home jump: reset the chain, land on a panel category. */
+  const jumpToPanel = (cat: string) => {
+    setStack([]);
+    setCategorySheetOpen(false);
+    closeDialog();
+    clearSearch();
+    panelScroll.current = 0;
+    setCategory(cat);
+    setView({ type: "panel" });
+  };
+  const goHome = () => jumpToPanel(ALL);
+  const goBack = () => {
+    const prev = stack[stack.length - 1];
+    if (!prev) {
+      goHome();
+      return;
+    }
+    setStack((s) => s.slice(0, -1));
+    if (prev.view.type === "panel") panelScroll.current = prev.scrollY;
+    setCategory(prev.category);
+    setView(prev.view);
+    setDialogKind(prev.dialogKind);
+    setDialogVisible(prev.dialogVisible);
+  };
+  const selectCategory = (c: string) => {
+    setCategorySheetOpen(false);
+    setStack([]);
+    clearSearch();
+    panelScroll.current = 0;
+    setCategory(c);
+    setView({ type: "panel" });
+  };
+
+  const backTarget = stack[stack.length - 1];
+  const backLabel = !backTarget
+    ? "主页"
+    : backTarget.dialogVisible && backTarget.dialogKind
+      ? `${WAKE[backTarget.dialogKind].label}对话`
+      : backTarget.view.type === "file"
+        ? fileName(backTarget.view.path)
+        : backTarget.view.type === "hook"
+          ? (data?.hooks.find((h) => h.id === (backTarget.view as { id: string }).id)?.name ?? "定时任务")
+          : backTarget.view.type === "backup"
+            ? "记忆备份"
+            : "文件列表";
+
+  if (overview.isPending) {
+    return (
+      <div className="min-h-screen bg-[var(--bg)] px-4 py-16 text-center text-[var(--dim)]">
+        <SafeAreaTopScrim backgroundColor="var(--bg)" />
+        正在读取记忆快照…
+      </div>
+    );
+  }
+  if (overview.error || !data) {
+    return (
+      <div className="min-h-screen bg-[var(--bg)] px-4 py-16 text-center">
+        <SafeAreaTopScrim backgroundColor="var(--bg)" />
+        <p className="text-[var(--text)]">读取失败，请重试。</p>
+        <button
+          type="button"
+          onClick={() => overview.refetch()}
+          className={`mt-4 ${BTN_PRIMARY} px-5`}
+        >
+          重新读取
+        </button>
+      </div>
+    );
+  }
+  if (!data.isOwner) {
+    return (
+      <div className="min-h-screen bg-[var(--bg)] px-4 py-16 text-center text-[var(--dim)]">
+        <SafeAreaTopScrim backgroundColor="var(--bg)" />
+        这是用户的私人记忆空间，只有用户能查看和编辑。
+      </div>
+    );
+  }
+
+  const dialog = dialogKind && (
+    <WakeDialog
+      key={`${dialogKind}-${dialogNonce}`}
+      kind={dialogKind}
+      initialSessionId={dialogSessionId}
+      hidden={!dialogVisible}
+      runs={data.runs.filter((r) => r.kind === dialogKind)}
+      resolvePath={resolvePath}
+      onOpenPath={openFile}
+      onClose={closeDialog}
+      invalidate={invalidate}
+    />
+  );
+
+  /* Detail pages: breadcrumb + actions fixed, content scrolls in its own
+     container below; the page itself never scrolls. */
+  if (view.type === "file" || view.type === "hook" || view.type === "backup") {
+    const hookDetail =
+      view.type === "hook" ? data.hooks.find((h) => h.id === view.id) : undefined;
+    const scrollKey =
+      view.type === "file"
+        ? `file:${view.path}`
+        : view.type === "hook"
+          ? `hook:${view.id}`
+          : `backup:${view.name}`;
+    return (
+      <div className="flex h-dvh flex-col overflow-hidden bg-[var(--bg)] text-[var(--text)]">
+        <SafeAreaTopScrim backgroundColor="var(--bg)" />
+        <main className="mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col px-3">
+          {view.type === "file" ? (
+            <FileDetail
+              key={view.path}
+              path={view.path}
+              file={data.files.find((f) => f.path === view.path)}
+              highlight={
+                fileHighlight?.path === view.path
+                  ? { keyword: fileHighlight.keyword, line: fileHighlight.line }
+                  : null
+              }
+              resolvePath={resolvePath}
+              onOpenPath={openFile}
+              onBack={goBack}
+              backLabel={backLabel}
+              onHome={goHome}
+              onCrumbGroup={(g) => jumpToPanel(g)}
+              initialScroll={detailScroll.current.get(scrollKey) ?? 0}
+              onScrollChange={(y) => detailScroll.current.set(scrollKey, y)}
+              onSaved={invalidate}
+            />
+          ) : hookDetail ? (
+            <HookDetail
+              key={hookDetail.id}
+              hook={hookDetail}
+              runs={data.runs}
+              resolvePath={resolvePath}
+              onOpenPath={openFile}
+              onBack={goBack}
+              backLabel={backLabel}
+              onHome={goHome}
+              onCrumbHooks={() => jumpToPanel(HOOKS)}
+              initialScroll={detailScroll.current.get(scrollKey) ?? 0}
+              onScrollChange={(y) => detailScroll.current.set(scrollKey, y)}
+              invalidate={invalidate}
+              onWakeCleanup={() => openWake("cleanup")}
+              onWakeAudit={() => openWake("audit")}
+            />
+          ) : view.type === "backup" ? (
+            <BackupDetail
+              key={view.name}
+              name={view.name}
+              backup={data.backups.find((b) => b.name === view.name)}
+              backupDir={data.backupDir}
+              resolvePath={resolvePath}
+              onOpenPath={openFile}
+              onBack={goBack}
+              backLabel={backLabel}
+              onHome={goHome}
+              onCrumbBackups={() => jumpToPanel(BACKUPS)}
+              initialScroll={detailScroll.current.get(scrollKey) ?? 0}
+              onScrollChange={(y) => detailScroll.current.set(scrollKey, y)}
+              invalidate={invalidate}
+            />
+          ) : (
+            <div className="py-16 text-center text-[var(--dim)]">
+              <p>这个任务不在当前快照里。</p>
+              <button type="button" onClick={goBack} className={`mt-4 ${BTN_GHOST}`}>
+                返回上一页
+              </button>
+            </div>
+          )}
+        </main>
+        {dialog}
+      </div>
+    );
+  }
+
+  /* Home panel: fixed-height shell. Overview, category nav and the search
+     bar stay put; only the list container below the search bar scrolls. */
+  return (
+    <div className="flex h-dvh flex-col overflow-hidden bg-[var(--bg)] text-[var(--text)]">
+      <SafeAreaTopScrim backgroundColor="var(--bg)" />
+      <main className="mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col px-3 pb-2">
+        <OverviewPanel
+          data={data}
+          onWake={openWake}
+          onScan={() => selectCategory(RESTRICT)}
+          onOpenHook={openHook}
+          onNotice={setNotice}
+          invalidate={invalidate}
+        />
+        {data.error && (
+          <p
+            role="alert"
+            className="mt-2 shrink-0 rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5 text-sm text-[var(--accent)]"
+          >
+            {data.error}
+          </p>
+        )}
+        {notice && (
+          <div
+            role="status"
+            className="mt-2 flex shrink-0 items-start gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5 text-sm"
+          >
+            <p className="min-w-0 flex-1">{notice}</p>
+            <button
+              type="button"
+              aria-label="关闭提示"
+              onClick={() => setNotice("")}
+              className="-my-1 flex h-11 w-11 shrink-0 items-center justify-center rounded text-[var(--dim)] md:h-auto md:w-auto md:px-2.5 md:py-2"
+            >
+              ✕
+            </button>
+          </div>
+        )}
+
+        <div className="mt-2 flex min-h-0 flex-1 flex-col md:flex-row md:gap-4">
+          <CategoryNav
+            data={data}
+            category={category}
+            onSelect={selectCategory}
+            treeOpen={treeOpen}
+            onToggleTreeRoot={toggleTreeRoot}
+          />
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+            {category === HOOKS ? (
+              <HookPanel
+                hooks={data.hooks}
+                onOpenHook={openHook}
+                initialScroll={panelScroll.current}
+                onScrollChange={(y) => {
+                  panelScroll.current = y;
+                }}
+              />
+            ) : category === BACKUPS ? (
+              <BackupsPanel
+                data={data}
+                onOpenBackup={openBackup}
+                invalidate={invalidate}
+                initialScroll={panelScroll.current}
+                onScrollChange={(y) => {
+                  panelScroll.current = y;
+                }}
+              />
+            ) : category === INVENTORY ? (
+              <InventoryPanel
+                data={data}
+                onSelectCategory={selectCategory}
+                initialScroll={panelScroll.current}
+                onScrollChange={(y) => {
+                  panelScroll.current = y;
+                }}
+              />
+            ) : category === RESTRICT ? (
+              <RestrictPanel
+                data={data}
+                scanState={scanState}
+                setScanState={setScanState}
+                onOpenFile={openFile}
+                onOpenWhitelist={() => selectCategory(WHITELIST)}
+                invalidate={invalidate}
+                initialScroll={panelScroll.current}
+                onScrollChange={(y) => {
+                  panelScroll.current = y;
+                }}
+              />
+            ) : category === WHITELIST ? (
+              <WhitelistPanel
+                onOpenFile={openFile}
+                onScan={() => selectCategory(RESTRICT)}
+                invalidate={invalidate}
+                initialScroll={panelScroll.current}
+                onScrollChange={(y) => {
+                  panelScroll.current = y;
+                }}
+              />
+            ) : category === RUNS ? (
+              <RunsPanel
+                runs={data.runs}
+                onWake={openWake}
+                initialScroll={panelScroll.current}
+                onScrollChange={(y) => {
+                  panelScroll.current = y;
+                }}
+              />
+            ) : (
+              <FilePanel
+                key={category}
+                data={data}
+                category={category}
+                nameQuery={nameQuery}
+                onNameQueryChange={setNameQuery}
+                contentQuery={contentQuery}
+                onContentQueryChange={setContentQuery}
+                sort={sort}
+                onSortChange={setSort}
+                grepResult={grepResult}
+                onGrepResult={setGrepResult}
+                onOpenFile={openFile}
+                onOpenCategorySheet={() => setCategorySheetOpen(true)}
+                initialScroll={panelScroll.current}
+                onScrollChange={(y) => {
+                  panelScroll.current = y;
+                }}
+              />
+            )}
+          </div>
+        </div>
+        <div aria-hidden="true" className="pb-safe hidden shrink-0 md:block" />
+      </main>
+      <MobileBottomNav data={data} category={category} onSelect={selectCategory} />
+      {categorySheetOpen && (
+        <MobileCategorySheet
+          data={data}
+          category={category}
+          onSelect={selectCategory}
+          onClose={() => setCategorySheetOpen(false)}
+          treeOpen={treeOpen}
+          onToggleTreeRoot={toggleTreeRoot}
+        />
+      )}
+      {dialog}
+    </div>
+  );
+}
+
+/** Restore a scroll container's position on mount; report changes upward. */
+function useScrollRestore(
+  initialScroll: number,
+  onScrollChange: (y: number) => void,
+) {
+  const elRef = useRef<HTMLElement | null>(null);
+  const start = useRef(initialScroll);
+  useEffect(() => {
+    if (elRef.current) elRef.current.scrollTop = start.current;
+  }, []);
+  return {
+    scrollRef: (el: HTMLElement | null) => {
+      elRef.current = el;
+    },
+    handleScroll: (e: { currentTarget: HTMLElement }) =>
+      onScrollChange(e.currentTarget.scrollTop),
+  };
+}
+
+/* ---------------- breadcrumb with back / home ---------------- */
+
+function DetailBreadcrumb({
+  crumbs,
+  onBack,
+  backLabel,
+  onHome,
+}: {
+  /** Clickable ancestors; the last entry is the current page. */
+  crumbs: Array<{ label: string; onClick?: () => void }>;
+  onBack: () => void;
+  backLabel: string;
+  onHome: () => void;
+}) {
+  return (
+    <nav aria-label="面包屑" className="flex min-w-0 flex-nowrap items-center gap-1.5 text-sm md:flex-wrap">
+      <button
+        type="button"
+        onClick={onBack}
+        aria-label={`返回上一页：${backLabel}`}
+        title={`返回上一页：${backLabel}`}
+        className={BTN_ICON}
+      >
+        <IconBack />
+        <span className="ml-1 hidden sm:inline">上一页</span>
+      </button>
+      <button
+        type="button"
+        onClick={onHome}
+        aria-label="返回主页"
+        title="返回主页"
+        className={BTN_ICON}
+      >
+        <IconHome />
+      </button>
+      <span aria-hidden="true" className="mx-1 h-4 w-px bg-[var(--border)]" />
+      {crumbs.map((c, i) => (
+        <span key={`${c.label}-${i}`} className="flex min-w-0 items-center gap-1.5">
+          {i > 0 && (
+            <span aria-hidden="true" className="text-[var(--dim)]">
+              /
+            </span>
+          )}
+          {c.onClick ? (
+            <button
+              type="button"
+              onClick={c.onClick}
+              aria-label={`前往${c.label}`}
+              title={c.label}
+              className="min-h-11 max-w-[6.5rem] truncate rounded px-1.5 py-2.5 text-left text-[var(--dim)] underline decoration-dotted underline-offset-2 transition-colors hover:text-[var(--text)] sm:max-w-[10rem] md:min-h-0 md:max-w-none md:py-0.5"
+            >
+              {c.label}
+            </button>
+          ) : (
+            <span aria-current="page" title={c.label} className="truncate px-1 py-0.5 font-medium md:break-all">
+              {c.label}
+            </span>
+          )}
+        </span>
+      ))}
+    </nav>
+  );
+}
+
+/* ---------------- 顶部总览面板 ---------------- */
+
+function OverviewPanel({
+  data,
+  onWake,
+  onScan,
+  onOpenHook,
+  onNotice,
+  invalidate,
+}: {
+  data: Overview;
+  onWake: (kind: WakeKind) => void;
+  onScan: () => void;
+  onOpenHook: (id: string) => void;
+  onNotice: (msg: string) => void;
+  invalidate: () => void;
+}) {
+  const sync = useMutation({
+    mutationFn: () => api.refreshMemory({}),
+    onSuccess: (r) => {
+      onNotice(r.summary);
+      invalidate();
+    },
+    onError: (e) => onNotice(e instanceof Error ? e.message : "同步失败，请重试。"),
+  });
+
+  const auditText =
+    data.auditOk === true
+      ? "审计干净"
+      : data.auditOk === false
+        ? `审计告警 ${data.auditWarnings.length} 条`
+        : "审计未知";
+  const wakeBtns: Array<{ kind: WakeKind; short: string; full: string }> = [
+    { kind: "organize", short: "整理记忆", full: "整理记忆" },
+    { kind: "modify", short: "修改记忆", full: "修改记忆" },
+    { kind: "search", short: "检索记忆", full: "检索记忆" },
+    { kind: "audit", short: "运行审计", full: "运行记忆审计" },
+    { kind: "cleanup", short: "清理扫描", full: "立即旁聊清理扫描" },
+  ];
+  const snapshotText = sync.isPending
+    ? "正在唤醒 Muse 采集…"
+    : data.source === "live" && data.readAt
+      ? `实时读取 ${data.readAt}`
+      : data.snapshotAt
+        ? `快照 ${data.snapshotAt}`
+        : "尚无快照";
+
+  return (
+    <section aria-label="记忆总览" className="shrink-0 pt-2">
+      {/* Row 1: title + audit + hook scans + snapshot time, one line. */}
+      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+        <h1 className="font-serif-cn text-lg font-semibold leading-tight">记忆案卷</h1>
+        <Tip
+          label="记忆架构审计"
+          text="记忆架构审计的最近结果：「审计干净」表示 MEMORY.md 路由与主题文件结构符合方案（索引只路由、正文在主题文件、引用不失效）；有告警时下方列出条目。点「运行审计」可重新执行，机械性问题直接修复、涉及拆分/移动内容的汇报告警等你确认。"
+          mobileNote="none"
+          bare
+        >
+          <span
+            className={CHIP}
+            style={{
+              color: data.auditOk ? "var(--ok)" : "var(--accent)",
+              background: "var(--surface-alt)",
+            }}
+          >
+            {auditText}
+          </span>
+        </Tip>
+        <Tip
+          label="数据时间"
+          text="页面当前数据的来源时间：「实时读取」是刚从本机读到的，「快照」是上次同步推送到空间的时间。内容可能已变化时点「同步快照」更新。"
+          mobileNote="none"
+          bare
+        >
+          <span className="ml-auto max-w-[42%] truncate text-right text-[11px] text-[var(--dim)] md:hidden">
+            {snapshotText}
+          </span>
+        </Tip>
+        {data.hooks.map((h) => (
+          <Tip
+            key={h.id}
+            label={`${h.name}上次正式扫描`}
+            text="两个记忆钩子每小时轮询一次，到正式窗口才真正扫描（旁聊清理 00:30、架构审计 01:10，UTC）。这里是上次真正执行正式扫描的时间，不是每小时的轮询。点开看脚本、触发记录与启停。"
+            mobileNote="none"
+            bare
+          >
+            <button
+              type="button"
+              onClick={() => onOpenHook(h.id)}
+              className="hidden rounded text-xs text-[var(--dim)] underline decoration-dotted underline-offset-2 lg:inline"
+              style={{ minHeight: 0 }}
+            >
+              {h.name}上次正式扫描：
+              <span className="text-[var(--text)]">{h.lastFormalAt || "暂无记录"}</span>
+            </button>
+          </Tip>
+        ))}
+      </div>
+
+      {/* Row 2: wake buttons + sync + snapshot time. Per-category stats
+          live in the list title bar below, not up here. */}
+      <div className="mt-2 flex flex-wrap items-center gap-1.5 md:mt-1.5">
+        <div
+          className="grid w-full grid-cols-4 gap-1.5 md:flex md:w-auto md:flex-wrap md:items-center"
+          aria-label="唤醒 Muse"
+        >
+          {wakeBtns.map((b, i) => (
+            <Tip
+              key={b.kind}
+              label={b.full}
+              text={WAKE[b.kind].desc}
+              mobileNote="none"
+              wrapClassName="w-full md:w-auto"
+            >
+              <button
+                type="button"
+                aria-label={b.full}
+                className={`${i === 0 ? BTN_PRIMARY : BTN_GHOST} w-full md:w-auto`}
+                onClick={() => onWake(b.kind)}
+              >
+                <span className="sm:hidden">{b.short}</span>
+                <span className="hidden sm:inline">{b.full}</span>
+              </button>
+            </Tip>
+          ))}
+          <Tip
+            label="扫描限制文案"
+            text={SCAN_TIP_TEXT}
+            mobileNote="none"
+            wrapClassName="w-full md:w-auto"
+          >
+            <button
+              type="button"
+              aria-label="扫描限制文案"
+              className={`${BTN_GHOST} w-full md:w-auto`}
+              onClick={onScan}
+            >
+              <span className="sm:hidden">扫描限制</span>
+              <span className="hidden sm:inline">扫描限制文案</span>
+            </button>
+          </Tip>
+          <Tip
+            label="同步快照"
+            text={SYNC_TIP_TEXT}
+            mobileNote="none"
+            wrapClassName="w-full md:w-auto"
+          >
+            <button
+              type="button"
+              disabled={sync.isPending}
+              onClick={() => sync.mutate()}
+              aria-label="同步快照"
+              className={`flex w-full items-center justify-center gap-1.5 md:w-auto ${BTN_GHOST}`}
+            >
+              <IconSync spinning={sync.isPending} />
+              <span className="sm:hidden">{sync.isPending ? "同步中" : "同步快照"}</span>
+              <span className="hidden sm:inline">
+                {sync.isPending ? "同步中…" : "同步快照"}
+              </span>
+            </button>
+          </Tip>
+        </div>
+        <Tip
+          label="数据时间"
+          text="页面当前数据的来源时间：「实时读取」是刚从本机读到的，「快照」是上次同步推送到空间的时间。内容可能已变化时点「同步快照」更新。"
+          mobileNote="none"
+          bare
+        >
+          <span className="ml-auto hidden text-xs text-[var(--dim)] md:inline" role="status">
+            {snapshotText}
+          </span>
+        </Tip>
+      </div>
+
+      {/* Touch devices have no hover and no long-press tips: the two
+          kept toolbar explanations get explicit 说明 links instead. */}
+      <div className="flex items-center gap-4 [@media(hover:hover)]:hidden">
+        <Tip label="扫描限制文案" text={SCAN_TIP_TEXT} noteOnly>
+          <button
+            type="button"
+            className="inline-flex min-h-11 items-center text-xs text-[var(--dim)] underline decoration-dotted underline-offset-2"
+          >
+            扫描限制文案说明
+          </button>
+        </Tip>
+        <Tip label="同步快照" text={SYNC_TIP_TEXT} noteOnly>
+          <button
+            type="button"
+            className="inline-flex min-h-11 items-center text-xs text-[var(--dim)] underline decoration-dotted underline-offset-2"
+          >
+            同步快照说明
+          </button>
+        </Tip>
+      </div>
+
+      {data.auditWarnings.length > 0 && (
+        <ul className={`scroll-thin mt-2 max-h-20 list-disc md:max-h-16 overflow-y-auto overscroll-contain ${CARD} px-3 py-1.5 pl-8 text-sm text-[var(--accent)]`}>
+          {data.auditWarnings.map((w) => (
+            <li key={w}>{w}</li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+/* ---------------- 左侧分类导航 ----------------
+   ① 全部文件卡：树状结构，两个根节点「方案内置」（上）与「我的
+   记忆」（下）各自可收起/展开、默认展开，子节点是缩进带引导线的
+   分类；分类列表在卡内滚动（限高约侧栏可用高度一半以内，取
+   min(40dvh, 18rem)），侧栏整体不滚动。② 方案内置管理入口（脚本
+   与守卫/定时任务/任务记录/记忆备份/盘点范围）是滚动区之外的独立
+   卡片，始终完整可见、不被分类列表挤出。
+   ③ 全部导航文本（分类名/根节点/管理卡标题与说明/计数行）过长时
+   自动换行（overflow-wrap:anywhere，英文长词与路径也断行），不用
+   省略号截断；容器 overflow-x-hidden，绝不出现横向滚动条；计数
+   徽标 shrink-0 不被挤压，换行后行高自适应。手机分类抽屉同口径。 */
+
+function CategoryNav({
+  data,
+  category,
+  onSelect,
+  treeOpen,
+  onToggleTreeRoot,
+}: {
+  data: Overview;
+  category: string;
+  onSelect: (c: string) => void;
+  treeOpen: TreeOpenState;
+  onToggleTreeRoot: (id: TreeRootId) => void;
+}) {
+  const counts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const f of data.files) map.set(f.group, (map.get(f.group) ?? 0) + 1);
+    return map;
+  }, [data.files]);
+
+  const scriptGroup = data.groupOrder.find(isScriptGroup);
+  const fileGroups = data.groupOrder.filter(
+    (g) => !isScriptGroup(g) && (counts.get(g) ?? 0) > 0,
+  );
+  const scriptCount = scriptGroup ? (counts.get(scriptGroup) ?? 0) : 0;
+  const memoryCount = data.files.length - scriptCount;
+  const runSessions = useMemo(() => groupSessions(data.runs), [data.runs]);
+  const runningCount = runSessions.filter((s) => s.status === "running").length;
+
+  const { builtin: builtinGroups, own: ownGroups } =
+    splitCategoryGroups(fileGroups);
+
+  // No accent outer frame on the active card — selection shows only as
+  // the soft filled header inside a plain bordered card.
+  const cardCls =
+    "w-full min-w-0 max-w-full overflow-x-hidden rounded-lg border border-[var(--border)] bg-[var(--surface)]";
+  // Grid with a minmax(0,1fr) text column: the label column can shrink
+  // below its min-content width and wrap, instead of the flex row being
+  // sized by the longest label and clipped by the card (the old bug:
+  // 「常驻身份与守则（L0，自动注入）」ran past the sidebar edge).
+  const headerCls = (active: boolean) =>
+    `grid w-full min-w-0 max-w-full grid-cols-[minmax(0,1fr)_auto] items-start gap-2 rounded-md px-2.5 py-2.5 text-left text-sm transition-colors md:py-1.5 ${
+      active
+        ? "bg-[var(--accent)] font-medium text-[var(--on-accent)]"
+        : "text-[var(--text)] hover:bg-[var(--surface-alt)]"
+    }`;
+
+  const standalone: Array<{
+    id: string;
+    label: string;
+    sub: string;
+    count: number;
+    tip: string;
+  }> = [
+    {
+      id: scriptGroup ?? "__scripts__",
+      label: "脚本与守卫",
+      tip: "记忆方案的脚本与守卫文件（钩子脚本、审计与采集工具等），不是记忆正文，所以单独成卡、不进「全部文件」。全部可编辑，保存前自动备份；改脚本会影响钩子与审计的实际运行。",
+      sub: "",
+      count: scriptCount,
+    },
+    {
+      id: HOOKS,
+      label: "定时任务",
+      tip: "两个记忆钩子（旁聊清理、架构审计）的排班与状态：每小时轮询、到正式窗口才真正扫描。点开看上次自动触发、上次正式扫描与结果、下次预计和最近触发记录，可启停（先记录意愿、唤醒 Muse 生效）。",
+      sub: "",
+      count: data.hooks.length,
+    },
+    {
+      id: RUNS,
+      label: "任务记录",
+      tip: "从空间唤醒 Muse 的全部任务与对话记录，含整理/修改/检索/审计/清理、白名单同步、备份管理等内部任务。按会话（session_id）统计：同一对话框多次发送只算一条，点开可看全部轮次并恢复对话继续发送。",
+      sub: runningCount > 0 ? `${runningCount} 个会话执行中` : "",
+      count: runSessions.length,
+    },
+    {
+      id: BACKUPS,
+      label: "记忆备份",
+      tip: "编辑保存或 Muse 整理/修改记忆前自动备份的原文件。备份不会自动清空、只增不减；可预览、多选删除、清空全部，或恢复到原文件（恢复前当前文件会再备份一份，恢复本身可撤销）。",
+      sub: `共 ${fmtSize(data.backupTotalBytes)}`,
+      count: data.backups.length,
+    },
+    {
+      id: WHITELIST,
+      label: "限制文案白名单",
+      tip: "你主动确认保留的拒绝/限制文案：「扫描限制文案」与旁聊清理钩子共用同一白名单，两边都自动排除。条目里带「授权」字样不算确认，只有在这里主动加入的才算；移除后下次扫描重新出现。",
+      sub: "",
+      count: data.whitelistCount,
+    },
+    {
+      id: INVENTORY,
+      label: "盘点范围",
+      tip: "VM 上可读、与记忆/身份/偏好/目标/技能/系统说明相关的文件逐类收录情况，以及未收录项和原因。全部收录文件可编辑，唯一不纳入的是密钥凭据。",
+      sub: "",
+      count: data.groupOrder.length,
+    },
+  ];
+
+  const renderGroupSection = (
+    rootId: TreeRootId,
+    title: string,
+    groups: string[],
+  ) => {
+    if (groups.length === 0) return null;
+    const open = treeOpen[rootId];
+    const fileCount = groups.reduce((sum, g) => sum + (counts.get(g) ?? 0), 0);
+    // A selected child hidden inside a collapsed root still shows on the
+    // root row, so the current selection never disappears without a trace.
+    const containsActive = groups.includes(category);
+    return (
+      /* No overflow-x-hidden here: it would make this wrapper a scroll
+         container and break the sticky root row inside the list. */
+      <div key={title} className="w-full min-w-0 max-w-full">
+        <Tip
+          label={title}
+          text={rootId === "builtin" ? BUILTIN_TIP_TEXT : OWN_TIP_TEXT}
+          mobileNote="none"
+          bare
+        >
+          <button
+            type="button"
+            onClick={() => onToggleTreeRoot(rootId)}
+            aria-expanded={open}
+            aria-controls={`nav-tree-${rootId}`}
+            aria-label={`${open ? "收起" : "展开"}${title}，${groups.length} 类，${fileCount} 个文件`}
+            className={`sticky top-0 z-10 grid w-full min-w-0 max-w-full grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-1 rounded-md px-1.5 py-1.5 text-left text-[13px] font-semibold transition-colors ${
+              containsActive && !open
+                ? "bg-[var(--surface-alt)] text-[var(--accent)]"
+                : "bg-[var(--surface)] text-[var(--text)] hover:bg-[var(--surface-alt)]"
+            }`}
+          >
+            <span className="mt-0.5 shrink-0 text-[var(--dim)]">
+              <IconChevron open={open} />
+            </span>
+            <span className="nav-wrap-text leading-snug">{title}</span>
+            <span className="nav-wrap-text text-right text-[11px] font-normal leading-snug text-[var(--dim)]">
+              {groups.length} 类 · {fileCount} 个文件
+            </span>
+          </button>
+        </Tip>
+        {open && (
+          <ul
+            id={`nav-tree-${rootId}`}
+            aria-label={`${title}分类`}
+            className="ml-[1.05rem] flex min-w-0 max-w-full flex-col gap-0.5 border-l border-[var(--border)] pl-1"
+          >
+            {groups.map((g) => {
+              const active = category === g;
+              return (
+                <li key={g} className="w-full min-w-0 max-w-full">
+                  <button
+                    type="button"
+                    onClick={() => onSelect(g)}
+                    aria-current={active ? "page" : undefined}
+                    className={`grid w-full min-w-0 max-w-full grid-cols-[minmax(0,1fr)_auto] items-start gap-2 rounded-md py-1 pl-2.5 pr-2 text-left text-[13px] transition-colors ${
+                      active
+                        ? "bg-[var(--accent)] font-medium text-[var(--on-accent)]"
+                        : "text-[var(--text)] hover:bg-[var(--surface-alt)]"
+                    }`}
+                  >
+                    <span className="nav-wrap-text leading-snug">{g}</span>
+                    <span
+                      className={`nav-wrap-text text-right text-xs leading-snug ${active ? "opacity-80" : "text-[var(--dim)]"}`}
+                    >
+                      {counts.get(g) ?? 0}
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <nav
+      aria-label="记忆分类"
+      className="hidden shrink-0 md:flex md:min-h-0 md:w-52 md:max-w-52 md:flex-col md:overflow-x-hidden md:overflow-y-hidden"
+    >
+      <div className="flex min-h-0 w-full min-w-0 max-w-full flex-1 flex-col gap-2 overflow-x-hidden">
+        {/* 卡片一：全部文件。树状两根节点「方案内置」（上）与「我的
+            记忆」（下）各自可收起、默认展开；分类列表只在卡内滚动
+            并限高，侧栏整体不滚动。 */}
+        <section
+          aria-label="全部文件"
+          className={`${cardCls} flex min-h-0 flex-col p-1`}
+        >
+          <Tip
+            label="全部文件"
+            text="全部记忆文件（不含脚本与守卫）：方案内置与我的记忆两组分类都在下面，点分类只看该类文件。右侧数字是记忆文件总数。"
+            mobileNote="none"
+            bare
+          >
+            <button
+              type="button"
+              onClick={() => onSelect(ALL)}
+              aria-current={category === ALL ? "page" : undefined}
+              className={`shrink-0 ${headerCls(category === ALL)}`}
+            >
+              <span className="nav-wrap-text text-left font-medium leading-snug">
+                全部文件
+              </span>
+              <span
+                className={`nav-wrap-text text-right text-xs leading-snug ${category === ALL ? "opacity-80" : "text-[var(--dim)]"}`}
+              >
+                {memoryCount}
+              </span>
+            </button>
+          </Tip>
+          <div
+            aria-label="全部文件分类树，方案内置在上，我的记忆在下"
+            className="scroll-thin mt-0.5 max-h-[min(44dvh,20rem)] min-h-0 w-full min-w-0 max-w-full overflow-x-hidden overflow-y-auto overscroll-contain pb-1 pr-0.5"
+          >
+            {renderGroupSection("builtin", "方案内置", builtinGroups)}
+            {renderGroupSection("own", "我的记忆", ownGroups)}
+          </div>
+        </section>
+
+        {/* 方案内置管理入口：滚动区之外的独立卡片，始终完整可见 */}
+        <div className="flex w-full min-w-0 max-w-full shrink-0 flex-col gap-2 overflow-x-hidden">
+          <Tip
+            label="方案内置管理"
+            text="记忆方案自带的管理入口（脚本与守卫、定时任务、任务记录、记忆备份、限制文案白名单、盘点范围），在分类滚动区之外始终完整可见，不会被分类列表挤出。"
+            mobileNote="none"
+            bare
+          >
+            <h3 className="nav-wrap-text px-1 pt-0.5 text-[11px] font-semibold leading-snug text-[var(--dim)]">
+              方案内置管理
+            </h3>
+          </Tip>
+          {standalone.map((item) => {
+            const active = category === item.id;
+            return (
+              <section key={item.id} aria-label={item.label} className={`${cardCls} p-1`}>
+                <Tip label={item.label} text={item.tip} mobileNote="none" bare>
+                <button
+                  type="button"
+                  onClick={() => onSelect(item.id)}
+                  aria-current={active ? "page" : undefined}
+                  className={headerCls(active)}
+                >
+                  <span className="nav-wrap-text block text-left">
+                    <span className="nav-wrap-text block font-medium leading-snug">
+                      {item.label}
+                    </span>
+                    {item.sub && (
+                      <span
+                        className={`nav-wrap-text block text-[11px] font-normal leading-snug ${
+                          active ? "opacity-80" : "text-[var(--dim)]"
+                        }`}
+                      >
+                        {item.sub}
+                      </span>
+                    )}
+                  </span>
+                  <span
+                    className={`nav-wrap-text text-right text-xs leading-snug ${active ? "opacity-80" : "text-[var(--dim)]"}`}
+                  >
+                    {item.count}
+                  </span>
+                </button>
+                </Tip>
+              </section>
+            );
+          })}
+        </div>
+      </div>
+    </nav>
+  );
+}
+
+/* ---------------- 手机端导航：底部标签栏 + 分类抽屉 ----------------
+   手机上不把桌面侧栏压到顶部（分类芯片会吃掉大半屏、文件列表只剩
+   一小截）。改为拇指可达的底部标签栏切换大区（文件/脚本/定时/记录/
+   备份/盘点；脚本/定时/记录/备份/盘点是方案内置管理入口），记忆文件
+   分类通过文件面板标题旁的分类按钮打开底部抽屉选择，抽屉内与桌面
+   侧栏同口径是树状两根节点「方案内置」（上，含脚本与守卫）与「我
+   的记忆」（下），各自可收起、默认展开、共用同一份展开状态；桌面
+   端仍是左侧栏，两套导航互斥显示。 */
+
+function MobileBottomNav({
+  data,
+  category,
+  onSelect,
+}: {
+  data: Overview;
+  category: string;
+  onSelect: (c: string) => void;
+}) {
+  const scriptGroup = data.groupOrder.find(isScriptGroup);
+  const scriptCount = scriptGroup
+    ? data.files.filter((f) => f.group === scriptGroup).length
+    : 0;
+  const fileGroups = data.groupOrder.filter((g) => !isScriptGroup(g));
+  const runSessions = useMemo(() => groupSessions(data.runs), [data.runs]);
+  const tabs: Array<{
+    id: string;
+    label: string;
+    aria: string;
+    count: number;
+    active: boolean;
+  }> = [
+    {
+      id: ALL,
+      label: "文件",
+      aria: "记忆文件",
+      count: data.files.length - scriptCount,
+      active: category === ALL || fileGroups.includes(category),
+    },
+    {
+      id: scriptGroup ?? "__scripts__",
+      label: "脚本",
+      aria: "方案内置管理，脚本与守卫",
+      count: scriptCount,
+      active: category === scriptGroup,
+    },
+    {
+      id: HOOKS,
+      label: "定时",
+      aria: "方案内置管理，定时任务",
+      count: data.hooks.length,
+      active: category === HOOKS,
+    },
+    {
+      id: RUNS,
+      label: "记录",
+      aria: "方案内置管理，任务记录",
+      count: runSessions.length,
+      active: category === RUNS,
+    },
+    {
+      id: BACKUPS,
+      label: "备份",
+      aria: "方案内置管理，记忆备份",
+      count: data.backups.length,
+      active: category === BACKUPS,
+    },
+    {
+      id: WHITELIST,
+      label: "白名单",
+      aria: "方案内置管理，限制文案白名单",
+      count: data.whitelistCount,
+      active: category === WHITELIST || category === RESTRICT,
+    },
+    {
+      id: INVENTORY,
+      label: "盘点",
+      aria: "方案内置管理，盘点范围",
+      count: data.groupOrder.length,
+      active: category === INVENTORY,
+    },
+  ];
+  return (
+    <nav
+      aria-label="手机导航"
+      className="shrink-0 overflow-x-hidden border-t border-[var(--border)] bg-[var(--surface)] md:hidden"
+    >
+      <div className="grid min-w-0 grid-cols-7 gap-0.5 px-1 pt-1">
+        {tabs.map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            onClick={() => onSelect(t.id)}
+            aria-label={`${t.aria}，${t.count} 项`}
+            aria-current={t.active ? "page" : undefined}
+            className={`flex min-h-[3.25rem] w-full min-w-0 max-w-full flex-col items-center justify-center gap-0 rounded-md px-0.5 py-1 transition-colors ${
+              t.active
+                ? "bg-[var(--surface-alt)] font-semibold text-[var(--accent)]"
+                : "text-[var(--text)]"
+            }`}
+          >
+            <span className="nav-wrap-text text-center text-[13px] leading-tight">
+              {t.label}
+            </span>
+            <span
+              className={`nav-wrap-text text-center text-[11px] leading-tight ${t.active ? "opacity-80" : "text-[var(--dim)]"}`}
+            >
+              {t.count}
+            </span>
+          </button>
+        ))}
+      </div>
+      <div aria-hidden="true" className="pb-safe" />
+    </nav>
+  );
+}
+
+function MobileCategorySheet({
+  data,
+  category,
+  onSelect,
+  onClose,
+  treeOpen,
+  onToggleTreeRoot,
+}: {
+  data: Overview;
+  category: string;
+  onSelect: (c: string) => void;
+  onClose: () => void;
+  treeOpen: TreeOpenState;
+  onToggleTreeRoot: (id: TreeRootId) => void;
+}) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  const counts = new Map<string, number>();
+  for (const f of data.files) counts.set(f.group, (counts.get(f.group) ?? 0) + 1);
+  const scriptGroup = data.groupOrder.find(isScriptGroup);
+  const fileGroups = data.groupOrder.filter(
+    (g) => !isScriptGroup(g) && (counts.get(g) ?? 0) > 0,
+  );
+  const memoryCount =
+    data.files.length - (scriptGroup ? (counts.get(scriptGroup) ?? 0) : 0);
+  // Same split as the desktop sidebar: 方案内置 on top (脚本与守卫 joins
+  // it here instead of trailing at the bottom), 我的记忆 below.
+  const { builtin: builtinGroups, own: ownGroups } =
+    splitCategoryGroups(fileGroups);
+  const builtinItems = scriptGroup
+    ? [...builtinGroups, scriptGroup]
+    : builtinGroups;
+  const currentLabel =
+    category === ALL ? "全部文件" : category === scriptGroup ? "脚本与守卫" : category;
+
+  const itemCls = (active: boolean) =>
+    `grid min-h-11 w-full min-w-0 max-w-full grid-cols-[minmax(0,1fr)_auto] items-start gap-2 rounded-md border px-3 py-2.5 text-left text-sm transition-colors ${
+      active
+        ? "border-transparent bg-[var(--accent)] font-medium text-[var(--on-accent)]"
+        : "border-[var(--border)] bg-[var(--surface)] text-[var(--text)]"
+    }`;
+  const countCls = (active: boolean) =>
+    `nav-wrap-text text-right text-xs leading-snug ${active ? "opacity-80" : "text-[var(--dim)]"}`;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 md:hidden"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="选择记忆文件分类"
+        className="flex max-h-[82dvh] w-full min-w-0 flex-col overflow-x-hidden rounded-t-xl border border-[var(--border)] bg-[var(--bg)] shadow-xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex shrink-0 items-start gap-2 overflow-x-hidden border-b border-[var(--border)] px-3 py-2">
+          <h2 className="font-serif-cn shrink-0 text-base font-semibold leading-snug">
+            选择分类
+          </h2>
+          <span className="nav-wrap-text flex-1 pt-1 text-xs leading-snug text-[var(--dim)]">
+            当前：{currentLabel}
+          </span>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭分类选择"
+            className={`${BTN_GHOST_SM} shrink-0`}
+          >
+            关闭
+          </button>
+        </div>
+        <div className="scroll-thin min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain px-3 py-2">
+            <button
+              type="button"
+              onClick={() => onSelect(ALL)}
+              aria-current={category === ALL ? "page" : undefined}
+              className={itemCls(category === ALL)}
+            >
+              <span className="nav-wrap-text font-medium leading-snug">
+                全部文件
+              </span>
+              <span className={countCls(category === ALL)}>{memoryCount}</span>
+            </button>
+          {(
+            [
+              { rootId: "builtin", title: "方案内置", groups: builtinItems },
+              { rootId: "own", title: "我的记忆", groups: ownGroups },
+            ] as Array<{ rootId: TreeRootId; title: string; groups: string[] }>
+          ).map(({ rootId, title, groups }) => {
+            if (groups.length === 0) return null;
+            const open = treeOpen[rootId];
+            const fileCount = groups.reduce(
+              (sum, g) => sum + (counts.get(g) ?? 0),
+              0,
+            );
+            const containsActive = groups.includes(category);
+            return (
+              <div key={title} className="w-full min-w-0 max-w-full overflow-x-hidden">
+                <button
+                  type="button"
+                  onClick={() => onToggleTreeRoot(rootId)}
+                  aria-expanded={open}
+                  aria-controls={`sheet-tree-${rootId}`}
+                  aria-label={`${open ? "收起" : "展开"}${title}，${groups.length} 类，${fileCount} 个文件`}
+                  className={`mt-2 grid min-h-11 w-full min-w-0 max-w-full grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-1.5 rounded-md px-2 py-2.5 text-left text-sm font-semibold transition-colors ${
+                    containsActive && !open
+                      ? "bg-[var(--surface-alt)] text-[var(--accent)]"
+                      : "text-[var(--text)]"
+                  }`}
+                >
+                  <span className="mt-0.5 shrink-0 text-[var(--dim)]">
+                    <IconChevron open={open} />
+                  </span>
+                  <span className="nav-wrap-text leading-snug">{title}</span>
+                  <span className="nav-wrap-text text-right text-xs font-normal leading-snug text-[var(--dim)]">
+                    {groups.length} 类 · {fileCount} 个文件
+                  </span>
+                </button>
+                {open && (
+                  <ul
+                    id={`sheet-tree-${rootId}`}
+                    aria-label={`${title}分类`}
+                    className="ml-[1.3rem] flex min-w-0 max-w-full flex-col gap-0.5 border-l border-[var(--border)] pl-1.5"
+                  >
+                    {groups.map((g) => {
+                      const active = category === g;
+                      const label = g === scriptGroup ? "脚本与守卫" : g;
+                      return (
+                        <li key={g} className="w-full min-w-0 max-w-full">
+                          <button
+                            type="button"
+                            onClick={() => onSelect(g)}
+                            aria-current={active ? "page" : undefined}
+                            aria-label={`${label}，${counts.get(g) ?? 0} 个文件`}
+                            className={`grid min-h-11 w-full min-w-0 max-w-full grid-cols-[minmax(0,1fr)_auto] items-start gap-2 rounded-md px-3 py-2.5 text-left text-sm transition-colors ${
+                              active
+                                ? "bg-[var(--accent)] font-medium text-[var(--on-accent)]"
+                                : "text-[var(--text)]"
+                            }`}
+                          >
+                            <span className="nav-wrap-text leading-snug">
+                              {label}
+                            </span>
+                            <span className={countCls(active)}>
+                              {counts.get(g) ?? 0}
+                            </span>
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </div>
+            );
+          })}
+        </div>
+        <div aria-hidden="true" className="pb-safe shrink-0" />
+      </div>
+    </div>
+  );
+}
+
+/* ---------------- 盘点范围面板 ----------------
+   回答「VM 上可读的记忆相关文件是不是都整理出来了」：收录分类与数量
+   按当前快照动态统计；未收录项逐条写明原因，不静默漏掉。全部收录
+   文件可编辑，系统/派生类标注可能被自动恢复/覆盖、改前自动备份；
+   唯一不纳入的是密钥凭据。 */
+
+const EXCLUDED: Array<{ what: string; why: string }> = [
+  {
+    what: "密钥与凭据（~/.ssh/，以及 Hermes 的 ~/.hermes/.env、auth.json、config.yaml 等）",
+    why: "含密码/令牌，永不纳入空间，也永不写入记忆",
+  },
+  {
+    what: "后台任务内部转储（~/workspace/self_improvement/hidden_files/、proactivity/hidden_files/）",
+    why: "系统运行转储，含完整对话副本、体积大，不是记忆正文；其结论已沉淀到自我改进笔记与主题文件",
+  },
+  {
+    what: "目标工作区运营文件（~/workspace/goals/*/hidden_files/、files/、crons/）",
+    why: "项目运营状态归自动化/目标管理；空间只收每个目标的 GOAL.md 定义",
+  },
+  {
+    what: "非记忆钩子与定时任务（其他钩子定义、日志与 cron 定义）",
+    why: "归自动化管理空间；本空间只收两个记忆钩子与记忆相关定时定义",
+  },
+  {
+    what: "技能包内部文件（custom-skills 的 workflows/、templates/、assets/、state/）",
+    why: "技能包实现细节；空间收每个技能的 SKILL.md 与 skill.yaml 定义",
+  },
+  {
+    what: "哈希索引与缓存（~/config/filesystem_watch_hashes.json、浏览器缓存、.cache 等）",
+    why: "机器索引/缓存，不是可读的记忆内容",
+  },
+  {
+    what: "用户文件与媒体（~/workspace/user/、your_files/ 里的图片与文档、ts-spaces 空间代码）",
+    why: "工作文件而非记忆；记忆方案文档本身已单独收在「记忆方案与采集工具」",
+  },
+  {
+    what: "旁聊独立记忆目录（~/side-chats/）",
+    why: "当前 VM 上不存在此目录；若以后出现，同步快照后需新增分类（旁聊默认不记忆规则不变）",
+  },
+];
+
+function InventoryPanel({
+  data,
+  onSelectCategory,
+  initialScroll,
+  onScrollChange,
+}: {
+  data: Overview;
+  onSelectCategory: (c: string) => void;
+  initialScroll: number;
+  onScrollChange: (y: number) => void;
+}) {
+  const { scrollRef, handleScroll } = useScrollRestore(initialScroll, onScrollChange);
+  const counts = new Map<string, number>();
+  for (const f of data.files) counts.set(f.group, (counts.get(f.group) ?? 0) + 1);
+  const truncatedCount = data.files.filter((f) => f.truncated).length;
+  return (
+    <section aria-label="盘点范围" className="mt-2 flex min-h-0 flex-1 flex-col md:mt-0">
+      <div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1">
+        <Tip
+          label="盘点口径"
+          text={`VM 上可读、与记忆/身份/偏好/目标/技能/系统说明相关的文本文件逐类收录，全部可编辑，包括 system_prompt.md 与脚本与守卫；唯一不纳入的是密钥凭据。新增文件落在已收录目录与命名规则内，下次同步快照自动出现；规则外新目录需新增分类。\nsystem_prompt.md（~/workspace/system/system_prompt.md）是系统基础提示词快照、不是用户记忆正文，也不在 MEMORY.md 路由里；此前白名单只收路由 L0 四件套所以漏了，现已补进 L0，TOOLS.md 一并补齐。系统/派生/后台生成类文件${OVERWRITE_NOTE}单个文件超过 95 万字时快照只能带入部分内容，为免保存丢失其余部分，该文件需让 Muse 在本机直接修改（当前${truncatedCount > 0 ? `有 ${truncatedCount} 个此类文件` : "没有此类文件"}）。\nHermes：${HERMES_NOTE}${(counts.get(HERMES_GROUP) ?? 0) === 0 ? "当前这台 VM 上没有收录到 Hermes 记忆文件，分类列表里没有这一类是正常的。" : ""}\n未收录项及原因：\n${EXCLUDED.map((e) => `- ${e.what}：${e.why}`).join("\n")}`}
+        >
+          <h2 className="font-serif-cn text-base font-semibold">盘点范围</h2>
+        </Tip>
+        <span className="nav-wrap-text text-xs text-[var(--dim)]" role="status">
+          共 {data.files.length} 个文件 · {data.groupOrder.length} 个分类
+          {truncatedCount > 0 && ` · ${truncatedCount} 个超大文件已截断`}
+          {data.snapshotAt && ` · 快照 ${data.snapshotAt}`}
+        </span>
+      </div>
+      <div
+        ref={scrollRef}
+        onScroll={handleScroll}
+        aria-label="盘点范围滚动区"
+        className="scroll-thin mt-2 min-h-16 w-full min-w-0 max-w-full flex-1 space-y-3 overflow-x-hidden overflow-y-auto overscroll-contain pb-1 pr-1"
+      >
+        <div>
+          <Tip label="已收录分类" text="当前快照里实际收录到的分类与文件数，按方案内置（上）/我的记忆（下）分组；点某个分类跳到该类文件列表。没有文件的分类不会出现。" mobileNote="none" bare>
+            <h3 className="font-serif-cn text-sm font-semibold">已收录分类（点分类查看文件）</h3>
+          </Tip>
+          {(
+            [
+              ["方案内置", splitCategoryGroups(data.groupOrder).builtin],
+              ["我的记忆", splitCategoryGroups(data.groupOrder).own],
+            ] as Array<[string, string[]]>
+          ).map(([title, groups]) =>
+            groups.length === 0 ? null : (
+              <div key={title}>
+                  <Tip label={title} text={title === "方案内置" ? BUILTIN_TIP_TEXT : OWN_TIP_TEXT} mobileNote="none" bare>
+                    <h4 className="mb-1.5 mt-3 text-xs font-semibold text-[var(--dim)]">
+                      {title}
+                      <span className="font-normal"> · {groups.length} 类</span>
+                    </h4>
+                  </Tip>
+                <ul aria-label={`已收录分类，${title}`} className="space-y-1.5">
+                  {groups.map((g) => (
+              <li key={g} className={`${CARD} w-full min-w-0 max-w-full overflow-x-hidden`}>
+                <button
+                  type="button"
+                  onClick={() => onSelectCategory(g)}
+                  aria-label={`查看分类 ${g}，${counts.get(g) ?? 0} 个文件`}
+                  className="block w-full min-w-0 max-w-full rounded-lg px-3 py-2.5 text-left transition-colors hover:bg-[var(--surface-alt)] md:py-2"
+                >
+                  <span className="flex min-w-0 max-w-full flex-wrap items-baseline gap-x-2">
+                    <span className="nav-wrap-text font-medium">{g}</span>
+                    <span className="nav-wrap-text text-xs text-[var(--dim)]">{counts.get(g) ?? 0} 个文件</span>
+                  </span>
+                </button>
+              </li>
+                  ))}
+                </ul>
+              </div>
+            ),
+          )}
+        </div>
+
+        <div>
+          <Tip label="未收录项" text="明确不纳入空间盘点的内容及原因，逐条列明、不静默漏掉；悬停每一条看它为什么不收录。密钥凭据永不纳入。" mobileNote="none" bare>
+            <h3 className="font-serif-cn text-sm font-semibold">未收录项</h3>
+          </Tip>
+          <ul aria-label="未收录项" className="mt-1.5 space-y-1.5">
+            {EXCLUDED.map((e) => (
+              <Tip key={e.what} label="未收录原因" text={e.why} mobileNote="none" bare>
+                <li className={`${CARD} w-full min-w-0 max-w-full overflow-x-hidden px-3 py-2 text-sm`}>
+                  <p className="nav-wrap-text">{e.what}</p>
+                </li>
+              </Tip>
+            ))}
+          </ul>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+/* ---------------- 文件列表面板（双搜索框） ---------------- */
+
+function FilePanel({
+  data,
+  category,
+  nameQuery,
+  onNameQueryChange,
+  contentQuery,
+  onContentQueryChange,
+  sort,
+  onSortChange,
+  grepResult,
+  onGrepResult,
+  onOpenFile,
+  onOpenCategorySheet,
+  initialScroll,
+  onScrollChange,
+}: {
+  data: Overview;
+  category: string;
+  nameQuery: string;
+  onNameQueryChange: (q: string) => void;
+  contentQuery: string;
+  onContentQueryChange: (q: string) => void;
+  sort: SortKey;
+  onSortChange: (s: SortKey) => void;
+  grepResult: GrepResult | null;
+  onGrepResult: (r: GrepResult | null) => void;
+  onOpenFile: (
+    path: string,
+    highlight?: { keyword: string; line: number } | null,
+  ) => void;
+  /** Phone only: opens the category picker sheet. */
+  onOpenCategorySheet: () => void;
+  initialScroll: number;
+  onScrollChange: (y: number) => void;
+}) {
+  const searchedRef = useRef("");
+  const grep = useMutation({
+    mutationFn: (keyword: string) => api.searchFiles({ keyword }),
+    onSuccess: (r, keyword) => {
+      searchedRef.current = keyword;
+      onGrepResult({ keyword, hits: r.hits, total: r.total, error: r.error });
+    },
+    onError: (e, keyword) => {
+      searchedRef.current = keyword;
+      onGrepResult({
+        keyword,
+        hits: [],
+        total: 0,
+        error: e instanceof Error ? e.message : "正文检索失败，请重试。",
+      });
+    },
+  });
+  const grepMutate = grep.mutate;
+  const { scrollRef, handleScroll } = useScrollRestore(initialScroll, onScrollChange);
+
+  // Right box: content grep runs automatically (debounced) while typing.
+  // Its result filters the file list itself — no separate hits container.
+  const contentTrim = contentQuery.trim();
+  useEffect(() => {
+    if (!contentTrim) {
+      searchedRef.current = "";
+      onGrepResult(null);
+      return;
+    }
+    if (searchedRef.current === contentTrim) return;
+    const t = setTimeout(() => grepMutate(contentTrim), 450);
+    return () => clearTimeout(t);
+  }, [contentTrim, grepMutate, onGrepResult]);
+
+  const searchingName = nameQuery.trim().length > 0;
+  // A content result only filters once it matches the current keyword;
+  // while typing/searching the list stays as-is (status line says 检索中).
+  const activeGrep =
+    contentTrim && grepResult && grepResult.keyword === contentTrim && !grepResult.error
+      ? grepResult
+      : null;
+  const grepPending = !!contentTrim && !activeGrep && !grepResult?.error;
+  const hitByPath = useMemo(() => {
+    const map = new Map<string, { count: number; firstLine: number }>();
+    if (activeGrep) {
+      for (const h of activeGrep.hits) {
+        const cur = map.get(h.path);
+        if (cur) {
+          cur.count += 1;
+          cur.firstLine = Math.min(cur.firstLine, h.line);
+        } else {
+          map.set(h.path, { count: 1, firstLine: h.line });
+        }
+      }
+    }
+    return map;
+  }, [activeGrep]);
+
+  const files = useMemo(() => {
+    let list: MemFile[];
+    if (searchingName) {
+      // Left box: filename / path / scene / group, every token must match,
+      // across all categories.
+      const tokens = nameQuery.trim().toLowerCase().split(/\s+/);
+      list = data.files.filter((f) => {
+        const haystack =
+          `${fileName(f.path)} ${f.path} ${f.scene} ${f.group}`.toLowerCase();
+        return tokens.every((t) => haystack.includes(t));
+      });
+    } else {
+      list =
+        category === ALL
+          ? data.files.filter((f) => !isScriptGroup(f.group))
+          : data.files.filter((f) => f.group === category);
+    }
+    // Right box stacks on top: only files whose content hit stay listed.
+    if (activeGrep) list = list.filter((f) => hitByPath.has(f.path));
+    switch (sort) {
+      case "name":
+        list = [...list].sort((a, b) => fileName(a.path).localeCompare(fileName(b.path)));
+        break;
+      case "modified":
+        list = [...list].sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
+        break;
+      case "size":
+        list = [...list].sort((a, b) => b.sizeBytes - a.sizeBytes);
+        break;
+      case "chars":
+        list = [...list].sort((a, b) => b.chars - a.chars);
+        break;
+      default:
+        break;
+    }
+    return list;
+  }, [data.files, category, nameQuery, searchingName, sort, activeGrep, hitByPath]);
+
+  const truncated = !!activeGrep && activeGrep.total > activeGrep.hits.length;
+  const title = searchingName || activeGrep ? "搜索结果" : category === ALL ? "全部文件" : category;
+  const clearName = () => onNameQueryChange("");
+  const clearContent = () => {
+    onContentQueryChange("");
+    onGrepResult(null);
+  };
+  // Stats for whatever the title bar currently shows: file count, total
+  // chars/size and latest modification of the listed files. The 全部文件
+  // view also carries the 主题/每日流水/人物页 breakdown that used to sit
+  // in the removed top strip.
+  const listStats = useMemo(() => {
+    let chars = 0;
+    let size = 0;
+    let latest = "";
+    for (const f of files) {
+      chars += f.chars;
+      size += f.sizeBytes;
+      if (f.modifiedAt > latest) latest = f.modifiedAt;
+    }
+    return { chars, size, latest };
+  }, [files]);
+  const statsText = [
+    `${files.length} 个文件`,
+    listStats.chars > 0 ? `共 ${listStats.chars} 字` : "",
+    fmtSize(listStats.size),
+    listStats.latest ? `最近修改 ${listStats.latest}` : "",
+    category === ALL && !searchingName && !activeGrep
+      ? `主题 ${data.topicCount} · 每日流水 ${data.dailyCount} · 人物页 ${data.peopleCount}`
+      : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const statusText = grepResult?.error && contentTrim
+    ? `正文检索失败：${grepResult.error}`
+    : grepPending
+      ? `正文检索「${contentTrim}」中…`
+      : activeGrep
+        ? `${files.length} 个文件 · 正文「${activeGrep.keyword}」命中 ${activeGrep.total} 处${truncated ? `（仅按前 ${activeGrep.hits.length} 处筛选）` : ""}${searchingName ? " · 已叠加文件名过滤" : ""} · ${fmtSize(listStats.size)}`
+        : searchingName
+          ? `匹配 ${files.length} / ${data.files.length} 个文件 · ${fmtSize(listStats.size)}${listStats.latest ? ` · 最近修改 ${listStats.latest}` : ""}`
+          : statsText;
+
+  const searchBox = (
+    label: string,
+    ariaLabel: string,
+    value: string,
+    onChange: (v: string) => void,
+    onClear: () => void,
+    placeholder: string,
+    extraProps: Record<string, unknown>,
+    tipText: string,
+    onEnter?: () => void,
+  ) => (
+    <Tip label={label} text={tipText} mobileNote="none" bare showOnFocus={false}>
+    <label className="relative block min-w-0">
+      <span className="sr-only">{label}</span>
+      <span className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--dim)]">
+        <IconSearch />
+      </span>
+      <input
+        aria-label={ariaLabel}
+        {...extraProps}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && onEnter) onEnter();
+          if (e.key === "Escape") onClear();
+        }}
+        placeholder={placeholder}
+        className="w-full rounded-md border border-[var(--border)] bg-[var(--surface)] py-2.5 pl-9 pr-11 text-base md:py-1.5 md:pr-8 md:text-sm"
+      />
+      {value && (
+        <button
+          type="button"
+          onClick={onClear}
+          aria-label={`清除${label}搜索`}
+          className="absolute right-0 top-1/2 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded text-sm text-[var(--dim)] hover:text-[var(--text)] md:h-auto md:w-auto md:px-1.5 md:py-1"
+          style={{ minHeight: 0 }}
+        >
+          ✕
+        </button>
+      )}
+    </label>
+    </Tip>
+  );
+
+  return (
+    <section aria-label="文件列表" className="mt-2 flex min-h-0 flex-1 flex-col md:mt-0">
+      <div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1">
+          <Tip
+            label={title}
+            text={
+              category === HERMES_GROUP
+                ? HERMES_NOTE
+                : category === ALL
+                  ? "全部记忆文件（不含脚本与守卫）。点文件打开预览/编辑，保存前自动备份；系统/派生/后台生成类文件可能被运行时或后台自动恢复或覆盖，改完请回读确认。"
+                  : `「${category}」分类下的文件，点开预览/编辑，保存前自动备份。系统/派生/后台生成类文件${OVERWRITE_NOTE}`
+            }
+            mobileNote="none"
+            bare
+          >
+            <h2 className="font-serif-cn hidden text-base font-semibold md:block">{title}</h2>
+          </Tip>
+          <button
+            type="button"
+            onClick={onOpenCategorySheet}
+            aria-label={`选择记忆文件分类，当前${category === ALL ? "全部文件" : category === "__scripts__" ? "脚本与守卫" : category}`}
+            aria-haspopup="dialog"
+            className="flex min-h-11 min-w-0 max-w-[58%] items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm font-medium md:hidden"
+          >
+            <span className="min-w-0 truncate">
+              {category === ALL ? "全部文件" : category === "__scripts__" ? "脚本与守卫" : category}
+            </span>
+            <IconChevron open />
+          </button>
+          <Tip
+            label="当前列表统计"
+            text="当前列表的口径：文件数、总字数与大小、最近修改时间随分类与搜索条件变化；全部文件视图另带主题/每日流水/人物页构成。正文搜索时这里显示命中处数与叠加的文件名过滤。"
+            mobileNote="none"
+            bare
+          >
+            <span
+              className={`order-3 min-w-0 basis-full text-xs leading-snug md:order-none md:mr-auto md:basis-auto md:truncate ${grepResult?.error && contentTrim ? "text-[var(--accent)]" : "text-[var(--dim)]"}`}
+              role="status"
+            >
+              {statusText}
+            </span>
+          </Tip>
+        <label className="ml-auto flex items-center gap-1.5 text-sm text-[var(--dim)] md:ml-0">
+          <span className="sr-only">排序</span>
+          <select
+            aria-label="排序方式"
+            value={sort}
+            onChange={(e) => onSortChange(e.target.value as SortKey)}
+            className="w-[7.25rem] rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-2 text-base text-[var(--text)] md:w-auto md:py-1 md:text-sm"
+          >
+            <option value="default">默认（路由顺序）</option>
+            <option value="name">文件名</option>
+            <option value="modified">最近修改</option>
+            <option value="size">大小</option>
+            <option value="chars">字数</option>
+          </select>
+        </label>
+      </div>
+
+      {/* Dual search, same row, stacking: left filters by filename, right
+          greps content and filters this same list to hit files only. */}
+      <div className="mt-1.5 grid shrink-0 grid-cols-2 gap-2">
+        {searchBox(
+          "文件名",
+          "按文件名搜索",
+          nameQuery,
+          onNameQueryChange,
+          clearName,
+          "文件名 / 路径",
+          { maxLength: 100 },
+          "左框按文件名、路径、场景与分类过滤，跨全部文件（不限当前分类）；多个词空格分隔、须全部匹配。只过滤列表，不查正文。",
+        )}
+        {searchBox(
+          "文件内容",
+          "按文件内容搜索",
+          contentQuery,
+          onContentQueryChange,
+          clearContent,
+          "正文关键词",
+          { ...FIELDS.searchFiles.keyword },
+          "右框全文检索文件正文：列表只保留命中的文件并标出命中处数，点开文件直接定位到命中行；可与左框文件名过滤叠加。输入后自动检索，Enter 立即检索。",
+          () => {
+            if (contentTrim && searchedRef.current !== contentTrim) {
+              grepMutate(contentTrim);
+            }
+          },
+        )}
+      </div>
+
+      {/* The only scrolling region on the home panel. Each file is its own
+          fully bordered card (bottom edge included), so a short list ends
+          right after the last card instead of a full-height container
+          with a big empty interior. */}
+      {files.length === 0 ? (
+        <div
+          className={`mt-2 flex min-h-0 flex-1 flex-col items-center justify-center ${CARD} px-4 py-6 text-center text-sm text-[var(--dim)]`}
+        >
+          <p>
+            {activeGrep && searchingName
+              ? `没有同时匹配文件名「${nameQuery.trim()}」与正文「${activeGrep.keyword}」的文件。`
+              : activeGrep
+                ? `正文没有命中「${activeGrep.keyword}」的文件。`
+                : searchingName
+                  ? `没有匹配「${nameQuery.trim()}」的文件。`
+                  : category === HERMES_GROUP
+                    ? "这台 VM 上没有 Hermes 的记忆文件（不存在 ~/.hermes/ 或其中没有记忆文件）。Hermes 是可选的另一套独立 agent，没有它不影响 Muse 的记忆，这个分类可以忽略，也不用新建。"
+                    : "这个分类下暂无文件。"}
+          </p>
+          {(searchingName || activeGrep) && (
+            <div className="mt-3 flex flex-wrap justify-center gap-2">
+              {activeGrep && (
+                <button type="button" onClick={clearContent} className={BTN_GHOST_SM}>
+                  清除文件内容搜索
+                </button>
+              )}
+              {searchingName && (
+                <button type="button" onClick={clearName} className={BTN_GHOST_SM}>
+                  清除文件名搜索
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      ) : (
+        <ul
+          ref={scrollRef}
+          onScroll={handleScroll}
+          aria-label="文件列表滚动区"
+          className="scroll-thin mt-2 min-h-16 flex-1 space-y-1.5 overflow-y-auto overscroll-contain pb-1 pr-1"
+        >
+          {files.map((f) => {
+            const hit = activeGrep ? hitByPath.get(f.path) : undefined;
+            return (
+              <FileRow
+                key={f.path}
+                file={f}
+                showGroup={searchingName || !!activeGrep || category === ALL}
+                hit={hit}
+                onOpen={() =>
+                  onOpenFile(
+                    f.path,
+                    hit && activeGrep
+                      ? { keyword: activeGrep.keyword, line: hit.firstLine }
+                      : null,
+                  )
+                }
+              />
+            );
+          })}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+function FileRow({
+  file,
+  showGroup,
+  hit,
+  onOpen,
+}: {
+  file: MemFile;
+  showGroup: boolean;
+  hit?: { count: number; firstLine: number };
+  onOpen: () => void;
+}) {
+  return (
+    <li className={CARD}>
+      <button
+        type="button"
+        onClick={onOpen}
+        aria-label={`打开 ${file.path}${hit ? `，正文命中 ${hit.count} 处，首处第 ${hit.firstLine} 行` : ""}`}
+        className="block w-full rounded-lg px-3 py-3 text-left transition-colors hover:bg-[var(--surface-alt)] md:py-2"
+      >
+        <span className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+          <span className="font-serif-cn break-all font-medium">{fileName(file.path)}</span>
+          {hit && (
+            <span
+              className={CHIP}
+              style={{ background: "var(--surface-alt)", color: "var(--accent)" }}
+            >
+              正文命中 {hit.count} 处 · 首行 {hit.firstLine}
+            </span>
+          )}
+          {file.readonly && (
+            <span className={CHIP} style={{ background: "var(--surface-alt)", color: "var(--dim)" }}>
+              只读
+            </span>
+          )}
+          {file.truncated && (
+            <span className={CHIP} style={{ background: "var(--surface-alt)", color: "var(--warn)" }}>
+              较大 · 快照已截断
+            </span>
+          )}
+          {showGroup && <span className="text-xs text-[var(--dim)]">{file.group}</span>}
+          <span className="w-full text-xs text-[var(--dim)] md:ml-auto md:w-auto">
+            {fmtSize(file.sizeBytes)}
+            {file.chars > 0 && ` · ${file.chars} 字`} · {file.modifiedAt}
+          </span>
+        </span>
+        <span className="mt-0.5 block text-[13px] text-[var(--dim)] md:truncate">
+          <span className="line-clamp-2 break-words md:inline md:line-clamp-none">{file.scene}</span>
+          <span className="font-path block truncate text-xs md:inline md:break-normal" title={file.path}>
+            <span className="hidden md:inline"> · </span>
+            {file.path}
+          </span>
+        </span>
+      </button>
+    </li>
+  );
+}
+
+/* ---------------- 文件详情子页面 ---------------- */
+
+/** One keyword occurrence in the file: char offset + 1-based line. */
+interface HitOccurrence {
+  offset: number;
+  line: number;
+}
+
+/** All non-overlapping case-insensitive occurrences, in document order.
+    HighlightedText marks them in the same order, so occurrence N here is
+    mark N there; the editor jump uses the offset to select the text. */
+function findOccurrences(text: string, keyword: string): HitOccurrence[] {
+  if (!keyword) return [];
+  const lower = text.toLowerCase();
+  const needle = keyword.toLowerCase();
+  const hits: HitOccurrence[] = [];
+  let from = 0;
+  let line = 1;
+  let scannedTo = 0;
+  for (;;) {
+    const at = lower.indexOf(needle, from);
+    if (at === -1) break;
+    for (let i = scannedTo; i < at; i++) if (text[i] === "\n") line++;
+    scannedTo = at;
+    hits.push({ offset: at, line });
+    from = at + keyword.length;
+  }
+  return hits;
+}
+
+/** Plain-text view with every keyword occurrence marked. The current
+    occurrence (上/下一处 navigation) is solid accent with a warn ring;
+    the rest are a soft tint, so the located hit stands out. Each mark
+    registers its element by occurrence index for scrollIntoView. */
+function HighlightedText({
+  text,
+  keyword,
+  currentHit,
+  registerHitRef,
+}: {
+  text: string;
+  keyword: string;
+  currentHit: number;
+  registerHitRef: (index: number, el: HTMLElement | null) => void;
+}) {
+  const lines = text.split("\n");
+  const needle = keyword.toLowerCase();
+  let occurrence = -1;
+  return (
+    <div className={`${CARD} px-3 py-3`}>
+      <div className="font-path text-xs leading-relaxed [overflow-wrap:anywhere] md:text-[13px]">
+        {lines.map((line, i) => {
+          const lower = line.toLowerCase();
+          const isHit = needle.length > 0 && lower.includes(needle);
+          const parts: ReactNode[] = [];
+          let lineHasCurrent = false;
+          if (isHit) {
+            let from = 0;
+            let k = 0;
+            for (;;) {
+              const at = lower.indexOf(needle, from);
+              if (at === -1) break;
+              occurrence++;
+              const occ = occurrence;
+              const isCurrent = occ === currentHit;
+              if (isCurrent) lineHasCurrent = true;
+              if (at > from) parts.push(line.slice(from, at));
+              parts.push(
+                <mark
+                  key={k++}
+                  ref={(el) => registerHitRef(occ, el)}
+                  aria-current={isCurrent ? "true" : undefined}
+                  className={
+                    isCurrent
+                      ? "rounded-sm bg-[var(--accent)] px-0.5 font-semibold text-[var(--on-accent)] ring-2 ring-[var(--warn)]"
+                      : "rounded-sm bg-[color-mix(in_srgb,var(--accent)_28%,transparent)] px-0.5 text-[var(--text)]"
+                  }
+                >
+                  {line.slice(at, at + keyword.length)}
+                </mark>,
+              );
+              from = at + keyword.length;
+            }
+            if (from < line.length) parts.push(line.slice(from));
+          }
+          return (
+            <div
+              key={i}
+              className={`flex gap-2 whitespace-pre-wrap break-words ${
+                lineHasCurrent ? "rounded bg-[var(--surface-alt)]" : ""
+              }`}
+            >
+              <span className="w-7 shrink-0 select-none text-right text-[11px] leading-5 text-[var(--dim)] md:w-10">
+                {i + 1}
+              </span>
+              <span className="min-w-0 flex-1">{isHit ? parts : line || " "}</span>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function FileDetail({
+  path,
+  file,
+  highlight,
+  resolvePath,
+  onOpenPath,
+  onBack,
+  backLabel,
+  onHome,
+  onCrumbGroup,
+  initialScroll,
+  onScrollChange,
+  onSaved,
+}: {
+  path: string;
+  file: MemFile | undefined;
+  highlight: { keyword: string; line: number } | null;
+  resolvePath: PathResolver;
+  onOpenPath: (path: string) => void;
+  onBack: () => void;
+  backLabel: string;
+  onHome: () => void;
+  onCrumbGroup: (group: string) => void;
+  initialScroll: number;
+  onScrollChange: (y: number) => void;
+  onSaved: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const query = useQuery({
+    queryKey: ["file", path],
+    queryFn: () => api.readFile({ path }),
+  });
+  const [mode, setMode] = useState<"preview" | "edit">("preview");
+  const [draft, setDraft] = useState<string | null>(null);
+  const [confirmingExit, setConfirmingExit] = useState(false);
+  const [saveError, setSaveError] = useState("");
+  const [savedMsg, setSavedMsg] = useState("");
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const startScroll = useRef(initialScroll);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const hitRefs = useRef<Array<HTMLElement | null>>([]);
+  // Arriving from a content search: show the highlighted plain-text view
+  // first (keyword marked, current hit scrolled into view); the 命中高亮
+  // toggle in the breadcrumb row switches back to rendered Markdown.
+  // 上一处/下一处 cycle through every occurrence (wrapping at both ends);
+  // currentHit is the occurrence index, reset when the file/keyword changes.
+  const [showHighlight, setShowHighlight] = useState(!!highlight);
+  const [currentHit, setCurrentHit] = useState(0);
+  useEffect(() => {
+    setCurrentHit(0);
+    hitRefs.current = [];
+  }, [path, highlight?.keyword]);
+
+  useEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollTop = startScroll.current;
+  }, []);
+
+  const save = useMutation({
+    mutationFn: (content: string) => api.saveFile({ path, content }),
+    onSuccess: (result) => {
+      if (!result.ok) {
+        setSaveError(result.error || "保存失败。");
+        return;
+      }
+      const msg = result.note
+        ? `${path} ${result.note}`
+        : `已保存 ${path}（${fmtSize(result.sizeBytes)}）${result.backupPath ? `，原文件备份在 ${result.backupPath}` : ""}。`;
+      setSavedMsg(msg);
+      setSaveError("");
+      setConfirmingExit(false);
+      setDraft(null);
+      setMode("preview");
+      queryClient.invalidateQueries({ queryKey: ["file", path] });
+      onSaved();
+    },
+    onError: (e) => {
+      setSaveError(e instanceof Error ? e.message : "保存失败，请重试。");
+    },
+  });
+
+  const content = draft ?? query.data?.content ?? "";
+  const dirty = draft !== null && draft !== (query.data?.content ?? "");
+  const readonly = query.data?.readonly ?? file?.readonly ?? false;
+  const isMarkdown = path.endsWith(".md");
+
+  // Every occurrence of the search keyword in the current text (the draft
+  // while editing, so counts stay truthful as the user types).
+  const hits = useMemo(
+    () => (highlight ? findOccurrences(content, highlight.keyword) : []),
+    [content, highlight],
+  );
+  const clampedHit =
+    hits.length === 0 ? 0 : Math.min(currentHit, hits.length - 1);
+  const currentOccurrence = hits[clampedHit];
+
+  const registerHitRef = (index: number, el: HTMLElement | null) => {
+    hitRefs.current[index] = el;
+  };
+  const scrollToHit = (index: number) => {
+    hitRefs.current[index]?.scrollIntoView({ block: "center" });
+  };
+  // Preview: keep the current occurrence centred whenever it changes or
+  // the highlight view (re)opens / content first loads.
+  const contentLoaded = !!query.data && !query.data.error;
+  useEffect(() => {
+    if (mode !== "preview" || !showHighlight || !highlight || !contentLoaded)
+      return;
+    const t = setTimeout(() => scrollToHit(clampedHit), 60);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, showHighlight, highlight, contentLoaded, clampedHit]);
+
+  /** Editor jump: focus the textarea, select the occurrence text and
+      scroll its line to the middle of the editor. */
+  const jumpInEditor = (index: number) => {
+    const occ = hits[index];
+    const ta = textareaRef.current;
+    if (!occ || !highlight || !ta) return;
+    ta.focus({ preventScroll: true });
+    ta.setSelectionRange(occ.offset, occ.offset + highlight.keyword.length);
+    const lineHeight =
+      parseFloat(getComputedStyle(ta).lineHeight) || 20;
+    ta.scrollTop = Math.max(
+      0,
+      (occ.line - 1) * lineHeight - ta.clientHeight / 2,
+    );
+  };
+
+  /** 上一处/下一处 with wrap-around; works in preview (switches to the
+      highlight view) and in edit mode (selects the occurrence). */
+  const goToHit = (delta: 1 | -1) => {
+    if (!highlight || hits.length === 0) return;
+    const next =
+      (clampedHit + delta + hits.length) % hits.length;
+    setCurrentHit(next);
+    if (mode === "edit") {
+      setTimeout(() => jumpInEditor(next), 30);
+    } else {
+      setShowHighlight(true);
+      // If the highlight view was already open the effect above scrolls;
+      // scroll directly too in case the index wrapped to the same value
+      // (single occurrence).
+      setTimeout(() => scrollToHit(next), 80);
+    }
+  };
+
+  // Enter = 下一处, Shift+Enter = 上一处. Never intercept while editing
+  // or typing in any field, and not while a confirm dialog is open.
+  useEffect(() => {
+    if (!highlight || hits.length === 0 || mode !== "preview") return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Enter" || e.isComposing) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.closest("input, textarea, select, [contenteditable='true']")
+      )
+        return;
+      if (confirmingExit) return;
+      e.preventDefault();
+      goToHit(e.shiftKey ? -1 : 1);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  });
+
+  /** 退出编辑回到预览；有未保存修改时先弹确认，确认后丢弃修改。 */
+  const exitEdit = () => {
+    if (dirty) {
+      setConfirmingExit(true);
+      return;
+    }
+    setDraft(null);
+    setSaveError("");
+    setMode("preview");
+  };
+  const confirmExit = () => {
+    setConfirmingExit(false);
+    setDraft(null);
+    setSaveError("");
+    setMode("preview");
+  };
+
+  const crumbs = [
+    { label: "记忆文件", onClick: onHome },
+    ...(file ? [{ label: file.group, onClick: () => onCrumbGroup(file.group) }] : []),
+    { label: fileName(path) },
+  ];
+
+  return (
+    <section aria-label={`文件详情 ${path}`} className="flex min-h-0 flex-1 flex-col">
+      {/* Fixed header: breadcrumb + meta + tabs never scroll away. */}
+      <div className="shrink-0 border-b border-[var(--border)] pb-2 pt-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="min-w-0 flex-1">
+            <DetailBreadcrumb crumbs={crumbs} onBack={onBack} backLabel={backLabel} onHome={onHome} />
+          </div>
+          {/* 面包屑行最右侧互斥显示：预览时只显示「编辑」（命中高亮是
+              预览内的附加入口）；编辑时显示「保存」+「退出」，保存靠左。
+              只读文件不显示编辑按钮。 */}
+          <div className="ml-auto flex shrink-0 items-center gap-1.5">
+            {mode === "preview" ? (
+              <>
+                {highlight && (
+                  <button
+                    type="button"
+                    aria-pressed={showHighlight}
+                    onClick={() => setShowHighlight((v) => !v)}
+                    className={showHighlight ? BTN_PRIMARY : BTN_GHOST}
+                  >
+                    命中高亮
+                  </button>
+                )}
+                {!readonly && !file?.truncated && (
+                  <button
+                    type="button"
+                    disabled={!query.data || !!query.data.error}
+                    onClick={() => {
+                      setMode("edit");
+                      setShowHighlight(false);
+                      setSavedMsg("");
+                    }}
+                    className={BTN_PRIMARY}
+                  >
+                    编辑
+                  </button>
+                )}
+              </>
+            ) : (
+              <>
+                {dirty && (
+                  <span className="text-xs text-[var(--warn)]">未保存</span>
+                )}
+                <button
+                  type="button"
+                  disabled={!dirty || save.isPending}
+                  onClick={() => save.mutate(content)}
+                  className={`${BTN_PRIMARY} disabled:opacity-40`}
+                >
+                  {save.isPending ? "保存中…" : "保存"}
+                </button>
+                <button
+                  type="button"
+                  disabled={save.isPending}
+                  onClick={exitEdit}
+                  className={BTN_GHOST}
+                >
+                  退出
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+        <div className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+            <Tip
+              label={fileName(path)}
+              text={
+                path.endsWith("MEMORY.md") && !path.includes(".hermes")
+                  ? "MEMORY.md 只应放路由索引（什么场景引用什么记忆文件），正文写进对应主题文件，避免索引膨胀、自相矛盾。编辑保存前自动备份到记忆备份目录。"
+                  : path.includes("system_prompt.md")
+                    ? `system_prompt.md 是系统基础提示词快照、不是用户记忆正文，也不在 MEMORY.md 路由里。${OVERWRITE_NOTE}编辑保存前自动备份。`
+                    : file?.group === HERMES_GROUP
+                      ? HERMES_NOTE
+                      : `预览与编辑这个文件：保存前原文件自动备份到记忆备份目录，可在「记忆备份」里恢复。系统/派生/后台生成类文件${OVERWRITE_NOTE}`
+              }
+              mobileNote="none"
+              bare
+            >
+              <h2 className="font-serif-cn break-all text-base font-semibold md:text-lg">{fileName(path)}</h2>
+            </Tip>
+          {readonly && (
+            <span className={CHIP} style={{ background: "var(--surface-alt)", color: "var(--dim)" }}>
+              只读
+            </span>
+          )}
+          <span className="text-xs text-[var(--dim)]">
+            {fmtSize(query.data?.sizeBytes ?? file?.sizeBytes ?? 0)}
+            {file && file.chars > 0 && ` · ${file.chars} 字`}
+            {(query.data?.modifiedAt || file?.modifiedAt) &&
+              ` · 修改于 ${query.data?.modifiedAt || file?.modifiedAt}`}
+            {` · ${readonly ? "只读" : "可编辑"}`}
+          </span>
+        </div>
+        {highlight && (
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span
+              role="status"
+              aria-live="polite"
+              className="nav-wrap-text min-w-0 text-[13px] text-[var(--dim)]"
+            >
+              正文命中「{highlight.keyword}」
+              {hits.length > 0 && currentOccurrence
+                ? ` · 第 ${clampedHit + 1} / 共 ${hits.length} 处 · 第 ${currentOccurrence.line} 行`
+                : " · 共 0 处"}
+            </span>
+            <span className="ml-auto flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                disabled={hits.length === 0}
+                onClick={() => goToHit(-1)}
+                aria-label={`上一处命中「${highlight.keyword}」`}
+                className={`${BTN_GHOST_SM} min-h-11 disabled:opacity-40 md:min-h-0`}
+              >
+                上一处
+              </button>
+              <button
+                type="button"
+                disabled={hits.length === 0}
+                onClick={() => goToHit(1)}
+                aria-label={`下一处命中「${highlight.keyword}」`}
+                className={`${BTN_GHOST_SM} min-h-11 disabled:opacity-40 md:min-h-0`}
+              >
+                下一处
+              </button>
+            </span>
+            {mode === "preview" && hits.length > 0 && (
+              <span className="hidden text-[11px] text-[var(--dim)] md:inline">
+                Enter 下一处 · Shift+Enter 上一处
+              </span>
+            )}
+          </div>
+        )}
+        <p
+          className={`mt-0.5 truncate text-[13px] text-[var(--dim)] ${mode === "edit" ? "hidden md:block" : ""}`}
+          title={file?.scene ? `${path} · ${file.scene}` : path}
+        >
+          <span className="font-path">{path}</span>
+          {file?.scene && <span> · {file.scene}</span>}
+        </p>
+        {file?.truncated && (
+          <p className="mt-1.5 rounded-md bg-[var(--surface-alt)] px-3 py-1.5 text-[13px] text-[var(--warn)]">
+            这个文件太大，空间快照只带入了部分内容，为免保存时丢失其余部分，这里不能编辑；请让 Muse 在本机直接修改。
+          </p>
+        )}
+        {savedMsg && (
+          <p role="status" className="mt-1.5 rounded-md bg-[var(--surface-alt)] px-3 py-1.5 text-sm">
+            {savedMsg}
+          </p>
+        )}
+        {saveError && mode === "edit" && (
+          <p role="alert" className="mt-1.5 rounded-md bg-[var(--surface-alt)] px-3 py-1.5 text-sm text-[var(--accent)]">
+            {saveError}
+          </p>
+        )}
+      </div>
+
+      {/* Scroll container below the breadcrumb header. */}
+      <div
+        ref={scrollRef}
+        onScroll={(e) => onScrollChange(e.currentTarget.scrollTop)}
+        className={`scroll-thin min-h-0 flex-1 overscroll-contain ${
+          mode === "edit" ? "flex flex-col overflow-hidden py-2" : "overflow-y-auto py-3"
+        }`}
+      >
+        {query.isPending && <p className="text-[var(--dim)]">正在打开…</p>}
+        {query.data?.error && (
+          <p role="alert" className="text-[var(--accent)]">
+            {query.data.error}
+          </p>
+        )}
+        {query.data && !query.data.error && mode === "preview" && showHighlight && highlight ? (
+          <HighlightedText
+            text={query.data.content}
+            keyword={highlight.keyword}
+            currentHit={clampedHit}
+            registerHitRef={registerHitRef}
+          />
+        ) : query.data && !query.data.error && mode === "preview" ? (
+          <div className={`${CARD} px-3 py-3`}>
+            {isMarkdown ? (
+              <Markdown text={query.data.content} resolvePath={resolvePath} onOpenPath={onOpenPath} />
+            ) : (
+              <pre className="font-path overflow-x-auto whitespace-pre-wrap break-words text-[13px] leading-relaxed [overflow-wrap:anywhere]">
+                {query.data.content}
+              </pre>
+            )}
+          </div>
+        ) : null}
+        {query.data && !query.data.error && mode === "edit" && !readonly && (
+          <textarea
+            ref={textareaRef}
+            aria-label={`编辑 ${path}`}
+            {...FIELDS.saveFile.content}
+            value={content}
+            onChange={(e) => {
+              setDraft(e.target.value);
+              setSavedMsg("");
+            }}
+            autoCapitalize="off"
+            autoCorrect="off"
+            spellCheck={false}
+            className="font-path scroll-thin min-h-0 w-full flex-1 resize-none overflow-y-auto rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-3 text-base leading-relaxed md:text-[13px]"
+          />
+        )}
+      </div>
+
+      <div aria-hidden="true" className="pb-safe shrink-0" />
+
+      {/* 退出编辑且有未保存修改时的确认弹窗 */}
+      {confirmingExit && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 sm:items-center sm:p-4"
+          onClick={() => setConfirmingExit(false)}
+        >
+          <div
+            role="alertdialog"
+            aria-modal="true"
+            aria-label="确认退出编辑"
+            className="scroll-thin max-h-[85dvh] w-full max-w-sm overflow-y-auto overscroll-contain rounded-t-lg border border-[var(--border)] bg-[var(--bg)] px-4 py-4 shadow-xl sm:rounded-lg"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <p className="text-base md:text-sm">有未保存修改，确认退出？</p>
+            <p className="mt-1 text-[13px] text-[var(--dim)]">
+              退出后本次修改会被丢弃，文件保持原样。
+            </p>
+            <div className="mt-4 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmingExit(false)}
+                className={`${BTN_GHOST} flex-1 sm:flex-none`}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={confirmExit}
+                className={`${BTN_PRIMARY} flex-1 sm:flex-none`}
+              >
+                确认退出
+              </button>
+            </div>
+            <div aria-hidden="true" className="pb-safe" />
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
+/* ---------------- 定时任务面板与详情 ---------------- */
+
+function HookStatusChips({ hook }: { hook: Hook }) {
+  return (
+    <>
+      <span
+        className={CHIP}
+        style={{
+          background: "var(--surface-alt)",
+          color: hook.enabled ? "var(--ok)" : "var(--accent)",
+        }}
+      >
+        {hook.enabled === null ? "状态未知" : hook.enabled ? "启用中" : "已停用"}
+      </span>
+      {hook.desiredEnabled !== null && (
+        <span className={CHIP} style={{ background: "var(--surface-alt)", color: "var(--warn)" }}>
+          待生效：{hook.desiredEnabled ? "启用" : "停用"}
+        </span>
+      )}
+    </>
+  );
+}
+
+function HookPanel({
+  hooks,
+  onOpenHook,
+  initialScroll,
+  onScrollChange,
+}: {
+  hooks: Hook[];
+  onOpenHook: (id: string) => void;
+  initialScroll: number;
+  onScrollChange: (y: number) => void;
+}) {
+  const { scrollRef, handleScroll } = useScrollRestore(initialScroll, onScrollChange);
+  const enabledCount = hooks.filter((h) => h.enabled).length;
+  const latestFormal = hooks.reduce(
+    (max, h) => (h.lastFormalAt > max ? h.lastFormalAt : max),
+    "",
+  );
+  return (
+    <section aria-label="定时任务" className="mt-2 flex min-h-0 flex-1 flex-col md:mt-0">
+      <div className="flex shrink-0 flex-wrap items-baseline gap-x-2">
+        <Tip label="定时任务说明" text={"两个记忆钩子每小时轮询一次（上次自动触发），到正式窗口才真正扫描：旁聊清理 00:30、架构审计 01:10（UTC）。上次正式扫描是真正执行的那次及结果，下次预计是下一个正式窗口。\n启停先记录意愿并唤醒 Muse 生效，生效前显示「待生效」；真实状态以钩子定义为准。\n旁聊清理与限制文案扫描共用同一白名单：白名单条目两边都排除，行内「授权」字样不算确认。"}>
+          <h2 className="font-serif-cn text-base font-semibold">定时任务</h2>
+        </Tip>
+        <span className="min-w-0 md:truncate text-xs text-[var(--dim)]" role="status">
+          {hooks.length} 个任务 · 启用中 {enabledCount}
+          {latestFormal && ` · 最近正式扫描 ${latestFormal}`}
+        </span>
+      </div>
+      <div
+        ref={scrollRef}
+        onScroll={handleScroll}
+        className="scroll-thin mt-2 grid min-h-0 flex-1 content-start gap-2 overflow-y-auto overscroll-contain pr-1 sm:grid-cols-2"
+      >
+        {hooks.map((h) => (
+          <button
+            key={h.id}
+            type="button"
+            onClick={() => onOpenHook(h.id)}
+            aria-label={`打开任务详情 ${h.name}`}
+            className={`${CARD} px-3 py-3.5 text-left transition-colors hover:bg-[var(--surface-alt)] md:py-2.5`}
+          >
+            <span className="flex flex-wrap items-center gap-2">
+              <span className="font-serif-cn text-base font-semibold">{h.name}</span>
+              <HookStatusChips hook={h} />
+            </span>
+            <span className="mt-1 block text-sm text-[var(--dim)]">{h.triggerDesc}</span>
+            <span className="mt-1 block text-sm">
+              上次正式扫描：{h.lastFormalAt || "暂无记录"}
+              {h.lastFormalResult && <span className="text-[var(--dim)]"> · {h.lastFormalResult}</span>}
+            </span>
+            <span className="mt-0.5 block text-sm text-[var(--dim)]">
+              下次预计：{h.nextFormalAt || "—（已停用）"}
+            </span>
+          </button>
+        ))}
+      </div>
+      {hooks.length === 0 && (
+        <p className={`mt-2 shrink-0 ${CARD} px-4 py-6 text-center text-sm text-[var(--dim)]`}>
+          暂无任务数据，请先同步快照。
+        </p>
+      )}
+    </section>
+  );
+}
+
+function HookDetail({
+  hook,
+  runs,
+  resolvePath,
+  onOpenPath,
+  onBack,
+  backLabel,
+  onHome,
+  onCrumbHooks,
+  initialScroll,
+  onScrollChange,
+  invalidate,
+  onWakeCleanup,
+  onWakeAudit,
+}: {
+  hook: Hook;
+  runs: Run[];
+  resolvePath: PathResolver;
+  onOpenPath: (path: string) => void;
+  onBack: () => void;
+  backLabel: string;
+  onHome: () => void;
+  onCrumbHooks: () => void;
+  initialScroll: number;
+  onScrollChange: (y: number) => void;
+  invalidate: () => void;
+  onWakeCleanup: () => void;
+  onWakeAudit: () => void;
+}) {
+  const [notice, setNotice] = useState("");
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const startScroll = useRef(initialScroll);
+  useEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollTop = startScroll.current;
+  }, []);
+
+  const toggle = useMutation({
+    mutationFn: (enabled: boolean) =>
+      api.setHookDesired({
+        hookId: hook.id as "side-chat-memory-daily-cleanup" | "memory-architecture-audit",
+        enabled,
+      }),
+    onSuccess: (_r, enabled) => {
+      setNotice(`已记录${enabled ? "启用" : "停用"}「${hook.name}」的意愿，并唤醒 Muse 执行生效。`);
+      invalidate();
+    },
+    onError: (e) => setNotice(e instanceof Error ? e.message : "操作失败，请重试。"),
+  });
+
+  const relatedRuns = runs.filter((r) => r.kind === "toggle" && r.input.startsWith(hook.id));
+  const pathButton = (p: string) =>
+    resolvePath(p) ? (
+      <button
+        type="button"
+        onClick={() => onOpenPath(resolvePath(p) ?? p)}
+        aria-label={`打开 ${p}`}
+        className="font-path inline-flex min-h-11 items-center break-all rounded py-1.5 text-left text-[13px] text-[var(--accent)] underline decoration-dotted underline-offset-2 md:min-h-0 md:py-0"
+      >
+        {p}
+      </button>
+    ) : (
+      <span className="font-path break-all text-[13px]">{p}</span>
+    );
+
+  return (
+    <section aria-label={`任务详情 ${hook.name}`} className="flex min-h-0 flex-1 flex-col">
+      <div className="shrink-0 border-b border-[var(--border)] pb-2 pt-2">
+        <DetailBreadcrumb
+          crumbs={[{ label: "定时任务", onClick: onCrumbHooks }, { label: hook.name }]}
+          onBack={onBack}
+          backLabel={backLabel}
+          onHome={onHome}
+        />
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+            <Tip
+              label={hook.name}
+              text={`${hook.triggerDesc}。上次自动触发是每小时轮询的时间，上次正式扫描是真正执行并产出结果的那次；启停先记录意愿并唤醒 Muse 生效，生效前显示「待生效」，真实状态以钩子定义为准。`}
+              mobileNote="none"
+              bare
+            >
+              <h2 className="font-serif-cn text-lg font-semibold">{hook.name}</h2>
+            </Tip>
+          <HookStatusChips hook={hook} />
+          <div className="flex w-full gap-2 md:ml-auto md:w-auto">
+            <button
+              type="button"
+              onClick={hook.id === "side-chat-memory-daily-cleanup" ? onWakeCleanup : onWakeAudit}
+              className={`${BTN_GHOST_SM} flex-1 md:flex-none`}
+            >
+              {hook.id === "side-chat-memory-daily-cleanup" ? "立即清理扫描" : "立即运行审计"}
+            </button>
+            <button
+              type="button"
+              disabled={toggle.isPending || hook.enabled === null}
+              onClick={() => toggle.mutate(!(hook.desiredEnabled ?? hook.enabled))}
+              aria-label={`${hook.enabled ? "停用" : "启用"}${hook.name}`}
+              className={`${BTN_GHOST_SM} flex-1 md:flex-none`}
+            >
+              {toggle.isPending ? "处理中…" : hook.enabled ? "停用" : "启用"}
+            </button>
+          </div>
+        </div>
+        {notice && (
+          <p role="status" className="mt-2 rounded-md bg-[var(--surface-alt)] px-3 py-2 text-sm">
+            {notice}
+          </p>
+        )}
+      </div>
+
+      <div
+        ref={scrollRef}
+        onScroll={(e) => onScrollChange(e.currentTarget.scrollTop)}
+        className="scroll-thin min-h-0 flex-1 overflow-y-auto overscroll-contain py-3"
+      >
+        <div className={`${CARD} px-3 py-3`}>
+          <dl className="space-y-1.5 text-sm">
+            <div>
+              <dt className="inline text-[var(--dim)]">触发方式：</dt>
+              <dd className="inline">{hook.triggerDesc}</dd>
+            </div>
+            <div>
+              <dt className="inline text-[var(--dim)]">脚本：</dt>
+              <dd className="inline">{pathButton(hook.scriptPath)}</dd>
+            </div>
+            {hook.extraPaths.map((p) => (
+              <div key={p}>
+                <dt className="inline text-[var(--dim)]">相关：</dt>
+                <dd className="inline">{pathButton(p)}</dd>
+              </div>
+            ))}
+            <div>
+              <dt className="inline text-[var(--dim)]">上次自动触发：</dt>
+              <dd className="inline">{hook.lastPollAt || "暂无记录"}</dd>
+            </div>
+            <div>
+              <dt className="inline text-[var(--dim)]">上次正式扫描：</dt>
+              <dd className="inline">
+                {hook.lastFormalAt || "暂无记录"}
+                {hook.lastFormalResult && ` · ${hook.lastFormalResult}`}
+              </dd>
+            </div>
+            <div>
+              <dt className="inline text-[var(--dim)]">下次预计正式扫描：</dt>
+              <dd className="inline">{hook.nextFormalAt || "—（已停用）"}</dd>
+            </div>
+          </dl>
+        </div>
+
+        {relatedRuns.length > 0 && (
+          <div className={`mt-2 ${CARD} px-3 py-3`}>
+            <h3 className="text-sm font-semibold text-[var(--dim)]">启停操作记录</h3>
+            <ul className="mt-2 space-y-2 text-sm">
+              {relatedRuns.map((r) => (
+                <li key={r.id}>
+                  <span className="text-[var(--dim)]">{r.createdAt}</span> {r.input}
+                  <RunStatusChip status={r.status} />
+                  {r.summary && (
+                    <div className="mt-1">
+                      <Markdown text={r.summary} resolvePath={resolvePath} onOpenPath={onOpenPath} />
+                    </div>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        <div className={`mt-2 ${CARD} px-3 py-3`}>
+          <h3 className="font-serif-cn text-base font-semibold">
+            最近触发记录（{hook.records.length} 条）
+          </h3>
+          {hook.records.length === 0 ? (
+            <p className="mt-2 text-sm text-[var(--dim)]">日志里暂无记录。</p>
+          ) : (
+            <ul className="mt-2 space-y-1.5 text-sm md:scroll-thin md:max-h-[45vh] md:overflow-y-auto md:overscroll-contain md:pr-1">
+              {hook.records.map((r, i) => (
+                <li key={`${r.at}-${i}`} className="flex flex-wrap gap-x-2 gap-y-0.5 py-0.5">
+                  <span className="font-path text-[13px] text-[var(--dim)]">{r.at}</span>
+                  <span className={r.dryRun ? "text-[var(--warn)]" : "font-medium"}>{r.label}</span>
+                  <span className="min-w-0 break-words text-[var(--dim)]">{r.result}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+/* ---------------- 任务记录面板 ---------------- */
+
+/* ---------------- 记忆备份面板与详情 ----------------
+   编辑保存 / 整理 / 修改记忆前，原文件自动备份到
+   ~/workspace/memory-tools/backups/。备份不会自动清空，只增不减；
+   在这里查看、恢复、删除或清空。恢复走 saveFile，当前文件会先再
+   备份一份，所以恢复本身也可撤销。 */
+
+function ConfirmDialog({
+  title,
+  body,
+  confirmLabel,
+  busy,
+  onCancel,
+  onConfirm,
+}: {
+  title: string;
+  body: string;
+  confirmLabel: string;
+  busy: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 sm:items-center sm:p-4"
+      onClick={onCancel}
+    >
+      <div
+        role="alertdialog"
+        aria-modal="true"
+        aria-label={title}
+        className="scroll-thin max-h-[85dvh] w-full max-w-sm overflow-y-auto overscroll-contain rounded-t-lg border border-[var(--border)] bg-[var(--bg)] px-4 py-4 shadow-xl sm:rounded-lg"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <p className="text-base font-medium md:text-sm">{title}</p>
+        <p className="mt-1 break-words text-[13px] text-[var(--dim)]">{body}</p>
+        <div className="mt-4 flex items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={onCancel}
+            disabled={busy}
+            className={`${BTN_GHOST} flex-1 sm:flex-none`}
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            onClick={onConfirm}
+            disabled={busy}
+            className={`${BTN_PRIMARY} flex-1 sm:flex-none`}
+          >
+            {busy ? "处理中…" : confirmLabel}
+          </button>
+        </div>
+        <div aria-hidden="true" className="pb-safe" />
+      </div>
+    </div>
+  );
+}
+
+/** Restore = read the backup, then saveFile back to its source path
+    (saveFile backs the current file up first, so restore is undoable). */
+function useRestoreBackup(invalidate: () => void) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (backup: Backup) => {
+      const read = await api.readBackup({ name: backup.name });
+      if (read.error) throw new Error(read.error);
+      const saved = await api.saveFile({ path: backup.sourcePath, content: read.content });
+      if (!saved.ok) throw new Error(saved.error || "恢复失败。");
+      return { backup, saved };
+    },
+    onSuccess: ({ backup }) => {
+      queryClient.invalidateQueries({ queryKey: ["file", backup.sourcePath] });
+      invalidate();
+    },
+  });
+}
+
+function restoreDoneMsg(backup: Backup, note: string, backupPath: string): string {
+  return note
+    ? `恢复 ${backup.sourcePath}：${note}`
+    : `已把备份 ${backup.name} 恢复到 ${backup.sourcePath}${backupPath ? `，恢复前的当前文件备份在 ${backupPath}` : ""}。`;
+}
+
+function BackupsPanel({
+  data,
+  onOpenBackup,
+  invalidate,
+  initialScroll,
+  onScrollChange,
+}: {
+  data: Overview;
+  onOpenBackup: (name: string) => void;
+  invalidate: () => void;
+  initialScroll: number;
+  onScrollChange: (y: number) => void;
+}) {
+  const { scrollRef, handleScroll } = useScrollRestore(initialScroll, onScrollChange);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [confirm, setConfirm] = useState<
+    | { type: "delete"; names: string[] }
+    | { type: "clear" }
+    | { type: "restore"; backup: Backup }
+    | null
+  >(null);
+  const [msg, setMsg] = useState("");
+  const [error, setError] = useState("");
+
+  const backups = data.backups;
+  // Selection only ever holds names that still exist.
+  const selectedExisting = selected.filter((n) => backups.some((b) => b.name === n));
+  const allSelected = backups.length > 0 && selectedExisting.length === backups.length;
+
+  const remove = useMutation({
+    mutationFn: (args: { names: string[]; all: boolean }) => api.deleteBackups(args),
+    onSuccess: (r) => {
+      if (!r.ok) {
+        setError(r.error || "删除失败。");
+        return;
+      }
+      setError("");
+      setSelected([]);
+      setConfirm(null);
+      setMsg(
+        `已删除 ${r.deleted.length} 个备份${r.failed.length > 0 ? `，${r.failed.length} 个未找到（可能已被删）` : ""}。${r.note}`,
+      );
+      invalidate();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "删除失败，请重试。"),
+  });
+  const restore = useRestoreBackup(invalidate);
+
+  const toggle = (name: string) =>
+    setSelected((prev) =>
+      prev.includes(name) ? prev.filter((n) => n !== name) : [...prev, name],
+    );
+
+  return (
+    <section aria-label="记忆备份" className="mt-2 flex min-h-0 flex-1 flex-col md:mt-0">
+      <div className="flex shrink-0 flex-wrap items-baseline gap-x-2">
+        <Tip
+          label="备份说明"
+          text={`每次在空间里编辑保存、或 Muse 整理/修改记忆前，原文件会自动备份到 ${data.backupDir}。备份不会自动清空，只增不减；不需要时在这里删除或清空（删除不可恢复）。恢复把备份写回原文件，写回前当前文件会再备份一份，所以恢复本身可撤销。来源未识别的备份不能一键恢复。`}
+        >
+          <h2 className="font-serif-cn text-base font-semibold">记忆备份</h2>
+        </Tip>
+        <span className="min-w-0 md:truncate text-xs text-[var(--dim)]" role="status">
+          {backups.length} 个备份 · 共 {fmtSize(data.backupTotalBytes)}
+          {backups[0] && ` · 最近备份 ${backups[0].modifiedAt}`}
+        </span>
+      </div>
+      <div className="mt-2 flex shrink-0 flex-wrap items-center gap-1.5">
+        <label className="flex min-h-11 items-center gap-2 py-2 pr-1 text-sm md:min-h-0 md:py-0">
+          <input
+            type="checkbox"
+            aria-label="全选备份"
+            checked={allSelected}
+            disabled={backups.length === 0}
+            onChange={(e) => setSelected(e.target.checked ? backups.map((b) => b.name) : [])}
+            className="h-5 w-5 accent-[var(--accent)] md:h-4 md:w-4"
+          />
+          全选
+        </label>
+        <span className="text-xs text-[var(--dim)]">已选 {selectedExisting.length} 个</span>
+        <button
+          type="button"
+          disabled={selectedExisting.length === 0 || remove.isPending}
+          onClick={() => setConfirm({ type: "delete", names: selectedExisting })}
+          className={`${BTN_GHOST_SM} flex-1 disabled:opacity-40 sm:flex-none`}
+        >
+          删除所选
+        </button>
+        <button
+          type="button"
+          disabled={backups.length === 0 || remove.isPending}
+          onClick={() => setConfirm({ type: "clear" })}
+          className="flex-1 rounded-md border border-[var(--accent)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--accent)] transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-40 sm:flex-none md:px-2.5 md:py-1"
+        >
+          清空全部备份
+        </button>
+      </div>
+
+      {msg && (
+        <p role="status" className="mt-2 shrink-0 rounded-md bg-[var(--surface-alt)] px-3 py-1.5 text-sm">
+          {msg}
+        </p>
+      )}
+      {error && (
+        <p role="alert" className="mt-2 shrink-0 rounded-md bg-[var(--surface-alt)] px-3 py-1.5 text-sm text-[var(--accent)]">
+          {error}
+        </p>
+      )}
+
+      {backups.length === 0 ? (
+        <p className={`mt-2 flex min-h-0 flex-1 items-center justify-center ${CARD} px-4 py-6 text-center text-sm text-[var(--dim)]`}>
+          还没有备份。编辑任意记忆文件并保存后，原文件会出现在这里。
+        </p>
+      ) : (
+        <ul
+          ref={scrollRef}
+          onScroll={handleScroll}
+          aria-label="备份列表滚动区"
+          className="scroll-thin mt-2 min-h-16 flex-1 space-y-1.5 overflow-y-auto overscroll-contain pb-1 pr-1"
+        >
+          {backups.map((b) => (
+            <li key={b.name} className={`${CARD} px-3 py-3 md:py-2`}>
+              <div className="flex items-start gap-2">
+                <input
+                  type="checkbox"
+                  aria-label={`选择备份 ${b.name}`}
+                  checked={selectedExisting.includes(b.name)}
+                  onChange={() => toggle(b.name)}
+                  className="mt-0.5 h-6 w-6 shrink-0 accent-[var(--accent)] md:mt-1 md:h-4 md:w-4"
+                />
+                <button
+                  type="button"
+                  onClick={() => onOpenBackup(b.name)}
+                  aria-label={`查看备份 ${b.name}`}
+                  className="min-w-0 flex-1 rounded-md text-left"
+                  style={{ minHeight: 0 }}
+                >
+                  <span className="font-path block break-all text-[13px] font-medium">
+                    {b.name}
+                  </span>
+                  <span className="mt-0.5 block text-xs text-[var(--dim)]">
+                    {b.sourcePath ? (
+                      <>
+                        来源 <span className="font-path">{b.sourcePath}</span>
+                      </>
+                    ) : (
+                      "来源未识别（不能一键恢复）"
+                    )}
+                    {` · ${fmtSize(b.sizeBytes)} · ${b.modifiedAt}`}
+                    {b.truncated && " · 内容较大未随快照推送"}
+                  </span>
+                </button>
+              </div>
+              <div className="mt-2 grid grid-cols-3 gap-1.5 sm:flex sm:flex-wrap md:mt-1.5 md:pl-6">
+                <button
+                  type="button"
+                  onClick={() => onOpenBackup(b.name)}
+                  aria-label={`查看 ${b.name}`}
+                  className={`${BTN_GHOST_SM} sm:flex-none`}
+                >
+                  查看
+                </button>
+                {b.sourcePath && !b.truncated && (
+                  <button
+                    type="button"
+                    disabled={restore.isPending}
+                    onClick={() => setConfirm({ type: "restore", backup: b })}
+                    aria-label={`恢复 ${b.name} 到 ${b.sourcePath}`}
+                    className={`${BTN_GHOST_SM} sm:flex-none`}
+                  >
+                    恢复
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={remove.isPending}
+                  onClick={() => setConfirm({ type: "delete", names: [b.name] })}
+                  aria-label={`删除备份 ${b.name}`}
+                  className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--accent)] transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-50 md:px-2.5 md:py-1"
+                >
+                  删除
+                </button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {confirm?.type === "delete" && (
+        <ConfirmDialog
+          title={`删除 ${confirm.names.length} 个备份？`}
+          body={`${confirm.names.join("、")}。删除后不可恢复，原记忆文件不受影响。`}
+          confirmLabel="确认删除"
+          busy={remove.isPending}
+          onCancel={() => setConfirm(null)}
+          onConfirm={() => remove.mutate({ names: confirm.names, all: false })}
+        />
+      )}
+      {confirm?.type === "clear" && (
+        <ConfirmDialog
+          title="清空全部记忆备份？"
+          body={`${data.backupDir} 下共 ${backups.length} 个备份（${fmtSize(data.backupTotalBytes)}）会被全部删除，不可恢复。原记忆文件不受影响，之后编辑仍会产生新备份。`}
+          confirmLabel="确认清空"
+          busy={remove.isPending}
+          onCancel={() => setConfirm(null)}
+          onConfirm={() => remove.mutate({ names: [], all: true })}
+        />
+      )}
+      {confirm?.type === "restore" && (
+        <ConfirmDialog
+          title="恢复这个备份？"
+          body={`把 ${confirm.backup.name} 写回 ${confirm.backup.sourcePath}。写回前当前文件会先自动备份一份，所以恢复后还能再恢复回来。`}
+          confirmLabel="确认恢复"
+          busy={restore.isPending}
+          onCancel={() => setConfirm(null)}
+          onConfirm={() =>
+            restore.mutate(confirm.backup, {
+              onSuccess: ({ backup, saved }) => {
+                setConfirm(null);
+                setError("");
+                setMsg(restoreDoneMsg(backup, saved.note, saved.backupPath));
+              },
+              onError: (e) => {
+                setConfirm(null);
+                setError(e instanceof Error ? e.message : "恢复失败，请重试。");
+              },
+            })
+          }
+        />
+      )}
+    </section>
+  );
+}
+
+function BackupDetail({
+  name,
+  backup,
+  backupDir,
+  resolvePath,
+  onOpenPath,
+  onBack,
+  backLabel,
+  onHome,
+  onCrumbBackups,
+  initialScroll,
+  onScrollChange,
+  invalidate,
+}: {
+  name: string;
+  backup: Backup | undefined;
+  backupDir: string;
+  resolvePath: PathResolver;
+  onOpenPath: (path: string) => void;
+  onBack: () => void;
+  backLabel: string;
+  onHome: () => void;
+  onCrumbBackups: () => void;
+  initialScroll: number;
+  onScrollChange: (y: number) => void;
+  invalidate: () => void;
+}) {
+  const query = useQuery({
+    queryKey: ["backup", name],
+    queryFn: () => api.readBackup({ name }),
+  });
+  const [confirm, setConfirm] = useState<"delete" | "restore" | null>(null);
+  const [msg, setMsg] = useState("");
+  const [error, setError] = useState("");
+  const { scrollRef, handleScroll } = useScrollRestore(initialScroll, onScrollChange);
+  const restore = useRestoreBackup(invalidate);
+  const remove = useMutation({
+    mutationFn: () => api.deleteBackups({ names: [name], all: false }),
+    onSuccess: (r) => {
+      if (!r.ok) {
+        setConfirm(null);
+        setError(r.error || "删除失败。");
+        return;
+      }
+      invalidate();
+      onBack();
+    },
+    onError: (e) => {
+      setConfirm(null);
+      setError(e instanceof Error ? e.message : "删除失败，请重试。");
+    },
+  });
+
+  const sourcePath = query.data?.sourcePath || backup?.sourcePath || "";
+  const truncated = query.data?.truncated ?? backup?.truncated ?? false;
+  const isMarkdown = name.includes(".md");
+  const crumbs = [
+    { label: "记忆文件", onClick: onHome },
+    { label: "记忆备份", onClick: onCrumbBackups },
+    { label: name },
+  ];
+
+  return (
+    <section aria-label={`备份详情 ${name}`} className="flex min-h-0 flex-1 flex-col">
+      <div className="shrink-0 border-b border-[var(--border)] pb-2 pt-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="min-w-0 flex-1">
+            <DetailBreadcrumb crumbs={crumbs} onBack={onBack} backLabel={backLabel} onHome={onHome} />
+          </div>
+          <div className="ml-auto flex shrink-0 items-center gap-1.5">
+            {sourcePath && !truncated && backup && (
+              <button
+                type="button"
+                disabled={restore.isPending || !query.data || !!query.data.error}
+                onClick={() => setConfirm("restore")}
+                className={BTN_PRIMARY}
+              >
+                恢复
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={remove.isPending}
+              onClick={() => setConfirm("delete")}
+              className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 text-sm text-[var(--accent)] transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-50 md:px-3 md:py-1.5"
+            >
+              删除备份
+            </button>
+          </div>
+        </div>
+        <h2 className="font-path mt-2 break-all text-sm font-semibold md:text-base">{name}</h2>
+        <p className="mt-0.5 text-xs text-[var(--dim)]">
+          {fmtSize(query.data?.sizeBytes ?? backup?.sizeBytes ?? 0)}
+          {(query.data?.modifiedAt || backup?.modifiedAt) &&
+            ` · 备份于 ${query.data?.modifiedAt || backup?.modifiedAt}`}
+          {sourcePath ? (
+            <>
+              {" · 来源 "}
+              <button
+                type="button"
+                onClick={() => onOpenPath(sourcePath)}
+                className="font-path inline-flex min-h-11 items-center break-all py-1 text-left text-[var(--accent)] underline decoration-dotted underline-offset-2 md:min-h-0 md:py-0"
+              >
+                {sourcePath}
+              </button>
+            </>
+          ) : (
+            " · 来源未识别（不能一键恢复）"
+          )}
+        </p>
+        <p className="font-path mt-0.5 truncate text-xs text-[var(--dim)]" title={`${backupDir}${name}`}>
+          {backupDir}
+          {name}
+        </p>
+        {msg && (
+          <p role="status" className="mt-1.5 rounded-md bg-[var(--surface-alt)] px-3 py-1.5 text-sm">
+            {msg}
+          </p>
+        )}
+        {error && (
+          <p role="alert" className="mt-1.5 rounded-md bg-[var(--surface-alt)] px-3 py-1.5 text-sm text-[var(--accent)]">
+            {error}
+          </p>
+        )}
+      </div>
+
+      <div
+        ref={scrollRef}
+        onScroll={handleScroll}
+        className="scroll-thin min-h-0 flex-1 overflow-y-auto overscroll-contain py-3"
+      >
+        {query.isPending && <p className="text-[var(--dim)]">正在打开备份…</p>}
+        {query.data?.error && (
+          <p role="alert" className="text-[var(--accent)]">
+            {query.data.error}
+          </p>
+        )}
+        {query.data && !query.data.error && (
+          <div className={`${CARD} px-3 py-3`}>
+            {isMarkdown ? (
+              <Markdown text={query.data.content} resolvePath={resolvePath} onOpenPath={onOpenPath} />
+            ) : (
+              <pre className="font-path overflow-x-auto whitespace-pre-wrap break-words text-[13px] leading-relaxed [overflow-wrap:anywhere]">
+                {query.data.content}
+              </pre>
+            )}
+          </div>
+        )}
+      </div>
+      <div aria-hidden="true" className="pb-safe shrink-0" />
+
+      {confirm === "delete" && (
+        <ConfirmDialog
+          title="删除这个备份？"
+          body={`${name} 会被删除，不可恢复。原记忆文件不受影响。`}
+          confirmLabel="确认删除"
+          busy={remove.isPending}
+          onCancel={() => setConfirm(null)}
+          onConfirm={() => remove.mutate()}
+        />
+      )}
+      {confirm === "restore" && backup && (
+        <ConfirmDialog
+          title="恢复这个备份？"
+          body={`把 ${name} 写回 ${sourcePath}。写回前当前文件会先自动备份一份，所以恢复后还能再恢复回来。`}
+          confirmLabel="确认恢复"
+          busy={restore.isPending}
+          onCancel={() => setConfirm(null)}
+          onConfirm={() =>
+            restore.mutate({ ...backup, sourcePath }, {
+              onSuccess: ({ backup: b, saved }) => {
+                setConfirm(null);
+                setError("");
+                setMsg(restoreDoneMsg(b, saved.note, saved.backupPath));
+              },
+              onError: (e) => {
+                setConfirm(null);
+                setError(e instanceof Error ? e.message : "恢复失败，请重试。");
+              },
+            })
+          }
+        />
+      )}
+    </section>
+  );
+}
+
+/* ---------------- 限制文案扫描 + 白名单 ----------------
+   旁聊清理钩子只扫旁聊标记条目、见授权字样就保留，助手拒绝/限制
+   话术被记进记忆后扫不到也清不掉。这里对全部记忆文件（含用户自
+   定义记忆）按拒绝/限制模式库逐行扫描，命中全部列出由用户勾选：
+   删除选中（确认后唤醒 Muse 真实删行、删前备份、结果回写）或
+   加入白名单（用户主动确认保留，下次扫描自动排除）。行内带「用
+   户确认/授权」字样不算确认；扫描是启发式的，正常规则也会命中，
+   永不自动删除。 */
+
+const RESTRICTION_PATTERN_INFO: Array<{ label: string; desc: string }> = [
+  { label: "拒绝话术", desc: "抱歉…不能/无法、我不能/无法、拒绝提供/回答/协助、恕难、无能为力" },
+  { label: "禁止/不得", desc: "禁止、不得、严禁、不允许、不许、不准、切勿、绝不、永不" },
+  { label: "不要/不能", desc: "不要、不能、无法、没法、不可以、不应该" },
+  { label: "限制/边界", desc: "限制、边界、上限、封顶、降频、节流" },
+  { label: "合规/审核", desc: "合规、政策、审核、违规、敏感、风控、审查、内容政策" },
+  {
+    label: "英文拒绝/限制",
+    desc: "cannot / can't / refuse / not allowed / prohibited / forbidden / must not / policy / compliance",
+  },
+];
+
+function RestrictPanel({
+  data,
+  scanState,
+  setScanState,
+  onOpenFile,
+  onOpenWhitelist,
+  invalidate,
+  initialScroll,
+  onScrollChange,
+}: {
+  data: Overview;
+  scanState: ScanState;
+  setScanState: (updater: (prev: ScanState) => ScanState) => void;
+  onOpenFile: (path: string, highlight?: { keyword: string; line: number } | null) => void;
+  onOpenWhitelist: () => void;
+  invalidate: () => void;
+  initialScroll: number;
+  onScrollChange: (y: number) => void;
+}) {
+  const { scrollRef, handleScroll } = useScrollRestore(initialScroll, onScrollChange);
+  const [labelFilter, setLabelFilter] = useState<string[]>([]);
+  const [textFilter, setTextFilter] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const result = scanState.result;
+  const selectedSet = useMemo(() => new Set(scanState.selected), [scanState.selected]);
+
+  const scan = useMutation({
+    mutationFn: (includeScripts: boolean) => api.scanRestrictions({ includeScripts }),
+    onSuccess: (r) => {
+      if (r.error) {
+        setScanState((prev) => ({ ...prev, error: r.error, notice: "" }));
+        return;
+      }
+      setScanState((prev) => ({
+        ...prev,
+        result: r,
+        selected: prev.selected.filter((h) => r.hits.some((hit) => hit.hash === h)),
+        error:
+          r.prunedWhitelist > 0 && !r.pruneSyncOk
+            ? `失效白名单已清理，但同步到旁聊钩子失败：${r.pruneSyncError}（扫描侧已生效，钩子侧未同步）。`
+            : "",
+        notice: `扫描完成：${r.scannedFiles} 个文件命中 ${r.totalHits} 条，已排除白名单 ${r.excludedWhitelist} 条（快照 ${r.snapshotAt}）。${r.prunedWhitelist > 0 ? `已清理失效白名单 ${r.prunedWhitelist} 条。` : ""}`,
+      }));
+      if (r.prunedWhitelist > 0) invalidate();
+    },
+    onError: (e) =>
+      setScanState((prev) => ({
+        ...prev,
+        error: e instanceof Error ? e.message : "扫描失败，请重试。",
+        notice: "",
+      })),
+  });
+
+  const addWhitelist = useMutation({
+    mutationFn: (items: ScanHit[]) =>
+      api.addToWhitelist({
+        items: items.map((h) => ({ hash: h.hash, path: h.path, line: h.line, text: h.text })),
+      }),
+    onSuccess: (r, items) => {
+      if (!r.ok) {
+        setScanState((prev) => ({ ...prev, error: r.error || "加入白名单失败。", notice: "" }));
+        return;
+      }
+      const gone = new Set(items.map((h) => h.hash));
+      setScanState((prev) => ({
+        ...prev,
+        result: prev.result
+          ? {
+              ...prev.result,
+              hits: prev.result.hits.filter((h) => !gone.has(h.hash)),
+              totalHits: Math.max(0, prev.result.totalHits - r.added),
+              excludedWhitelist: prev.result.excludedWhitelist + r.added,
+            }
+          : prev.result,
+        selected: prev.selected.filter((h) => !gone.has(h)),
+        error: r.syncOk ? "" : `白名单已更新，但同步到旁聊钩子失败：${r.syncError}（扫描排除已生效，钩子侧未同步，请稍后在白名单页增删一条重试或看任务记录）。`,
+        notice: r.syncOk
+          ? `已把 ${r.added} 条加入白名单，扫描与旁聊清理都自动排除；已唤醒 Muse 同步白名单到钩子，进度见任务记录「白名单同步」。`
+          : `已把 ${r.added} 条加入白名单。`,
+      }));
+      invalidate();
+    },
+    onError: (e) =>
+      setScanState((prev) => ({
+        ...prev,
+        error: e instanceof Error ? e.message : "加入白名单失败，请重试。",
+        notice: "",
+      })),
+  });
+
+  const deleteLines = useMutation({
+    mutationFn: (items: ScanHit[]) =>
+      api.deleteRestrictionLines({
+        items: items.map((h) => ({ hash: h.hash, path: h.path, line: h.line, text: h.text })),
+      }),
+    onSuccess: (r, items) => {
+      setConfirmDelete(false);
+      if (!r.ok) {
+        // 删除没真正启动：列表原样保留，如实报错。
+        setScanState((prev) => ({ ...prev, error: r.error || "删除失败，未删除任何条目。", notice: "" }));
+        return;
+      }
+      setScanState((prev) => ({
+        ...prev,
+        pendingRunId: r.runId,
+        error: "",
+        notice: `已唤醒 Muse 删除选中的 ${items.length} 条（逐文件先备份到记忆备份目录），完成后自动重新扫描；进度见任务记录。`,
+      }));
+      invalidate();
+    },
+    onError: (e) => {
+      setConfirmDelete(false);
+      setScanState((prev) => ({
+        ...prev,
+        error: e instanceof Error ? e.message : "删除失败，未删除任何条目。",
+        notice: "",
+      }));
+    },
+  });
+
+  // 删除任务完成后自动重扫（快照已被 Muse 刷新）；失败则保留列表报错。
+  const pendingRun = scanState.pendingRunId
+    ? data.runs.find((r) => r.id === scanState.pendingRunId)
+    : undefined;
+  useEffect(() => {
+    if (!pendingRun || pendingRun.status === "running") return;
+    if (scanState.handledRunId === pendingRun.id) return;
+    if (pendingRun.status === "done") {
+      setScanState((prev) => ({
+        ...prev,
+        pendingRunId: null,
+        handledRunId: pendingRun.id,
+        selected: [],
+        error: "",
+        notice: `删除完成：${pendingRun.summary || "已删除选中条目。"} 正在重新扫描…`,
+      }));
+      scan.mutate(scanState.includeScripts);
+    } else {
+      setScanState((prev) => ({
+        ...prev,
+        pendingRunId: null,
+        handledRunId: pendingRun.id,
+        error: `删除失败，列表已保留：${pendingRun.summary || "Muse 未能完成删除。"}`,
+        notice: "",
+      }));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingRun?.id, pendingRun?.status]);
+
+  const labelCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const h of result?.hits ?? [])
+      for (const l of h.labels) map.set(l, (map.get(l) ?? 0) + 1);
+    return map;
+  }, [result]);
+
+  const visibleHits = useMemo(() => {
+    const needle = textFilter.trim().toLowerCase();
+    return (result?.hits ?? []).filter(
+      (h) =>
+        (labelFilter.length === 0 || h.labels.some((l) => labelFilter.includes(l))) &&
+        (!needle || h.text.toLowerCase().includes(needle) || h.path.toLowerCase().includes(needle)),
+    );
+  }, [result, labelFilter, textFilter]);
+
+  const grouped = useMemo(() => {
+    const map = new Map<string, ScanHit[]>();
+    for (const h of visibleHits) {
+      const list = map.get(h.path);
+      if (list) list.push(h);
+      else map.set(h.path, [h]);
+    }
+    return [...map.entries()];
+  }, [visibleHits]);
+
+  const selectedHits = useMemo(
+    () => (result?.hits ?? []).filter((h) => selectedSet.has(h.hash)),
+    [result, selectedSet],
+  );
+  const selectedFiles = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const h of selectedHits) map.set(h.path, (map.get(h.path) ?? 0) + 1);
+    return [...map.entries()];
+  }, [selectedHits]);
+
+  const toggleHit = (hash: string) =>
+    setScanState((prev) => ({
+      ...prev,
+      selected: prev.selected.includes(hash)
+        ? prev.selected.filter((h) => h !== hash)
+        : [...prev.selected, hash],
+    }));
+  const setSelected = (hashes: string[]) =>
+    setScanState((prev) => ({ ...prev, selected: hashes }));
+  const busy = scan.isPending || addWhitelist.isPending || deleteLines.isPending;
+  const deleting = scanState.pendingRunId !== null;
+
+  return (
+    <section aria-label="扫描限制文案" className="mt-2 flex min-h-0 flex-1 flex-col md:mt-0">
+      <div className="flex shrink-0 flex-wrap items-baseline gap-x-2 gap-y-1">
+        <Tip
+          label="扫描说明"
+          text={`扫描范围：快照里全部记忆文件（含 L0 常驻、主题、每日流水、人物页与用户自定义记忆；脚本与守卫默认不扫，可勾选包含）。命中是启发式的——你自己定的正常规则也会命中，所以永不自动删除，只列出来由你勾选：「删除选中」唤醒 Muse 逐文件备份后真实删行；「加入白名单」是你主动确认保留，下次扫描与旁聊清理都自动排除；白名单只在扫描时排除，条目原文被修改或删除后记录失效，会在扫描、打开白名单页、同步快照时自动清理，不用手动移除。条目里带「用户确认/授权」字样不算确认，照样列出。删除前先点「同步快照」确保扫的是最新内容。各模式词表：${RESTRICTION_PATTERN_INFO.map((p) => `${p.label}（${p.desc}）`).join("；")}。`}
+        >
+          <h2 className="font-serif-cn text-base font-semibold">扫描限制文案</h2>
+        </Tip>
+        <span className="nav-wrap-text text-xs text-[var(--dim)]" role="status">
+          {result
+            ? `${result.scannedFiles} 个文件 · 命中 ${result.totalHits} 条 · 已排除白名单 ${result.excludedWhitelist} 条 · 快照 ${result.snapshotAt}`
+            : `全部记忆文件逐行扫描 · 白名单 ${data.whitelistCount} 条`}
+        </span>
+        <button
+          type="button"
+          onClick={onOpenWhitelist}
+          aria-label="打开限制文案白名单管理"
+          className="ml-auto rounded text-xs text-[var(--accent)] underline decoration-dotted underline-offset-2"
+          style={{ minHeight: 0 }}
+        >
+          白名单管理（{data.whitelistCount}）
+        </button>
+      </div>
+
+      <div className="mt-2 flex shrink-0 flex-wrap items-center gap-1.5">
+        <button
+          type="button"
+          disabled={busy || deleting}
+          onClick={() => scan.mutate(scanState.includeScripts)}
+          aria-label="开始扫描限制文案"
+          className={`${BTN_PRIMARY} flex-1 sm:flex-none`}
+        >
+          {scan.isPending ? "扫描中…" : result ? "重新扫描" : "开始扫描"}
+        </button>
+        <label className="flex min-h-11 items-center gap-2 py-2 pr-1 text-sm md:min-h-0 md:py-0">
+          <input
+            type="checkbox"
+            aria-label="包含脚本与守卫文件"
+            checked={scanState.includeScripts}
+            onChange={(e) =>
+              setScanState((prev) => ({ ...prev, includeScripts: e.target.checked }))
+            }
+            className="h-5 w-5 accent-[var(--accent)] md:h-4 md:w-4"
+          />
+          包含脚本与守卫
+        </label>
+        {result && result.truncatedFiles > 0 && (
+          <span className="text-xs text-[var(--warn)]">
+            {result.truncatedFiles} 个超大文件快照已截断，只扫到带入部分
+          </span>
+        )}
+        {result?.capped && (
+          <span className="text-xs text-[var(--warn)]">
+            命中过多，只列出前 {result.hits.length} 条，处理后重新扫描
+          </span>
+        )}
+      </div>
+
+      {scanState.notice && (
+        <p role="status" className="mt-2 shrink-0 rounded-md bg-[var(--surface-alt)] px-3 py-1.5 text-sm">
+          {scanState.notice}
+        </p>
+      )}
+      {scanState.error && (
+        <p role="alert" className="mt-2 shrink-0 rounded-md bg-[var(--surface-alt)] px-3 py-1.5 text-sm text-[var(--accent)]">
+          {scanState.error}
+        </p>
+      )}
+      {deleting && (
+        <p role="status" className="mt-2 shrink-0 rounded-md bg-[var(--surface-alt)] px-3 py-1.5 text-sm">
+          Muse 正在备份并删除选中条目…完成后自动重新扫描。
+        </p>
+      )}
+
+      {!result ? (
+        <p className={`mt-2 flex min-h-0 flex-1 items-center justify-center ${CARD} px-4 py-6 text-center text-sm text-[var(--dim)]`}>
+          点「开始扫描」列出全部记忆文件里的拒绝/限制文案，逐条勾选删除或加入白名单。
+        </p>
+      ) : result.hits.length === 0 ? (
+        <p className={`mt-2 flex min-h-0 flex-1 items-center justify-center ${CARD} px-4 py-6 text-center text-sm text-[var(--dim)]`}>
+          本次扫描没有命中（已排除白名单 {result.excludedWhitelist} 条）。
+        </p>
+      ) : (
+        <>
+          <div className="mt-2 flex shrink-0 flex-wrap items-center gap-1.5" aria-label="按模式筛选">
+            {RESTRICTION_PATTERN_INFO.map((p) => {
+              const count = labelCounts.get(p.label) ?? 0;
+              const active = labelFilter.includes(p.label);
+              return (
+                <Tip
+                  key={p.label}
+                  label={p.label}
+                  text={`模式词表：${p.desc}。点按只显示命中此模式的条目，可多选叠加，再点取消；0 条的模式不可选。命中是启发式的，正常规则也会命中，勾选后才删除或加入白名单。`}
+                  mobileNote="none"
+                  bare
+                >
+                  <button
+                    type="button"
+                    aria-disabled={count === 0 || undefined}
+                    aria-pressed={active}
+                    aria-label={`筛选模式 ${p.label}，${count} 条`}
+                    onClick={() => {
+                      if (count === 0) return;
+                      setLabelFilter((prev) =>
+                        prev.includes(p.label)
+                          ? prev.filter((l) => l !== p.label)
+                          : [...prev, p.label],
+                      );
+                    }}
+                    className={`rounded-md border px-2.5 py-2 text-[13px] transition-colors md:py-1 ${
+                      count === 0 ? "opacity-40" : ""
+                    } ${
+                      active
+                        ? "border-transparent bg-[var(--accent)] font-medium text-[var(--on-accent)]"
+                        : "border-[var(--border)] bg-[var(--surface)]"
+                    }`}
+                  >
+                    {p.label} {count}
+                  </button>
+                </Tip>
+              );
+            })}
+            <input
+              type="search"
+              value={textFilter}
+              onChange={(e) => setTextFilter(e.target.value)}
+              placeholder="过滤原文或路径"
+              aria-label="过滤扫描结果原文或路径"
+              className="min-w-36 flex-1 rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm md:flex-none md:py-1.5"
+            />
+          </div>
+
+          <div className="mt-2 flex shrink-0 flex-wrap items-center gap-1.5">
+            <span className="text-xs text-[var(--dim)]" role="status">
+              显示 {visibleHits.length} 条 · 已选 {selectedHits.length} 条
+              {selectedFiles.length > 0 && `（${selectedFiles.length} 个文件）`}
+            </span>
+            <button
+              type="button"
+              disabled={busy || deleting || visibleHits.length === 0}
+              onClick={() =>
+                setSelected([...new Set([...scanState.selected, ...visibleHits.map((h) => h.hash)])])
+              }
+              className={`${BTN_GHOST_SM} disabled:opacity-40`}
+            >
+              全选显示
+            </button>
+            <button
+              type="button"
+              disabled={busy || deleting || visibleHits.length === 0}
+              onClick={() => {
+                const visible = new Set(visibleHits.map((h) => h.hash));
+                const next = new Set(scanState.selected);
+                for (const h of visible) {
+                  if (next.has(h)) next.delete(h);
+                  else next.add(h);
+                }
+                setSelected([...next]);
+              }}
+              className={`${BTN_GHOST_SM} disabled:opacity-40`}
+            >
+              反选显示
+            </button>
+            <button
+              type="button"
+              disabled={busy || deleting || scanState.selected.length === 0}
+              onClick={() => setSelected([])}
+              className={`${BTN_GHOST_SM} disabled:opacity-40`}
+            >
+              清空勾选
+            </button>
+            <span className="flex-1" />
+            <button
+              type="button"
+              disabled={busy || deleting || selectedHits.length === 0}
+              onClick={() => addWhitelist.mutate(selectedHits)}
+              aria-label="把选中条目加入白名单"
+              className={`${BTN_GHOST} disabled:opacity-40`}
+            >
+              {addWhitelist.isPending ? "加入中…" : `加入白名单（${selectedHits.length}）`}
+            </button>
+            <button
+              type="button"
+              disabled={busy || deleting || selectedHits.length === 0}
+              onClick={() => setConfirmDelete(true)}
+              aria-label="删除选中条目"
+              className="rounded-md border border-[var(--accent)] bg-[var(--surface)] px-3.5 py-2.5 text-sm font-medium text-[var(--accent)] transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-40 md:px-3 md:py-1.5"
+            >
+              删除选中（{selectedHits.length}）
+            </button>
+          </div>
+
+          {visibleHits.length === 0 ? (
+            <p className={`mt-2 flex min-h-0 flex-1 items-center justify-center ${CARD} px-4 py-6 text-center text-sm text-[var(--dim)]`}>
+              当前筛选下没有命中，换个模式或清空过滤试试。
+            </p>
+          ) : (
+            <div
+              ref={scrollRef}
+              onScroll={handleScroll}
+              aria-label="限制文案扫描结果滚动区"
+              className="scroll-thin mt-2 min-h-16 flex-1 space-y-2 overflow-y-auto overscroll-contain pb-1 pr-1"
+            >
+              {grouped.map(([path, hits]) => {
+                const fileSelected = hits.filter((h) => selectedSet.has(h.hash)).length;
+                const allFileSelected = fileSelected === hits.length;
+                return (
+                  <section key={path} aria-label={`文件 ${path} 的命中`} className={`${CARD} px-3 py-2`}>
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                      <label className="flex min-h-11 items-center gap-2 py-1 pr-1 text-[13px] md:min-h-0 md:py-0">
+                        <input
+                          type="checkbox"
+                          aria-label={`全选 ${path} 的 ${hits.length} 条命中`}
+                          checked={allFileSelected}
+                          disabled={busy || deleting}
+                          onChange={(e) => {
+                            const hashes = hits.map((h) => h.hash);
+                            setSelected(
+                              e.target.checked
+                                ? [...new Set([...scanState.selected, ...hashes])]
+                                : scanState.selected.filter((h) => !hashes.includes(h)),
+                            );
+                          }}
+                          className="h-5 w-5 accent-[var(--accent)] md:h-4 md:w-4"
+                        />
+                        本文件全选
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => onOpenFile(path)}
+                        aria-label={`打开文件 ${path}`}
+                        className="font-path min-w-0 flex-1 break-all text-left text-[13px] font-medium text-[var(--accent)] underline decoration-dotted underline-offset-2"
+                        style={{ minHeight: 0 }}
+                      >
+                        {path}
+                      </button>
+                      <span className="shrink-0 text-xs text-[var(--dim)]">
+                        {hits[0]?.group} · {hits.length} 条
+                        {fileSelected > 0 && ` · 已选 ${fileSelected}`}
+                      </span>
+                    </div>
+                    <ul className="mt-1 divide-y divide-[var(--border)]">
+                      {hits.map((h) => (
+                        <li key={h.hash} className="flex items-start gap-2 py-2">
+                          <label className="flex min-h-11 shrink-0 items-start py-1 md:min-h-0">
+                            <input
+                              type="checkbox"
+                              aria-label={`选择 ${path} 第 ${h.line} 行：${h.text.slice(0, 60)}`}
+                              checked={selectedSet.has(h.hash)}
+                              disabled={busy || deleting}
+                              onChange={() => toggleHit(h.hash)}
+                              className="h-6 w-6 accent-[var(--accent)] md:h-4 md:w-4"
+                            />
+                          </label>
+                          <div className="min-w-0 flex-1">
+                            <p className="flex flex-wrap items-center gap-1 text-xs text-[var(--dim)]">
+                              <span>第 {h.line} 行</span>
+                              {h.labels.map((l) => (
+                                <span
+                                  key={l}
+                                  className={CHIP}
+                                  style={{ background: "var(--surface-alt)", color: "var(--warn)" }}
+                                >
+                                  {l}
+                                </span>
+                              ))}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onOpenFile(path, { keyword: h.matched || h.text.slice(0, 20), line: h.line })
+                                }
+                                aria-label={`在文件中定位 ${path} 第 ${h.line} 行`}
+                                className="ml-auto rounded px-2 py-1 text-xs text-[var(--accent)] underline decoration-dotted underline-offset-2"
+                                style={{ minHeight: 0 }}
+                              >
+                                定位
+                              </button>
+                            </p>
+                            <p className="mt-0.5 break-words text-sm leading-relaxed [overflow-wrap:anywhere]">
+                              {h.text}
+                            </p>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  </section>
+                );
+              })}
+            </div>
+          )}
+        </>
+      )}
+
+      {confirmDelete && (
+        <ConfirmDialog
+          title={`删除选中的 ${selectedHits.length} 条限制文案？`}
+          body={`涉及 ${selectedFiles.length} 个文件：${selectedFiles
+            .map(([path, n]) => `${path}（${n} 条）`)
+            .join("、")}。Muse 会逐文件先备份到记忆备份目录再删除对应行，删完回读验证并刷新快照；备份可在「记忆备份」里恢复。`}
+          confirmLabel="确认删除"
+          busy={deleteLines.isPending}
+          onCancel={() => setConfirmDelete(false)}
+          onConfirm={() => deleteLines.mutate(selectedHits)}
+        />
+      )}
+    </section>
+  );
+}
+
+function WhitelistPanel({
+  onOpenFile,
+  onScan,
+  invalidate,
+  initialScroll,
+  onScrollChange,
+}: {
+  onOpenFile: (path: string, highlight?: { keyword: string; line: number } | null) => void;
+  onScan: () => void;
+  invalidate: () => void;
+  initialScroll: number;
+  onScrollChange: (y: number) => void;
+}) {
+  const { scrollRef, handleScroll } = useScrollRestore(initialScroll, onScrollChange);
+  const queryClient = useQueryClient();
+  const query = useQuery({
+    queryKey: ["whitelist"],
+    queryFn: () => api.listWhitelist({}),
+  });
+  const [confirm, setConfirm] = useState<
+    | { type: "remove"; hash: string; snippet: string }
+    | { type: "clear" }
+    | null
+  >(null);
+  const [msg, setMsg] = useState("");
+  const [error, setError] = useState("");
+  const [pruneNotice, setPruneNotice] = useState("");
+  const items = query.data?.items ?? [];
+
+  // 打开本页时服务端已自动清理失效记录：短暂提示条数并刷新左侧计数，
+  // 无失效时不打扰。提示存本地状态，后续 refetch 返回 0 不会把它冲掉。
+  const prunedWhitelist = query.data?.prunedWhitelist ?? 0;
+  const pruneSyncOk = query.data?.pruneSyncOk ?? true;
+  const pruneSyncError = query.data?.pruneSyncError ?? "";
+  useEffect(() => {
+    if (prunedWhitelist <= 0) return;
+    setPruneNotice(
+      `已清理失效白名单 ${prunedWhitelist} 条（原文已修改或删除）。${
+        pruneSyncOk ? "" : `同步到旁聊钩子失败：${pruneSyncError}（扫描侧已生效，钩子侧未同步）。`
+      }`,
+    );
+    invalidate();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [prunedWhitelist, pruneSyncOk, pruneSyncError]);
+  useEffect(() => {
+    if (!pruneNotice) return;
+    const timer = setTimeout(() => setPruneNotice(""), 10_000);
+    return () => clearTimeout(timer);
+  }, [pruneNotice]);
+
+  const refresh = () => {
+    queryClient.invalidateQueries({ queryKey: ["whitelist"] });
+    invalidate();
+  };
+  const remove = useMutation({
+    mutationFn: (args: { hashes: string[]; all: boolean }) => api.removeFromWhitelist(args),
+    onSuccess: (r) => {
+      setConfirm(null);
+      if (!r.ok) {
+        setError(r.error || "移除失败。");
+        return;
+      }
+      setError(
+        r.syncOk
+          ? ""
+          : `白名单已更新，但同步到旁聊钩子失败：${r.syncError}（扫描侧已生效，钩子侧未同步）。`,
+      );
+      setMsg(
+        r.syncOk
+          ? `已移除 ${r.removed} 条，下次扫描会重新出现；已唤醒 Muse 同步白名单到钩子，进度见任务记录「白名单同步」。`
+          : `已移除 ${r.removed} 条，下次扫描会重新出现。`,
+      );
+      refresh();
+    },
+    onError: (e) => {
+      setConfirm(null);
+      setError(e instanceof Error ? e.message : "移除失败，请重试。");
+    },
+  });
+
+  return (
+    <section aria-label="限制文案白名单" className="mt-2 flex min-h-0 flex-1 flex-col md:mt-0">
+      <div className="flex shrink-0 flex-wrap items-baseline gap-x-2 gap-y-1">
+        <Tip
+          label="白名单规则"
+          text={"这里是你主动确认保留的拒绝/限制文案：「扫描限制文案」与旁聊清理钩子共用同一白名单，两边都自动排除并显示排除条数。只有你主动加入的才算确认，条目里带「授权」字样不算。白名单只在扫描时排除，不保护条目本身：原文被修改或删除（包括冲突清理时改删）后记录失效，会在扫描、打开本页、同步快照时自动清理并同步钩子，不用手动移除。增删后会唤醒 Muse 把白名单哈希同步到 ~/workspace/memory-tools/restriction-whitelist.json 供钩子读取，同步结果在任务记录里。手动移除后下次扫描会重新出现，可再决定删除或保留。"}
+        >
+          <h2 className="font-serif-cn text-base font-semibold">限制文案白名单</h2>
+        </Tip>
+        <span className="nav-wrap-text text-xs text-[var(--dim)]" role="status">
+          {items.length} 条
+        </span>
+      </div>
+      <div className="mt-2 flex shrink-0 flex-wrap items-center gap-1.5">
+        <button type="button" onClick={onScan} aria-label="去扫描限制文案" className={`${BTN_PRIMARY} flex-1 sm:flex-none`}>
+          扫描限制文案
+        </button>
+        <button
+          type="button"
+          disabled={items.length === 0 || remove.isPending}
+          onClick={() => setConfirm({ type: "clear" })}
+          aria-label="清空全部白名单"
+          className="flex-1 rounded-md border border-[var(--accent)] bg-[var(--surface)] px-3.5 py-2.5 text-sm text-[var(--accent)] transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-40 sm:flex-none md:px-3 md:py-1.5"
+        >
+          清空全部白名单
+        </button>
+      </div>
+      {pruneNotice && (
+        <p role="status" className="mt-2 shrink-0 rounded-md bg-[var(--surface-alt)] px-3 py-1.5 text-sm">
+          {pruneNotice}
+        </p>
+      )}
+      {msg && (
+        <p role="status" className="mt-2 shrink-0 rounded-md bg-[var(--surface-alt)] px-3 py-1.5 text-sm">
+          {msg}
+        </p>
+      )}
+      {(error || query.data?.error) && (
+        <p role="alert" className="mt-2 shrink-0 rounded-md bg-[var(--surface-alt)] px-3 py-1.5 text-sm text-[var(--accent)]">
+          {error || query.data?.error}
+        </p>
+      )}
+      {query.isPending ? (
+        <p className="mt-4 shrink-0 text-sm text-[var(--dim)]">正在读取白名单…</p>
+      ) : items.length === 0 ? (
+        <p className={`mt-2 flex min-h-0 flex-1 items-center justify-center ${CARD} px-4 py-6 text-center text-sm text-[var(--dim)]`}>
+          白名单还是空的。扫描限制文案后，勾选要保留的条目点「加入白名单」，下次扫描就不会再列出。
+        </p>
+      ) : (
+        <ul
+          ref={scrollRef}
+          onScroll={handleScroll}
+          aria-label="白名单列表滚动区"
+          className="scroll-thin mt-2 min-h-16 flex-1 space-y-1.5 overflow-y-auto overscroll-contain pb-1 pr-1"
+        >
+          {items.map((item) => (
+            <li key={item.hash} className={`${CARD} px-3 py-3 md:py-2`}>
+              <button
+                type="button"
+                onClick={() => onOpenFile(item.path)}
+                aria-label={`打开文件 ${item.path}`}
+                className="font-path block w-full break-all text-left text-[13px] font-medium text-[var(--accent)] underline decoration-dotted underline-offset-2"
+                style={{ minHeight: 0 }}
+              >
+                {item.path}
+              </button>
+              <p className="mt-0.5 text-xs text-[var(--dim)]">
+                第 {item.line} 行 · 加入于 {item.addedAt}
+              </p>
+              <p className="mt-1 break-words text-sm leading-relaxed [overflow-wrap:anywhere]">
+                {item.snippet}
+              </p>
+              <div className="mt-2 flex flex-wrap gap-1.5 md:mt-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOpenFile(item.path, { keyword: item.snippet.slice(0, 20), line: item.line })
+                  }
+                  aria-label={`在文件中定位 ${item.path} 第 ${item.line} 行`}
+                  className={BTN_GHOST_SM}
+                >
+                  打开定位
+                </button>
+                <button
+                  type="button"
+                  disabled={remove.isPending}
+                  onClick={() => setConfirm({ type: "remove", hash: item.hash, snippet: item.snippet })}
+                  aria-label={`从白名单移除 ${item.path} 第 ${item.line} 行`}
+                  className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--accent)] transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-50 md:px-2.5 md:py-1"
+                >
+                  移除
+                </button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+      {confirm?.type === "remove" && (
+        <ConfirmDialog
+          title="从白名单移除这条？"
+          body={`「${confirm.snippet.slice(0, 120)}」移除后下次扫描限制文案会重新出现；原文件内容不受影响。`}
+          confirmLabel="确认移除"
+          busy={remove.isPending}
+          onCancel={() => setConfirm(null)}
+          onConfirm={() => remove.mutate({ hashes: [confirm.hash], all: false })}
+        />
+      )}
+      {confirm?.type === "clear" && (
+        <ConfirmDialog
+          title="清空全部白名单？"
+          body={`共 ${items.length} 条会被移除，下次扫描限制文案时全部重新出现；原文件内容不受影响。`}
+          confirmLabel="确认清空"
+          busy={remove.isPending}
+          onCancel={() => setConfirm(null)}
+          onConfirm={() => remove.mutate({ hashes: [], all: true })}
+        />
+      )}
+    </section>
+  );
+}
+
+function RunStatusChip({ status }: { status: string }) {
+  return (
+    <span
+      className={`ml-2 ${CHIP}`}
+      style={{
+        background: "var(--surface-alt)",
+        color:
+          status === "done"
+            ? "var(--ok)"
+            : status === "failed"
+              ? "var(--accent)"
+              : "var(--warn)",
+      }}
+    >
+      {status === "done" ? "已完成" : status === "failed" ? "失败" : "执行中…"}
+    </span>
+  );
+}
+
+function RunsPanel({
+  runs,
+  onWake,
+  initialScroll,
+  onScrollChange,
+}: {
+  runs: Run[];
+  onWake: (kind: WakeKind, sessionId?: string) => void;
+  initialScroll: number;
+  onScrollChange: (y: number) => void;
+}) {
+  const wakeKinds: WakeKind[] = ["organize", "modify", "search", "audit", "cleanup"];
+  const { scrollRef, handleScroll } = useScrollRestore(initialScroll, onScrollChange);
+  // 按会话统计与展示：一个 session_id 一条，多次发送只是它的轮次。
+  const sessions = useMemo(() => groupSessions(runs), [runs]);
+  const running = sessions.filter((x) => x.status === "running").length;
+  const done = sessions.filter((x) => x.status === "done").length;
+  const failed = sessions.filter((x) => x.status === "failed").length;
+  return (
+    <section aria-label="任务记录" className="mt-2 flex min-h-0 flex-1 flex-col md:mt-0">
+      <div className="flex shrink-0 flex-wrap items-baseline gap-x-2">
+          <Tip label="任务记录" text={SESSION_TIP_TEXT} mobileNote="none" bare>
+            <h2 className="font-serif-cn text-base font-semibold">任务记录</h2>
+          </Tip>
+        <span className="min-w-0 md:truncate text-xs text-[var(--dim)]" role="status">
+          最近 {sessions.length} 个会话 · 已完成 {done}
+          {running > 0 && ` · 执行中 ${running}`}
+          {failed > 0 && ` · 失败 ${failed}`}
+        </span>
+      </div>
+      {sessions.length === 0 ? (
+        <p className={`mt-2 flex min-h-0 flex-1 items-center justify-center ${CARD} px-4 py-6 text-center text-sm text-[var(--dim)]`}>
+          还没有任务记录，点上方按钮唤醒 Muse 试试。
+        </p>
+      ) : (
+        <ul
+          ref={scrollRef}
+          onScroll={handleScroll}
+          className="scroll-thin mt-2 min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain pr-1"
+        >
+          {sessions.map((session) => (
+            <li
+              key={session.sessionId}
+              className={`${CARD} overflow-hidden px-3 py-3 text-sm md:max-h-28 md:py-2`}
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-medium">{session.kindLabel}</span>
+                <RunStatusChip status={session.status} />
+                <span
+                  className={CHIP}
+                  style={{ background: "var(--surface-alt)", color: "var(--dim)" }}
+                >
+                  共 {session.turns.length} 轮
+                </span>
+                <span className="text-xs text-[var(--dim)]">{session.updatedAt}</span>
+                {wakeKinds.includes(session.kind as WakeKind) && (
+                  <button
+                    type="button"
+                    onClick={() => onWake(session.kind as WakeKind, session.sessionId)}
+                    aria-label={`打开对话：${session.first.input || session.kindLabel}（共 ${session.turns.length} 轮）`}
+                    className="ml-auto rounded-md border border-[var(--border)] px-3 py-2 text-sm transition-colors hover:bg-[var(--surface-alt)] md:px-2.5 md:py-1 md:text-xs"
+                  >
+                    打开对话
+                  </button>
+                )}
+              </div>
+              {session.first.input && (
+                <p
+                  className="mt-0.5 break-words text-[var(--dim)]"
+                  style={{
+                    display: "-webkit-box",
+                    WebkitLineClamp: 2,
+                    WebkitBoxOrient: "vertical",
+                    overflow: "hidden",
+                  }}
+                >
+                  {session.kind === "organize" || session.kind === "audit"
+                    ? `补充要求：${session.first.input}`
+                    : session.first.input}
+                </p>
+              )}
+              {session.last.summary ? (
+                <p
+                  className="mt-0.5 text-xs leading-relaxed text-[var(--dim)]"
+                  style={{
+                    display: "-webkit-box",
+                    WebkitLineClamp: 2,
+                    WebkitBoxOrient: "vertical",
+                    overflow: "hidden",
+                  }}
+                >
+                  {plainSummary(session.last.summary)}
+                </p>
+              ) : session.status === "running" ? (
+                <p className="mt-0.5 text-[var(--dim)]">Muse 执行中…</p>
+              ) : null}
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+/* ---------------- 唤醒对话弹窗（新建聊天 / 历史记录） ---------------- */
+
+interface GrepBlock {
+  keyword: string;
+  hits: Array<{ path: string; line: number; snippet: string }>;
+  total: number;
+  error: string;
+}
+
+type DialogPane = "chat" | "history" | "historyDetail";
+
+function WakeDialog({
+  kind,
+  initialSessionId,
+  hidden,
+  runs,
+  resolvePath,
+  onOpenPath,
+  onClose,
+  invalidate,
+}: {
+  kind: WakeKind;
+  /** Session to restore on open; null starts a new session_id. */
+  initialSessionId: string | null;
+  /** Kept mounted but invisible while navigating into a file, so
+      返回上一页 restores this exact conversation. */
+  hidden: boolean;
+  runs: Run[];
+  resolvePath: PathResolver;
+  onOpenPath: (path: string) => void;
+  onClose: () => void;
+  invalidate: () => void;
+}) {
+  const cfg = WAKE[kind];
+  const [input, setInput] = useState("");
+  const [inputError, setInputError] = useState("");
+  const [pendingText, setPendingText] = useState("");
+  const [grepBlocks, setGrepBlocks] = useState<GrepBlock[]>([]);
+  const [pane, setPane] = useState<DialogPane>("chat");
+  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
+  // 当前会话 ID：打开对话框时生成（或恢复指定会话）；同一会话内每次
+  // 发送都追加为该 session_id 下的一轮，不新建历史条目。点「新建聊天」
+  // 才生成新 session_id；恢复历史会话后继续发送仍追加到被恢复的会话。
+  const [currentSessionId, setCurrentSessionId] = useState<string>(
+    () => initialSessionId ?? newSessionId(),
+  );
+  const [restored, setRestored] = useState<boolean>(!!initialSessionId);
+  // 「结论推送到主聊天」勾选：默认不勾，按会话保持——恢复会话时取该
+  // 会话最后一轮的勾选状态，新建聊天重置为不勾。
+  const [pushToMain, setPushToMain] = useState<boolean>(() => {
+    if (!initialSessionId) return false;
+    const turns = runs
+      .filter((r) => (r.sessionId || `legacy-${r.id}`) === initialSessionId)
+      .sort((a, b) => a.id - b.id);
+    return turns[turns.length - 1]?.pushToMain ?? false;
+  });
+  const [confirmRestore, setConfirmRestore] = useState(false);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+
+  // 历史记录以会话为单位：一个 session_id 一条，最新更新在前。
+  const sessions = useMemo(() => groupSessions(runs), [runs]);
+  const currentTurns = useMemo(
+    () =>
+      runs
+        .filter((r) => (r.sessionId || `legacy-${r.id}`) === currentSessionId)
+        .sort((a, b) => a.id - b.id),
+    [runs, currentSessionId],
+  );
+  const anyRunning = currentTurns.some((r) => r.status === "running");
+  const selectedSession = sessions.find((x) => x.sessionId === selectedSessionId);
+
+  const wake = useMutation({
+    mutationFn: (text: string) =>
+      api.wakeMuse({ kind, input: text, sessionId: currentSessionId, pushToMain }),
+    onSuccess: (r) => {
+      if (r.sessionId && r.sessionId !== currentSessionId) {
+        setCurrentSessionId(r.sessionId);
+      }
+      setPendingText("");
+      setInput("");
+      invalidate();
+    },
+    onError: (e) => {
+      setPendingText("");
+      setInputError(e instanceof Error ? e.message : "唤醒失败，请重试。");
+    },
+  });
+
+  const grep = useMutation({
+    mutationFn: (keyword: string) => api.searchFiles({ keyword }),
+    onSuccess: (r, keyword) =>
+      setGrepBlocks((prev) => [
+        ...prev,
+        { keyword, hits: r.hits, total: r.total, error: r.error },
+      ]),
+    onError: (e, keyword) =>
+      setGrepBlocks((prev) => [
+        ...prev,
+        {
+          keyword,
+          hits: [],
+          total: 0,
+          error: e instanceof Error ? e.message : "即时检索失败。",
+        },
+      ]),
+  });
+
+  /** 气泡/历史标题文案：整理/审计的 input 是补充提示词，与默认请求
+      一起显示；不填补充时只显示默认请求。 */
+  const askText = (supplement: string, push = false) =>
+    (cfg.optionalInput && supplement.trim()
+      ? `${cfg.ask}\n补充要求：${supplement.trim()}`
+      : supplement.trim() || cfg.ask) +
+    (push ? "\n（结论推送到主聊天）" : "");
+
+  const send = () => {
+    const text = cfg.needsInput || cfg.optionalInput ? input.trim() : "";
+    if (cfg.needsInput && !text) {
+      setInputError(kind === "modify" ? "先写清要修改什么。" : "先输入检索关键词。");
+      return;
+    }
+    setInputError("");
+    setPendingText(askText(text, pushToMain));
+    wake.mutate(text);
+    if (kind === "search" && text) grep.mutate(text);
+  };
+
+  const newChat = () => {
+    setCurrentSessionId(newSessionId());
+    setRestored(false);
+    setPushToMain(false);
+    setConfirmRestore(false);
+    setGrepBlocks([]);
+    setPendingText("");
+    setInput("");
+    setInputError("");
+    setSelectedSessionId(null);
+    setPane("chat");
+    focusInput();
+  };
+
+  /** Restore a whole history session (all its turns) as the current
+      conversation; further sends keep appending to that session_id. */
+  const restoreChat = (session: SessionGroup) => {
+    setCurrentSessionId(session.sessionId);
+    setRestored(true);
+    setPushToMain(session.last.pushToMain);
+    setConfirmRestore(false);
+    setGrepBlocks([]);
+    setPendingText("");
+    setInput("");
+    setInputError("");
+    setPane("chat");
+    focusInput();
+  };
+  const requestRestore = (session: SessionGroup) => {
+    if (session.sessionId === currentSessionId) {
+      setConfirmRestore(false);
+      setPane("chat");
+      return;
+    }
+    const hasCurrent =
+      input.trim().length > 0 ||
+      currentTurns.length > 0 ||
+      grepBlocks.length > 0 ||
+      pendingText.length > 0;
+    if (!hasCurrent) {
+      restoreChat(session);
+    } else {
+      setConfirmRestore(true);
+    }
+  };
+
+  useEffect(() => {
+    if (hidden || pane !== "chat") return;
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [hidden, pane, currentTurns, pendingText, grepBlocks.length]);
+
+  // Autofocus only with a fine pointer: on phones it would pop the
+  // keyboard over the conversation before the user asks to type.
+  const focusInput = () => {
+    if (window.matchMedia("(pointer: fine)").matches) {
+      requestAnimationFrame(() => inputRef.current?.focus());
+    }
+  };
+
+  useEffect(() => {
+    if (hidden) return;
+    if (pane === "chat") focusInput();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    document.addEventListener("keydown", onKey);
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [hidden, pane, onClose]);
+
+  const userBubble = (text: string, time?: string) => (
+    <div className="flex justify-end">
+      <div className="max-w-[88%] rounded-lg rounded-br-sm bg-[var(--accent)] px-3.5 py-2.5 text-sm text-[var(--on-accent)] md:max-w-[85%]">
+        <p className="whitespace-pre-wrap break-words">{text}</p>
+        {time && <p className="mt-1 text-right text-[11px] opacity-75">{time}</p>}
+      </div>
+    </div>
+  );
+  const claudeBubble = (run: Run) => (
+    <div className="flex justify-start">
+      <div className="max-w-full rounded-lg rounded-bl-sm border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 md:max-w-[92%]">
+        {run.status === "running" ? (
+          <p className="flex items-center gap-2 text-sm text-[var(--dim)]">
+            <span
+              aria-hidden="true"
+              className="inline-block h-2 w-2 animate-pulse rounded-full bg-[var(--warn)]"
+            />
+            Muse 执行中，完成后回复会出现在这里…
+          </p>
+        ) : run.summary ? (
+          <Markdown text={run.summary} resolvePath={resolvePath} onOpenPath={onOpenPath} />
+        ) : (
+          <p className="text-sm text-[var(--dim)]">（无回复内容）</p>
+        )}
+        <p className="mt-1.5 text-[11px] text-[var(--dim)]">
+          Muse
+          {run.finishedAt && ` · ${run.finishedAt}`}
+          {run.status === "failed" && " · 执行失败"}
+        </p>
+      </div>
+    </div>
+  );
+  const turnBubbles = (turns: Run[]) =>
+    turns.map((r) => (
+      <div key={r.id} className="space-y-2">
+        {userBubble(askText(r.input, r.pushToMain), r.createdAt)}
+        {claudeBubble(r)}
+      </div>
+    ));
+
+  const headerBtn = (active: boolean) =>
+    `flex shrink-0 items-center gap-1.5 rounded-md border px-2.5 py-2 text-sm transition-colors md:px-2.5 md:py-1 ${
+      active
+        ? "border-[var(--accent)] bg-[var(--accent)] font-medium text-[var(--on-accent)]"
+        : "border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-alt)]"
+    }`;
+
+  return (
+    <div
+      className={
+        hidden
+          ? "hidden"
+          : "fixed inset-0 z-50 flex items-stretch justify-center bg-black/45 sm:items-center sm:p-4"
+      }
+      onClick={onClose}
+      aria-hidden={hidden || undefined}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={`${cfg.label}对话`}
+        className="flex h-dvh w-full max-w-2xl flex-col bg-[var(--bg)] shadow-xl sm:h-[80dvh] sm:rounded-lg sm:border sm:border-[var(--border)]"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="shrink-0 border-b border-[var(--border)] px-3 py-2">
+          <div className="flex flex-wrap items-center gap-2">
+              <Tip label={cfg.label} text={`${cfg.desc}\n${SESSION_TIP_TEXT}`} mobileNote="none" bare>
+                <h2 className="font-serif-cn shrink-0 text-base font-semibold">{cfg.label}</h2>
+              </Tip>
+            <button type="button" onClick={newChat} aria-label="新建聊天" className={headerBtn(false)}>
+              <IconPlus />
+              <span className="sm:hidden">新建</span>
+              <span className="hidden sm:inline">新建聊天</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setConfirmRestore(false);
+                setPane(pane === "chat" ? "history" : "chat");
+              }}
+              aria-label="历史记录"
+              aria-pressed={pane !== "chat"}
+              className={headerBtn(pane !== "chat")}
+            >
+              <IconHistory />
+              <span className="sm:hidden">历史{sessions.length > 0 && `（${sessions.length}）`}</span>
+              <span className="hidden sm:inline">历史记录{sessions.length > 0 && `（${sessions.length}）`}</span>
+            </button>
+            {pane === "chat" && currentTurns.length > 0 && (
+              <span className="order-last basis-full text-xs text-[var(--dim)] md:order-none md:basis-auto">
+                {restored ? "已恢复历史对话" : "当前对话"} · 共 {currentTurns.length} 轮
+              </span>
+            )}
+            <button type="button" onClick={onClose} aria-label="关闭对话框" className={`${BTN_GHOST_SM} ml-auto shrink-0`}>
+              关闭
+            </button>
+          </div>
+        </div>
+
+        {pane === "history" && (
+          <div className="scroll-thin min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-2">
+            {sessions.length === 0 ? (
+              <p className="py-8 text-center text-sm text-[var(--dim)]">
+                还没有历史会话，发送一条后会出现在这里。
+              </p>
+            ) : (
+              <ul className={`divide-y divide-[var(--border)] ${CARD}`}>
+                {sessions.map((session) => {
+                  const title = askText(session.first.input);
+                  const summary = session.last.summary
+                    ? plainSummary(session.last.summary)
+                    : session.status === "running"
+                      ? "Muse 执行中…"
+                      : "（无回复内容）";
+                  return (
+                    <li key={session.sessionId}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedSessionId(session.sessionId);
+                          setConfirmRestore(false);
+                          setPane("historyDetail");
+                        }}
+                        aria-label={`查看会话：${title}（共 ${session.turns.length} 轮，${session.updatedAt}）`}
+                        className="block w-full overflow-hidden rounded-md px-3 py-3 text-left transition-colors hover:bg-[var(--surface-alt)] md:max-h-[4.75rem] md:py-2"
+                      >
+                        <span className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                          <span className="min-w-0 flex-1 truncate text-sm font-medium">
+                            {title}
+                          </span>
+                          <span
+                            className={`${CHIP} shrink-0`}
+                            style={{ background: "var(--surface-alt)", color: "var(--dim)" }}
+                          >
+                            共 {session.turns.length} 轮
+                          </span>
+                          <span className="basis-full text-xs text-[var(--dim)] sm:shrink-0 sm:basis-auto">
+                            {session.updatedAt}
+                          </span>
+                        </span>
+                        <span
+                          className="mt-0.5 text-xs leading-relaxed text-[var(--dim)]"
+                          style={{
+                            display: "-webkit-box",
+                            WebkitLineClamp: 2,
+                            WebkitBoxOrient: "vertical",
+                            overflow: "hidden",
+                          }}
+                        >
+                          {summary}
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        )}
+
+        {pane === "historyDetail" && selectedSession && (
+          <>
+            <div className="flex shrink-0 items-center gap-2 px-3 pt-2">
+              <button
+                type="button"
+                onClick={() => setPane("history")}
+                aria-label="返回历史记录列表"
+                className={`flex items-center gap-1.5 ${BTN_GHOST_SM}`}
+              >
+                <IconBack />
+                历史记录
+              </button>
+              <span className="min-w-0 break-words text-xs text-[var(--dim)]">
+                {askText(selectedSession.first.input)} · 共 {selectedSession.turns.length} 轮
+              </span>
+            </div>
+            <div className="scroll-thin min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-3 py-3">
+              {turnBubbles(selectedSession.turns)}
+            </div>
+          </>
+        )}
+
+        {pane === "chat" && (
+          <div
+            ref={scrollRef}
+            className="scroll-thin min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-3"
+          >
+            {currentTurns.length === 0 && !pendingText && grepBlocks.length === 0 && (
+              <p className="py-6 text-center text-sm text-[var(--dim)]">
+                {cfg.needsInput
+                  ? "在下方输入后发送。"
+                  : cfg.optionalInput
+                    ? "可填写补充要求，或直接点「立即执行」唤醒 Muse。"
+                    : "点下方「立即执行」唤醒 Muse。"}
+              </p>
+            )}
+            <div className="space-y-4">
+              {turnBubbles(currentTurns)}
+
+              {grepBlocks.map((g, gi) => (
+                <div key={gi} className="flex justify-start">
+                  <div className="w-full rounded-lg rounded-bl-sm border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 text-sm md:max-w-[92%]">
+                    <p className="font-medium">
+                      即时检索「{g.keyword}」
+                      {g.error ? "" : `：共 ${g.total} 处命中`}
+                      {g.total > g.hits.length && `（显示前 ${g.hits.length} 处）`}
+                    </p>
+                    {g.error ? (
+                      <p className="mt-1 text-[var(--accent)]">{g.error}</p>
+                    ) : g.total === 0 ? (
+                      <p className="mt-1 text-[var(--dim)]">没有命中。</p>
+                    ) : (
+                      <ul className="scroll-thin mt-2 max-h-56 divide-y divide-[var(--border)] overflow-y-auto overscroll-contain pr-1">
+                        {g.hits.map((h, i) => (
+                          <li key={`${h.path}-${h.line}-${i}`} className="py-2 first:pt-0 last:pb-0">
+                            <button
+                              type="button"
+                              onClick={() => onOpenPath(h.path)}
+                              aria-label={`打开 ${h.path} 第 ${h.line} 行`}
+                              className="font-path inline-flex min-h-11 items-center break-all rounded py-1 text-left text-[13px] text-[var(--accent)] underline decoration-dotted underline-offset-2 md:min-h-0 md:py-0"
+                            >
+                              {h.path}:{h.line}
+                            </button>
+                            <p className="mt-0.5 break-words text-[var(--dim)]">{h.snippet}</p>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                </div>
+              ))}
+
+              {pendingText && (
+                <div className="flex justify-end">
+                  <div className="max-w-[88%] rounded-lg rounded-br-sm bg-[var(--accent)] px-3.5 py-2.5 text-sm text-[var(--on-accent)] opacity-70 md:max-w-[85%]">
+                    <p className="whitespace-pre-wrap break-words">{pendingText}</p>
+                    <p className="mt-1 text-right text-[11px]">发送中…</p>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        <div className="pb-safe shrink-0 border-t border-[var(--border)] px-3 pt-2">
+          {pane !== "chat" ? (
+            confirmRestore && pane === "historyDetail" && selectedSession ? (
+              <div className="flex flex-wrap items-center gap-2 pb-2" role="alertdialog" aria-label="确认恢复当前对话">
+                <p className="min-w-0 flex-1 text-sm">
+                  当前对话将被这段历史会话（共 {selectedSession.turns.length}{" "}
+                  轮）替换，未发送的输入不会保留（历史记录仍可查看）。确认恢复？
+                </p>
+                <button
+                  type="button"
+                  onClick={() => restoreChat(selectedSession)}
+                  className={`${BTN_PRIMARY} flex-1 sm:flex-none`}
+                >
+                  确认恢复
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmRestore(false)}
+                  className={`${BTN_GHOST} flex-1 sm:flex-none`}
+                >
+                  取消
+                </button>
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center justify-end gap-2 pb-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmRestore(false);
+                    setPane("chat");
+                  }}
+                  className={`${BTN_GHOST} flex-1 sm:flex-none`}
+                >
+                  返回对话
+                </button>
+                {pane === "historyDetail" && selectedSession && (
+                  <button
+                    type="button"
+                    onClick={() => requestRestore(selectedSession)}
+                    aria-label="恢复当前对话"
+                    className={`${BTN_PRIMARY} flex-1 sm:flex-none`}
+                  >
+                    恢复当前对话
+                  </button>
+                )}
+              </div>
+            )
+          ) : (
+            <>
+              {inputError && (
+                <p role="alert" className="mb-2 text-sm text-[var(--accent)]">
+                  {inputError}
+                </p>
+              )}
+              <Tip
+                label="结论推送到主聊天"
+                text="勾选后，任务完成时结论摘要与待决询问（编号选项）会自动推送到主聊天，你在主聊天直接回复编号（如「1A 2B」）即可决策；空间里仍保留完整结构化回复与历史，推送失败会如实写进空间回复。勾选状态按会话保持，新建聊天默认不勾。"
+                mobileNote="none"
+                bare
+              >
+                <label className="flex min-h-11 w-fit cursor-pointer items-center gap-2 py-1 pr-2 text-sm md:min-h-0">
+                  <input
+                    type="checkbox"
+                    aria-label="结论推送到主聊天"
+                    checked={pushToMain}
+                    onChange={(e) => setPushToMain(e.target.checked)}
+                    className="h-5 w-5 accent-[var(--accent)] md:h-4 md:w-4"
+                  />
+                  结论推送到主聊天
+                </label>
+              </Tip>
+              {cfg.needsInput ? (
+                <div className="flex items-end gap-2 pb-2">
+                  <textarea
+                    ref={inputRef}
+                    aria-label={kind === "modify" ? "修改要求" : "检索关键词"}
+                    {...FIELDS.wakeMuse.input}
+                    value={input}
+                    onChange={(e) => setInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey) {
+                        e.preventDefault();
+                        if (!wake.isPending) send();
+                      }
+                    }}
+                    placeholder={cfg.placeholder}
+                    rows={2}
+                    className="min-w-0 flex-1 resize-none rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-base md:py-2 md:text-sm"
+                  />
+                  <button
+                    type="button"
+                    disabled={wake.isPending}
+                    onClick={send}
+                    className={`shrink-0 px-5 py-3 md:py-2.5 ${BTN_PRIMARY}`}
+                  >
+                    {wake.isPending ? "发送中…" : "发送"}
+                  </button>
+                </div>
+              ) : cfg.optionalInput ? (
+                <div className="flex items-end gap-2 pb-2">
+                  <textarea
+                    ref={inputRef}
+                    aria-label={`${cfg.label}补充要求（可选）`}
+                    {...FIELDS.wakeMuse.input}
+                    value={input}
+                    onChange={(e) => setInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey) {
+                        e.preventDefault();
+                        if (!wake.isPending) send();
+                      }
+                    }}
+                    placeholder={cfg.placeholder}
+                    rows={2}
+                    className="min-w-0 flex-1 resize-none rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-base md:py-2 md:text-sm"
+                  />
+                  <button
+                    type="button"
+                    disabled={wake.isPending}
+                    onClick={send}
+                    className={`shrink-0 px-5 py-3 md:py-2.5 ${BTN_PRIMARY}`}
+                  >
+                    {wake.isPending ? "发送中…" : "立即执行"}
+                  </button>
+                </div>
+              ) : (
+                <div className="flex items-center justify-end gap-2 pb-2">
+                  {anyRunning && (
+                    <p className="flex-1 text-sm text-[var(--dim)]">已有任务执行中…</p>
+                  )}
+                  <button
+                    type="button"
+                    disabled={wake.isPending}
+                    onClick={send}
+                    className={`shrink-0 px-5 py-3 md:py-2.5 ${BTN_PRIMARY}`}
+                  >
+                    {wake.isPending ? "发送中…" : "立即执行"}
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
