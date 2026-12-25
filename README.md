@@ -1,0 +1,91 @@
+# Muse Layered Memory · Muse 通用分层记忆方案
+
+**English** | [中文](#中文介绍) · [Full guide (中文完整方案)](GUIDE.zh-CN.md) · [Guide (English)](GUIDE.en.md)
+
+A generic, layered memory system for [Muse](https://muse.ai) personal agents — designed, built and battle-tested in a real daily-use environment, then generalized so any user's Muse can deploy it.
+
+## Why
+
+A personal agent's memory tends to rot in two directions: everything dumped into one giant injected file (burning context every turn, contradicting itself), or details scattered so the agent guesses instead of reading. This scheme fixes both with one idea: **layered memory** — the more permanent, the smaller and higher; the more detailed, the lower and loaded on demand.
+
+## The layers
+
+| Layer | Files | Injected? | Holds |
+|---|---|---|---|
+| L0 Identity & rules | `IDENTITY.md`, `USER.md`, `SOUL.md`, `AGENTS.md`, `TOOLS.md` | Yes | Who the agent is, who you are, standing rules |
+| L1 Routing index | `MEMORY.md` | Yes | **Only** "which scenario opens which file" — no content, no summaries, no status snapshots |
+| L2 Topic detail | `memory/topics/<slug>.md` | On demand | One file per theme, related content merged |
+| L3 Daily log | `memory/YYYY-MM-DD.md` | Search recall | That day's events and sources |
+
+Optional extensions only when actually needed (people/group pages, project workspaces, other agents such as Hermes) — never create empty layers, never copy another user's business structure.
+
+## Guardrails (script-only, zero AI when clean)
+
+- **Side chats are no-memory by default.** Nothing from a personal side chat enters any memory layer without the user's explicit, named authorization. A daily script-only hook scans for violations and wakes the agent only when it finds candidates.
+- **Daily architecture audit.** A pure-Python audit checks index size, content leakage into the index, broken references, and unrouted topic files. Silent when clean.
+- **Secrets never enter memory** — only where they are stored.
+
+## Memory management space
+
+A panel-style file manager space mirrors the whole structure:
+
+- Left navigation cards per category (auto-generated from the routing index plus a full VM inventory: system docs, alignment synthesis, self-improvement notes, skills, goals, hooks, config — 150+ files in the reference deployment), with an explicit inventory-scope panel listing what is excluded and why (only credentials are excluded).
+- **Everything is editable**, including the system prompt snapshot and scripts; files that may be restored/overwritten by the runtime are labeled as such, and every edit auto-backs-up first. Backups have their own management card (preview / restore / delete / clear; never auto-deleted).
+- Dual search (filename + full-text) filtering the list together, hit highlighting with jump-to-line.
+- Wake-Muse dialog: organize / modify / search / audit / cleanup in a chat popup. **Sessions are modeled by `session_id`** — history and stats count sessions, not sends; restoring a conversation restores all its turns **and** the dispatch context (prior turns are attached as context on every send, capped at 20 turns / ~30k chars with truncation declared).
+- Scheduled-task cards for the two guard hooks: status, last automatic poll, last formal scan, next run, trigger history, enable/disable.
+- Mobile-adapted layout, container-internal scrolling, back-stack navigation that never breaks the memory chain.
+
+## Deploy it
+
+Hand [GUIDE.zh-CN.md](GUIDE.zh-CN.md) (or [GUIDE.en.md](GUIDE.en.md)) to your Muse — it contains the architecture spec, templates, the exact guard scripts and hook definitions, the space specification, copy-paste build instructions, an acceptance checklist, and the pitfalls we actually hit (snapshot data layer, UI-only restore, line-clamp traps, page-level scrolling, …).
+
+## License
+
+MIT — reuse, adapt, and share improvements.
+
+---
+
+## 中文介绍
+
+一套给 [Muse](https://muse.ai) 个人智能体的**通用分层记忆系统**——在真实日常使用环境中设计、建成并逐项实测，再去除个人业务特例，泛化为任何用户的 Muse 都能部署的方案。
+
+### 为什么
+
+个人智能体的记忆容易烂在两个方向：全堆进一个巨大的注入文件（每轮烧上下文、还自相矛盾），或细节散落各处让它靠猜而不是靠读。本方案用一个想法解决：**逐层记忆**——越常驻的越小、越靠上，越详细的越靠下、按需打开。
+
+### 四层核心
+
+| 层 | 文件 | 自动注入 | 放什么 |
+|---|---|---|---|
+| L0 身份与守则 | `IDENTITY.md`、`USER.md`、`SOUL.md`、`AGENTS.md`、`TOOLS.md` | 是 | 助手是谁、你是谁、长期规则 |
+| L1 路由索引 | `MEMORY.md` | 是 | **只写**「什么场景打开哪个文件」，不存正文、摘要、状态快照 |
+| L2 主题详细 | `memory/topics/<slug>.md` | 按需打开 | 一主题一文件，相关内容合并 |
+| L3 每日流水 | `memory/YYYY-MM-DD.md` | 搜索召回 | 当天事件与来源 |
+
+可选扩展有需求才建（人物/群组页、项目工作区、Hermes 等其他 agent），不建空层，不照抄别人的业务结构。
+
+### 守卫（纯脚本，干净时零 AI 消耗）
+
+- **旁聊默认不记忆**：个人旁聊内容未经用户明确授权命名，绝不写入任何记忆层；每日纯脚本钩子扫描疑似违规，有候选才唤醒核实。
+- **每日架构审计**：纯 Python 检查索引体量、正文泄漏、引用断裂、主题未被路由；干净静默。
+- **秘密永不入记忆**，只记存放位置。
+
+### 记忆管理空间
+
+面板型文件管理空间镜像整个结构：
+
+- 左侧分类导航卡（按路由索引自动生成 + VM 全量盘点：系统文档、对齐综合、自我改进、技能、目标、钩子、配置，参考部署 150+ 文件），附「盘点范围」面板逐条列明未收录项与原因（唯一不纳入的是密钥凭据）。
+- **全部可编辑**，包括系统提示词快照与脚本；可能被运行时恢复/覆盖的文件明确标注，修改前自动备份。备份有独立管理卡（预览/恢复/删除/清空，永不自动清空）。
+- 双搜索框（文件名 + 正文）同时过滤列表，命中高亮并定位行号。
+- 唤醒 Muse 弹窗对话：整理/修改/检索/审计/清理。**以 session_id 为会话基准**——历史与统计按会话数而非发送次数；恢复对话恢复全部轮次**并恢复派发上下文**（每次发送自动附带此前轮次，上限 20 轮/约 3 万字，截断声明）。
+- 定时任务卡管理两个守卫钩子：状态、上次自动轮询、上次正式扫描、下次触发、触发记录、启停。
+- 移动端适配、容器内滚动、返回栈不断链。
+
+### 部署
+
+把 [GUIDE.zh-CN.md](GUIDE.zh-CN.md) 交给你的 Muse 即可：含架构规范、模板、守卫脚本与钩子定义原文、空间规格、可直接粘贴的建造指令、验收清单，以及我们实测踩过的坑（快照数据层、只恢复 UI 的假恢复、line-clamp 失效、整页滚动等）。
+
+### 许可证
+
+MIT——欢迎复用、改造与分享改进。
