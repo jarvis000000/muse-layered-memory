@@ -25,6 +25,7 @@ SH = timezone(timedelta(hours=8))
 HOOKS = [
     {
         "id": "side-chat-memory-daily-cleanup",
+        "kind": "daily",
         "name": "旁聊默认不记忆 + 每日清理",
         "triggerDesc": "每小时纯脚本轮询 · 每天 00:30（UTC）后正式扫一次 · 无异常静默零 AI，有候选才唤醒 Muse 核实清理",
         "scriptPath": "~/hooks/scripts/side-chat-memory-daily-cleanup.sh",
@@ -38,6 +39,7 @@ HOOKS = [
     },
     {
         "id": "memory-architecture-audit",
+        "kind": "daily",
         "name": "记忆架构审计",
         "triggerDesc": "每小时纯脚本轮询 · 每天 01:10（UTC）后正式扫一次 · 跑 memory_audit.py，干净静默，有新告警才唤醒 Muse",
         "scriptPath": "~/hooks/scripts/memory-architecture-audit.sh",
@@ -48,11 +50,25 @@ HOOKS = [
         "formalHour": 1,
         "formalMinute": 10,
     },
+    {
+        "id": "memory-pending-push-watch",
+        "kind": "push",
+        "name": "待推送结论检查（每分钟）",
+        "triggerDesc": "每分钟纯脚本只读待推送镜像 ~/workspace/memory-tools/pending-push.json（只含条数与 id，不含结论原文）· 空静默零 AI，有待推送才唤醒主代理领取推送到主聊天；同一批待推送 10 分钟内不重复唤醒；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底",
+        "scriptPath": "~/hooks/scripts/memory-pending-push-watch.sh",
+        "extraPaths": [
+            "~/workspace/memory-tools/pending-push.json",
+            "~/hooks/logs/memory-pending-push-watch.jsonl",
+        ],
+        "formalHour": 0,
+        "formalMinute": 0,
+    },
 ]
 
 SCRIPT_EXTRA = [
     "hooks/scripts/side-chat-memory-daily-cleanup.sh",
     "hooks/scripts/memory-architecture-audit.sh",
+    "hooks/scripts/memory-pending-push-watch.sh",
     "workspace/memory-tools/memory_audit.py",
     "workspace/side-chat-memory-guard/README.md",
     "workspace/side-chat-memory-guard/authorized-hashes.txt",
@@ -84,13 +100,17 @@ EXTRA_CATEGORIES = [
     ("钩子定义与状态", "记忆钩子定义/日志/状态（运行时可能覆盖，修改前自动备份）",
      ["hooks/definitions/side-chat-memory-daily-cleanup.json",
       "hooks/definitions/memory-architecture-audit.json",
+      "hooks/definitions/memory-pending-push-watch.json",
       "hooks/logs/side-chat-memory-daily-cleanup.jsonl",
       "hooks/logs/memory-architecture-audit.jsonl",
+      "hooks/logs/memory-pending-push-watch.jsonl",
+      "workspace/memory-tools/pending-push.json",
       "hooks/state/baseline-hashes.txt",
       "hooks/state/candidates.json",
       "hooks/state/last-scan-date"]),
     ("定时任务定义（记忆相关）", "记忆相关定时任务定义（调度器可能覆盖，修改前自动备份）",
      ["workspace/cron.d/minutely/heartbeat*.md",
+      "workspace/cron.d/minutely/memory-pending-push-check*.md",
       "workspace/cron.d/daily/memory-manager-*.md"]),
     ("Hermes 记忆", "Hermes 自己的记忆文件（VM 上另一套独立 agent，非 Muse 记忆层；没有 Hermes 的 VM 无此分类。可能被 Hermes 覆盖，修改前自动备份）",
      [".hermes/memories/MEMORY.md", ".hermes/memories/USER.md",
@@ -390,6 +410,10 @@ def classify(hook_id, row):
             result += "；AGENTS.md 规则节丢失"
         elif payload.get("rule_ok") is True and formal:
             result += "；规则节在位"
+    elif hook_id == "memory-pending-push-watch":
+        if isinstance(payload.get("count"), int):
+            result = ("无待推送，静默零 AI" if payload["count"] == 0
+                      else f"待推送 {payload['count']} 条" + ("，已唤醒主代理推送到主聊天" if row.get("outcome") == "wake" else ""))
     else:
         if isinstance(payload.get("warnings"), int):
             result = ("审计干净，告警 0" if payload["warnings"] == 0
@@ -397,6 +421,11 @@ def classify(hook_id, row):
 
     if row.get("outcome") == "admission_refused":
         label = "触发被拒"
+    elif hook_id == "memory-pending-push-watch":
+        if row.get("dry_run"):
+            label = "手动测试（会唤醒）" if row.get("outcome") == "wake" else "手动测试检查"
+        else:
+            label = "检查 · 已唤醒主代理" if row.get("outcome") == "wake" else "自动检查（静默）"
     elif row.get("dry_run"):
         label = "手动测试（正式扫描逻辑）" if formal else "手动测试轮询"
     elif formal:
@@ -413,6 +442,10 @@ def classify(hook_id, row):
             "memory architecture audit clean": "审计干净，告警 0",
             "side-chat memory cleanup candidates found": "发现候选，已唤醒 Muse 核实",
             "memory architecture audit warnings": "审计有告警，已唤醒 Muse 处理",
+            "no pending pushes": "无待推送，静默零 AI",
+            "pending-push mirror missing": "待推送镜像不存在，本轮静默（仅靠每分钟脚本钩子检查，无 AI 定时检查兜底）",
+            "memory pending pushes waiting": "有待推送，已唤醒主代理推送到主聊天",
+            "pending pushes already woken within 10 minutes": "同一批待推送 10 分钟内已唤醒过，本轮静默不重复唤醒",
         }
         result = reason_map.get(row.get("reason", ""), row.get("reason") or row.get("outcome") or "")
         if row.get("outcome") == "admission_refused" and row.get("reason"):
@@ -466,6 +499,7 @@ def collect_hook(defn):
 
     return {
         "id": defn["id"],
+        "kind": defn.get("kind", "daily"),
         "name": defn["name"],
         "enabled": enabled,
         "pollIntervalSecs": poll,
@@ -475,9 +509,12 @@ def collect_hook(defn):
         "lastPollAt": fmt(last_poll["row"].get("started_at_ms")) if last_poll else "",
         "lastFormalAt": fmt(last_formal["row"].get("started_at_ms")) if last_formal else "",
         "lastFormalResult": last_formal["result"] if last_formal else "",
-        "nextFormalAt": "" if enabled is False else next_formal(
-            defn["formalHour"], defn["formalMinute"],
-            last_formal["row"].get("started_at_ms", 0) if last_formal else 0,
+        "nextFormalAt": "" if enabled is False else (
+            (datetime.now(SH) + timedelta(seconds=poll)).strftime("%Y/%m/%d %H:%M:%S")
+            if defn.get("kind") == "push" else next_formal(
+                defn["formalHour"], defn["formalMinute"],
+                last_formal["row"].get("started_at_ms", 0) if last_formal else 0,
+            )
         ),
         "records": [
             {

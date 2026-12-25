@@ -34,6 +34,9 @@ const fileOut = z.object({
 
 const hookOut = z.object({
   id: z.string(),
+  // daily = hourly poll + daily formal scan; push = 1-minute silent
+  // pending-push mirror check. Older snapshots default to daily.
+  kind: z.enum(["daily", "push"]).default("daily"),
   name: z.string(),
   enabled: z.boolean().nullable(),
   desiredEnabled: z.boolean().nullable(),
@@ -278,7 +281,7 @@ async function startSnapshotRefresh(ctx: Ctx, reason: string) {
   const message = [
     "用户在「记忆管理」空间里要求同步记忆快照。空间运行时读不到用户 home 里的记忆文件，需要你把真实数据推送进空间。",
     snapshotPushInstruction(token),
-    `推送成功后通过 saveTaskResult 写回结果（runId=${run.id}，sessionId=${sessionId}，token=${token}，summary 写清盘点文件总数与分类数（确认 L0 含 ~/workspace/system/system_prompt.md）、MEMORY.md 字数、主题/每日流水/人物页数量、审计结果、两个钩子的上次正式扫描时间），不要给用户发聊天消息。`,
+    `推送成功后通过 saveTaskResult 写回结果（runId=${run.id}，sessionId=${sessionId}，token=${token}，summary 写清盘点文件总数与分类数（确认 L0 含 ~/workspace/system/system_prompt.md）、MEMORY.md 字数、主题/每日流水/人物页数量、审计结果、三个钩子的状态（旁聊清理/架构审计上次正式扫描、待推送检查上次唤醒）），不要给用户发聊天消息。`,
     "遵守 ~/AGENTS.md 的 side-chat-no-memory:v1：只同步文件清单、内容与钩子记录，不复述被清理内容。",
   ].join("\n");
   const result = await ctx.agent.spawnTask(message, {
@@ -573,7 +576,7 @@ function wakeMessage(
     pushToMain
       ? [
           "【推送到主聊天 · 你不用推送】用户勾选了「结论推送到主聊天」，但推送不由你执行：唤醒任务环境没有 chat.send_message（chat 命名空间只有 chat.list / chat.read_messages），此前让任务自己推送必然失败、自动补推同理。不要尝试发送聊天消息，不要在 summary 里声称已推送，也不要传任何推送回执。",
-          `你只需把结构化 summary 通过 saveTaskResult 写回空间：服务端会把结论（摘要 + 待决编号询问 + 会话 ${sessionId}）存入待推送队列，由有发送能力的主代理领取、推送到主聊天并回写回执（markPushed），空间据此显示待推送/已推送/推送失败。推送口径：结论摘要只作开头，全部待决项原文（编号、冲突/过时内容、文件行号、每个选项）会完整推到主聊天，使用户看完即可回复编号决策、无需回空间查看。所以 summary 的「结论」节必须一句话讲清结论与关键计数，待决事项必须逐项写全原文要点、文件:行号、编号与每个选项（1A/1B…，没有待决就明确写「无待决事项」），不要只写「详见空间」之类省略——推送内容就是这份 summary 全文。空间内仍保留完整结构化回复与历史。`,
+          `你只需把结构化 summary 通过 saveTaskResult 写回空间：服务端会把结论（摘要 + 待决编号询问 + 会话 ${sessionId}）存入待推送队列并同步待推送镜像（只含条数与 id），每分钟静默钩子发现后唤醒有发送能力的主代理领取、推送到主聊天并回写回执（markPushed）；待推送检查仅靠这个每分钟脚本钩子、无 AI 定时检查兜底，空间据此显示待推送/已推送/推送失败。推送口径：结论摘要只作开头，全部待决项原文（编号、冲突/过时内容、文件行号、每个选项）会完整推到主聊天，使用户看完即可回复编号决策、无需回空间查看。所以 summary 的「结论」节必须一句话讲清结论与关键计数，待决事项必须逐项写全原文要点、文件:行号、编号与每个选项（1A/1B…，没有待决就明确写「无待决事项」），不要只写「详见空间」之类省略——推送内容就是这份 summary 全文。空间内仍保留完整结构化回复与历史。`,
         ].join("\n")
       : "用户未勾选推送：不要给用户发聊天消息，只把结构化回复写回空间。",
     snapshotPushInstruction(token),
@@ -978,6 +981,9 @@ async function enqueuePendingPush(
     .onConflictDoNothing({ target: schema.pendingPushes.runId })
     .returning();
   const row = inserted[0] ?? null;
+  // Queue changed (or was already queued): refresh the 1-minute hook's
+  // mirror so it wakes the main agent within a minute, zero AI until then.
+  await syncPendingMirror(ctx);
   if (row && run.pushError) {
     // Queued now: the run itself is no longer "failed", it is pending.
     await db
@@ -986,6 +992,29 @@ async function enqueuePendingPush(
       .where(eq(schema.taskRuns.id, run.id));
   }
   return row;
+}
+
+/**
+ * Mirror the queue to ~/workspace/memory-tools/pending-push.json
+ * (count + ids only, never conclusion text) so the
+ * memory-pending-push-watch hook can check every minute with a pure
+ * script — empty mirror = silent, zero AI; non-empty wakes the main
+ * agent. Best-effort: if the privileged write cannot reach the owner's
+ * home, the relay wake below remains and the waking agent is instructed
+ * to sync the mirror itself. There is no periodic AI cron fallback:
+ * the per-minute script hook is the only scheduled pending-push check.
+ */
+async function syncPendingMirror(ctx: Ctx): Promise<boolean> {
+  try {
+    const pending = await claimablePushes(ctx);
+    const result = await ctx.executePrivileged(Contracts.writePendingMirror, {
+      count: pending.length,
+      ids: pending.map((p) => p.id),
+    });
+    return result.ok;
+  } catch {
+    return false;
+  }
 }
 
 async function claimablePushes(ctx: Ctx): Promise<PendingPushRow[]> {
@@ -1021,7 +1050,7 @@ async function wakePushRelay(ctx: Ctx, reason: string): Promise<boolean> {
       .slice(0, 64000);
     const message = [
       `【待推送提醒 · 给主代理】「记忆管理」空间有 ${pending.length} 条结论勾选了「结论推送到主聊天」、已排队待推送（触发：${reason}）。唤醒任务环境没有 chat.send_message，任务自己推送必然失败，所以推送必须由有发送能力的主代理完成。`,
-      "主代理请这样处理：调用本空间的 listPendingPushes 领取待推送条目，把每条推送到主聊天。推送内容口径：结论摘要只作开头，必须包含全部待决项原文（编号、冲突/过时内容、文件行号、每个选项），使用户在主聊天看完即可回复编号决策、无需回空间查看——不得只推摘要、不得删减或改写待决项与编号；pushText 已按此口径组装，可原样发送。推送成功后调用 markPushed {id, ok:true} 回写回执；推送失败调用 markPushed {id, ok:false, error:原因}，条目会保留在队列里下次自动重试。用户在主聊天回复编号后，主代理按 memory-management skill 执行并把结果同步回空间会话。用户无需任何操作。",
+      "主代理请这样处理：调用本空间的 listPendingPushes 领取待推送条目，把每条推送到主聊天。推送内容口径：结论摘要只作开头，必须包含全部待决项原文（编号、冲突/过时内容、文件行号、每个选项），使用户在主聊天看完即可回复编号决策、无需回空间查看——不得只推摘要、不得删减或改写待决项与编号；pushText 已按此口径组装，可原样发送。推送成功后调用 markPushed {id, ok:true} 回写回执；推送失败调用 markPushed {id, ok:false, error:原因}，条目会保留在队列里下次自动重试。处理完把待推送镜像 ~/workspace/memory-tools/pending-push.json 同步为剩余状态（只写 {\"count\":剩余条数,\"ids\":[剩余id]}，全部推完写 {\"count\":0,\"ids\":[]}，不含结论原文）——每分钟静默钩子只读这个镜像，空静默零 AI、有才唤醒；服务端入队/回执时也会同步镜像，但若服务端写不到用户 home，以你这次同步为准。用户在主聊天回复编号后，主代理按 memory-management skill 执行并把结果同步回空间会话。用户无需任何操作。",
       "如果你是被唤醒的后台任务、没有发送消息的工具：不要尝试推送、不要声称已推送、不要调用 markPushed；只需在最终回复里把下面待推送内容完整呈给主代理，并注明「待主代理推送到主聊天后回写 markPushed」。不要改动任何记忆文件，不要重跑原任务。",
       listing,
     ].join("\n\n");
@@ -1081,6 +1110,7 @@ async function sweepPendingPushes(ctx: Ctx) {
           .where(eq(schema.pendingPushes.id, p.id));
       }
     }
+    await syncPendingMirror(ctx);
     await wakePushRelay(ctx, candidates.length > 0 ? "打开空间时发现此前漏推的结论已入队" : "打开空间时检查待推送队列");
   } catch {
     // Overview must never fail because of the sweep.
@@ -1089,10 +1119,10 @@ async function sweepPendingPushes(ctx: Ctx) {
 
 export const Actions = {
   getOverview: defineAction({
-    description: "返回记忆空间总览：VM 上全部可读的记忆相关文件盘点（L0 常驻含 system_prompt.md、路由主题、人物页、每日流水，以及系统文档/对齐综合/自我改进/技能/目标/钩子状态/配置/Hermes 等各自成类，全部可编辑，密钥不纳入）、审计结果、两个记忆钩子的触发记录与最近唤醒任务（仅用户可见）。",
+    description: "返回记忆空间总览：VM 上全部可读的记忆相关文件盘点（L0 常驻含 system_prompt.md、路由主题、人物页、每日流水，以及系统文档/对齐综合/自我改进/技能/目标/钩子状态/配置/Hermes 等各自成类，全部可编辑，密钥不纳入）、审计结果、三个记忆钩子（旁聊清理/架构审计/每分钟待推送检查）的触发记录与最近唤醒任务（仅用户可见）。",
     request: z.object({}),
     response: overviewResponse,
-    privileged: [Contracts.readMemoryState],
+    privileged: [Contracts.readMemoryState, Contracts.writePendingMirror],
     async handler(ctx) {
       return loadOverview(ctx);
     },
@@ -1413,7 +1443,7 @@ export const Actions = {
   }),
 
   wakeMuse: defineAction({
-    description: "唤醒 Muse 执行整理/修改/检索记忆、运行审计或立即旁聊清理扫描（派发指令引用 ~/workspace/custom-skills/memory-management/SKILL.md 作为整理/审计协议入口）；整理内置重复/冲突/过时条目整理（明确重复合并正本、冲突与无法核实/需删除的过时编号列出待用户回复编号决策、过时能核实的原地更新标注日期，历史流水不因旧而删），整理与审计的 input 为可选补充提示词（不填按默认指令，也可填上一轮待决项的编号回复如「1A 2B」）；回复强制结构化（结论先行、重复/冲突待决/过时/其他变更分节、每条文件+行号+处理结果或待决问题、待决项编号带选项，禁止原始日志倾倒）；pushToMain=true 时任务本身不推送（唤醒任务环境没有 chat.send_message，让任务自己推送必然失败）：任务只回写结构化结论，服务端把结论（摘要+待决编号询问+sessionId）存入待推送队列，由有发送能力的主代理用 listPendingPushes 领取、推送到主聊天并用 markPushed 回写回执；入队、saveSnapshot 与每日刷新都会唤醒主代理检查队列，空间如实显示待推送/已推送/推送失败，用户无需操作（空间仍保留完整回复）；同一对话框多次发送共用一个 sessionId，每次发送是该会话下的一轮，派发时自动附带该会话最近 20 轮上下文（约 3 万字上限，截断会声明），结果回写到空间的任务记录。",
+    description: "唤醒 Muse 执行整理/修改/检索记忆、运行审计或立即旁聊清理扫描（派发指令引用 ~/workspace/custom-skills/memory-management/SKILL.md 作为整理/审计协议入口）；整理内置重复/冲突/过时条目整理（明确重复合并正本、冲突与无法核实/需删除的过时编号列出待用户回复编号决策、过时能核实的原地更新标注日期，历史流水不因旧而删），整理与审计的 input 为可选补充提示词（不填按默认指令，也可填上一轮待决项的编号回复如「1A 2B」）；回复强制结构化（结论先行、重复/冲突待决/过时/其他变更分节、每条文件+行号+处理结果或待决问题、待决项编号带选项，禁止原始日志倾倒）；pushToMain=true 时任务本身不推送（唤醒任务环境没有 chat.send_message，让任务自己推送必然失败）：任务只回写结构化结论，服务端把结论（摘要+待决编号询问+sessionId）存入待推送队列，由有发送能力的主代理用 listPendingPushes 领取、推送到主聊天并用 markPushed 回写回执；入队时服务端同步待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数与 id），每分钟纯脚本钩子只读镜像、空静默零 AI、有待推送才唤醒主代理领取推送（待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底）；saveSnapshot 与每日刷新也会唤醒主代理检查队列，空间如实显示待推送/已推送/推送失败，用户无需操作（空间仍保留完整回复）；同一对话框多次发送共用一个 sessionId，每次发送是该会话下的一轮，派发时自动附带该会话最近 20 轮上下文（约 3 万字上限，截断会声明），结果回写到空间的任务记录。",
     request: z.object({
       kind: z.enum(["organize", "modify", "search", "audit", "cleanup"]),
       input: z.string().max(2000).default(""),
@@ -1440,7 +1470,7 @@ export const Actions = {
   setHookDesired: defineAction({
     description: "记录钩子启停意愿并唤醒 Muse 真正启停（hooks.enable/disable），生效前页面显示待生效。",
     request: z.object({
-      hookId: z.enum(["side-chat-memory-daily-cleanup", "memory-architecture-audit"]),
+      hookId: z.enum(["side-chat-memory-daily-cleanup", "memory-architecture-audit", "memory-pending-push-watch"]),
       enabled: z.boolean(),
     }),
     response: z.object({ runId: z.number(), ok: z.boolean() }),
@@ -1488,7 +1518,7 @@ export const Actions = {
   }),
 
   saveTaskResult: defineAction({
-    description: "唤醒任务完成后由 Muse 调用，把执行结果摘要写回空间的任务记录；必须带 sessionId，回复归入该会话。用户勾选了结论推送到主聊天时，任务不要自己推送（任务环境没有 chat.send_message）：只回写 summary，服务端自动把结论存入待推送队列，由主代理领取推送到主聊天并回写 markPushed 回执。",
+    description: "唤醒任务完成后由 Muse 调用，把执行结果摘要写回空间的任务记录；必须带 sessionId，回复归入该会话。用户勾选了结论推送到主聊天时，任务不要自己推送（任务环境没有 chat.send_message）：只回写 summary，服务端自动把结论存入待推送队列并同步待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数与 id），每分钟静默钩子发现后唤醒主代理领取推送到主聊天并回写 markPushed 回执；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底。",
     request: z.object({
       runId: z.number().int().positive(),
       sessionId: z.string().trim().min(1).max(100),
@@ -1505,6 +1535,7 @@ export const Actions = {
       pushError: z.string().trim().max(500).default(""),
     }),
     response: z.object({ ok: z.boolean() }),
+    privileged: [Contracts.writePendingMirror],
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const [run] = await db
@@ -1562,6 +1593,7 @@ export const Actions = {
       error: z.string(),
       prunedWhitelist: z.number(),
     }),
+    privileged: [Contracts.writePendingMirror],
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       // Owner, or the spawned agent carrying a running run's token.
@@ -1606,6 +1638,7 @@ export const Actions = {
         .onConflictDoUpdate({ target: schema.meta.id, set: { snapshot: summary, refreshedAt: parsed.capturedAt } });
       // Snapshot landed: if conclusions are queued for the main chat,
       // wake the main-agent channel to claim and push them.
+      await syncPendingMirror(ctx);
       await wakePushRelay(ctx, "同步快照完成时检查待推送队列");
       ctx.invalidateQueries();
       return { ok: true, summary, error: "", prunedWhitelist: prune.pruned };
@@ -1925,7 +1958,7 @@ export const Actions = {
   }),
 
   listPendingPushes: defineAction({
-    description: "主代理领取待推送队列：列出勾选了「结论推送到主聊天」、已完成但尚未推送到主聊天的结论（pushText 为可直接原样推送的全文：结论摘要作开头+全部待决项原文（编号、冲突/过时内容、文件行号、每个选项）+sessionId，summary 为完整结构化回复）。唤醒任务环境没有 chat.send_message、任务自己推不了，推送必须由有发送能力的主代理执行：领取后把每条完整推送到主聊天，不得只推摘要、不得删减待决项，使用户看完即可回复编号决策；成功后调用 markPushed {id, ok:true}，失败调用 markPushed {id, ok:false, error:原因} 保留队列自动重试。用户回复编号后主代理按 memory-management skill 执行并同步回空间会话。仅用户/主代理可见。",
+    description: "主代理领取待推送队列：列出勾选了「结论推送到主聊天」、已完成但尚未推送到主聊天的结论（pushText 为可直接原样推送的全文：结论摘要作开头+全部待决项原文（编号、冲突/过时内容、文件行号、每个选项）+sessionId，summary 为完整结构化回复）。唤醒任务环境没有 chat.send_message、任务自己推不了，推送必须由有发送能力的主代理执行：领取后把每条完整推送到主聊天，不得只推摘要、不得删减待决项，使用户看完即可回复编号决策；成功后调用 markPushed {id, ok:true}，失败调用 markPushed {id, ok:false, error:原因} 保留队列自动重试。处理完把待推送镜像 ~/workspace/memory-tools/pending-push.json 同步为剩余状态（只写 count 与 ids，不含结论原文）；每分钟静默钩子只读镜像、空静默零 AI、有才唤醒（待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底）。用户回复编号后主代理按 memory-management skill 执行并同步回空间会话。仅用户/主代理可见。",
     request: z.object({}),
     response: z.object({
       pushes: z.array(
@@ -1946,9 +1979,12 @@ export const Actions = {
       ),
       error: z.string(),
     }),
+    privileged: [Contracts.writePendingMirror],
     async handler(ctx) {
       if (!isOwner(ctx)) return { pushes: [], error: "只有用户/主代理能领取待推送队列。" };
       const rows = await claimablePushes(ctx);
+      // Self-heal the 1-minute hook's mirror from the real queue.
+      await syncPendingMirror(ctx);
       return {
         pushes: rows.map((p) => ({
           id: p.id,
@@ -1970,13 +2006,14 @@ export const Actions = {
   }),
 
   markPushed: defineAction({
-    description: "主代理推送回执：把 listPendingPushes 领取的条目推送到主聊天后调用。ok=true 表示已真正推送成功，空间显示「已推送主聊天」与时间；ok=false 并传 error 原因，条目保留在队列（状态推送失败）等主代理下次检查自动重试，用户无需操作。不要在未真正发送时传 ok=true。",
+    description: "主代理推送回执：把 listPendingPushes 领取的条目推送到主聊天后调用。ok=true 表示已真正推送成功，空间显示「已推送主聊天」与时间；ok=false 并传 error 原因，条目保留在队列（状态推送失败）等主代理下次检查自动重试，用户无需操作。不要在未真正发送时传 ok=true。回执后服务端同步待推送镜像（~/workspace/memory-tools/pending-push.json，只含剩余条数与 id），每分钟静默钩子据此空静默/有唤醒；主代理也应把镜像同步为剩余状态作双保险。",
     request: z.object({
       id: z.number().int().positive(),
       ok: z.boolean(),
       error: z.string().trim().max(500).default(""),
     }),
     response: z.object({ ok: z.boolean(), status: z.string(), error: z.string() }),
+    privileged: [Contracts.writePendingMirror],
     async handler(ctx, args) {
       if (!isOwner(ctx)) return { ok: false, status: "", error: "只有用户/主代理能回写推送回执。" };
       const db = ctx.db<typeof schema>();
@@ -1985,7 +2022,10 @@ export const Actions = {
         .from(schema.pendingPushes)
         .where(eq(schema.pendingPushes.id, args.id));
       if (!row) return { ok: false, status: "", error: "待推送条目不存在（可能已被处理）。" };
-      if (row.status === "pushed") return { ok: true, status: "pushed", error: "" };
+      if (row.status === "pushed") {
+        await syncPendingMirror(ctx);
+        return { ok: true, status: "pushed", error: "" };
+      }
       const now = new Date();
       const status = args.ok ? ("pushed" as const) : ("failed" as const);
       const error = args.ok ? "" : args.error || "主代理推送失败（未注明原因）";
@@ -2007,6 +2047,7 @@ export const Actions = {
           pushError: error,
         })
         .where(eq(schema.taskRuns.id, row.runId));
+      await syncPendingMirror(ctx);
       ctx.invalidateQueries();
       return { ok: true, status, error: "" };
     },
@@ -2016,6 +2057,7 @@ export const Actions = {
     description: "唤醒 Muse 采集本机真实记忆文件与钩子记录并推送快照到空间（每日定时与手动同步都走这里）；同时检查待推送队列，有勾选推送的结论排队时唤醒主代理领取推送到主聊天并回写 markPushed；只报告是否成功唤醒，不把空数据报成刷新成功。",
     request: z.object({}),
     response: z.object({ ok: z.boolean(), snapshotAt: z.string(), summary: z.string() }),
+    privileged: [Contracts.writePendingMirror],
     async handler(ctx) {
       // Scheduled and post-submit runs arrive as the owner's delegate
       // (isOwner true); a missing or non-owner viewer is never authorized.
@@ -2026,6 +2068,7 @@ export const Actions = {
       const { ok } = await startSnapshotRefresh(ctx, "手动/定时同步快照");
       // Daily cron lands here: queued main-chat pushes get their daily
       // main-agent wake even if no snapshot sync happened in between.
+      await syncPendingMirror(ctx);
       await wakePushRelay(ctx, "每日刷新/手动同步时检查待推送队列");
       return {
         ok,

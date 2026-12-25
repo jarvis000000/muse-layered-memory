@@ -1239,8 +1239,8 @@ function OverviewPanel({
         {data.hooks.map((h) => (
           <Tip
             key={h.id}
-            label={`${h.name}上次正式扫描`}
-            text="两个记忆钩子每小时轮询一次，到正式窗口才真正扫描（旁聊清理 00:30、架构审计 01:10，UTC）。这里是上次真正执行正式扫描的时间，不是每小时的轮询。点开看脚本、触发记录与启停。"
+            label={`${h.name}${h.kind === "push" ? "上次唤醒" : "上次正式扫描"}`}
+            text={h.kind === "push" ? "待推送检查每分钟纯脚本只读镜像文件（只含条数与 id）：空静默零 AI，有待推送才唤醒主代理推送到主聊天。这里是上次唤醒主代理的时间；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底。点开看脚本、触发记录与启停。" : "两个每日记忆钩子每小时轮询一次，到正式窗口才真正扫描（旁聊清理 00:30、架构审计 01:10，UTC）。这里是上次真正执行正式扫描的时间，不是每小时的轮询。点开看脚本、触发记录与启停。"}
             mobileNote="none"
             bare
           >
@@ -1250,7 +1250,7 @@ function OverviewPanel({
               className="hidden rounded text-xs text-[var(--dim)] underline decoration-dotted underline-offset-2 lg:inline"
               style={{ minHeight: 0 }}
             >
-              {h.name}上次正式扫描：
+              {h.name}{h.kind === "push" ? "上次唤醒" : "上次正式扫描"}：
               <span className="text-[var(--text)]">{h.lastFormalAt || "暂无记录"}</span>
             </button>
           </Tip>
@@ -1439,7 +1439,7 @@ function CategoryNav({
     {
       id: HOOKS,
       label: "定时任务",
-      tip: "两个记忆钩子（旁聊清理、架构审计）的排班与状态：每小时轮询、到正式窗口才真正扫描。点开看上次自动触发、上次正式扫描与结果、下次预计和最近触发记录，可启停（先记录意愿、唤醒 Muse 生效）。",
+      tip: "三个记忆钩子的排班与状态：旁聊清理与架构审计每小时轮询、到正式窗口才真正扫描；待推送检查每分钟纯脚本只读镜像、空静默零 AI、有待推送才唤醒主代理（仅脚本钩子检查，无 AI 定时检查兜底）。点开看上次触发、结果、下次预计和最近触发记录，可启停（先记录意愿、唤醒 Muse 生效）。",
       sub: "",
       count: data.hooks.length,
     },
@@ -1954,7 +1954,7 @@ const EXCLUDED: Array<{ what: string; why: string }> = [
   },
   {
     what: "非记忆钩子与定时任务（其他钩子定义、日志与 cron 定义）",
-    why: "归自动化管理空间；本空间只收两个记忆钩子与记忆相关定时定义",
+    why: "归自动化管理空间；本空间只收三个记忆钩子（旁聊清理/架构审计/待推送检查）与记忆相关定时定义",
   },
   {
     what: "技能包内部文件（custom-skills 的 workflows/、templates/、assets/、state/）",
@@ -3086,7 +3086,7 @@ function HookPanel({
   return (
     <section aria-label="定时任务" className="mt-2 flex min-h-0 flex-1 flex-col md:mt-0">
       <div className="flex shrink-0 flex-wrap items-baseline gap-x-2">
-        <Tip label="定时任务说明" text={"两个记忆钩子每小时轮询一次（上次自动触发），到正式窗口才真正扫描：旁聊清理 00:30、架构审计 01:10（UTC）。上次正式扫描是真正执行的那次及结果，下次预计是下一个正式窗口。\n启停先记录意愿并唤醒 Muse 生效，生效前显示「待生效」；真实状态以钩子定义为准。\n旁聊清理与限制文案扫描共用同一白名单：白名单条目两边都排除，行内「授权」字样不算确认。"}>
+        <Tip label="定时任务说明" text={"旁聊清理与架构审计每小时轮询一次（上次自动触发），到正式窗口才真正扫描：00:30 / 01:10（UTC），下次预计是下一个正式窗口。\n待推送检查每分钟纯脚本只读待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数与 id、不含结论原文）：空静默零 AI、不耗性能，有待推送才唤醒主代理领取推送到主聊天，同一批 10 分钟内不重复唤醒；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底。\n启停先记录意愿并唤醒 Muse 生效，生效前显示「待生效」；真实状态以钩子定义为准。\n旁聊清理与限制文案扫描共用同一白名单：白名单条目两边都排除，行内「授权」字样不算确认。"}>
           <h2 className="font-serif-cn text-base font-semibold">定时任务</h2>
         </Tip>
         <span className="min-w-0 md:truncate text-xs text-[var(--dim)]" role="status">
@@ -3113,11 +3113,12 @@ function HookPanel({
             </span>
             <span className="mt-1 block text-sm text-[var(--dim)]">{h.triggerDesc}</span>
             <span className="mt-1 block text-sm">
-              上次正式扫描：{h.lastFormalAt || "暂无记录"}
+              {h.kind === "push" ? "上次唤醒主代理" : "上次正式扫描"}：{h.lastFormalAt || (h.kind === "push" ? "暂无（无待推送时静默）" : "暂无记录")}
               {h.lastFormalResult && <span className="text-[var(--dim)]"> · {h.lastFormalResult}</span>}
             </span>
             <span className="mt-0.5 block text-sm text-[var(--dim)]">
-              下次预计：{h.nextFormalAt || "—（已停用）"}
+              {h.kind === "push" ? "下次检查约" : "下次预计"}：{h.nextFormalAt || "—（已停用）"}
+              {h.kind === "push" && h.lastPollAt && ` · 上次检查 ${h.lastPollAt}（静默零 AI）`}
             </span>
           </button>
         ))}
@@ -3170,7 +3171,10 @@ function HookDetail({
   const toggle = useMutation({
     mutationFn: (enabled: boolean) =>
       api.setHookDesired({
-        hookId: hook.id as "side-chat-memory-daily-cleanup" | "memory-architecture-audit",
+        hookId: hook.id as
+          | "side-chat-memory-daily-cleanup"
+          | "memory-architecture-audit"
+          | "memory-pending-push-watch",
         enabled,
       }),
     onSuccess: (_r, enabled) => {
@@ -3207,7 +3211,7 @@ function HookDetail({
         <div className="mt-2 flex flex-wrap items-center gap-2">
             <Tip
               label={hook.name}
-              text={`${hook.triggerDesc}。上次自动触发是每小时轮询的时间，上次正式扫描是真正执行并产出结果的那次；启停先记录意愿并唤醒 Muse 生效，生效前显示「待生效」，真实状态以钩子定义为准。`}
+              text={hook.kind === "push" ? `${hook.triggerDesc}。上次自动触发是最近一次每分钟检查（空静默零 AI），上次唤醒是有待推送时唤醒主代理的那次；启停先记录意愿并唤醒 Muse 生效，生效前显示「待生效」，真实状态以钩子定义为准。待推送检查仅靠这个脚本钩子，无 AI 定时检查兜底。` : `${hook.triggerDesc}。上次自动触发是每小时轮询的时间，上次正式扫描是真正执行并产出结果的那次；启停先记录意愿并唤醒 Muse 生效，生效前显示「待生效」，真实状态以钩子定义为准。`}
               mobileNote="none"
               bare
             >
@@ -3215,13 +3219,15 @@ function HookDetail({
             </Tip>
           <HookStatusChips hook={hook} />
           <div className="flex w-full gap-2 md:ml-auto md:w-auto">
-            <button
-              type="button"
-              onClick={hook.id === "side-chat-memory-daily-cleanup" ? onWakeCleanup : onWakeAudit}
-              className={`${BTN_GHOST_SM} flex-1 md:flex-none`}
-            >
-              {hook.id === "side-chat-memory-daily-cleanup" ? "立即清理扫描" : "立即运行审计"}
-            </button>
+            {hook.kind !== "push" && (
+              <button
+                type="button"
+                onClick={hook.id === "side-chat-memory-daily-cleanup" ? onWakeCleanup : onWakeAudit}
+                className={`${BTN_GHOST_SM} flex-1 md:flex-none`}
+              >
+                {hook.id === "side-chat-memory-daily-cleanup" ? "立即清理扫描" : "立即运行审计"}
+              </button>
+            )}
             <button
               type="button"
               disabled={toggle.isPending || hook.enabled === null}
@@ -3266,14 +3272,14 @@ function HookDetail({
               <dd className="inline">{hook.lastPollAt || "暂无记录"}</dd>
             </div>
             <div>
-              <dt className="inline text-[var(--dim)]">上次正式扫描：</dt>
+              <dt className="inline text-[var(--dim)]">{hook.kind === "push" ? "上次唤醒主代理：" : "上次正式扫描："}</dt>
               <dd className="inline">
-                {hook.lastFormalAt || "暂无记录"}
+                {hook.lastFormalAt || (hook.kind === "push" ? "暂无（无待推送时静默）" : "暂无记录")}
                 {hook.lastFormalResult && ` · ${hook.lastFormalResult}`}
               </dd>
             </div>
             <div>
-              <dt className="inline text-[var(--dim)]">下次预计正式扫描：</dt>
+              <dt className="inline text-[var(--dim)]">{hook.kind === "push" ? "下次检查约：" : "下次预计正式扫描："}</dt>
               <dd className="inline">{hook.nextFormalAt || "—（已停用）"}</dd>
             </div>
           </dl>
@@ -5239,7 +5245,7 @@ function WakeDialog({
               )}
               <Tip
                 label="结论推送到主聊天"
-                text="勾选后，任务完成时结论会排队，由主代理自动推送到主聊天并回写回执：结论摘要只作开头，全部待决项原文（编号、冲突/过时内容、文件行号、每个选项）完整带上，你在主聊天看完直接回复编号（如「1A 2B」）即可决策，无需回空间查看；任务本身没有发送工具、推不了，所以走主代理通道，空间如实显示待推送/已推送/推送失败，失败会保留队列自动重试，全程无需你操作。空间里仍保留完整结构化回复与历史。勾选状态按会话保持，新建聊天默认不勾。"
+                text="勾选后，任务完成时结论会排队，由主代理自动推送到主聊天并回写回执：结论摘要只作开头，全部待决项原文（编号、冲突/过时内容、文件行号、每个选项）完整带上，你在主聊天看完直接回复编号（如「1A 2B」）即可决策，无需回空间查看；任务本身没有发送工具、推不了，所以走主代理通道：入队后每分钟纯脚本静默检查待推送镜像（只含条数与 id，空静默零 AI），有待推送约 1 分钟内唤醒主代理推送（待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底）；空间如实显示待推送/已推送/推送失败，失败会保留队列自动重试，全程无需你操作。空间里仍保留完整结构化回复与历史。勾选状态按会话保持，新建聊天默认不勾。"
                 mobileNote="none"
                 bare
               >

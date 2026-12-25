@@ -4,7 +4,7 @@ import {
   z,
 } from "@hatch/space-sdk";
 import { execFile } from "node:child_process";
-import { access, mkdir, readFile, readdir, stat, unlink, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 
@@ -41,6 +41,7 @@ export const Contracts = definePrivilegedContracts({
       auditWarnings: z.array(z.string()),
       hooks: z.array(z.object({
         id: z.string(),
+        kind: z.enum(["daily", "push"]),
         name: z.string(),
         enabled: z.boolean().nullable(),
         pollIntervalSecs: z.number(),
@@ -118,6 +119,17 @@ export const Contracts = definePrivilegedContracts({
       error: z.string(),
     }),
   },
+  // Pending-push mirror for the 1-minute silent hook: count + ids only,
+  // never conclusion text. The hook reads only this file (zero AI when
+  // empty). It is the only scheduled pending-push check — there is no
+  // periodic AI cron fallback if this write cannot reach the owner's home.
+  writePendingMirror: {
+    request: z.object({
+      count: z.number().int().min(0).max(1000),
+      ids: z.array(z.number().int().positive()).max(1000),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string() }),
+  },
   searchMemoryFiles: {
     request: z.object({ keyword: z.string().min(1).max(100) }),
     response: z.object({
@@ -161,7 +173,7 @@ type FileOut = {
     space (editing truncated content would destroy the rest). */
 const CONTENT_CAP = 950_000;
 type HookOut = {
-  id: string; name: string; enabled: boolean | null; pollIntervalSecs: number;
+  id: string; kind: "daily" | "push"; name: string; enabled: boolean | null; pollIntervalSecs: number;
   triggerDesc: string; scriptPath: string; extraPaths: string[];
   lastPollAt: string; lastFormalAt: string; lastFormalResult: string;
   nextFormalAt: string;
@@ -181,6 +193,7 @@ const MANAGED_ROOT = [
 const SCRIPT_EXTRA = [
   "hooks/scripts/side-chat-memory-daily-cleanup.sh",
   "hooks/scripts/memory-architecture-audit.sh",
+  "hooks/scripts/memory-pending-push-watch.sh",
   "workspace/memory-tools/memory_audit.py",
   "workspace/side-chat-memory-guard/README.md",
   "workspace/side-chat-memory-guard/authorized-hashes.txt",
@@ -192,8 +205,11 @@ const EXTRA_EXACT = [
   "assets/onboarding_tour/memory_import.md",
   "hooks/definitions/side-chat-memory-daily-cleanup.json",
   "hooks/definitions/memory-architecture-audit.json",
+  "hooks/definitions/memory-pending-push-watch.json",
   "hooks/logs/side-chat-memory-daily-cleanup.jsonl",
   "hooks/logs/memory-architecture-audit.jsonl",
+  "hooks/logs/memory-pending-push-watch.jsonl",
+  "workspace/memory-tools/pending-push.json",
   "hooks/state/baseline-hashes.txt",
   "hooks/state/candidates.json",
   "hooks/state/last-scan-date",
@@ -216,6 +232,7 @@ const EXTRA_PATTERNS: RegExp[] = [
   /^workspace\/custom-skills\/[\w.-]+\/(SKILL\.md|skill\.yaml)$/,
   /^workspace\/goals\/[\w.-]+\/GOAL\.md$/,
   /^workspace\/cron\.d\/minutely\/heartbeat[\w@.:-]*\.md$/,
+  /^workspace\/cron\.d\/minutely\/memory-pending-push-check[\w@.:-]*\.md$/,
   /^workspace\/cron\.d\/daily\/memory-manager-[\w@.:-]*\.md$/,
   /^\.hermes\/pending\/memory\/[\w.-]+\.json$/,
 ];
@@ -416,6 +433,7 @@ type LogRow = {
 const HOOKS = [
   {
     id: "side-chat-memory-daily-cleanup",
+    kind: "daily",
     name: "旁聊默认不记忆 + 每日清理",
     triggerDesc: "每小时纯脚本轮询 · 每天 00:30（UTC）后正式扫一次 · 无异常静默零 AI，有候选才唤醒 Muse 核实清理",
     scriptPath: "~/hooks/scripts/side-chat-memory-daily-cleanup.sh",
@@ -429,6 +447,7 @@ const HOOKS = [
   },
   {
     id: "memory-architecture-audit",
+    kind: "daily",
     name: "记忆架构审计",
     triggerDesc: "每小时纯脚本轮询 · 每天 01:10（UTC）后正式扫一次 · 跑 memory_audit.py，干净静默，有新告警才唤醒 Muse",
     scriptPath: "~/hooks/scripts/memory-architecture-audit.sh",
@@ -438,6 +457,19 @@ const HOOKS = [
     ],
     formalHour: 1,
     formalMinute: 10,
+  },
+  {
+    id: "memory-pending-push-watch",
+    kind: "push",
+    name: "待推送结论检查（每分钟）",
+    triggerDesc: "每分钟纯脚本只读待推送镜像 ~/workspace/memory-tools/pending-push.json（只含条数与 id，不含结论原文）· 空静默零 AI，有待推送才唤醒主代理领取推送到主聊天；同一批待推送 10 分钟内不重复唤醒；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底",
+    scriptPath: "~/hooks/scripts/memory-pending-push-watch.sh",
+    extraPaths: [
+      "~/workspace/memory-tools/pending-push.json",
+      "~/hooks/logs/memory-pending-push-watch.jsonl",
+    ],
+    formalHour: 0,
+    formalMinute: 0,
   },
 ] as const;
 
@@ -468,6 +500,13 @@ function classifyRecord(hookId: string, row: LogRow): { label: string; result: s
     }
     if (payload.rule_ok === false) result += "；AGENTS.md 规则节丢失";
     else if (payload.rule_ok === true && formal) result += "；规则节在位";
+  } else if (hookId === "memory-pending-push-watch") {
+    if (typeof payload.count === "number") {
+      result =
+        payload.count === 0
+          ? "无待推送，静默零 AI"
+          : `待推送 ${payload.count} 条${row.outcome === "wake" ? "，已唤醒主代理推送到主聊天" : ""}`;
+    }
   } else {
     if (typeof payload.warnings === "number") {
       result = payload.warnings === 0 ? "审计干净，告警 0" : `审计告警 ${payload.warnings} 条，已唤醒 Muse 处理`;
@@ -476,7 +515,10 @@ function classifyRecord(hookId: string, row: LogRow): { label: string; result: s
 
   let label: string;
   if (row.outcome === "admission_refused") label = "触发被拒";
-  else if (row.dry_run) label = formal ? "手动测试（正式扫描逻辑）" : "手动测试轮询";
+  else if (hookId === "memory-pending-push-watch") {
+    if (row.dry_run) label = row.outcome === "wake" ? "手动测试（会唤醒）" : "手动测试检查";
+    else label = row.outcome === "wake" ? "检查 · 已唤醒主代理" : "自动检查（静默）";
+  } else if (row.dry_run) label = formal ? "手动测试（正式扫描逻辑）" : "手动测试轮询";
   else if (formal) label = row.outcome === "wake" ? "正式扫描 · 已唤醒 Muse" : "正式扫描";
   else label = "自动轮询";
   if (!result) {
@@ -488,6 +530,10 @@ function classifyRecord(hookId: string, row: LogRow): { label: string; result: s
       "memory architecture audit clean": "审计干净，告警 0",
       "side-chat memory cleanup candidates found": "发现候选，已唤醒 Muse 核实",
       "memory architecture audit warnings": "审计有告警，已唤醒 Muse 处理",
+      "no pending pushes": "无待推送，静默零 AI",
+      "pending-push mirror missing": "待推送镜像不存在，本轮静默（仅靠每分钟脚本钩子检查，无 AI 定时检查兜底）",
+      "memory pending pushes waiting": "有待推送，已唤醒主代理推送到主聊天",
+      "pending pushes already woken within 10 minutes": "同一批待推送 10 分钟内已唤醒过，本轮静默不重复唤醒",
     };
     result = reasonMap[row.reason ?? ""] ?? row.reason ?? row.outcome ?? "";
     if (row.outcome === "admission_refused" && row.reason) result = row.reason;
@@ -550,6 +596,7 @@ async function readHook(home: string, def: (typeof HOOKS)[number]): Promise<Hook
 
   return {
     id: def.id,
+    kind: def.kind,
     name: def.name,
     enabled,
     pollIntervalSecs,
@@ -559,7 +606,14 @@ async function readHook(home: string, def: (typeof HOOKS)[number]): Promise<Hook
     lastPollAt: lastPoll?.row.started_at_ms ? fmtShanghai(lastPoll.row.started_at_ms) : "",
     lastFormalAt: lastFormal?.row.started_at_ms ? fmtShanghai(lastFormal.row.started_at_ms) : "",
     lastFormalResult: lastFormal?.result ?? "",
-    nextFormalAt: enabled === false ? "" : nextFormalAt(def.formalHour, def.formalMinute, lastFormal?.row.started_at_ms ?? 0),
+    // Push watch: lastFormalAt = last wake, nextFormalAt = next 1-minute
+    // check (approx). Daily hooks keep their formal-window meaning.
+    nextFormalAt:
+      enabled === false
+        ? ""
+        : def.kind === "push"
+          ? fmtShanghai(Date.now() + pollIntervalSecs * 1000)
+          : nextFormalAt(def.formalHour, def.formalMinute, lastFormal?.row.started_at_ms ?? 0),
     records: [...classified]
       .reverse()
       .slice(0, 30)
@@ -734,11 +788,14 @@ async function listManagedFiles(home: string) {
       rels: [
         "hooks/definitions/side-chat-memory-daily-cleanup.json",
         "hooks/definitions/memory-architecture-audit.json",
+        "hooks/definitions/memory-pending-push-watch.json",
         "hooks/logs/side-chat-memory-daily-cleanup.jsonl",
         "hooks/logs/memory-architecture-audit.jsonl",
+        "hooks/logs/memory-pending-push-watch.jsonl",
         "hooks/state/baseline-hashes.txt",
         "hooks/state/candidates.json",
         "hooks/state/last-scan-date",
+        "workspace/memory-tools/pending-push.json",
       ],
     },
     {
@@ -747,7 +804,9 @@ async function listManagedFiles(home: string) {
       rels: [
         ...(await dirFiles(
           "workspace/cron.d/minutely",
-          (n) => n.startsWith("heartbeat") && n.endsWith(".md"),
+          (n) =>
+            (n.startsWith("heartbeat") || n.startsWith("memory-pending-push-check")) &&
+            n.endsWith(".md"),
         )),
         ...(await dirFiles(
           "workspace/cron.d/daily",
@@ -980,6 +1039,22 @@ export const handlers = definePrivilegedHandlers(Contracts, {
       return { ok: true, deleted, failed, error: "" };
     } catch (e) {
       return { ok: false, deleted: [], failed: [], error: `删除备份失败：${e instanceof Error ? e.message : String(e)}` };
+    }
+  },
+
+  writePendingMirror: async ({ count, ids }) => {
+    const home = await resolveHome();
+    try {
+      const dir = join(home, "workspace/memory-tools");
+      await mkdir(dir, { recursive: true });
+      const target = join(dir, "pending-push.json");
+      const tmp = join(dir, `.pending-push.json.tmp-${process.pid}`);
+      // Count + ids only — never conclusion text.
+      await writeFile(tmp, `${JSON.stringify({ count, ids })}\n`, "utf8");
+      await rename(tmp, target);
+      return { ok: true, error: "" };
+    } catch (e) {
+      return { ok: false, error: `待推送镜像写入失败：${e instanceof Error ? e.message : String(e)}` };
     }
   },
 
