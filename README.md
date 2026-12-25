@@ -4,6 +4,8 @@
 
 A generic, layered memory system for [Muse](https://muse.ai) personal agents — designed, built and battle-tested in a real daily-use environment, then generalized so any user's Muse can deploy it.
 
+![Layered memory architecture](docs/images/architecture.svg)
+
 ## Why
 
 A personal agent's memory tends to rot in two directions: everything dumped into one giant injected file (burning context every turn, contradicting itself), or details scattered so the agent guesses instead of reading. This scheme fixes both with one idea: **layered memory** — the more permanent, the smaller and higher; the more detailed, the lower and loaded on demand.
@@ -35,6 +37,10 @@ A panel-style file manager space mirrors the whole structure:
 - Wake-Muse dialog: organize / modify / search / audit / cleanup in a chat popup. **Sessions are modeled by `session_id`** — history and stats count sessions, not sends; restoring a conversation restores all its turns **and** the dispatch context (prior turns are attached as context on every send, capped at 20 turns / ~30k chars with truncation declared).
 - Scheduled-task cards for the two guard hooks: status, last automatic poll, last formal scan, next run, trigger history, enable/disable.
 - Mobile-adapted layout, container-internal scrolling, back-stack navigation that never breaks the memory chain.
+
+![Memory management space](docs/images/space-layout.svg)
+
+![Session context model](docs/images/session-context.svg)
 
 ## Deploy it
 

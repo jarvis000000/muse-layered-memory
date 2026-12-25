@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="480" viewBox="0 0 960 480" font-family="'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif">
+<rect width="960" height="480" rx="16" fill="#0f172a"/>
+<text x="48" y="56" font-size="26" font-weight="700" fill="#f8fafc">Sessions by session_id · 以会话为基准</text>
+<text x="48" y="86" font-size="15" fill="#94a3b8">History &amp; stats count sessions, not sends · 历史与统计按会话数，不按发送次数</text>
+<g font-size="15">
+<rect x="48" y="116" width="400" height="250" rx="12" fill="#1e293b" stroke="#38bdf8"/>
+<text x="72" y="150" font-weight="700" fill="#7dd3fc">One session · 一个会话</text>
+<rect x="72" y="168" width="300" height="40" rx="18" fill="#2563eb"/><text x="92" y="194" fill="#fff">Turn 1 · 整理这几个文件</text>
+<rect x="148" y="220" width="276" height="40" rx="18" fill="#334155"/><text x="168" y="246" fill="#e2e8f0">Reply · 已整理，清单如下…</text>
+<rect x="72" y="272" width="300" height="40" rx="18" fill="#2563eb"/><text x="92" y="298" fill="#fff">Turn 2 · 那几处也改一下</text>
+<text x="72" y="344" fill="#94a3b8" font-size="13">= 1 history entry · 共 N 轮</text>
+<text x="500" y="250" font-size="30" fill="#64748b">→</text>
+<rect x="548" y="116" width="364" height="250" rx="12" fill="#14332b" stroke="#34d399"/>
+<text x="572" y="150" font-weight="700" fill="#6ee7b7">Dispatch carries context</text>
+<text x="572" y="182" fill="#cbd5e1">Prior turns attached as context</text>
+<text x="572" y="210" fill="#cbd5e1">此前轮次作为上下文附带</text>
+<text x="572" y="244" fill="#cbd5e1">“Context only — do not re-execute”</text>
+<text x="572" y="278" fill="#cbd5e1">仅供理解指代，勿重复执行</text>
+<text x="572" y="318" fill="#94a3b8" font-size="13">Cap: 20 turns / ~30k chars</text>
+<text x="572" y="342" fill="#94a3b8" font-size="13">上限 20 轮 / 约 3 万字，截断声明</text>
+</g>
+<text x="48" y="424" font-size="15" fill="#fca5a5">Pitfall: UI-only restore breaks pronouns · 只恢复 UI 气泡是假恢复，指代必断</text>
+</svg>

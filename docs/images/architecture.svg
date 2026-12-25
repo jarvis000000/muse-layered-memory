@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="560" viewBox="0 0 960 560" font-family="'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif">
+<rect width="960" height="560" rx="16" fill="#0f172a"/>
+<text x="48" y="56" font-size="28" font-weight="700" fill="#f8fafc">Layered Memory · 逐层记忆</text>
+<text x="48" y="86" font-size="15" fill="#94a3b8">The more permanent, the smaller and higher · 越常驻越小越靠上，越详细越靠下按需打开</text>
+<g font-size="16">
+<rect x="48" y="116" width="560" height="76" rx="10" fill="#1e3a5f" stroke="#38bdf8"/>
+<text x="72" y="148" font-weight="700" fill="#7dd3fc">L0 Identity &amp; Rules · 身份与守则</text>
+<text x="72" y="174" fill="#cbd5e1" font-size="14">IDENTITY · USER · SOUL · AGENTS · TOOLS — injected 注入</text>
+<rect x="48" y="208" width="560" height="76" rx="10" fill="#14332b" stroke="#34d399"/>
+<text x="72" y="240" font-weight="700" fill="#6ee7b7">L1 Routing Index · 路由索引</text>
+<text x="72" y="266" fill="#cbd5e1" font-size="14">MEMORY.md — scenario → file only, no content 只写场景→文件</text>
+<rect x="48" y="300" width="560" height="76" rx="10" fill="#3b2f14" stroke="#fbbf24"/>
+<text x="72" y="332" font-weight="700" fill="#fcd34d">L2 Topic Detail · 主题详细</text>
+<text x="72" y="358" fill="#cbd5e1" font-size="14">memory/topics/&lt;slug&gt;.md — one theme per file, on demand 按需打开</text>
+<rect x="48" y="392" width="560" height="76" rx="10" fill="#3a1d33" stroke="#f472b6"/>
+<text x="72" y="424" font-weight="700" fill="#f9a8d4">L3 Daily Log · 每日流水</text>
+<text x="72" y="450" fill="#cbd5e1" font-size="14">memory/YYYY-MM-DD.md — search recall 搜索召回</text>
+</g>
+<g font-size="14">
+<rect x="640" y="116" width="272" height="168" rx="10" fill="#1e293b" stroke="#475569"/>
+<text x="664" y="148" font-weight="700" fill="#f1f5f9" font-size="16">Guards · 守卫</text>
+<text x="664" y="180" fill="#cbd5e1">Side chats: no-memory</text>
+<text x="664" y="204" fill="#cbd5e1">旁聊默认不记忆</text>
+<text x="664" y="236" fill="#cbd5e1">Daily audit · 每日审计</text>
+<text x="664" y="260" fill="#94a3b8">script-only, silent when clean</text>
+<rect x="640" y="300" width="272" height="168" rx="10" fill="#1e293b" stroke="#475569"/>
+<text x="664" y="332" font-weight="700" fill="#f1f5f9" font-size="16">Optional · 可选扩展</text>
+<text x="664" y="364" fill="#cbd5e1">People / groups · 人物群组</text>
+<text x="664" y="392" fill="#cbd5e1">Project workspaces · 项目</text>
+<text x="664" y="420" fill="#cbd5e1">Other agents (Hermes…)</text>
+<text x="664" y="448" fill="#94a3b8">only if needed · 有才建</text>
+</g>
+<text x="48" y="520" font-size="14" fill="#64748b">Index and content are separate · 索引与正文分离 — secrets never enter memory · 秘密永不入记忆</text>
+</svg>
