@@ -651,21 +651,185 @@ function Tip({
   );
 }
 
+/* ---------------- hot update: patch in place, never reload ----------------
+    owner feedback: file changes must not refresh the whole
+   space. Rules: no invalidateQueries anywhere (client or server
+   broadcast), no route changes on data updates, current page data is
+   patched in place from mutation responses, task status polls the
+   lightweight getRuns (DB only) and patches runs, and overview data
+   is background-refetched only on navigation / return-to-foreground
+   (throttled) or explicit 同步快照 — view, scroll, search, category
+   and edit state are component state and are never touched by a
+   data merge. */
+type QueryClientT = ReturnType<typeof useQueryClient>;
+let lastOverviewFetchAt = 0;
+
+function patchOverview(qc: QueryClientT, fn: (old: Overview) => Overview) {
+  qc.setQueryData<Overview>(["overview"], (old) => (old ? fn(old) : old));
+}
+
+/** Full overview data is fetched only when leaving a page
+    (navigation / closing the dialog) or on explicit 同步快照 — never
+    under the page the user is currently reading. Changes noticed
+    while on a page (task completion, space hidden) only set the
+    pending flag; the next page-leave fetches and merges in the
+    background, so returning to a page uses already-updated cache.
+    Throttled unless pending or forced (explicit sync). */
+let overviewRefreshPending = false;
+function markOverviewRefreshPending() {
+  overviewRefreshPending = true;
+}
+function backgroundRefreshOverview(qc: QueryClientT, force = false) {
+  const now = Date.now();
+  if (!force && !overviewRefreshPending && now - lastOverviewFetchAt < 20_000)
+    return;
+  overviewRefreshPending = false;
+  lastOverviewFetchAt = now;
+  void qc.refetchQueries({ queryKey: ["overview"] });
+}
+
+function patchStoppedRuns(
+  qc: QueryClientT,
+  args: { sessionId?: string; allRunning?: boolean },
+) {
+  patchOverview(qc, (old) => ({
+    ...old,
+    runs: old.runs.map((r) =>
+      r.status === "running" &&
+      (args.allRunning || (args.sessionId && r.sessionId === args.sessionId))
+        ? {
+            ...r,
+            status: "cancelled",
+            summary:
+              r.summary.trim() ||
+              "已手动停止：空间不再等待该任务回写。后台任务若仍在运行，其迟到回写会被拒绝、不会覆盖此状态；需要的话重新发送一次。",
+            finishedAtMs: Date.now(),
+          }
+        : r,
+    ),
+  }));
+}
+
+function fmtRunTime(d: Date): string {
+  return d.toLocaleString("zh-CN", {
+    timeZone: "UTC",
+    hour12: false,
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+/** Insert the just-sent wake turn locally so the dialog shows it
+    immediately; the getRuns poll then patches its real status. */
+function insertWakeRun(
+  qc: QueryClientT,
+  run: {
+    id: number;
+    sessionId: string;
+    kind: WakeKind;
+    input: string;
+    pushToMain: boolean;
+    ok: boolean;
+  },
+) {
+  const now = new Date();
+  patchOverview(qc, (old) =>
+    old.runs.some((r) => r.id === run.id)
+      ? old
+      : {
+          ...old,
+          runs: [
+            {
+              id: run.id,
+              sessionId: run.sessionId,
+              kind: run.kind,
+              kindLabel: WAKE[run.kind].label,
+              input: run.input,
+              status: run.ok ? "running" : "failed",
+              summary: run.ok ? "" : "唤醒 Muse 失败，请稍后重试。",
+              pushToMain: run.pushToMain,
+              pushedToMain: false,
+              pushedAt: "",
+              pushError: "",
+              pushState: run.pushToMain ? ("waiting" as const) : ("none" as const),
+              pushAttempts: 0,
+              createdAt: fmtRunTime(now),
+              finishedAt: run.ok ? "" : fmtRunTime(now),
+              createdAtMs: now.getTime(),
+              finishedAtMs: run.ok ? 0 : now.getTime(),
+            },
+            ...old.runs,
+          ],
+        },
+  );
+}
+
 /* ---------------- app shell + navigation stack ---------------- */
 
 export function App() {
   const queryClient = useQueryClient();
   const overview = useQuery({
     queryKey: ["overview"],
-    queryFn: () => api.getOverview({}),
-    // Returning to the page must not reload/re-render everything;
-    // mutations patch caches in place, polling covers running tasks.
+    queryFn: () => {
+      lastOverviewFetchAt = Date.now();
+      return api.getOverview({});
+    },
+    // Hot update only: never refetch the whole overview on focus /
+    // reconnect / interval. Mutations patch in place; navigation and
+    // foreground return background-merge (throttled); task status
+    // polls getRuns below and patches only the runs slice.
+    staleTime: Infinity,
     refetchOnWindowFocus: false,
-    refetchInterval: (query) =>
-      query.state.data?.runs.some((r) => r.status === "running") ? 6000 : false,
+    refetchOnReconnect: false,
   });
-  const invalidate = () =>
-    queryClient.invalidateQueries({ queryKey: ["overview"] });
+  const runsNeedPoll = (overview.data?.runs ?? []).some(
+    (r) =>
+      r.status === "running" ||
+      r.pushState === "pending" ||
+      r.pushState === "waiting",
+  );
+  const runsPoll = useQuery({
+    queryKey: ["runs"],
+    queryFn: () => api.getRuns({}),
+    enabled: runsNeedPoll,
+    refetchInterval: runsNeedPoll ? 6000 : false,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  });
+  const prevRunningIds = useRef<Set<number> | null>(null);
+  useEffect(() => {
+    const polled = runsPoll.data?.runs;
+    if (!polled) return;
+    const cached = queryClient.getQueryData<Overview>(["overview"]);
+    if (!cached) return;
+    const runningIds = new Set(
+      polled.filter((r) => r.status === "running").map((r) => r.id),
+    );
+    const prev = prevRunningIds.current;
+    prevRunningIds.current = runningIds;
+    if (JSON.stringify(cached.runs) !== JSON.stringify(polled)) {
+      patchOverview(queryClient, (old) => ({ ...old, runs: polled }));
+    }
+    // A task just finished: do NOT fetch the full overview under the
+    // current page. Mark pending; leaving this page (navigation /
+    // closing the dialog) background-fetches and merges it.
+    if (prev && [...prev].some((id) => !runningIds.has(id))) {
+      markOverviewRefreshPending();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [runsPoll.data]);
+  // Leaving the space (hidden) only marks data pending-refresh; the
+  // fetch happens when the user next leaves a page inside the space,
+  // never as a reload of the page they return to.
+  useEffect(() => {
+    const onHidden = () => {
+      if (document.visibilityState === "hidden") markOverviewRefreshPending();
+    };
+    document.addEventListener("visibilitychange", onHidden);
+    return () => document.removeEventListener("visibilitychange", onHidden);
+  }, []);
 
   const [category, setCategory] = useState<string>(ALL);
   const [view, setView] = useState<View>({ type: "panel" });
@@ -734,7 +898,15 @@ export function App() {
     path: string,
     highlight?: { keyword: string; line: number } | null,
   ) => {
-    if (view.type === "file" && view.path === path && !dialogVisible) return;
+    if (view.type === "file" && view.path === path && !dialogVisible) {
+      // Already on this file: a search hit only updates the highlight
+      // in place — it never switches preview/edit mode or route.
+      if (highlight) {
+        setFileHighlight({ path, keyword: highlight.keyword, line: highlight.line });
+      }
+      return;
+    }
+    backgroundRefreshOverview(queryClient);
     setStack((prev) => [...prev, snapshotNow()]);
     setDialogVisible(false);
     setFileHighlight(
@@ -746,6 +918,7 @@ export function App() {
   };
   const openHook = (id: string) => {
     if (view.type === "hook" && view.id === id && !dialogVisible) return;
+    backgroundRefreshOverview(queryClient);
     setStack((prev) => [...prev, snapshotNow()]);
     setDialogVisible(false);
     setCategory(HOOKS);
@@ -753,6 +926,7 @@ export function App() {
   };
   const openBackup = (name: string) => {
     if (view.type === "backup" && view.name === name && !dialogVisible) return;
+    backgroundRefreshOverview(queryClient);
     setStack((prev) => [...prev, snapshotNow()]);
     setDialogVisible(false);
     setCategory(BACKUPS);
@@ -766,6 +940,7 @@ export function App() {
     setDialogVisible(true);
   };
   const closeDialog = () => {
+    backgroundRefreshOverview(queryClient);
     setDialogKind(null);
     setDialogSessionId(null);
     setDialogVisible(false);
@@ -778,6 +953,7 @@ export function App() {
   };
   /** Breadcrumb / home jump: reset the chain, land on a panel category. */
   const jumpToPanel = (cat: string) => {
+    backgroundRefreshOverview(queryClient);
     setStack([]);
     setCategorySheetOpen(false);
     closeDialog();
@@ -788,6 +964,9 @@ export function App() {
   };
   const goHome = () => jumpToPanel(ALL);
   const goBack = () => {
+    // Leaving this page: background-merge fresh overview data so the
+    // page returned to already shows updated files/counts.
+    backgroundRefreshOverview(queryClient);
     const prev = stack[stack.length - 1];
     if (!prev) {
       goHome();
@@ -801,6 +980,7 @@ export function App() {
     setDialogVisible(prev.dialogVisible);
   };
   const selectCategory = (c: string) => {
+    backgroundRefreshOverview(queryClient);
     setCategorySheetOpen(false);
     setStack([]);
     clearSearch();
@@ -808,6 +988,16 @@ export function App() {
     setCategory(c);
     setView({ type: "panel" });
   };
+
+  // Stable identity so memoized Markdown previews don't re-parse on
+  // every background data merge; always calls the latest openFile.
+  const openFileRef = useRef(openFile);
+  openFileRef.current = openFile;
+  const stableOpenFile = useCallback(
+    (path: string, highlight?: { keyword: string; line: number } | null) =>
+      openFileRef.current(path, highlight),
+    [],
+  );
 
   const backTarget = stack[stack.length - 1];
   const backLabel = !backTarget
@@ -862,9 +1052,8 @@ export function App() {
       hidden={!dialogVisible}
       runs={data.runs.filter((r) => r.kind === dialogKind)}
       resolvePath={resolvePath}
-      onOpenPath={openFile}
+      onOpenPath={stableOpenFile}
       onClose={closeDialog}
-      invalidate={invalidate}
     />
   );
 
@@ -894,7 +1083,7 @@ export function App() {
                   : null
               }
               resolvePath={resolvePath}
-              onOpenPath={openFile}
+              onOpenPath={stableOpenFile}
               onBack={goBack}
               backLabel={backLabel}
               onHome={goHome}
@@ -925,7 +1114,6 @@ export function App() {
               onCrumbHooks={() => jumpToPanel(HOOKS)}
               initialScroll={detailScroll.current.get(scrollKey) ?? 0}
               onScrollChange={(y) => detailScroll.current.set(scrollKey, y)}
-              invalidate={invalidate}
               onWakeCleanup={() => openWake("cleanup")}
               onWakeAudit={() => openWake("audit")}
             />
@@ -943,7 +1131,6 @@ export function App() {
               onCrumbBackups={() => jumpToPanel(BACKUPS)}
               initialScroll={detailScroll.current.get(scrollKey) ?? 0}
               onScrollChange={(y) => detailScroll.current.set(scrollKey, y)}
-              invalidate={invalidate}
             />
           ) : (
             <div className="py-16 text-center text-[var(--dim)]">
@@ -971,7 +1158,6 @@ export function App() {
           onScan={() => selectCategory(RESTRICT)}
           onOpenHook={openHook}
           onNotice={setNotice}
-          invalidate={invalidate}
         />
         {data.error && (
           <p
@@ -1020,8 +1206,7 @@ export function App() {
               <BackupsPanel
                 data={data}
                 onOpenBackup={openBackup}
-                invalidate={invalidate}
-                initialScroll={panelScroll.current}
+                  initialScroll={panelScroll.current}
                 onScrollChange={(y) => {
                   panelScroll.current = y;
                 }}
@@ -1058,8 +1243,7 @@ export function App() {
               />
             ) : category === RUNS ? (
               <RunsPanel
-                invalidate={invalidate}
-                runs={data.runs}
+                  runs={data.runs}
                 onWake={openWake}
                 initialScroll={panelScroll.current}
                 onScrollChange={(y) => {
@@ -1205,20 +1389,21 @@ function OverviewPanel({
   onScan,
   onOpenHook,
   onNotice,
-  invalidate,
 }: {
   data: Overview;
   onWake: (kind: WakeKind) => void;
   onScan: () => void;
   onOpenHook: (id: string) => void;
   onNotice: (msg: string) => void;
-  invalidate: () => void;
 }) {
+  const queryClient = useQueryClient();
   const sync = useMutation({
     mutationFn: () => api.refreshMemory({ mode: "manual" }),
     onSuccess: (r) => {
       onNotice(r.summary);
-      invalidate();
+      // Explicit user sync: background-merge fresh overview in place
+      // (category/search/scroll untouched, no page reload).
+      backgroundRefreshOverview(queryClient, true);
     },
     onError: (e) => onNotice(e instanceof Error ? e.message : "同步失败，请重试。"),
   });
@@ -2549,8 +2734,9 @@ interface HitOccurrence {
 }
 
 /** All non-overlapping case-insensitive occurrences, in document order.
-    HighlightedText marks them in the same order, so occurrence N here is
-    mark N there; the editor jump uses the offset to select the text. */
+    Preview marks and editor backdrop marks use the same order, so
+    occurrence N here is mark N there; the editor jump uses the
+    offset to select the text. */
 function findOccurrences(text: string, keyword: string): HitOccurrence[] {
   if (!keyword) return [];
   const lower = text.toLowerCase();
@@ -2570,78 +2756,54 @@ function findOccurrences(text: string, keyword: string): HitOccurrence[] {
   return hits;
 }
 
-/** Plain-text view with every keyword occurrence marked. The current
-    occurrence (上/下一处 navigation) is solid accent with a warn ring;
-    the rest are a soft tint, so the located hit stands out. Each mark
-    registers its element by occurrence index for scrollIntoView. */
-function HighlightedText({
-  text,
-  keyword,
-  currentHit,
-  registerHitRef,
-}: {
-  text: string;
-  keyword: string;
-  currentHit: number;
-  registerHitRef: (index: number, el: HTMLElement | null) => void;
-}) {
-  const lines = text.split("\n");
+/** Wrap every keyword occurrence in <mark>, in document order.
+    variant=preview: rendered-text marks (current solid accent).
+    variant=editor: backdrop marks behind the transparent textarea —
+    background only, no padding/weight change, so glyphs align
+    exactly with the editor text above them. */
+function markOccurrences(
+  text: string,
+  keyword: string,
+  currentHit: number,
+  variant: "preview" | "editor",
+  registerHitRef?: (index: number, el: HTMLElement | null) => void,
+): ReactNode[] {
+  if (!keyword) return [text];
+  const lower = text.toLowerCase();
   const needle = keyword.toLowerCase();
-  let occurrence = -1;
-  return (
-    <div className={`${CARD} px-3 py-3`}>
-      <div className="font-path text-xs leading-relaxed [overflow-wrap:anywhere] md:text-[13px]">
-        {lines.map((line, i) => {
-          const lower = line.toLowerCase();
-          const isHit = needle.length > 0 && lower.includes(needle);
-          const parts: ReactNode[] = [];
-          let lineHasCurrent = false;
-          if (isHit) {
-            let from = 0;
-            let k = 0;
-            for (;;) {
-              const at = lower.indexOf(needle, from);
-              if (at === -1) break;
-              occurrence++;
-              const occ = occurrence;
-              const isCurrent = occ === currentHit;
-              if (isCurrent) lineHasCurrent = true;
-              if (at > from) parts.push(line.slice(from, at));
-              parts.push(
-                <mark
-                  key={k++}
-                  ref={(el) => registerHitRef(occ, el)}
-                  aria-current={isCurrent ? "true" : undefined}
-                  className={
-                    isCurrent
-                      ? "rounded-sm bg-[var(--accent)] px-0.5 font-semibold text-[var(--on-accent)] ring-2 ring-[var(--warn)]"
-                      : "rounded-sm bg-[color-mix(in_srgb,var(--accent)_28%,transparent)] px-0.5 text-[var(--text)]"
-                  }
-                >
-                  {line.slice(at, at + keyword.length)}
-                </mark>,
-              );
-              from = at + keyword.length;
-            }
-            if (from < line.length) parts.push(line.slice(from));
-          }
-          return (
-            <div
-              key={i}
-              className={`flex gap-2 whitespace-pre-wrap break-words ${
-                lineHasCurrent ? "rounded bg-[var(--surface-alt)]" : ""
-              }`}
-            >
-              <span className="w-7 shrink-0 select-none text-right text-[11px] leading-5 text-[var(--dim)] md:w-10">
-                {i + 1}
-              </span>
-              <span className="min-w-0 flex-1">{isHit ? parts : line || " "}</span>
-            </div>
-          );
-        })}
-      </div>
-    </div>
-  );
+  const out: ReactNode[] = [];
+  let from = 0;
+  let occ = -1;
+  let k = 0;
+  for (;;) {
+    const at = lower.indexOf(needle, from);
+    if (at === -1) break;
+    occ++;
+    const index = occ;
+    const isCurrent = index === currentHit;
+    if (at > from) out.push(text.slice(from, at));
+    out.push(
+      <mark
+        key={k++}
+        ref={registerHitRef ? (el) => registerHitRef(index, el) : undefined}
+        aria-current={isCurrent ? "true" : undefined}
+        className={
+          variant === "editor"
+            ? isCurrent
+              ? "rounded-sm bg-[color-mix(in_srgb,var(--accent)_55%,transparent)] text-transparent ring-2 ring-[var(--warn)]"
+              : "rounded-sm bg-[color-mix(in_srgb,var(--accent)_28%,transparent)] text-transparent"
+            : isCurrent
+              ? "rounded-sm bg-[var(--accent)] px-0.5 font-semibold text-[var(--on-accent)] ring-2 ring-[var(--warn)]"
+              : "rounded-sm bg-[color-mix(in_srgb,var(--accent)_28%,transparent)] px-0.5 text-[var(--text)]"
+        }
+      >
+        {text.slice(at, at + keyword.length)}
+      </mark>,
+    );
+    from = at + keyword.length;
+  }
+  if (from < text.length) out.push(text.slice(from));
+  return out.length > 0 ? out : [text];
 }
 
 function FileDetail({
@@ -2675,8 +2837,17 @@ function FileDetail({
   const query = useQuery({
     queryKey: ["file", path],
     queryFn: () => api.readFile({ path }),
+    // Hot update: while this page is open its content is never
+    // refetched under the user (no interval/focus/broadcast); leaving
+    // and returning remounts and fetches fresh in the background,
+    // cached text shown meanwhile.
+    staleTime: Infinity,
+    refetchOnMount: "always",
     refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
   });
+  // File detail ALWAYS opens in preview — including arriving from a
+  // search hit. Edit is entered only by pressing 编辑.
   const [mode, setMode] = useState<"preview" | "edit">("preview");
   const [draft, setDraft] = useState<string | null>(null);
   const [confirmingExit, setConfirmingExit] = useState(false);
@@ -2687,12 +2858,14 @@ function FileDetail({
   const scrollRef = useRef<HTMLDivElement>(null);
   const startScroll = useRef(initialScroll);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const backdropInnerRef = useRef<HTMLDivElement>(null);
   const hitRefs = useRef<Array<HTMLElement | null>>([]);
-  // Arriving from a content search: show the highlighted plain-text view
-  // first (keyword marked, current hit scrolled into view); the 命中高亮
-  // toggle in the breadcrumb row switches back to rendered Markdown.
-  // 上一处/下一处 cycle through every occurrence (wrapping at both ends);
-  // currentHit is the occurrence index, reset when the file/keyword changes.
+  // Search hits highlight in BOTH states without changing state:
+  // preview marks occurrences inside the rendered Markdown, edit
+  // marks them on a backdrop layer behind the textarea. The 命中高亮
+  // toggle only shows/hides marks; it never switches preview/edit.
+  // 上一处/下一处 cycle through every occurrence (wrapping at both
+  // ends) in either state, and switching state keeps currentHit.
   const [showHighlight, setShowHighlight] = useState(!!highlight);
   // Large-file lazy preview: render the first chunk, expand on demand
   // (full text is already loaded for editing/search; this keeps the
@@ -2703,10 +2876,13 @@ function FileDetail({
     setPreviewChars(PREVIEW_CHUNK);
   }, [path]);
   const [currentHit, setCurrentHit] = useState(0);
+  const hitInitKey = useRef("");
   useEffect(() => {
-    setCurrentHit(0);
+    // A (new) search hit arriving on this file turns marks on in
+    // place; mode (preview/edit) is deliberately not touched.
+    if (highlight) setShowHighlight(true);
     hitRefs.current = [];
-  }, [path, highlight?.keyword]);
+  }, [path, highlight?.keyword, highlight?.line]);
 
   useEffect(() => {
     if (scrollRef.current) scrollRef.current.scrollTop = startScroll.current;
@@ -2722,7 +2898,7 @@ function FileDetail({
       const msg = result.note
         ? `${path} ${result.note}`
         : `已保存 ${path}（${fmtSize(result.sizeBytes)}）${result.backupPath ? `，原文件备份在 ${result.backupPath}` : ""}。`;
-      // In-place update only — never invalidate/refetch (that reloaded
+      // In-place update only — never refetch (that reloaded
       // the whole page): patch the file cache with the saved content
       // and the overview cache with new meta + the fresh backup, and
       // keep the detail scroll position where the user was reading.
@@ -2781,7 +2957,11 @@ function FileDetail({
       setDraft(null);
       setMode("preview");
       requestAnimationFrame(() => {
-        if (scrollRef.current) scrollRef.current.scrollTop = keepScroll;
+        if (highlight && showHighlight) {
+          hitRefs.current[clampedHit]?.scrollIntoView({ block: "center" });
+        } else if (scrollRef.current) {
+          scrollRef.current.scrollTop = keepScroll;
+        }
       });
     },
     onError: (e) => {
@@ -2860,14 +3040,50 @@ function FileDetail({
     hits.length === 0 ? 0 : Math.min(currentHit, hits.length - 1);
   const currentOccurrence = hits[clampedHit];
 
-  const registerHitRef = (index: number, el: HTMLElement | null) => {
-    hitRefs.current[index] = el;
+  const registerHitRef = useCallback(
+    (index: number, el: HTMLElement | null) => {
+      hitRefs.current[index] = el;
+    },
+    [],
+  );
+  const mdHighlight = useMemo(
+    () =>
+      highlight && showHighlight
+        ? { keyword: highlight.keyword, currentHit: clampedHit, registerHitRef }
+        : null,
+    [highlight, showHighlight, clampedHit, registerHitRef],
+  );
+  // Editor backdrop marks (recomputed as the draft changes).
+  const editorMarks = useMemo(
+    () =>
+      highlight && showHighlight && mode === "edit"
+        ? markOccurrences(content, highlight.keyword, clampedHit, "editor")
+        : null,
+    [highlight, showHighlight, mode, content, clampedHit],
+  );
+  const syncBackdrop = () => {
+    const ta = textareaRef.current;
+    const inner = backdropInnerRef.current;
+    if (ta && inner) {
+      inner.style.transform = `translate(${-ta.scrollLeft}px, ${-ta.scrollTop}px)`;
+    }
   };
+  // Land on the occurrence the search pointed at (first hit on/after
+  // its line), once per file+keyword+line, when content arrives.
+  useEffect(() => {
+    if (!highlight || !query.data || query.data.error) return;
+    const key = `${path}|${highlight.keyword}|${highlight.line}`;
+    if (hitInitKey.current === key) return;
+    hitInitKey.current = key;
+    const occs = findOccurrences(query.data.content, highlight.keyword);
+    const at = occs.findIndex((o) => o.line >= highlight.line);
+    setCurrentHit(at === -1 ? 0 : at);
+  }, [path, highlight, query.data]);
   const scrollToHit = (index: number) => {
     hitRefs.current[index]?.scrollIntoView({ block: "center" });
   };
-  // Preview: keep the current occurrence centred whenever it changes or
-  // the highlight view (re)opens / content first loads.
+  // Preview: keep the current occurrence centred whenever it changes,
+  // marks toggle on, state switches back to preview, or content loads.
   const contentLoaded = !!query.data && !query.data.error;
   useEffect(() => {
     if (mode !== "preview" || !showHighlight || !highlight || !contentLoaded)
@@ -2922,25 +3138,27 @@ function FileDetail({
     // measured position after it, and once more next frame.
     const target = Math.max(0, markerTop - ta.clientHeight / 2 + lineHeight / 2);
     ta.scrollTop = target;
+    syncBackdrop();
     requestAnimationFrame(() => {
       ta.scrollTop = target;
+      syncBackdrop();
     });
   };
 
-  /** 上一处/下一处 with wrap-around; works in preview (switches to the
-      highlight view) and in edit mode (selects the occurrence). */
+  /** 上一处/下一处 with wrap-around, in whichever state the user is
+      in: preview scrolls the mark into centre, edit selects the
+      occurrence. It never switches preview/edit. */
   const goToHit = (delta: 1 | -1) => {
     if (!highlight || hits.length === 0) return;
     const next =
       (clampedHit + delta + hits.length) % hits.length;
     setCurrentHit(next);
+    setShowHighlight(true);
     if (mode === "edit") {
       setTimeout(() => jumpInEditor(next), 30);
     } else {
-      setShowHighlight(true);
-      // If the highlight view was already open the effect above scrolls;
-      // scroll directly too in case the index wrapped to the same value
-      // (single occurrence).
+      // The effect above scrolls on index change; scroll directly too
+      // in case the index wrapped to the same value (single hit).
       setTimeout(() => scrollToHit(next), 80);
     }
   };
@@ -2964,22 +3182,50 @@ function FileDetail({
     return () => document.removeEventListener("keydown", onKey);
   });
 
-  /** 退出编辑回到预览；有未保存修改时先弹确认，确认后丢弃修改。 */
+  /** 进入编辑：保留命中高亮与当前命中位置（定位到同一处）。 */
+  const enterEdit = () => {
+    setMode("edit");
+    setSavedMsg("");
+    if (highlight && hits.length > 0) {
+      setShowHighlight(true);
+      setTimeout(() => jumpInEditor(clampedHit), 60);
+    }
+  };
+  /** 退出编辑回到预览；有未保存修改时先弹确认，确认后丢弃修改。
+      回到预览后仍停在当前命中处。 */
+  const backToPreview = () => {
+    setDraft(null);
+    setSaveError("");
+    setMode("preview");
+    if (highlight && showHighlight && hits.length > 0) {
+      setTimeout(() => scrollToHit(clampedHit), 80);
+    }
+  };
   const exitEdit = () => {
     if (dirty) {
       setConfirmingExit(true);
       return;
     }
-    setDraft(null);
-    setSaveError("");
-    setMode("preview");
+    backToPreview();
   };
   const confirmExit = () => {
     setConfirmingExit(false);
-    setDraft(null);
-    setSaveError("");
-    setMode("preview");
+    backToPreview();
   };
+
+  // Lazy preview chunk, expanded far enough to include the current
+  // hit so prev/next always has a rendered mark to land on.
+  const previewContent = query.data?.content ?? "";
+  const effectivePreviewChars =
+    highlight && currentOccurrence
+      ? Math.min(
+          previewContent.length,
+          Math.max(
+            previewChars,
+            currentOccurrence.offset + highlight.keyword.length + 4000,
+          ),
+        )
+      : previewChars;
 
   const crumbs = [
     { label: "记忆文件", onClick: onHome },
@@ -2995,31 +3241,27 @@ function FileDetail({
           <div className="min-w-0 flex-1">
             <DetailBreadcrumb crumbs={crumbs} onBack={onBack} backLabel={backLabel} onHome={onHome} />
           </div>
-          {/* 面包屑行最右侧互斥显示：预览时只显示「编辑」（命中高亮是
-              预览内的附加入口）；编辑时显示「保存」+「退出」，保存靠左。
-              只读文件不显示编辑按钮。 */}
+          {/* 面包屑行最右侧：命中高亮开关预览/编辑两态都在（只显隐
+              标记、不切状态）；预览显示「编辑」，编辑显示「保存」+
+              「退出」。只读文件不显示编辑按钮。 */}
           <div className="ml-auto flex shrink-0 items-center gap-1.5">
+            {highlight && (
+              <button
+                type="button"
+                aria-pressed={showHighlight}
+                onClick={() => setShowHighlight((v) => !v)}
+                className={showHighlight ? BTN_PRIMARY : BTN_GHOST}
+              >
+                命中高亮
+              </button>
+            )}
             {mode === "preview" ? (
               <>
-                {highlight && (
-                  <button
-                    type="button"
-                    aria-pressed={showHighlight}
-                    onClick={() => setShowHighlight((v) => !v)}
-                    className={showHighlight ? BTN_PRIMARY : BTN_GHOST}
-                  >
-                    命中高亮
-                  </button>
-                )}
                 {!readonly && !file?.truncated && (
                   <button
                     type="button"
                     disabled={!query.data || !!query.data.error}
-                    onClick={() => {
-                      setMode("edit");
-                      setShowHighlight(false);
-                      setSavedMsg("");
-                    }}
+                    onClick={enterEdit}
                     className={BTN_PRIMARY}
                   >
                     编辑
@@ -3187,49 +3429,69 @@ function FileDetail({
             {query.data.error}
           </p>
         )}
-        {query.data && !query.data.error && mode === "preview" && showHighlight && highlight ? (
-          <HighlightedText
-            text={query.data.content}
-            keyword={highlight.keyword}
-            currentHit={clampedHit}
-            registerHitRef={registerHitRef}
-          />
-        ) : query.data && !query.data.error && mode === "preview" ? (
+        {query.data && !query.data.error && mode === "preview" ? (
           <div className={`${CARD} px-3 py-3`}>
             {isMarkdown ? (
-              <Markdown text={query.data.content.slice(0, previewChars)} resolvePath={resolvePath} onOpenPath={onOpenPath} />
+              <Markdown
+                text={previewContent.slice(0, effectivePreviewChars)}
+                resolvePath={resolvePath}
+                onOpenPath={onOpenPath}
+                highlight={mdHighlight}
+              />
             ) : (
               <pre className="font-path overflow-x-auto whitespace-pre-wrap break-words text-[13px] leading-relaxed [overflow-wrap:anywhere]">
-                {query.data.content.slice(0, previewChars)}
+                {highlight && showHighlight
+                  ? markOccurrences(
+                      previewContent.slice(0, effectivePreviewChars),
+                      highlight.keyword,
+                      clampedHit,
+                      "preview",
+                      registerHitRef,
+                    )
+                  : previewContent.slice(0, effectivePreviewChars)}
               </pre>
             )}
-            {query.data.content.length > previewChars && (
+            {previewContent.length > effectivePreviewChars && (
               <button
                 type="button"
                 aria-label="加载更多文件内容"
                 onClick={() => setPreviewChars((n) => n + PREVIEW_CHUNK)}
                 className={`${BTN_GHOST} mt-2 w-full`}
               >
-                加载更多（已显示 {previewChars.toLocaleString()} / {query.data.content.length.toLocaleString()} 字）
+                加载更多（已显示 {effectivePreviewChars.toLocaleString()} / {previewContent.length.toLocaleString()} 字）
               </button>
             )}
           </div>
         ) : null}
         {query.data && !query.data.error && mode === "edit" && !readonly && (
-          <textarea
-            ref={textareaRef}
-            aria-label={`编辑 ${path}`}
-            {...FIELDS.saveFile.content}
-            value={content}
-            onChange={(e) => {
-              setDraft(e.target.value);
-              setSavedMsg("");
-            }}
-            autoCapitalize="off"
-            autoCorrect="off"
-            spellCheck={false}
-            className="font-path scroll-thin min-h-0 w-full flex-1 resize-none overflow-y-auto rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-3 text-base leading-relaxed md:text-[13px]"
-          />
+          <div className="relative min-h-0 flex-1 rounded-md bg-[var(--surface)]">
+            {editorMarks && (
+              <div
+                aria-hidden="true"
+                className="font-path pointer-events-none absolute inset-0 overflow-hidden whitespace-pre-wrap break-words rounded-md border border-transparent px-3 py-3 text-base leading-relaxed text-transparent [overflow-wrap:break-word] md:text-[13px]"
+              >
+                <div ref={backdropInnerRef} className="will-change-transform">
+                  {editorMarks}
+                  {"\n "}
+                </div>
+              </div>
+            )}
+            <textarea
+              ref={textareaRef}
+              aria-label={`编辑 ${path}`}
+              {...FIELDS.saveFile.content}
+              value={content}
+              onChange={(e) => {
+                setDraft(e.target.value);
+                setSavedMsg("");
+              }}
+              onScroll={syncBackdrop}
+              autoCapitalize="off"
+              autoCorrect="off"
+              spellCheck={false}
+              className="font-path scroll-thin absolute inset-0 h-full w-full resize-none overflow-y-auto whitespace-pre-wrap break-words rounded-md border border-[var(--border)] bg-transparent px-3 py-3 text-base leading-relaxed caret-[var(--accent)] selection:bg-[color-mix(in_srgb,var(--accent)_35%,transparent)] [overflow-wrap:break-word] md:text-[13px]"
+            />
+          </div>
         )}
       </div>
 
@@ -3388,7 +3650,6 @@ function HookDetail({
   onCrumbHooks,
   initialScroll,
   onScrollChange,
-  invalidate,
   onWakeCleanup,
   onWakeAudit,
 }: {
@@ -3402,11 +3663,11 @@ function HookDetail({
   onCrumbHooks: () => void;
   initialScroll: number;
   onScrollChange: (y: number) => void;
-  invalidate: () => void;
   onWakeCleanup: () => void;
   onWakeAudit: () => void;
 }) {
   const [notice, setNotice] = useState("");
+  const queryClient = useQueryClient();
   const scrollRef = useRef<HTMLDivElement>(null);
   const startScroll = useRef(initialScroll);
   useEffect(() => {
@@ -3429,7 +3690,17 @@ function HookDetail({
           ? `已${enabled ? "启用" : "停用"}「${hook.name}」（服务端脚本直改钩子定义并回读验证，立即生效，未唤醒 AI）。`
           : `启停失败：${r.error || "直写钩子定义失败"}（已记录意愿，页面显示待生效）。`,
       );
-      invalidate();
+      // Patch the hook card in place; no overview refetch/reload.
+      patchOverview(queryClient, (old) => ({
+        ...old,
+        hooks: old.hooks.map((h) =>
+          h.id === hook.id
+            ? r.ok
+              ? { ...h, enabled, desiredEnabled: null }
+              : { ...h, desiredEnabled: enabled === h.enabled ? null : enabled }
+            : h,
+        ),
+      }));
     },
     onError: (e) => setNotice(e instanceof Error ? e.message : "操作失败，请重试。"),
   });
@@ -3641,7 +3912,7 @@ function ConfirmDialog({
 
 /** Restore = read the backup, then saveFile back to its source path
     (saveFile backs the current file up first, so restore is undoable). */
-function useRestoreBackup(invalidate: () => void) {
+function useRestoreBackup() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async (backup: Backup) => {
@@ -3649,11 +3920,58 @@ function useRestoreBackup(invalidate: () => void) {
       if (read.error) throw new Error(read.error);
       const saved = await api.saveFile({ path: backup.sourcePath, content: read.content });
       if (!saved.ok) throw new Error(saved.error || "恢复失败。");
-      return { backup, saved };
+      return { backup, saved, content: read.content };
     },
-    onSuccess: ({ backup }) => {
-      queryClient.invalidateQueries({ queryKey: ["file", backup.sourcePath] });
-      invalidate();
+    onSuccess: ({ backup, saved, content }) => {
+      // Hot patch: restored content into the file cache (if that file
+      // page is open it updates in place; if not, returning to it
+      // shows the restored text), meta + fresh backup into overview.
+      queryClient.setQueryData<ApiResponse<typeof api, "readFile">>(
+        ["file", backup.sourcePath],
+        (old) =>
+          old
+            ? {
+                ...old,
+                content,
+                sizeBytes: saved.sizeBytes,
+                modifiedAt: saved.modifiedAt || old.modifiedAt,
+                totalChars: content.length,
+                hasMore: false,
+                error: "",
+              }
+            : old,
+      );
+      patchOverview(queryClient, (old) => {
+        const backups =
+          saved.backupName && !old.backups.some((b) => b.name === saved.backupName)
+            ? [
+                {
+                  name: saved.backupName,
+                  sizeBytes: saved.backupSizeBytes,
+                  modifiedAt: saved.backupModifiedAt,
+                  sourcePath: backup.sourcePath,
+                  truncated: false,
+                },
+                ...old.backups,
+              ]
+            : old.backups;
+        return {
+          ...old,
+          files: old.files.map((f) =>
+            f.path === backup.sourcePath
+              ? {
+                  ...f,
+                  sizeBytes: saved.sizeBytes,
+                  chars: content.length,
+                  modifiedAt: saved.modifiedAt || f.modifiedAt,
+                  contentHash: "",
+                }
+              : f,
+          ),
+          backups,
+          backupTotalBytes: backups.reduce((sum, b) => sum + b.sizeBytes, 0),
+        };
+      });
     },
   });
 }
@@ -3667,17 +3985,16 @@ function restoreDoneMsg(backup: Backup, note: string, backupPath: string): strin
 function BackupsPanel({
   data,
   onOpenBackup,
-  invalidate,
   initialScroll,
   onScrollChange,
 }: {
   data: Overview;
   onOpenBackup: (name: string) => void;
-  invalidate: () => void;
   initialScroll: number;
   onScrollChange: (y: number) => void;
 }) {
   const { scrollRef, handleScroll } = useScrollRestore(initialScroll, onScrollChange);
+  const queryClient = useQueryClient();
   const [selected, setSelected] = useState<string[]>([]);
   const [confirm, setConfirm] = useState<
     | { type: "delete"; names: string[] }
@@ -3706,11 +4023,19 @@ function BackupsPanel({
       setMsg(
         `已删除 ${r.deleted.length} 个备份${r.failed.length > 0 ? `，${r.failed.length} 个未找到（可能已被删）` : ""}。${r.note}`,
       );
-      invalidate();
+      const gone = new Set(r.deleted);
+      patchOverview(queryClient, (old) => {
+        const backups = old.backups.filter((b) => !gone.has(b.name));
+        return {
+          ...old,
+          backups,
+          backupTotalBytes: backups.reduce((sum, b) => sum + b.sizeBytes, 0),
+        };
+      });
     },
     onError: (e) => setError(e instanceof Error ? e.message : "删除失败，请重试。"),
   });
-  const restore = useRestoreBackup(invalidate);
+  const restore = useRestoreBackup();
 
   const toggle = (name: string) =>
     setSelected((prev) =>
@@ -3910,7 +4235,6 @@ function BackupDetail({
   onCrumbBackups,
   initialScroll,
   onScrollChange,
-  invalidate,
 }: {
   name: string;
   backup: Backup | undefined;
@@ -3923,17 +4247,21 @@ function BackupDetail({
   onCrumbBackups: () => void;
   initialScroll: number;
   onScrollChange: (y: number) => void;
-  invalidate: () => void;
 }) {
+  const queryClient = useQueryClient();
   const query = useQuery({
     queryKey: ["backup", name],
     queryFn: () => api.readBackup({ name }),
+    // Fetch fresh when returning to this page; never under the user.
+    refetchOnMount: "always",
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
   });
   const [confirm, setConfirm] = useState<"delete" | "restore" | null>(null);
   const [msg, setMsg] = useState("");
   const [error, setError] = useState("");
   const { scrollRef, handleScroll } = useScrollRestore(initialScroll, onScrollChange);
-  const restore = useRestoreBackup(invalidate);
+  const restore = useRestoreBackup();
   const remove = useMutation({
     mutationFn: () => api.deleteBackups({ names: [name], all: false }),
     onSuccess: (r) => {
@@ -3942,7 +4270,14 @@ function BackupDetail({
         setError(r.error || "删除失败。");
         return;
       }
-      invalidate();
+      patchOverview(queryClient, (old) => {
+        const backups = old.backups.filter((b) => b.name !== name);
+        return {
+          ...old,
+          backups,
+          backupTotalBytes: backups.reduce((sum, b) => sum + b.sizeBytes, 0),
+        };
+      });
       onBack();
     },
     onError: (e) => {
@@ -4107,7 +4442,7 @@ const RESTRICTION_PATTERN_INFO: Array<{ label: string; desc: string }> = [
 ];
 
 /** Patch the sidebar whitelist count in place from a mutation/scan/list
-    response — whitelist add/remove/prune never invalidate the overview
+    response — whitelist add/remove/prune never refetch the overview
     query, so the page does not refresh/reload for them. */
 function patchWhitelistCount(
   queryClient: ReturnType<typeof useQueryClient>,
@@ -4236,7 +4571,7 @@ function RestrictPanel({
           : "",
         notice: `已删除 ${r.deleted} 条（涉及 ${r.files.filter((f) => f.deleted > 0).length} 个文件，逐文件已备份 ${backups} 份到记忆备份目录${r.notFound > 0 ? `；${r.notFound} 条原文已不存在、未硬删` : ""}；审计${r.auditOk === true ? "干净" : r.auditOk === false ? `告警 ${r.auditWarnings.length} 条` : "未知"}）。服务端脚本直删完成、未唤醒 AI，正在重新扫描…（共勾选 ${items.length} 条）`,
       }));
-      // No invalidate()/overview refetch: rescan updates the list in
+      // Hot update: rescan updates the list in
       // place (scroll preserved in scan onSuccess), no page reload.
       scan.mutate(scanState.includeScripts);
     },
@@ -4625,7 +4960,9 @@ function WhitelistPanel({
   const query = useQuery({
     queryKey: ["whitelist"],
     queryFn: () => api.listWhitelist({}),
+    refetchOnMount: "always",
     refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
   });
   const [confirm, setConfirm] = useState<
     | { type: "remove"; hash: string; snippet: string }
@@ -4890,16 +5227,15 @@ function PushReceipt({ run }: { run: Run }) {
 function RunsPanel({
   runs,
   onWake,
-  invalidate,
   initialScroll,
   onScrollChange,
 }: {
   runs: Run[];
   onWake: (kind: WakeKind, sessionId?: string) => void;
-  invalidate: () => void;
   initialScroll: number;
   onScrollChange: (y: number) => void;
 }) {
+  const queryClient = useQueryClient();
   const wakeKinds: WakeKind[] = ["organize", "modify", "search", "audit", "cleanup"];
   const { scrollRef, handleScroll } = useScrollRestore(initialScroll, onScrollChange);
   // 按会话统计与展示：一个 session_id 一条，多次发送只是它的轮次。
@@ -4923,7 +5259,7 @@ function RunsPanel({
           ? `已停止 ${r.stopped} 个执行中任务${args.allRunning ? "（全部执行中，合并一次操作）" : ""}：空间不再等待回写，迟到回写会被拒绝。`
           : "没有执行中的任务需要停止（可能刚完成或已超时自动标记）。",
       );
-      invalidate();
+      patchStoppedRuns(queryClient, args);
     },
     onError: (e) => setNotice(e instanceof Error ? e.message : "停止失败，请重试。"),
   });
@@ -5109,7 +5445,6 @@ function WakeDialog({
   resolvePath,
   onOpenPath,
   onClose,
-  invalidate,
 }: {
   kind: WakeKind;
   /** Session to restore on open; null starts a new session_id. */
@@ -5121,9 +5456,9 @@ function WakeDialog({
   resolvePath: PathResolver;
   onOpenPath: (path: string) => void;
   onClose: () => void;
-  invalidate: () => void;
 }) {
   const cfg = WAKE[kind];
+  const queryClient = useQueryClient();
   const [input, setInput] = useState("");
   const [inputError, setInputError] = useState("");
   const [pendingText, setPendingText] = useState("");
@@ -5163,7 +5498,7 @@ function WakeDialog({
   const nowTick = useNowTick(anyRunning);
   const stopCurrent = useMutation({
     mutationFn: () => api.stopRuns({ sessionId: currentSessionId, allRunning: false }),
-    onSuccess: () => invalidate(),
+    onSuccess: () => patchStoppedRuns(queryClient, { sessionId: currentSessionId }),
     onError: (e) => setInputError(e instanceof Error ? e.message : "停止失败，请重试。"),
   });
   const selectedSession = sessions.find((x) => x.sessionId === selectedSessionId);
@@ -5171,13 +5506,23 @@ function WakeDialog({
   const wake = useMutation({
     mutationFn: (text: string) =>
       api.wakeMuse({ kind, input: text, sessionId: currentSessionId, pushToMain }),
-    onSuccess: (r) => {
+    onSuccess: (r, text) => {
       if (r.sessionId && r.sessionId !== currentSessionId) {
         setCurrentSessionId(r.sessionId);
       }
       setPendingText("");
       setInput("");
-      invalidate();
+      // Show the new turn immediately from the response; getRuns
+      // polling patches its status/result in place from here.
+      insertWakeRun(queryClient, {
+        id: r.runId,
+        sessionId: r.sessionId || currentSessionId,
+        kind,
+        input: text,
+        pushToMain,
+        ok: r.ok,
+      });
+      if (!r.ok) markOverviewRefreshPending();
     },
     onError: (e) => {
       setPendingText("");
@@ -5270,11 +5615,17 @@ function WakeDialog({
     }
   };
 
+  const turnSignature = currentTurns
+    .map((r) => `${r.id}:${r.status}:${r.summary.length}`)
+    .join("|");
   useEffect(() => {
     if (hidden || pane !== "chat") return;
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [hidden, pane, currentTurns, pendingText, grepBlocks.length]);
+    // Only when a turn is added / finishes / pending text changes —
+    // background data merges must not yank the reading position.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hidden, pane, turnSignature, pendingText, grepBlocks.length]);
 
   // Autofocus only with a fine pointer: on phones it would pop the
   // keyboard over the conversation before the user asks to type.

@@ -341,7 +341,6 @@ async function startSnapshotRefresh(ctx: Ctx, reason: string) {
       .set({ status: "failed", summary: `唤醒 Muse 失败：${result.error}`, finishedAt: new Date() })
       .where(eq(schema.taskRuns.id, run.id));
   }
-  ctx.invalidateQueries();
   return { ok: result.ok, runId: run.id };
 }
 
@@ -364,12 +363,12 @@ async function maybeAutoRefresh(_ctx: Ctx, _snapshot: Snapshot | null) {
 async function storeSnapshot(
   ctx: Ctx,
   parsed: Snapshot,
-  // Importing during getOverview must not invalidate: the overview
-  // response already carries the fresh snapshot, and invalidating
-  // made the page refetch/reload right after opening. Only the
-  // agent-pushed saveSnapshot invalidates connected pages.
-  invalidate = true,
 ): Promise<{ summary: string; prunedWhitelist: number }> {
+  // Hot-update rule ( owner feedback): storing a snapshot
+  // NEVER broadcasts a global invalidation. A connected page must not
+  // reload/refetch just because files changed; it patches data in
+  // place (runs poll / navigation background refresh / explicit sync)
+  // without touching route, scroll, search or edit state.
   const db = ctx.db<typeof schema>();
   await db
     .insert(schema.memorySnapshot)
@@ -385,7 +384,6 @@ async function storeSnapshot(
     .values({ id: 1, snapshot: summary, refreshedAt: parsed.capturedAt })
     .onConflictDoUpdate({ target: schema.meta.id, set: { snapshot: summary, refreshedAt: parsed.capturedAt } });
   await syncPendingMirror(ctx);
-  if (invalidate) ctx.invalidateQueries();
   return { summary, prunedWhitelist: prune.pruned };
 }
 
@@ -449,7 +447,7 @@ async function importCollectedSnapshot(
     if (!validated.success) {
       return fail(`脚本采集快照校验失败，已拒绝导入：${validated.error.issues[0]?.message ?? "格式错误"}`);
     }
-    const { summary } = await storeSnapshot(ctx, validated.data, false);
+    const { summary } = await storeSnapshot(ctx, validated.data);
     return {
       ok: true, unchanged: false, changedFiles,
       totalFiles: validated.data.files.length, capturedAt: result.capturedAt,
@@ -841,7 +839,6 @@ async function startWake(
       .set({ status: "failed", summary: `唤醒 Muse 失败：${result.error}`, finishedAt: new Date() })
       .where(eq(schema.taskRuns.id, run.id));
   }
-  ctx.invalidateQueries();
   return { runId: run.id, sessionId: sid, ok: result.ok };
 }
 
@@ -1233,6 +1230,17 @@ export const Actions = {
     },
   }),
 
+  getRuns: defineAction({
+    description: "轻量轮询最近唤醒任务与待推送回执状态（只读 DB、不读记忆文件）：页面仅在有执行中任务或待推送结论时轮询本动作并原地补丁任务状态，文件变更不触发整页刷新；任务完成时页面再后台热更新一次总览数据（不改路由/滚动/搜索状态）。running 超 10 分钟未回写自动标记超时失败。仅用户可见。",
+    request: z.object({}),
+    response: z.object({ runs: z.array(runOut) }),
+    async handler(ctx) {
+      if (!isOwner(ctx)) return { runs: [] };
+      await expireStaleRuns(ctx);
+      return { runs: await loadRuns(ctx) };
+    },
+  }),
+
   readFile: defineAction({
     description: "打开盘点范围内的一个文件供查看编辑（全部可编辑；系统/派生类文件可能被运行时或后台覆盖，保存前自动备份）。大文件可分页：传 offset/limit 只取一段，返回 totalChars 与 hasMore；不传则返回全文。",
     request: z.object({
@@ -1313,7 +1321,7 @@ export const Actions = {
       try {
         const live = await ctx.executePrivileged(Contracts.writeMemoryFile, args);
         if (live.ok) {
-          // No ctx.invalidateQueries(): saving must not reload the
+          // Hot update: saving must not reload the
           // page. The client patches the file + overview caches in
           // place from this response (scroll/search/category kept).
           // Keep the stored snapshot consistent too, so a later scan
@@ -1397,7 +1405,7 @@ export const Actions = {
             .where(eq(schema.taskRuns.id, run.id));
         }
       }
-      // No invalidateQueries (page must not reload on save); the
+      // Hot update (page must not reload on save); the
       // client patches caches in place, the apply run shows on the
       // next overview fetch.
       return {
@@ -1445,7 +1453,7 @@ export const Actions = {
       if (!live.ok) {
         return { ...live, prunedWhitelist: 0 };
       }
-      // Keep the stored snapshot consistent (no invalidateQueries —
+      // Keep the stored snapshot consistent (hot update —
       // the client patches the list in place and returns to it
       // preserving category/search/scroll): drop the file, register
       // the backup, clear its scan cache, prune now-stale whitelist
@@ -1497,13 +1505,14 @@ export const Actions = {
       }
       try {
         return await ctx.executePrivileged(Contracts.readImageFile, { path: args.path });
-      } catch (e) {
+      } catch {
         return {
           path: args.path,
           mimeType: "",
           dataBase64: "",
           sizeBytes: 0,
-          error: `脚本直读图片不可用：${e instanceof Error ? e.message : String(e)}`,
+          // Never surface raw fs errors: they carry absolute home paths.
+          error: "图片预览暂时不可用，请稍后重试。",
         };
       }
     },
@@ -1580,7 +1589,6 @@ export const Actions = {
           all: args.all,
         });
         if (live.ok) {
-          ctx.invalidateQueries();
           return { ...live, note: "" };
         }
       } catch {
@@ -1641,7 +1649,6 @@ export const Actions = {
             .where(eq(schema.taskRuns.id, run.id));
         }
       }
-      ctx.invalidateQueries();
       return {
         ok: true,
         deleted: targets,
@@ -1751,7 +1758,6 @@ export const Actions = {
             .set({ stateJson: JSON.stringify(snapshot), updatedAt: new Date() })
             .where(eq(schema.memorySnapshot.id, 1));
         }
-        ctx.invalidateQueries();
       } else {
         // Honest failure: record the desired state so the page shows
         // 待生效 instead of pretending it toggled. No AI fallback.
@@ -1806,7 +1812,6 @@ export const Actions = {
           })
           .where(eq(schema.taskRuns.id, r.id));
       }
-      if (targets.length > 0) ctx.invalidateQueries();
       return { ok: true, stopped: targets.length, error: "" };
     },
   }),
@@ -1869,7 +1874,6 @@ export const Actions = {
         }
         await enqueuePendingPush(ctx, target, target.summary);
       }
-      ctx.invalidateQueries();
       return { ok: true };
     },
   }),
@@ -2344,7 +2348,7 @@ export const Actions = {
               .where(eq(schema.restrictionScanCache.path, path));
           }
         }
-        // No invalidateQueries: the client rescans and patches in
+        // Hot update: the client rescans and patches in
         // place, preserving scroll/selection; no page reload.
       }
       return result;
@@ -2442,7 +2446,6 @@ export const Actions = {
         })
         .where(eq(schema.taskRuns.id, row.runId));
       await syncPendingMirror(ctx);
-      ctx.invalidateQueries();
       return { ok: true, status, error: "" };
     },
   }),

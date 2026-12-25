@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { memo, useEffect, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { api } from "./api";
 
@@ -57,10 +57,60 @@ export function resolveImagePath(candidate: string): string | null {
 const PATH_RE =
   /(~(?:\/[^\s`"'()\[\]<>|，。；：、]+)+\.(?:jpe?g|png|gif|webp)|(?:workspace|your_files|user)(?:\/[^\s`"'()\[\]<>|，。；：、]+)+\.(?:jpe?g|png|gif|webp)|~(?:\/[\w.-]+)+\.(?:md|sh|py|jsonl|json|txt)|(?:memory|workspace|hooks)(?:\/[\w.-]+)+\.(?:md|sh|py|jsonl|json|txt)|[\w-]+\.md)(?::(\d+))?/gi;
 
+/** Search-hit highlighting inside the *rendered* preview: every
+    keyword occurrence in rendered text (headings, paragraphs, lists,
+    tables, quotes, code) is wrapped in <mark> in document order, the
+    current occurrence solid accent. Preview stays preview — hits
+    never switch the file into a plain-text/edit-looking view. The
+    counter is created per Markdown render and incremented as blocks
+    are built, so mark indexes line up with prev/next navigation. */
+export interface MdHighlight {
+  keyword: string;
+  currentHit: number;
+  registerHitRef: (index: number, el: HTMLElement | null) => void;
+}
+
 interface MdProps {
   resolvePath: PathResolver;
   onOpenPath: (path: string) => void;
   onOpenImage: (path: string) => void;
+  highlight: (MdHighlight & { counter: { n: number } }) | null;
+}
+
+/** Split plain text by keyword occurrences, wrapping each in <mark>. */
+function markText(text: string, props: MdProps, keyPrefix: string): ReactNode[] {
+  const hl = props.highlight;
+  if (!hl || !hl.keyword) return [text];
+  const lower = text.toLowerCase();
+  const needle = hl.keyword.toLowerCase();
+  if (!lower.includes(needle)) return [text];
+  const out: ReactNode[] = [];
+  let from = 0;
+  let k = 0;
+  for (;;) {
+    const at = lower.indexOf(needle, from);
+    if (at === -1) break;
+    const occ = hl.counter.n++;
+    const isCurrent = occ === hl.currentHit;
+    if (at > from) out.push(text.slice(from, at));
+    out.push(
+      <mark
+        key={`${keyPrefix}-m${k++}`}
+        ref={(el) => hl.registerHitRef(occ, el)}
+        aria-current={isCurrent ? "true" : undefined}
+        className={
+          isCurrent
+            ? "rounded-sm bg-[var(--accent)] px-0.5 font-semibold text-[var(--on-accent)] ring-2 ring-[var(--warn)]"
+            : "rounded-sm bg-[color-mix(in_srgb,var(--accent)_28%,transparent)] px-0.5 text-[var(--text)]"
+        }
+      >
+        {text.slice(at, at + hl.keyword.length)}
+      </mark>,
+    );
+    from = at + hl.keyword.length;
+  }
+  if (from < text.length) out.push(text.slice(from));
+  return out;
 }
 
 function PathLink({
@@ -68,11 +118,13 @@ function PathLink({
   target,
   onOpenPath,
   code,
+  props,
 }: {
   text: string;
   target: string;
   onOpenPath: (path: string) => void;
   code?: boolean;
+  props: MdProps;
 }) {
   return (
     <button
@@ -85,7 +137,7 @@ function PathLink({
       }`}
       style={{ minHeight: 0 }}
     >
-      {text}
+      {markText(text, props, `pl-${target}`)}
     </button>
   );
 }
@@ -95,11 +147,13 @@ function ImageLink({
   target,
   onOpenImage,
   code,
+  props,
 }: {
   text: string;
   target: string;
   onOpenImage: (path: string) => void;
   code?: boolean;
+  props: MdProps;
 }) {
   return (
     <button
@@ -112,7 +166,7 @@ function ImageLink({
       }`}
       style={{ minHeight: 0 }}
     >
-      {text}
+      {markText(text, props, `il-${target}`)}
     </button>
   );
 }
@@ -133,7 +187,7 @@ function linkify(text: string, props: MdProps, keyPrefix: string): ReactNode[] {
     const imageTarget = resolveImagePath(candidate);
     const target = imageTarget ?? props.resolvePath(candidate);
     if (!target) continue;
-    if (start > last) out.push(text.slice(last, start));
+    if (start > last) out.push(...markText(text.slice(last, start), props, `${keyPrefix}-s${i}`));
     out.push(
       imageTarget ? (
         <ImageLink
@@ -141,6 +195,7 @@ function linkify(text: string, props: MdProps, keyPrefix: string): ReactNode[] {
           text={m[0]}
           target={imageTarget}
           onOpenImage={props.onOpenImage}
+          props={props}
         />
       ) : (
         <PathLink
@@ -148,12 +203,13 @@ function linkify(text: string, props: MdProps, keyPrefix: string): ReactNode[] {
           text={m[0]}
           target={target}
           onOpenPath={props.onOpenPath}
+          props={props}
         />
       ),
     );
     last = start + m[0].length;
   }
-  if (last < text.length) out.push(text.slice(last));
+  if (last < text.length) out.push(...markText(text.slice(last), props, `${keyPrefix}-tail`));
   return out.length > 0 ? out : [text];
 }
 
@@ -181,15 +237,15 @@ function renderInline(text: string, props: MdProps, keyPrefix: string): ReactNod
       const target = imageTarget ?? props.resolvePath(code.trim());
       out.push(
         imageTarget ? (
-          <ImageLink key={key} text={code} target={imageTarget} onOpenImage={props.onOpenImage} code />
+          <ImageLink key={key} text={code} target={imageTarget} onOpenImage={props.onOpenImage} code props={props} />
         ) : target ? (
-          <PathLink key={key} text={code} target={target} onOpenPath={props.onOpenPath} code />
+          <PathLink key={key} text={code} target={target} onOpenPath={props.onOpenPath} code props={props} />
         ) : (
           <code
             key={key}
             className="font-path break-all rounded bg-[var(--surface-alt)] px-1 py-0.5 text-[0.92em]"
           >
-            {code}
+            {markText(code, props, key)}
           </code>
         ),
       );
@@ -210,11 +266,11 @@ function renderInline(text: string, props: MdProps, keyPrefix: string): ReactNod
       const target = imageTarget ?? props.resolvePath(url);
       if (imageTarget) {
         out.push(
-          <ImageLink key={key} text={label} target={imageTarget} onOpenImage={props.onOpenImage} />,
+          <ImageLink key={key} text={label} target={imageTarget} onOpenImage={props.onOpenImage} props={props} />,
         );
       } else if (target) {
         out.push(
-          <PathLink key={key} text={label} target={target} onOpenPath={props.onOpenPath} />,
+          <PathLink key={key} text={label} target={target} onOpenPath={props.onOpenPath} props={props} />,
         );
       } else if (/^https?:\/\//.test(url)) {
         out.push(
@@ -225,7 +281,7 @@ function renderInline(text: string, props: MdProps, keyPrefix: string): ReactNod
             rel="noreferrer"
             className="break-all text-[var(--accent)] underline underline-offset-2"
           >
-            {label}
+            {markText(label, props, key)}
           </a>,
         );
       } else {
@@ -347,13 +403,22 @@ function ImagePreview({ path, onClose }: { path: string; onClose: () => void }) 
   );
 }
 
-export function Markdown({
+export const Markdown = memo(function Markdown({
   text,
   resolvePath,
   onOpenPath,
-}: { text: string } & Omit<MdProps, "onOpenImage">) {
+  highlight = null,
+}: { text: string; highlight?: MdHighlight | null } & Omit<
+  MdProps,
+  "onOpenImage" | "highlight"
+>) {
   const [imagePath, setImagePath] = useState<string | null>(null);
-  const props: MdProps = { resolvePath, onOpenPath, onOpenImage: setImagePath };
+  const props: MdProps = {
+    resolvePath,
+    onOpenPath,
+    onOpenImage: setImagePath,
+    highlight: highlight ? { ...highlight, counter: { n: 0 } } : null,
+  };
   const lines = text.replace(/\r\n/g, "\n").split("\n");
   const blocks: ReactNode[] = [];
   let i = 0;
@@ -382,7 +447,7 @@ export function Markdown({
           key={k++}
           className="font-path scroll-thin mt-3 max-w-full overflow-x-auto rounded-[var(--radius)] bg-[var(--surface-alt)] px-3 py-2.5 text-xs leading-relaxed md:text-[13px]"
         >
-          {buf.join("\n")}
+          {markText(buf.join("\n"), props, `cb${k}`)}
         </pre>,
       );
       continue;
@@ -539,4 +604,4 @@ export function Markdown({
       )}
     </div>
   );
-}
+});

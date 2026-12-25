@@ -5,7 +5,7 @@ import {
 } from "@hatch/space-sdk";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { access, mkdir, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { access, mkdir, open, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 
@@ -323,19 +323,34 @@ export const Contracts = definePrivilegedContracts({
  * is never expanded by fs). Try each candidate and use the first one that
  * actually contains MEMORY.md; fall back to homedir() so errors stay honest.
  */
-async function resolveHome(): Promise<string> {
-  const candidates = [homedir(), process.env.HOME ?? "", "/home/hatch"].filter(
+function homeCandidates(): string[] {
+  return [homedir(), process.env.HOME ?? "", "/home/hatch"].filter(
     (v, i, a) => v && a.indexOf(v) === i,
   );
+}
+
+async function resolveHome(): Promise<string> {
+  const candidates = homeCandidates();
+  // Prefer a candidate that is a full owner home (MEMORY.md *and*
+  // workspace/): a sandbox copy may carry MEMORY.md alone, and picking
+  // it made workspace/your_files images ENOENT even though the file
+  // exists in the real home.
+  let firstWithMemory = "";
   for (const candidate of candidates) {
     try {
       await access(join(candidate, "MEMORY.md"));
+    } catch {
+      continue;
+    }
+    if (!firstWithMemory) firstWithMemory = candidate;
+    try {
+      await access(join(candidate, "workspace"));
       return candidate;
     } catch {
-      // try next candidate
+      // MEMORY.md-only candidate; keep looking for a full home.
     }
   }
-  return candidates[0] ?? homedir();
+  return firstWithMemory || candidates[0] || homedir();
 }
 
 type FileOut = {
@@ -1261,9 +1276,16 @@ export const handlers = definePrivilegedHandlers(Contracts, {
   },
 
   readImageFile: async ({ path }) => {
-    const home = await resolveHome();
-    const rel = path.replace(/^~\//, "");
-    const fail = (error: string) => ({ path, mimeType: "", dataBase64: "", sizeBytes: 0, error });
+    // Same privileged channel as readMemoryFile, but read the bytes
+    // directly (no fs.stat on a guessed home path): the privileged
+    // runtime's homedir may be a sandbox copy without workspace/, so
+    // try every home candidate and take the first that yields bytes.
+    // Errors only ever name the ~/… path, never an absolute path.
+    let rel = path.trim().replace(/^[`'"]+|[`'"]+$/g, "").replace(/:\d+$/, "");
+    if (rel.startsWith("your_files/")) rel = `workspace/${rel}`;
+    rel = rel.replace(/^~\//, "").replace(/^\/+/, "");
+    const displayPath = `~/${rel}`;
+    const fail = (error: string) => ({ path: displayPath, mimeType: "", dataBase64: "", sizeBytes: 0, error });
     // Only the user's own image output/media folders; no traversal.
     const allowed =
       !rel.includes("..") &&
@@ -1280,26 +1302,31 @@ export const handlers = definePrivilegedHandlers(Contracts, {
           : ext === "gif"
             ? "image/gif"
             : "image/webp";
-    try {
-      const abs = join(home, rel);
-      const s = await stat(abs);
-      if (!s.isFile()) return fail("目标不是图片文件。");
-      if (s.size > 10 * 1024 * 1024) {
-        return fail(`图片太大（${(s.size / 1024 / 1024).toFixed(1)} MB），空间内预览上限 10 MB。`);
+    for (const home of homeCandidates()) {
+      let handle;
+      try {
+        handle = await open(join(home, rel), "r");
+        const s = await handle.stat();
+        if (!s.isFile()) continue;
+        if (s.size > 10 * 1024 * 1024) {
+          return fail(`图片太大（${(s.size / 1024 / 1024).toFixed(1)} MB），空间内预览上限 10 MB。`);
+        }
+        const bytes = await handle.readFile();
+        return {
+          path: displayPath,
+          mimeType,
+          dataBase64: bytes.toString("base64"),
+          sizeBytes: bytes.length,
+          error: "",
+        };
+      } catch {
+        // Wrong home candidate / unreadable there: try the next one.
+      } finally {
+        await handle?.close().catch(() => undefined);
       }
-      const bytes = await readFile(abs);
-      return {
-        path: `~/${rel}`,
-        mimeType,
-        dataBase64: bytes.toString("base64"),
-        sizeBytes: s.size,
-        error: "",
-      };
-    } catch (e) {
-      return fail(`打开图片失败：${e instanceof Error ? e.message : String(e)}`);
     }
+    return fail(`图片文件读不到（${displayPath}）：文件可能已移动，或当前环境无权读取。`);
   },
-
   readBackupFile: async ({ name }) => {
     const home = await resolveHome();
     if (!isBackupName(name)) {
