@@ -66,3 +66,5 @@ named authorization. This skill covers the memory scheme only.
 待推送队列必须有定时检查才成立：纯脚本钩子每分钟读待推送镜像文件（条数/id），空静默零AI，有待推送才唤醒AI领取完整发主聊天并 markPushed 回执。不要用AI定时检查；skill 本身不会让主聊天定时读队列。
 
 审视清单：盘点全部唤醒AI入口（定时+事件触发），逐个问脚本能否实现；能脚本直写/直删的绝不唤醒AI（如白名单同步、文件增删、计数更新）。
+
+重复检查先跑脚本 `~/workspace/memory-tools/find_duplicates.py`（归一化完全重复+4-gram高相似候选，纯脚本零AI），AI只确认候选是否真重复并合并，不靠通读猜重复。

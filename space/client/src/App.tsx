@@ -658,6 +658,9 @@ export function App() {
   const overview = useQuery({
     queryKey: ["overview"],
     queryFn: () => api.getOverview({}),
+    // Returning to the page must not reload/re-render everything;
+    // mutations patch caches in place, polling covers running tasks.
+    refetchOnWindowFocus: false,
     refetchInterval: (query) =>
       query.state.data?.runs.some((r) => r.status === "running") ? 6000 : false,
   });
@@ -898,7 +901,16 @@ export function App() {
               onCrumbGroup={(g) => jumpToPanel(g)}
               initialScroll={detailScroll.current.get(scrollKey) ?? 0}
               onScrollChange={(y) => detailScroll.current.set(scrollKey, y)}
-              onSaved={invalidate}
+              onDeleted={(msg) => {
+                // Back to the list in place: category, search queries
+                // and panel scroll are all preserved, no reload.
+                setNotice(msg);
+                setStack([]);
+                setDialogVisible(false);
+                setFileHighlight(null);
+                detailScroll.current.delete(scrollKey);
+                setView({ type: "panel" });
+              }}
             />
           ) : hookDetail ? (
             <HookDetail
@@ -1030,7 +1042,6 @@ export function App() {
                 setScanState={setScanState}
                 onOpenFile={openFile}
                 onOpenWhitelist={() => selectCategory(WHITELIST)}
-                invalidate={invalidate}
                 initialScroll={panelScroll.current}
                 onScrollChange={(y) => {
                   panelScroll.current = y;
@@ -1112,6 +1123,13 @@ function useScrollRestore(
     },
     handleScroll: (e: { currentTarget: HTMLElement }) =>
       onScrollChange(e.currentTarget.scrollTop),
+    // In-place list updates (whitelist add/remove, rescan) capture and
+    // restore the scroll position so the page never jumps/reloads.
+    getScrollTop: () => elRef.current?.scrollTop ?? 0,
+    restoreScrollTop: (y: number) =>
+      requestAnimationFrame(() => {
+        if (elRef.current) elRef.current.scrollTop = y;
+      }),
   };
 }
 
@@ -2638,7 +2656,7 @@ function FileDetail({
   onCrumbGroup,
   initialScroll,
   onScrollChange,
-  onSaved,
+  onDeleted,
 }: {
   path: string;
   file: MemFile | undefined;
@@ -2651,16 +2669,19 @@ function FileDetail({
   onCrumbGroup: (group: string) => void;
   initialScroll: number;
   onScrollChange: (y: number) => void;
-  onSaved: () => void;
+  onDeleted: (msg: string) => void;
 }) {
   const queryClient = useQueryClient();
   const query = useQuery({
     queryKey: ["file", path],
     queryFn: () => api.readFile({ path }),
+    refetchOnWindowFocus: false,
   });
   const [mode, setMode] = useState<"preview" | "edit">("preview");
   const [draft, setDraft] = useState<string | null>(null);
   const [confirmingExit, setConfirmingExit] = useState(false);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
   const [saveError, setSaveError] = useState("");
   const [savedMsg, setSavedMsg] = useState("");
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -2693,7 +2714,7 @@ function FileDetail({
 
   const save = useMutation({
     mutationFn: (content: string) => api.saveFile({ path, content }),
-    onSuccess: (result) => {
+    onSuccess: (result, content) => {
       if (!result.ok) {
         setSaveError(result.error || "保存失败。");
         return;
@@ -2701,16 +2722,126 @@ function FileDetail({
       const msg = result.note
         ? `${path} ${result.note}`
         : `已保存 ${path}（${fmtSize(result.sizeBytes)}）${result.backupPath ? `，原文件备份在 ${result.backupPath}` : ""}。`;
+      // In-place update only — never invalidate/refetch (that reloaded
+      // the whole page): patch the file cache with the saved content
+      // and the overview cache with new meta + the fresh backup, and
+      // keep the detail scroll position where the user was reading.
+      const keepScroll = scrollRef.current?.scrollTop ?? 0;
+      queryClient.setQueryData<ApiResponse<typeof api, "readFile">>(
+        ["file", path],
+        (old) =>
+          old
+            ? {
+                ...old,
+                content,
+                sizeBytes: result.sizeBytes,
+                modifiedAt: result.modifiedAt || old.modifiedAt,
+                totalChars: content.length,
+                hasMore: false,
+                error: "",
+              }
+            : old,
+      );
+      queryClient.setQueryData<Overview>(["overview"], (old) => {
+        if (!old) return old;
+        const backups =
+          result.backupName && !old.backups.some((b) => b.name === result.backupName)
+            ? [
+                {
+                  name: result.backupName,
+                  sizeBytes: result.backupSizeBytes,
+                  modifiedAt: result.backupModifiedAt,
+                  sourcePath: path,
+                  truncated: false,
+                },
+                ...old.backups,
+              ]
+            : old.backups;
+        return {
+          ...old,
+          files: old.files.map((f) =>
+            f.path === path
+              ? {
+                  ...f,
+                  sizeBytes: result.sizeBytes,
+                  chars: content.length,
+                  modifiedAt: result.modifiedAt || f.modifiedAt,
+                  contentHash: "",
+                }
+              : f,
+          ),
+          memoryChars: path === "~/MEMORY.md" ? content.length : old.memoryChars,
+          backups,
+          backupTotalBytes: backups.reduce((sum, b) => sum + b.sizeBytes, 0),
+        };
+      });
       setSavedMsg(msg);
       setSaveError("");
       setConfirmingExit(false);
       setDraft(null);
       setMode("preview");
-      queryClient.invalidateQueries({ queryKey: ["file", path] });
-      onSaved();
+      requestAnimationFrame(() => {
+        if (scrollRef.current) scrollRef.current.scrollTop = keepScroll;
+      });
     },
     onError: (e) => {
       setSaveError(e instanceof Error ? e.message : "保存失败，请重试。");
+    },
+  });
+
+  const deleteFile = useMutation({
+    mutationFn: () => api.deleteFile({ path }),
+    onSuccess: (result) => {
+      setConfirmingDelete(false);
+      if (!result.ok) {
+        setDeleteError(result.error || "删除失败，原文件未动。");
+        return;
+      }
+      // Patch the overview in place (file gone, backup registered,
+      // counts adjusted), drop the file cache, return to the list —
+      // category/search/scroll preserved by the parent, no reload.
+      queryClient.setQueryData<Overview>(["overview"], (old) => {
+        if (!old) return old;
+        const backups =
+          result.backupName && !old.backups.some((b) => b.name === result.backupName)
+            ? [
+                {
+                  name: result.backupName,
+                  sizeBytes: result.backupSizeBytes,
+                  modifiedAt: result.backupModifiedAt,
+                  sourcePath: path,
+                  truncated: false,
+                },
+                ...old.backups,
+              ]
+            : old.backups;
+        return {
+          ...old,
+          files: old.files.filter((f) => f.path !== path),
+          memoryChars: path === "~/MEMORY.md" ? 0 : old.memoryChars,
+          topicCount: /^~\/memory\/topics\//.test(path)
+            ? Math.max(0, old.topicCount - 1)
+            : old.topicCount,
+          dailyCount: /^~\/memory\/\d{4}-\d{2}-\d{2}\.md$/.test(path)
+            ? Math.max(0, old.dailyCount - 1)
+            : old.dailyCount,
+          peopleCount:
+            /^~\/memory\/people\//.test(path) && !path.endsWith("/INDEX.md")
+              ? Math.max(0, old.peopleCount - 1)
+              : old.peopleCount,
+          backups,
+          backupTotalBytes: backups.reduce((sum, b) => sum + b.sizeBytes, 0),
+          whitelistCount: Math.max(0, old.whitelistCount - result.prunedWhitelist),
+        };
+      });
+      queryClient.removeQueries({ queryKey: ["file", path] });
+      onDeleted(
+        `已删除 ${path}${result.backupPath ? `，原文件已备份到 ${result.backupPath}，可在「记忆备份」里恢复` : ""}。${result.prunedWhitelist > 0 ? `该文件的失效白名单记录已清理 ${result.prunedWhitelist} 条。` : ""}`,
+      );
+    },
+    onError: (e) => {
+      setConfirmingDelete(false);
+      setDeleteError(e instanceof Error ? e.message : "删除失败，原文件未动。");
     },
   });
 
@@ -2747,19 +2878,53 @@ function FileDetail({
   }, [mode, showHighlight, highlight, contentLoaded, clampedHit]);
 
   /** Editor jump: focus the textarea, select the occurrence text and
-      scroll its line to the middle of the editor. */
+      scroll it to the middle of the editor. The offset is measured with
+      a mirror element that copies the textarea's exact font, padding,
+      border and width, so soft-wrapped long lines and padding are
+      accounted for — (line-1)*lineHeight alone drifts badly once lines
+      wrap, which was the reported 上一处/下一处偏差. */
   const jumpInEditor = (index: number) => {
     const occ = hits[index];
     const ta = textareaRef.current;
     if (!occ || !highlight || !ta) return;
+    const cs = getComputedStyle(ta);
+    const lineHeight = parseFloat(cs.lineHeight) || 20;
+    const mirror = document.createElement("div");
+    mirror.setAttribute("aria-hidden", "true");
+    mirror.style.cssText = [
+      "position:absolute",
+      "visibility:hidden",
+      "top:0",
+      "left:-99999px",
+      "box-sizing:border-box",
+      `width:${ta.clientWidth + parseFloat(cs.borderLeftWidth) + parseFloat(cs.borderRightWidth)}px`,
+      `padding:${cs.paddingTop} ${cs.paddingRight} ${cs.paddingBottom} ${cs.paddingLeft}`,
+      `border:${cs.borderTopWidth} solid transparent`,
+      `font:${cs.fontStyle} ${cs.fontVariant} ${cs.fontWeight} ${cs.fontSize}/${cs.lineHeight} ${cs.fontFamily}`,
+      `letter-spacing:${cs.letterSpacing}`,
+      "white-space:pre-wrap",
+      "overflow-wrap:break-word",
+      "word-break:normal",
+    ].join(";");
+    mirror.textContent = content.slice(0, occ.offset);
+    const marker = document.createElement("span");
+    marker.textContent = content.slice(
+      occ.offset,
+      occ.offset + highlight.keyword.length,
+    );
+    mirror.appendChild(marker);
+    document.body.appendChild(mirror);
+    const markerTop = marker.offsetTop;
+    document.body.removeChild(mirror);
     ta.focus({ preventScroll: true });
     ta.setSelectionRange(occ.offset, occ.offset + highlight.keyword.length);
-    const lineHeight =
-      parseFloat(getComputedStyle(ta).lineHeight) || 20;
-    ta.scrollTop = Math.max(
-      0,
-      (occ.line - 1) * lineHeight - ta.clientHeight / 2,
-    );
+    // Selection makes some browsers auto-scroll to the caret; set the
+    // measured position after it, and once more next frame.
+    const target = Math.max(0, markerTop - ta.clientHeight / 2 + lineHeight / 2);
+    ta.scrollTop = target;
+    requestAnimationFrame(() => {
+      ta.scrollTop = target;
+    });
   };
 
   /** 上一处/下一处 with wrap-around; works in preview (switches to the
@@ -2860,6 +3025,18 @@ function FileDetail({
                     编辑
                   </button>
                 )}
+                <button
+                  type="button"
+                  disabled={deleteFile.isPending}
+                  onClick={() => {
+                    setDeleteError("");
+                    setConfirmingDelete(true);
+                  }}
+                  aria-label={`删除文件 ${path}`}
+                  className="rounded-md border border-[var(--accent)] bg-[var(--surface)] px-3.5 py-2.5 text-sm font-medium text-[var(--accent)] transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-40 md:px-3 md:py-1.5"
+                >
+                  删除
+                </button>
               </>
             ) : (
               <>
@@ -2881,6 +3058,18 @@ function FileDetail({
                   className={BTN_GHOST}
                 >
                   退出
+                </button>
+                <button
+                  type="button"
+                  disabled={save.isPending || deleteFile.isPending}
+                  onClick={() => {
+                    setDeleteError("");
+                    setConfirmingDelete(true);
+                  }}
+                  aria-label={`删除文件 ${path}`}
+                  className="rounded-md border border-[var(--accent)] bg-[var(--surface)] px-3.5 py-2.5 text-sm font-medium text-[var(--accent)] transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-40 md:px-3 md:py-1.5"
+                >
+                  删除
                 </button>
               </>
             )}
@@ -2970,6 +3159,11 @@ function FileDetail({
         {savedMsg && (
           <p role="status" className="mt-1.5 rounded-md bg-[var(--surface-alt)] px-3 py-1.5 text-sm">
             {savedMsg}
+          </p>
+        )}
+        {deleteError && (
+          <p role="alert" className="mt-1.5 rounded-md bg-[var(--surface-alt)] px-3 py-1.5 text-sm text-[var(--accent)]">
+            {deleteError}
           </p>
         )}
         {saveError && mode === "edit" && (
@@ -3077,6 +3271,18 @@ function FileDetail({
             <div aria-hidden="true" className="pb-safe" />
           </div>
         </div>
+      )}
+
+      {/* 删除文件二次确认：脚本直删，先备份可恢复 */}
+      {confirmingDelete && (
+        <ConfirmDialog
+          title={`删除文件 ${fileName(path)}？`}
+          body={`将删除 ${path}。服务端脚本会先把原文件备份到 ~/workspace/memory-tools/backups/ 再直删并回读验证（纯脚本完成，不唤醒 AI）；备份可在「记忆备份」里恢复到原路径。${mode === "edit" && dirty ? "当前有未保存修改，删除后修改一并丢弃。" : ""}${path === "~/MEMORY.md" ? "注意：这是 MEMORY.md 路由索引，删除后记忆路由会失效，审计会告警。" : "若 MEMORY.md 路由或其他文件引用了它，引用会失效、审计可能告警。"}`}
+          confirmLabel="确认删除"
+          busy={deleteFile.isPending}
+          onCancel={() => setConfirmingDelete(false)}
+          onConfirm={() => deleteFile.mutate()}
+        />
       )}
     </section>
   );
@@ -3918,7 +4124,6 @@ function RestrictPanel({
   setScanState,
   onOpenFile,
   onOpenWhitelist,
-  invalidate,
   initialScroll,
   onScrollChange,
 }: {
@@ -3927,11 +4132,11 @@ function RestrictPanel({
   setScanState: (updater: (prev: ScanState) => ScanState) => void;
   onOpenFile: (path: string, highlight?: { keyword: string; line: number } | null) => void;
   onOpenWhitelist: () => void;
-  invalidate: () => void;
   initialScroll: number;
   onScrollChange: (y: number) => void;
 }) {
-  const { scrollRef, handleScroll } = useScrollRestore(initialScroll, onScrollChange);
+  const { scrollRef, handleScroll, getScrollTop, restoreScrollTop } =
+    useScrollRestore(initialScroll, onScrollChange);
   const queryClient = useQueryClient();
   const [labelFilter, setLabelFilter] = useState<string[]>([]);
   const [textFilter, setTextFilter] = useState("");
@@ -3942,6 +4147,7 @@ function RestrictPanel({
   const scan = useMutation({
     mutationFn: (includeScripts: boolean) => api.scanRestrictions({ includeScripts }),
     onSuccess: (r) => {
+      const keepScroll = getScrollTop();
       if (r.error) {
         setScanState((prev) => ({ ...prev, error: r.error, notice: "" }));
         return;
@@ -3957,6 +4163,7 @@ function RestrictPanel({
         notice: `扫描完成：${r.scannedFiles} 个文件命中 ${r.totalHits} 条，已排除白名单 ${r.excludedWhitelist} 条（快照 ${r.snapshotAt}；索引缓存命中 ${r.cachedFiles} 个未变文件、重扫 ${r.rescannedFiles} 个）。${r.prunedWhitelist > 0 ? `已清理失效白名单 ${r.prunedWhitelist} 条。` : ""}`,
       }));
       patchWhitelistCount(queryClient, r.whitelistCount);
+      restoreScrollTop(keepScroll);
     },
     onError: (e) =>
       setScanState((prev) => ({
@@ -3976,6 +4183,7 @@ function RestrictPanel({
         setScanState((prev) => ({ ...prev, error: r.error || "加入白名单失败。", notice: "" }));
         return;
       }
+      const keepScroll = getScrollTop();
       const gone = new Set(items.map((h) => h.hash));
       setScanState((prev) => ({
         ...prev,
@@ -3994,6 +4202,7 @@ function RestrictPanel({
           : `已把 ${r.added} 条加入白名单。`,
       }));
       patchWhitelistCount(queryClient, r.whitelistCount);
+      restoreScrollTop(keepScroll);
     },
     onError: (e) =>
       setScanState((prev) => ({
@@ -4027,7 +4236,8 @@ function RestrictPanel({
           : "",
         notice: `已删除 ${r.deleted} 条（涉及 ${r.files.filter((f) => f.deleted > 0).length} 个文件，逐文件已备份 ${backups} 份到记忆备份目录${r.notFound > 0 ? `；${r.notFound} 条原文已不存在、未硬删` : ""}；审计${r.auditOk === true ? "干净" : r.auditOk === false ? `告警 ${r.auditWarnings.length} 条` : "未知"}）。服务端脚本直删完成、未唤醒 AI，正在重新扫描…（共勾选 ${items.length} 条）`,
       }));
-      invalidate();
+      // No invalidate()/overview refetch: rescan updates the list in
+      // place (scroll preserved in scan onSuccess), no page reload.
       scan.mutate(scanState.includeScripts);
     },
     onError: (e) => {
@@ -4409,11 +4619,13 @@ function WhitelistPanel({
   initialScroll: number;
   onScrollChange: (y: number) => void;
 }) {
-  const { scrollRef, handleScroll } = useScrollRestore(initialScroll, onScrollChange);
+  const { scrollRef, handleScroll, getScrollTop, restoreScrollTop } =
+    useScrollRestore(initialScroll, onScrollChange);
   const queryClient = useQueryClient();
   const query = useQuery({
     queryKey: ["whitelist"],
     queryFn: () => api.listWhitelist({}),
+    refetchOnWindowFocus: false,
   });
   const [confirm, setConfirm] = useState<
     | { type: "remove"; hash: string; snippet: string }
@@ -4484,6 +4696,7 @@ function WhitelistPanel({
           : old,
       );
       patchWhitelistCount(queryClient, r.whitelistCount);
+      restoreScrollTop(getScrollTop());
     },
     onError: (e) => {
       setConfirm(null);

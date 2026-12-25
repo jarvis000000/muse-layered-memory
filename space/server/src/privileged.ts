@@ -116,8 +116,40 @@ export const Contracts = definePrivilegedContracts({
     response: z.object({
       ok: z.boolean(),
       backupPath: z.string(),
+      backupName: z.string(),
+      backupSizeBytes: z.number(),
+      backupModifiedAt: z.string(),
       sizeBytes: z.number(),
       modifiedAt: z.string(),
+      error: z.string(),
+    }),
+  },
+  // Delete one inventoried file straight from disk — zero AI. The
+  // original is backed up to backups/ first (same naming as edits, so
+  // 记忆备份 can restore it); if the backup cannot be written the
+  // delete is aborted. Readback: the file must be gone afterwards.
+  deleteMemoryFile: {
+    request: z.object({ path: z.string().max(200) }),
+    response: z.object({
+      ok: z.boolean(),
+      backupPath: z.string(),
+      backupName: z.string(),
+      backupSizeBytes: z.number(),
+      backupModifiedAt: z.string(),
+      error: z.string(),
+    }),
+  },
+  // Preview one user image referenced by path in a reply/file (e.g.
+  // ~/workspace/your_files/xxx.jpg). Only image files under the user's
+  // own output/media folders are readable; bytes come back base64 so
+  // the page can show them without any external URL.
+  readImageFile: {
+    request: z.object({ path: z.string().max(300) }),
+    response: z.object({
+      path: z.string(),
+      mimeType: z.string(),
+      dataBase64: z.string(),
+      sizeBytes: z.number(),
       error: z.string(),
     }),
   },
@@ -1131,8 +1163,9 @@ export const handlers = definePrivilegedHandlers(Contracts, {
   writeMemoryFile: async ({ path, content }) => {
     const home = await resolveHome();
     const rel = path.replace(/^~\//, "");
+    const noBackup = { backupPath: "", backupName: "", backupSizeBytes: 0, backupModifiedAt: "" };
     if (!isInventoried(rel)) {
-      return { ok: false, backupPath: "", sizeBytes: 0, modifiedAt: "", error: "这个路径不在可编辑的记忆文件范围内。" };
+      return { ok: false, ...noBackup, sizeBytes: 0, modifiedAt: "", error: "这个路径不在可编辑的记忆文件范围内。" };
     }
     try {
       const abs = join(home, rel);
@@ -1146,19 +1179,124 @@ export const handlers = definePrivilegedHandlers(Contracts, {
         .replace(/[-: ]/g, "")
         .replace(/^(\d{8})(\d{6})$/, "$1-$2");
       const backupName = `${rel.replaceAll("/", "__")}.${stamp}.pre-edit.bak`;
-      let backupPath = "";
+      let backup = noBackup;
       try {
         const old = await readFile(abs, "utf8");
         await writeFile(join(backupDir, backupName), old, "utf8");
-        backupPath = `~/workspace/memory-tools/backups/${backupName}`;
+        const bs = await stat(join(backupDir, backupName));
+        backup = {
+          backupPath: `~/workspace/memory-tools/backups/${backupName}`,
+          backupName,
+          backupSizeBytes: bs.size,
+          backupModifiedAt: fmtShanghai(bs.mtimeMs),
+        };
       } catch {
-        backupPath = "";
+        backup = noBackup;
       }
       await writeFile(abs, content, "utf8");
       const s = await stat(abs);
-      return { ok: true, backupPath, sizeBytes: s.size, modifiedAt: fmtShanghai(s.mtimeMs), error: "" };
+      return { ok: true, ...backup, sizeBytes: s.size, modifiedAt: fmtShanghai(s.mtimeMs), error: "" };
     } catch (e) {
-      return { ok: false, backupPath: "", sizeBytes: 0, modifiedAt: "", error: `保存失败：${e instanceof Error ? e.message : String(e)}` };
+      return { ok: false, ...noBackup, sizeBytes: 0, modifiedAt: "", error: `保存失败：${e instanceof Error ? e.message : String(e)}` };
+    }
+  },
+
+  deleteMemoryFile: async ({ path }) => {
+    const home = await resolveHome();
+    const rel = path.replace(/^~\//, "");
+    const noBackup = { backupPath: "", backupName: "", backupSizeBytes: 0, backupModifiedAt: "" };
+    if (!isInventoried(rel)) {
+      return { ok: false, ...noBackup, error: "这个路径不在记忆管理范围内，未删除。" };
+    }
+    try {
+      const abs = join(home, rel);
+      const s = await stat(abs);
+      if (!s.isFile()) {
+        return { ok: false, ...noBackup, error: "目标不是文件，未删除。" };
+      }
+      // Backup first; a failed backup aborts the delete (never lose
+      // the only copy). Same naming as edits so 记忆备份 can restore.
+      const backupDir = join(home, BACKUP_DIR_REL);
+      await mkdir(backupDir, { recursive: true });
+      const stamp = new Date()
+        .toLocaleString("sv-SE", { timeZone: "UTC", hour12: false })
+        .replace(/[-: ]/g, "")
+        .replace(/^(\d{8})(\d{6})$/, "$1-$2");
+      const backupName = `${rel.replaceAll("/", "__")}.${stamp}.pre-edit.bak`;
+      const original = await readFile(abs);
+      await writeFile(join(backupDir, backupName), original);
+      const bs = await stat(join(backupDir, backupName));
+      if (bs.size !== original.length) {
+        return { ok: false, ...noBackup, error: "备份写入不完整，已中止删除，原文件未动。" };
+      }
+      await unlink(abs);
+      // Readback verification: the file must really be gone.
+      let gone = false;
+      try {
+        await access(abs);
+      } catch {
+        gone = true;
+      }
+      if (!gone) {
+        return {
+          ok: false,
+          backupPath: `~/workspace/memory-tools/backups/${backupName}`,
+          backupName,
+          backupSizeBytes: bs.size,
+          backupModifiedAt: fmtShanghai(bs.mtimeMs),
+          error: "删除后回读发现文件仍在，删除未生效（备份已生成）。",
+        };
+      }
+      return {
+        ok: true,
+        backupPath: `~/workspace/memory-tools/backups/${backupName}`,
+        backupName,
+        backupSizeBytes: bs.size,
+        backupModifiedAt: fmtShanghai(bs.mtimeMs),
+        error: "",
+      };
+    } catch (e) {
+      return { ok: false, ...noBackup, error: `删除失败，原文件未动：${e instanceof Error ? e.message : String(e)}` };
+    }
+  },
+
+  readImageFile: async ({ path }) => {
+    const home = await resolveHome();
+    const rel = path.replace(/^~\//, "");
+    const fail = (error: string) => ({ path, mimeType: "", dataBase64: "", sizeBytes: 0, error });
+    // Only the user's own image output/media folders; no traversal.
+    const allowed =
+      !rel.includes("..") &&
+      /^(workspace\/your_files|workspace\/user|user\/media_library\/image)\/.+\.(jpe?g|png|gif|webp)$/i.test(rel);
+    if (!allowed) {
+      return fail("这个图片路径不在可预览范围内（只支持 ~/workspace/your_files/、~/workspace/user/、~/user/media_library/image/ 下的 jpg/png/gif/webp）。");
+    }
+    const ext = (rel.split(".").pop() ?? "").toLowerCase();
+    const mimeType =
+      ext === "jpg" || ext === "jpeg"
+        ? "image/jpeg"
+        : ext === "png"
+          ? "image/png"
+          : ext === "gif"
+            ? "image/gif"
+            : "image/webp";
+    try {
+      const abs = join(home, rel);
+      const s = await stat(abs);
+      if (!s.isFile()) return fail("目标不是图片文件。");
+      if (s.size > 10 * 1024 * 1024) {
+        return fail(`图片太大（${(s.size / 1024 / 1024).toFixed(1)} MB），空间内预览上限 10 MB。`);
+      }
+      const bytes = await readFile(abs);
+      return {
+        path: `~/${rel}`,
+        mimeType,
+        dataBase64: bytes.toString("base64"),
+        sizeBytes: s.size,
+        error: "",
+      };
+    } catch (e) {
+      return fail(`打开图片失败：${e instanceof Error ? e.message : String(e)}`);
     }
   },
 

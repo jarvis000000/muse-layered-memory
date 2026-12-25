@@ -1,10 +1,15 @@
-import type { ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { api } from "./api";
 
 // Minimal, safe Markdown renderer for memory files and Muse replies.
 // React text nodes only (no innerHTML). File paths mentioned in text
 // (~/memory/topics/x.md, memory/.md, bare unique x.md, with an
 // optional :line suffix) become clickable when they resolve to a managed
-// file; clicking calls onOpenPath with the canonical path.
+// file; clicking calls onOpenPath with the canonical path. Image paths
+// (~/workspace/your_files/xxx.jpg and friends) are clickable too — they
+// are not managed memory files, so they open an in-page image preview
+// (server reads the owner's image bytes directly) instead of a file page.
 
 export type PathResolver = (candidate: string) => string | null;
 
@@ -30,12 +35,32 @@ export function makePathResolver(paths: string[]): PathResolver {
   };
 }
 
+/** Canonical ~/… path for an image reference, or null when the path is
+    not an image under the owner's output/media folders (the only places
+    the server will read image bytes from). Accepts ~/workspace/…,
+    workspace/…, your_files/… and user/media_library/image/… forms. */
+export function resolveImagePath(candidate: string): string | null {
+  let c = candidate.trim().replace(/:\d+$/, "");
+  if (c.startsWith("your_files/")) c = `workspace/${c}`;
+  const rel = c.replace(/^~\//, "");
+  if (rel.includes("..")) return null;
+  if (
+    /^(workspace\/your_files|workspace\/user|user\/media_library\/image)\/.+\.(jpe?g|png|gif|webp)$/i.test(
+      rel,
+    )
+  ) {
+    return `~/${rel}`;
+  }
+  return null;
+}
+
 const PATH_RE =
-  /(~(?:\/[\w.-]+)+\.(?:md|sh|py|jsonl|json|txt)|(?:memory|workspace|hooks)(?:\/[\w.-]+)+\.(?:md|sh|py|jsonl|json|txt)|[\w-]+\.md)(?::(\d+))?/g;
+  /(~(?:\/[^\s`"'()\[\]<>|，。；：、]+)+\.(?:jpe?g|png|gif|webp)|(?:workspace|your_files|user)(?:\/[^\s`"'()\[\]<>|，。；：、]+)+\.(?:jpe?g|png|gif|webp)|~(?:\/[\w.-]+)+\.(?:md|sh|py|jsonl|json|txt)|(?:memory|workspace|hooks)(?:\/[\w.-]+)+\.(?:md|sh|py|jsonl|json|txt)|[\w-]+\.md)(?::(\d+))?/gi;
 
 interface MdProps {
   resolvePath: PathResolver;
   onOpenPath: (path: string) => void;
+  onOpenImage: (path: string) => void;
 }
 
 function PathLink({
@@ -65,7 +90,34 @@ function PathLink({
   );
 }
 
-/** Split plain text, linkifying resolvable file paths. */
+function ImageLink({
+  text,
+  target,
+  onOpenImage,
+  code,
+}: {
+  text: string;
+  target: string;
+  onOpenImage: (path: string) => void;
+  code?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={() => onOpenImage(target)}
+      aria-label={`预览图片 ${target}`}
+      title={`预览图片 ${target}`}
+      className={`font-path break-all py-0.5 text-left text-[0.92em] text-[var(--accent)] underline decoration-dotted underline-offset-2 ${
+        code ? "rounded bg-[var(--surface-alt)] px-1 py-0.5" : ""
+      }`}
+      style={{ minHeight: 0 }}
+    >
+      {text}
+    </button>
+  );
+}
+
+/** Split plain text, linkifying resolvable file paths and image paths. */
 function linkify(text: string, props: MdProps, keyPrefix: string): ReactNode[] {
   const out: ReactNode[] = [];
   let last = 0;
@@ -78,16 +130,26 @@ function linkify(text: string, props: MdProps, keyPrefix: string): ReactNode[] {
     // Part of a longer path/word (e.g. inside a URL): leave as plain text.
     if (before && /[\w/.-]/.test(before)) continue;
     const candidate = m[1] ?? "";
-    const target = props.resolvePath(candidate);
+    const imageTarget = resolveImagePath(candidate);
+    const target = imageTarget ?? props.resolvePath(candidate);
     if (!target) continue;
     if (start > last) out.push(text.slice(last, start));
     out.push(
-      <PathLink
-        key={`${keyPrefix}-p${i++}`}
-        text={m[0]}
-        target={target}
-        onOpenPath={props.onOpenPath}
-      />,
+      imageTarget ? (
+        <ImageLink
+          key={`${keyPrefix}-p${i++}`}
+          text={m[0]}
+          target={imageTarget}
+          onOpenImage={props.onOpenImage}
+        />
+      ) : (
+        <PathLink
+          key={`${keyPrefix}-p${i++}`}
+          text={m[0]}
+          target={target}
+          onOpenPath={props.onOpenPath}
+        />
+      ),
     );
     last = start + m[0].length;
   }
@@ -115,9 +177,12 @@ function renderInline(text: string, props: MdProps, keyPrefix: string): ReactNod
     const key = `${keyPrefix}-i${i++}`;
     if (m[1]) {
       const code = token.slice(1, -1);
-      const target = props.resolvePath(code.trim());
+      const imageTarget = resolveImagePath(code.trim());
+      const target = imageTarget ?? props.resolvePath(code.trim());
       out.push(
-        target ? (
+        imageTarget ? (
+          <ImageLink key={key} text={code} target={imageTarget} onOpenImage={props.onOpenImage} code />
+        ) : target ? (
           <PathLink key={key} text={code} target={target} onOpenPath={props.onOpenPath} code />
         ) : (
           <code
@@ -141,8 +206,13 @@ function renderInline(text: string, props: MdProps, keyPrefix: string): ReactNod
     } else if (m[5]) {
       const label = m[6] ?? "";
       const url = m[7] ?? "";
-      const target = props.resolvePath(url);
-      if (target) {
+      const imageTarget = resolveImagePath(url);
+      const target = imageTarget ?? props.resolvePath(url);
+      if (imageTarget) {
+        out.push(
+          <ImageLink key={key} text={label} target={imageTarget} onOpenImage={props.onOpenImage} />,
+        );
+      } else if (target) {
         out.push(
           <PathLink key={key} text={label} target={target} onOpenPath={props.onOpenPath} />,
         );
@@ -185,12 +255,105 @@ const HEADING_CLS = [
   "mt-3 text-sm font-semibold",
 ];
 
+/** In-page preview for a path-referenced owner image: the server reads
+    the bytes directly (script channel, zero AI); errors are shown
+    honestly instead of a broken-image icon. */
+function ImagePreview({ path, onClose }: { path: string; onClose: () => void }) {
+  const [state, setState] = useState<
+    | { kind: "loading" }
+    | { kind: "ready"; src: string; sizeBytes: number }
+    | { kind: "error"; error: string }
+  >({ kind: "loading" });
+  useEffect(() => {
+    let cancelled = false;
+    setState({ kind: "loading" });
+    api
+      .readImageFile({ path })
+      .then((r) => {
+        if (cancelled) return;
+        if (r.error || !r.dataBase64) {
+          setState({ kind: "error", error: r.error || "图片读取失败。" });
+        } else {
+          setState({
+            kind: "ready",
+            src: `data:${r.mimeType};base64,${r.dataBase64}`,
+            sizeBytes: r.sizeBytes,
+          });
+        }
+      })
+      .catch((e: unknown) => {
+        if (!cancelled) {
+          setState({
+            kind: "error",
+            error: e instanceof Error ? e.message : "图片读取失败，请重试。",
+          });
+        }
+      });
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => {
+      cancelled = true;
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [path, onClose]);
+  return createPortal(
+    <div
+      className="fixed inset-0 z-[90] flex items-end justify-center bg-black/60 sm:items-center sm:p-4"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={`图片预览 ${path}`}
+        className="scroll-thin max-h-[92dvh] w-full max-w-2xl overflow-y-auto overscroll-contain rounded-t-lg border border-[var(--border)] bg-[var(--bg)] px-4 py-4 shadow-xl sm:rounded-lg"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-start gap-2">
+          <p className="font-path min-w-0 flex-1 break-all text-[13px] font-medium">
+            {path}
+            {state.kind === "ready" &&
+              ` · ${(state.sizeBytes / 1024).toFixed(0)} KB`}
+          </p>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭图片预览"
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-md border border-[var(--border)] bg-[var(--surface)] text-sm md:h-auto md:w-auto md:px-3 md:py-1.5"
+          >
+            关闭
+          </button>
+        </div>
+        {state.kind === "loading" && (
+          <p className="py-10 text-center text-sm text-[var(--dim)]">正在打开图片…</p>
+        )}
+        {state.kind === "error" && (
+          <p role="alert" className="py-6 text-center text-sm text-[var(--accent)]">
+            {state.error}
+          </p>
+        )}
+        {state.kind === "ready" && (
+          <img
+            src={state.src}
+            alt={path.split("/").pop() ?? path}
+            className="mt-3 max-h-[70dvh] w-full rounded-md object-contain"
+          />
+        )}
+        <div aria-hidden="true" className="pb-safe" />
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
 export function Markdown({
   text,
   resolvePath,
   onOpenPath,
-}: { text: string } & MdProps) {
-  const props: MdProps = { resolvePath, onOpenPath };
+}: { text: string } & Omit<MdProps, "onOpenImage">) {
+  const [imagePath, setImagePath] = useState<string | null>(null);
+  const props: MdProps = { resolvePath, onOpenPath, onOpenImage: setImagePath };
   const lines = text.replace(/\r\n/g, "\n").split("\n");
   const blocks: ReactNode[] = [];
   let i = 0;
@@ -371,6 +534,9 @@ export function Markdown({
   return (
     <div className="break-words text-[15px] leading-relaxed md:text-sm [&>*:first-child]:mt-0">
       {blocks}
+      {imagePath && (
+        <ImagePreview path={imagePath} onClose={() => setImagePath(null)} />
+      )}
     </div>
   );
 }

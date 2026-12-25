@@ -364,6 +364,11 @@ async function maybeAutoRefresh(_ctx: Ctx, _snapshot: Snapshot | null) {
 async function storeSnapshot(
   ctx: Ctx,
   parsed: Snapshot,
+  // Importing during getOverview must not invalidate: the overview
+  // response already carries the fresh snapshot, and invalidating
+  // made the page refetch/reload right after opening. Only the
+  // agent-pushed saveSnapshot invalidates connected pages.
+  invalidate = true,
 ): Promise<{ summary: string; prunedWhitelist: number }> {
   const db = ctx.db<typeof schema>();
   await db
@@ -380,7 +385,7 @@ async function storeSnapshot(
     .values({ id: 1, snapshot: summary, refreshedAt: parsed.capturedAt })
     .onConflictDoUpdate({ target: schema.meta.id, set: { snapshot: summary, refreshedAt: parsed.capturedAt } });
   await syncPendingMirror(ctx);
-  ctx.invalidateQueries();
+  if (invalidate) ctx.invalidateQueries();
   return { summary, prunedWhitelist: prune.pruned };
 }
 
@@ -444,7 +449,7 @@ async function importCollectedSnapshot(
     if (!validated.success) {
       return fail(`脚本采集快照校验失败，已拒绝导入：${validated.error.issues[0]?.message ?? "格式错误"}`);
     }
-    const { summary } = await storeSnapshot(ctx, validated.data);
+    const { summary } = await storeSnapshot(ctx, validated.data, false);
     return {
       ok: true, unchanged: false, changedFiles,
       totalFiles: validated.data.files.length, capturedAt: result.capturedAt,
@@ -1291,6 +1296,9 @@ export const Actions = {
     response: z.object({
       ok: z.boolean(),
       backupPath: z.string(),
+      backupName: z.string(),
+      backupSizeBytes: z.number(),
+      backupModifiedAt: z.string(),
       sizeBytes: z.number(),
       modifiedAt: z.string(),
       note: z.string(),
@@ -1298,13 +1306,43 @@ export const Actions = {
     }),
     privileged: [Contracts.writeMemoryFile],
     async handler(ctx, args) {
+      const noBackup = { backupPath: "", backupName: "", backupSizeBytes: 0, backupModifiedAt: "" };
       if (!isOwner(ctx)) {
-        return { ok: false, backupPath: "", sizeBytes: 0, modifiedAt: "", note: "", error: "只有用户能编辑记忆文件。" };
+        return { ok: false, ...noBackup, sizeBytes: 0, modifiedAt: "", note: "", error: "只有用户能编辑记忆文件。" };
       }
       try {
         const live = await ctx.executePrivileged(Contracts.writeMemoryFile, args);
         if (live.ok) {
-          ctx.invalidateQueries();
+          // No ctx.invalidateQueries(): saving must not reload the
+          // page. The client patches the file + overview caches in
+          // place from this response (scroll/search/category kept).
+          // Keep the stored snapshot consistent too, so a later scan
+          // or snapshot-mode read sees the edited content.
+          const snapshot = await loadSnapshot(ctx);
+          const snapFile = snapshot?.files.find((f) => f.path === args.path);
+          if (snapshot && snapFile && !snapFile.truncated) {
+            snapFile.content = args.content;
+            snapFile.chars = args.content.length;
+            snapFile.sizeBytes = live.sizeBytes;
+            snapFile.modifiedAt = live.modifiedAt;
+            snapFile.contentHash = "";
+            if (args.path === "~/MEMORY.md") snapshot.memoryChars = args.content.length;
+            if (live.backupName && !snapshot.backups.some((b) => b.name === live.backupName)) {
+              snapshot.backups.unshift({
+                name: live.backupName,
+                sizeBytes: live.backupSizeBytes,
+                modifiedAt: live.backupModifiedAt,
+                sourcePath: args.path,
+                truncated: false,
+                content: "",
+              });
+            }
+            const db = ctx.db<typeof schema>();
+            await db
+              .update(schema.memorySnapshot)
+              .set({ stateJson: JSON.stringify(snapshot), updatedAt: new Date() })
+              .where(eq(schema.memorySnapshot.id, 1));
+          }
           return { ...live, note: "" };
         }
       } catch {
@@ -1316,10 +1354,10 @@ export const Actions = {
       const snapshot = await loadSnapshot(ctx);
       const file = snapshot?.files.find((f) => f.path === args.path);
       if (!snapshot || !file || file.readonly) {
-        return { ok: false, backupPath: "", sizeBytes: 0, modifiedAt: "", note: "", error: "实时写入不可用且快照里没有这个可编辑文件，保存失败；请先同步快照再重试。" };
+        return { ok: false, ...noBackup, sizeBytes: 0, modifiedAt: "", note: "", error: "实时写入不可用且快照里没有这个可编辑文件，保存失败；请先同步快照再重试。" };
       }
       if (file.truncated) {
-        return { ok: false, backupPath: "", sizeBytes: 0, modifiedAt: "", note: "", error: "这个文件太大，快照里只带入了部分内容，在空间里保存会丢失其余部分，已阻止保存；请让 Muse 在本机直接修改。" };
+        return { ok: false, ...noBackup, sizeBytes: 0, modifiedAt: "", note: "", error: "这个文件太大，快照里只带入了部分内容，在空间里保存会丢失其余部分，已阻止保存；请让 Muse 在本机直接修改。" };
       }
       file.content = args.content;
       file.chars = args.content.length;
@@ -1359,10 +1397,12 @@ export const Actions = {
             .where(eq(schema.taskRuns.id, run.id));
         }
       }
-      ctx.invalidateQueries();
+      // No invalidateQueries (page must not reload on save); the
+      // client patches caches in place, the apply run shows on the
+      // next overview fetch.
       return {
         ok: true,
-        backupPath: "",
+        ...noBackup,
         sizeBytes: file.sizeBytes,
         modifiedAt: file.modifiedAt,
         note: spawned
@@ -1370,6 +1410,102 @@ export const Actions = {
           : "已存入空间快照，但唤醒 Muse 写回原文件失败，请稍后点「同步快照」或让 Muse 处理。",
         error: "",
       };
+    },
+  }),
+
+  deleteFile: defineAction({
+    description: "删除盘点范围内的一个文件：服务端脚本直删（先备份到 ~/workspace/memory-tools/backups/、备份失败中止、删后回读验证文件已消失），纯脚本零 AI、不唤醒 Muse、不产生任务记录、不刷新页面；备份可在「记忆备份」里恢复。删除后同步更新空间快照、扫描缓存与失效白名单，列表原地更新。界面删除前必须二次确认。",
+    request: z.object({ path: z.string().min(1).max(200) }),
+    response: z.object({
+      ok: z.boolean(),
+      backupPath: z.string(),
+      backupName: z.string(),
+      backupSizeBytes: z.number(),
+      backupModifiedAt: z.string(),
+      prunedWhitelist: z.number(),
+      error: z.string(),
+    }),
+    privileged: [Contracts.deleteMemoryFile, Contracts.writeRestrictionWhitelist],
+    async handler(ctx, args) {
+      const noBackup = { backupPath: "", backupName: "", backupSizeBytes: 0, backupModifiedAt: "" };
+      if (!isOwner(ctx)) {
+        return { ok: false, ...noBackup, prunedWhitelist: 0, error: "只有用户能删除记忆文件。" };
+      }
+      let live: Awaited<ReturnType<typeof ctx.executePrivileged<typeof Contracts.deleteMemoryFile>>>;
+      try {
+        live = await ctx.executePrivileged(Contracts.deleteMemoryFile, { path: args.path });
+      } catch (e) {
+        return {
+          ok: false,
+          ...noBackup,
+          prunedWhitelist: 0,
+          error: `脚本直删不可用，未删除任何文件：${e instanceof Error ? e.message : String(e)}`,
+        };
+      }
+      if (!live.ok) {
+        return { ...live, prunedWhitelist: 0 };
+      }
+      // Keep the stored snapshot consistent (no invalidateQueries —
+      // the client patches the list in place and returns to it
+      // preserving category/search/scroll): drop the file, register
+      // the backup, clear its scan cache, prune now-stale whitelist
+      // records for the deleted file.
+      let prunedWhitelist = 0;
+      const snapshot = await loadSnapshot(ctx);
+      if (snapshot) {
+        snapshot.files = snapshot.files.filter((f) => f.path !== args.path);
+        if (args.path === "~/MEMORY.md") snapshot.memoryChars = 0;
+        if (live.backupName && !snapshot.backups.some((b) => b.name === live.backupName)) {
+          snapshot.backups.unshift({
+            name: live.backupName,
+            sizeBytes: live.backupSizeBytes,
+            modifiedAt: live.backupModifiedAt,
+            sourcePath: args.path,
+            truncated: false,
+            content: "",
+          });
+        }
+        const db = ctx.db<typeof schema>();
+        await db
+          .update(schema.memorySnapshot)
+          .set({ stateJson: JSON.stringify(snapshot), updatedAt: new Date() })
+          .where(eq(schema.memorySnapshot.id, 1));
+        await db
+          .delete(schema.restrictionScanCache)
+          .where(eq(schema.restrictionScanCache.path, args.path));
+        const prune = await pruneStaleWhitelist(ctx, snapshot);
+        prunedWhitelist = prune.pruned;
+      }
+      return { ...live, prunedWhitelist };
+    },
+  }),
+
+  readImageFile: defineAction({
+    description: "预览回复/文件里以路径引用的用户图片（如 ~/workspace/your_files/xxx.jpg）：服务端脚本直读图片字节返回供页面内预览，纯脚本零 AI；只支持 ~/workspace/your_files/、~/workspace/user/、~/user/media_library/image/ 下的 jpg/png/gif/webp（上限 10 MB），仅用户可见。",
+    request: z.object({ path: z.string().min(1).max(300) }),
+    response: z.object({
+      path: z.string(),
+      mimeType: z.string(),
+      dataBase64: z.string(),
+      sizeBytes: z.number(),
+      error: z.string(),
+    }),
+    privileged: [Contracts.readImageFile],
+    async handler(ctx, args) {
+      if (!isOwner(ctx)) {
+        return { path: args.path, mimeType: "", dataBase64: "", sizeBytes: 0, error: "只有用户能预览图片。" };
+      }
+      try {
+        return await ctx.executePrivileged(Contracts.readImageFile, { path: args.path });
+      } catch (e) {
+        return {
+          path: args.path,
+          mimeType: "",
+          dataBase64: "",
+          sizeBytes: 0,
+          error: `脚本直读图片不可用：${e instanceof Error ? e.message : String(e)}`,
+        };
+      }
     },
   }),
 
@@ -2208,7 +2344,8 @@ export const Actions = {
               .where(eq(schema.restrictionScanCache.path, path));
           }
         }
-        ctx.invalidateQueries();
+        // No invalidateQueries: the client rescans and patches in
+        // place, preserving scroll/selection; no page reload.
       }
       return result;
     },
