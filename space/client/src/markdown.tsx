@@ -311,49 +311,59 @@ const HEADING_CLS = [
   "mt-3 text-sm font-semibold",
 ];
 
-/** In-page preview for a path-referenced owner image: the server reads
-    the bytes directly (script channel, zero AI); errors are shown
-    honestly instead of a broken-image icon. */
+/** In-page preview for a path-referenced owner image. Cached images
+    open instantly; a first-time image is fetched from the owner's
+    home by Muse (the space runtime cannot read home files directly),
+    so the dialog polls until the bytes land in the cache. Errors are
+    shown honestly with a retry instead of a broken-image icon. */
 function ImagePreview({ path, onClose }: { path: string; onClose: () => void }) {
   const [state, setState] = useState<
     | { kind: "loading" }
+    | { kind: "pending" }
     | { kind: "ready"; src: string; sizeBytes: number }
     | { kind: "error"; error: string }
   >({ kind: "loading" });
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     setState({ kind: "loading" });
+    const apply = (r: { status: string; url: string; sizeBytes: number; error: string }) => {
+      if (cancelled) return;
+      if (r.status === "ready" && r.url) {
+        setState({ kind: "ready", src: r.url, sizeBytes: r.sizeBytes });
+      } else if (r.status === "pending") {
+        setState({ kind: "pending" });
+        timer = setTimeout(poll, 2500);
+      } else {
+        setState({ kind: "error", error: r.error || "图片读取失败，请重试。" });
+      }
+    };
+    const fail = (e: unknown) => {
+      if (!cancelled) {
+        setState({
+          kind: "error",
+          error: e instanceof Error ? e.message : "图片读取失败，请重试。",
+        });
+      }
+    };
+    const poll = () => {
+      api.getImagePreview({ path }).then(apply).catch(fail);
+    };
     api
-      .readImageFile({ path })
-      .then((r) => {
-        if (cancelled) return;
-        if (r.error || !r.dataBase64) {
-          setState({ kind: "error", error: r.error || "图片读取失败。" });
-        } else {
-          setState({
-            kind: "ready",
-            src: `data:${r.mimeType};base64,${r.dataBase64}`,
-            sizeBytes: r.sizeBytes,
-          });
-        }
-      })
-      .catch((e: unknown) => {
-        if (!cancelled) {
-          setState({
-            kind: "error",
-            error: e instanceof Error ? e.message : "图片读取失败，请重试。",
-          });
-        }
-      });
+      .readImageFile({ path, force: attempt > 0 })
+      .then(apply)
+      .catch(fail);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
     };
     document.addEventListener("keydown", onKey);
     return () => {
       cancelled = true;
+      if (timer) clearTimeout(timer);
       document.removeEventListener("keydown", onKey);
     };
-  }, [path, onClose]);
+  }, [path, onClose, attempt]);
   return createPortal(
     <div
       className="fixed inset-0 z-[90] flex items-end justify-center bg-black/60 sm:items-center sm:p-4"
@@ -372,6 +382,16 @@ function ImagePreview({ path, onClose }: { path: string; onClose: () => void }) 
             {state.kind === "ready" &&
               ` · ${(state.sizeBytes / 1024).toFixed(0)} KB`}
           </p>
+          {state.kind === "ready" && (
+            <button
+              type="button"
+              onClick={() => setAttempt((n) => n + 1)}
+              aria-label="重新读取图片"
+              className="shrink-0 rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-sm"
+            >
+              重新读取
+            </button>
+          )}
           <button
             type="button"
             onClick={onClose}
@@ -384,10 +404,25 @@ function ImagePreview({ path, onClose }: { path: string; onClose: () => void }) 
         {state.kind === "loading" && (
           <p className="py-10 text-center text-sm text-[var(--dim)]">正在打开图片…</p>
         )}
-        {state.kind === "error" && (
-          <p role="alert" className="py-6 text-center text-sm text-[var(--accent)]">
-            {state.error}
+        {state.kind === "pending" && (
+          <p className="py-10 text-center text-sm text-[var(--dim)]">
+            正在从本机读取图片…首次打开需要 Muse 把图片送进空间，之后直接打开。
           </p>
+        )}
+        {state.kind === "error" && (
+          <div className="py-6 text-center">
+            <p role="alert" className="text-sm text-[var(--accent)]">
+              {state.error}
+            </p>
+            <button
+              type="button"
+              onClick={() => setAttempt((n) => n + 1)}
+              aria-label="重试打开图片"
+              className="mt-3 rounded-md border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-sm"
+            >
+              重试
+            </button>
+          </div>
         )}
         {state.kind === "ready" && (
           <img

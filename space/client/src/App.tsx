@@ -378,13 +378,13 @@ const TIP_HIDE_DELAY_MS = 500;
 const SCAN_TIP_TEXT =
   "逐行扫描全部记忆文件里的拒绝/限制话术，勾选删除或加入白名单；行内带「授权」字样不算确认。";
 const SYNC_TIP_TEXT =
-  "零 AI 优先：增量导入纯脚本钩子每日 02:20 采集的快照（只传变化文件）；导入不可用时才唤醒 Muse 采集兜底。打开空间时也会自动增量导入，每日刷新不需要 AI 定时任务。";
+  "零 AI 优先：增量导入纯脚本钩子每日 02:20 采集的快照（只传变化文件）；导入不可用时才唤醒 Muse 采集兜底。打开空间时也会自动增量导入，每日刷新不需要 AI 定时任务。AI 编辑文件后推送的新快照会原地热合并进当前页面（不整页刷新、不改路由、保留滚动/搜索/编辑状态；正在编辑的文件被 AI 改动时提示冲突不覆盖）。";
 const BUILTIN_TIP_TEXT =
   "记忆方案结构自带、每套部署必有的分类：路由索引、常驻身份与守则（L0）、记忆系统本身、每日流水、常驻偏好与心跳、钩子与定时定义、记忆方案与采集工具等。点根节点收起/展开。";
 const OWN_TIP_TEXT =
   "你自己的记忆内容：MEMORY.md 路由的业务/生活主题、人物页、系统文档、自我改进笔记、自定义技能、目标定义、Hermes 记忆、配置与状态等。未知的新分类默认归到这里。点根节点收起/展开。";
 const SESSION_TIP_TEXT =
-  "按会话（session_id）统计与展示：同一对话框里多次发送是同一会话的多轮，只算一条；点「新建聊天」才开始新会话。详情与恢复展示该会话全部轮次，恢复后继续发送仍追加到同一会话，Muse 能对上此前指代。执行中可点「停止」（空间不再等待回写，迟到回写被拒绝）；执行超 10 分钟未回写自动标记超时失败，不会永久显示执行中。只有需要判断的整理/修改/检索/审计/清理才唤醒 AI，白名单、钩子启停、删除限制文案、同步快照等机械操作都由服务端脚本直写完成。";
+  "按会话（session_id）统计与展示：同一对话框里多次发送是同一会话的多轮，只算一条；点「新建聊天」才开始新会话。详情与恢复展示该会话全部轮次，恢复后继续发送仍追加到同一会话，Muse 能对上此前指代。执行中可点「停止」（空间不再等待回写，迟到回写被拒绝）；执行超 10 分钟未回写自动标记超时失败，不会永久显示执行中。需要判断的整理/修改/检索/审计/清理才立即唤醒 AI；保存/删除文件、删限制文案行、钩子启停、白名单与待推送镜像同步、删备份等写操作先入写队列，离开空间时统一批量唤醒 Muse 一次落盘（任务记录里一条「统一落盘」），操作期间界面原地热更新不刷新。";
 
 function Tip({
   label,
@@ -688,6 +688,74 @@ function backgroundRefreshOverview(qc: QueryClientT, force = false) {
   void qc.refetchQueries({ queryKey: ["overview"] });
 }
 
+/* ---------------- 写队列状态：待落盘 N 项 ----------------
+   所有写真实 home 的操作（白名单、删行、删文件、钩子启停、文件保存、
+   待推送镜像、删备份）先入写队列，界面原地热更新；离开空间/页面
+   隐藏时统一批量唤醒 Muse 一次落盘。状态常驻可见，失败保留重试，
+   也可点「立即落盘」手动触发同一批量落盘。 */
+type WriteQueue = Overview["writeQueue"];
+
+function patchWriteQueue(qc: QueryClientT, queue: WriteQueue) {
+  patchOverview(qc, (old) => ({ ...old, writeQueue: queue }));
+}
+
+function WriteQueueStatus({ queue }: { queue: WriteQueue }) {
+  const queryClient = useQueryClient();
+  const flush = useMutation({
+    mutationFn: () => api.flushWriteQueue({ reason: "manual" }),
+    onSuccess: (r) => {
+      patchWriteQueue(queryClient, r.writeQueue);
+    },
+  });
+  const waiting = queue.pending + queue.failed;
+  const label =
+    queue.flushing > 0
+      ? `落盘中 ${queue.flushing} 项…`
+      : queue.failed > 0 && queue.pending === 0
+        ? `落盘失败 ${queue.failed} 项 · 已保留重试`
+        : waiting > 0
+          ? `待落盘 ${waiting} 项 · 离开空间时统一落盘${queue.failed > 0 ? `（含失败 ${queue.failed} 项）` : ""}`
+          : "已落盘";
+  return (
+    <span className="inline-flex min-w-0 items-center gap-1.5" role="status">
+      <Tip
+        label="写队列"
+        text="保存文件、删除文件/限制文案行、钩子启停、白名单与待推送镜像同步、删除备份等写真实文件的操作，先在空间里原地生效并入写队列；你离开空间或页面隐藏时，统一批量唤醒 Muse 一次落盘到真实文件并逐项回执，操作期间不刷新页面。落盘失败会保留在队列里，下次离开或点「立即落盘」重试。AI 编辑文件后推送的新快照会原地热合并进当前页面，不整页刷新。"
+        mobileNote="none"
+        bare
+      >
+        <span
+          className={CHIP}
+          title={queue.lastError || undefined}
+          style={{
+            color:
+              queue.failed > 0
+                ? "var(--accent)"
+                : waiting > 0 || queue.flushing > 0
+                  ? "var(--warn)"
+                  : "var(--dim)",
+            background: "var(--surface-alt)",
+          }}
+        >
+          {label}
+        </span>
+      </Tip>
+      {waiting > 0 && queue.flushing === 0 && (
+        <button
+          type="button"
+          disabled={flush.isPending}
+          onClick={() => flush.mutate()}
+          aria-label="立即落盘写队列"
+          className="rounded text-xs text-[var(--accent)] underline decoration-dotted underline-offset-2 disabled:opacity-50"
+          style={{ minHeight: 0 }}
+        >
+          {flush.isPending ? "落盘中…" : queue.failed > 0 && queue.pending === 0 ? "重试落盘" : "立即落盘"}
+        </button>
+      )}
+    </span>
+  );
+}
+
 function patchStoppedRuns(
   qc: QueryClientT,
   args: { sessionId?: string; allRunning?: boolean },
@@ -790,49 +858,133 @@ export function App() {
       r.pushState === "pending" ||
       r.pushState === "waiting",
   );
+  const queueFlushing = (overview.data?.writeQueue.flushing ?? 0) > 0;
+  // Lightweight poll while the space is open (DB only): task status,
+  // write-queue counts and the external snapshot version. Faster while
+  // a task runs / the queue is landing, slower when idle. This is also
+  // the page heartbeat that tells the server "owner is in the space,
+  // batch writes until leave".
   const runsPoll = useQuery({
     queryKey: ["runs"],
     queryFn: () => api.getRuns({}),
-    enabled: runsNeedPoll,
-    refetchInterval: runsNeedPoll ? 6000 : false,
+    enabled: !!overview.data?.isOwner,
+    refetchInterval: runsNeedPoll || queueFlushing ? 6000 : 12000,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
   const prevRunningIds = useRef<Set<number> | null>(null);
+  const snapshotVersionRef = useRef<string | null>(null);
+  const hotMergeBusy = useRef(false);
+  const viewRef = useRef<View>({ type: "panel" });
+  // AI edited files -> agent pushed a new snapshot -> external version
+  // changed: merge the fresh overview + open file/backup content in
+  // place. View, route, scroll, search, category and edit state are
+  // component state and are never touched; FileDetail itself decides
+  // preview refresh vs editing-conflict prompt from the patched cache.
+  const hotMergeSnapshot = useCallback(async () => {
+    if (hotMergeBusy.current) return;
+    hotMergeBusy.current = true;
+    try {
+      const fresh = await api.getOverview({});
+      snapshotVersionRef.current = fresh.snapshotVersion;
+      patchOverview(queryClient, () => fresh);
+      const current = viewRef.current;
+      if (current.type === "file") {
+        const file = await api.readFile({ path: current.path });
+        if (!file.error) {
+          queryClient.setQueryData(["file", current.path], file);
+        }
+      } else if (current.type === "backup") {
+        const backup = await api.readBackup({ name: current.name });
+        if (!backup.error) {
+          queryClient.setQueryData(["backup", current.name], backup);
+        }
+      }
+    } catch {
+      // Next poll retries; current page data stays as-is.
+    } finally {
+      hotMergeBusy.current = false;
+    }
+  }, [queryClient]);
   useEffect(() => {
-    const polled = runsPoll.data?.runs;
+    const polled = runsPoll.data;
     if (!polled) return;
     const cached = queryClient.getQueryData<Overview>(["overview"]);
     if (!cached) return;
     const runningIds = new Set(
-      polled.filter((r) => r.status === "running").map((r) => r.id),
+      polled.runs.filter((r) => r.status === "running").map((r) => r.id),
     );
     const prev = prevRunningIds.current;
     prevRunningIds.current = runningIds;
-    if (JSON.stringify(cached.runs) !== JSON.stringify(polled)) {
-      patchOverview(queryClient, (old) => ({ ...old, runs: polled }));
+    if (
+      JSON.stringify(cached.runs) !== JSON.stringify(polled.runs) ||
+      JSON.stringify(cached.writeQueue) !== JSON.stringify(polled.writeQueue)
+    ) {
+      patchOverview(queryClient, (old) => ({
+        ...old,
+        runs: polled.runs,
+        writeQueue: polled.writeQueue,
+      }));
     }
-    // A task just finished: do NOT fetch the full overview under the
-    // current page. Mark pending; leaving this page (navigation /
-    // closing the dialog) background-fetches and merges it.
+    if (snapshotVersionRef.current === null) {
+      snapshotVersionRef.current = cached.snapshotVersion;
+    }
+    if (
+      polled.snapshotVersion &&
+      snapshotVersionRef.current !== null &&
+      polled.snapshotVersion !== snapshotVersionRef.current
+    ) {
+      snapshotVersionRef.current = polled.snapshotVersion;
+      void hotMergeSnapshot();
+    }
     if (prev && [...prev].some((id) => !runningIds.has(id))) {
       markOverviewRefreshPending();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [runsPoll.data]);
-  // Leaving the space (hidden) only marks data pending-refresh; the
-  // fetch happens when the user next leaves a page inside the space,
-  // never as a reload of the page they return to.
+  // Leaving the space / page hidden: flush the write queue in ONE
+  // batched wake (keepalive fetch so it survives page teardown; the
+  // server no-ops when the queue is empty and never double-wakes a
+  // flushing batch). Returning to the foreground hot-merges whatever
+  // landed meanwhile — never a page reload.
   useEffect(() => {
-    const onHidden = () => {
-      if (document.visibilityState === "hidden") markOverviewRefreshPending();
+    const flushOnLeave = () => {
+      try {
+        void fetch("./actions", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            action: "flushWriteQueue",
+            args: { reason: "leave" },
+          }),
+          keepalive: true,
+          credentials: "same-origin",
+        }).catch(() => undefined);
+      } catch {
+        // Queue stays pending; next open/leave/manual flush retries.
+      }
     };
-    document.addEventListener("visibilitychange", onHidden);
-    return () => document.removeEventListener("visibilitychange", onHidden);
-  }, []);
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        markOverviewRefreshPending();
+        flushOnLeave();
+      } else {
+        void queryClient.refetchQueries({ queryKey: ["runs"] });
+        backgroundRefreshOverview(queryClient);
+      }
+    };
+    const onPageHide = () => flushOnLeave();
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", onPageHide);
+    };
+  }, [queryClient]);
 
   const [category, setCategory] = useState<string>(ALL);
   const [view, setView] = useState<View>({ type: "panel" });
+  viewRef.current = view;
   const [stack, setStack] = useState<NavSnapshot[]>([]);
   // The wake dialog stays mounted (hidden) while navigating into a file,
   // so 返回上一页 reopens the same conversation instead of a fresh one.
@@ -1072,6 +1224,11 @@ export function App() {
       <div className="flex h-dvh flex-col overflow-hidden bg-[var(--bg)] text-[var(--text)]">
         <SafeAreaTopScrim backgroundColor="var(--bg)" />
         <main className="mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col px-3">
+          {data.writeQueue.total > 0 && (
+            <div className="flex shrink-0 items-center pt-2">
+              <WriteQueueStatus queue={data.writeQueue} />
+            </div>
+          )}
           {view.type === "file" ? (
             <FileDetail
               key={view.path}
@@ -1544,9 +1701,10 @@ function OverviewPanel({
             </button>
           </Tip>
         </div>
+        <WriteQueueStatus queue={data.writeQueue} />
         <Tip
           label="数据时间"
-          text="页面当前数据的来源时间：「实时读取」是刚从本机读到的，「快照」是上次同步推送到空间的时间。内容可能已变化时点「同步快照」更新。"
+          text="页面当前数据的来源时间：「实时读取」是刚从本机读到的，「快照」是上次同步推送到空间的时间。内容可能已变化时点「同步快照」更新。AI 编辑文件后新快照会原地热合并进来，不刷新页面。"
           mobileNote="none"
           bare
         >
@@ -1663,14 +1821,14 @@ function CategoryNav({
     {
       id: HOOKS,
       label: "定时任务",
-      tip: "三个记忆钩子的排班与状态：旁聊清理与架构审计每小时轮询、到正式窗口才真正扫描；待推送检查每分钟纯脚本只读镜像、空静默零 AI、有待推送才唤醒主代理（仅脚本钩子检查，无 AI 定时检查兜底）。点开看上次触发、结果、下次预计和最近触发记录，可启停（服务端脚本直改定义、立即生效，不唤醒 AI）。",
+      tip: "三个记忆钩子的排班与状态：旁聊清理与架构审计每小时轮询、到正式窗口才真正扫描；待推送检查每分钟纯脚本只读镜像、空静默零 AI、有待推送才唤醒主代理（仅脚本钩子检查，无 AI 定时检查兜底）。点开看上次触发、结果、下次预计和最近触发记录，可启停（界面立即原地更新，钩子定义改动入写队列、离开空间时统一落盘）。",
       sub: "",
       count: data.hooks.length,
     },
     {
       id: RUNS,
       label: "任务记录",
-      tip: "从空间唤醒 Muse 的全部任务与对话记录，含整理/修改/检索/审计/清理等需要判断的任务（旧版白名单同步/钩子启停/删除限制文案记录也保留在此；现在这些都由服务端脚本直写完成，不再唤醒 AI、不再产生任务记录）。执行中显示已运行时长并可停止，超 10 分钟未回写自动标记超时失败，不会永久执行中。按会话（session_id）统计：同一对话框多次发送只算一条，点开可看全部轮次并恢复对话继续发送。",
+      tip: "从空间唤醒 Muse 的全部任务与对话记录，含整理/修改/检索/审计/清理等需要判断的任务，以及离开空间时写队列统一落盘的一条记录（旧版白名单同步/钩子启停/删除限制文案记录也保留在此）。执行中显示已运行时长并可停止，超 10 分钟未回写自动标记超时失败，不会永久执行中。按会话（session_id）统计：同一对话框多次发送只算一条，点开可看全部轮次并恢复对话继续发送。",
       sub: runningCount > 0 ? `${runningCount} 个会话执行中` : "",
       count: runSessions.length,
     },
@@ -2855,6 +3013,13 @@ function FileDetail({
   const [deleteError, setDeleteError] = useState("");
   const [saveError, setSaveError] = useState("");
   const [savedMsg, setSavedMsg] = useState("");
+  // AI edited this file while it is open: hot-merged content arrives via
+  // the file cache. Preview just re-renders in place; editing with
+  // unsaved changes keeps the draft and shows a conflict prompt instead
+  // of overwriting (conflict = the AI's latest content).
+  const [conflict, setConflict] = useState<string | null>(null);
+  const baseContentRef = useRef<string | null>(null);
+  const ownSaveRef = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const startScroll = useRef(initialScroll);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -2895,6 +3060,7 @@ function FileDetail({
         setSaveError(result.error || "保存失败。");
         return;
       }
+      ownSaveRef.current = true;
       const msg = result.note
         ? `${path} ${result.note}`
         : `已保存 ${path}（${fmtSize(result.sizeBytes)}）${result.backupPath ? `，原文件备份在 ${result.backupPath}` : ""}。`;
@@ -2949,8 +3115,10 @@ function FileDetail({
           memoryChars: path === "~/MEMORY.md" ? content.length : old.memoryChars,
           backups,
           backupTotalBytes: backups.reduce((sum, b) => sum + b.sizeBytes, 0),
+          writeQueue: result.writeQueue,
         };
       });
+      setConflict(null);
       setSavedMsg(msg);
       setSaveError("");
       setConfirmingExit(false);
@@ -3012,11 +3180,12 @@ function FileDetail({
           backups,
           backupTotalBytes: backups.reduce((sum, b) => sum + b.sizeBytes, 0),
           whitelistCount: Math.max(0, old.whitelistCount - result.prunedWhitelist),
+          writeQueue: result.writeQueue,
         };
       });
       queryClient.removeQueries({ queryKey: ["file", path] });
       onDeleted(
-        `已删除 ${path}${result.backupPath ? `，原文件已备份到 ${result.backupPath}，可在「记忆备份」里恢复` : ""}。${result.prunedWhitelist > 0 ? `该文件的失效白名单记录已清理 ${result.prunedWhitelist} 条。` : ""}`,
+        `${path} ${result.note || "已删除。"}${result.prunedWhitelist > 0 ? `该文件的失效白名单记录已清理 ${result.prunedWhitelist} 条。` : ""}`,
       );
     },
     onError: (e) => {
@@ -3027,6 +3196,32 @@ function FileDetail({
 
   const content = draft ?? query.data?.content ?? "";
   const dirty = draft !== null && draft !== (query.data?.content ?? "");
+
+  // Hot merge of AI edits: when the cached content changes under this
+  // open page (snapshot version poll patched it), preview re-renders in
+  // place; editing without local changes follows the latest content;
+  // editing WITH unsaved changes keeps the draft untouched and prompts
+  // a conflict instead of overwriting either side.
+  useEffect(() => {
+    const next = query.data?.content;
+    if (next === undefined) return;
+    const prev = baseContentRef.current;
+    baseContentRef.current = next;
+    if (prev === null || prev === next) return;
+    if (ownSaveRef.current) {
+      ownSaveRef.current = false;
+      return;
+    }
+    if (mode === "edit" && draft !== null && draft !== prev && draft !== next) {
+      setConflict(next);
+    } else if (mode === "edit" && draft !== null && draft === prev) {
+      setDraft(null);
+      setSavedMsg("内容已热更新：AI 修改了这个文件，已原地合并（未刷新页面）。");
+    } else if (mode === "preview") {
+      setSavedMsg("内容已热更新：AI 修改了这个文件，已原地合并（未刷新页面）。");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [query.data?.content]);
   const readonly = query.data?.readonly ?? file?.readonly ?? false;
   const isMarkdown = path.endsWith(".md");
 
@@ -3195,6 +3390,7 @@ function FileDetail({
       回到预览后仍停在当前命中处。 */
   const backToPreview = () => {
     setDraft(null);
+    setConflict(null);
     setSaveError("");
     setMode("preview");
     if (highlight && showHighlight && hits.length > 0) {
@@ -3398,6 +3594,46 @@ function FileDetail({
             这个文件太大，空间快照只带入了部分内容，为免保存时丢失其余部分，这里不能编辑；请让 Muse 在本机直接修改。
           </p>
         )}
+        {conflict !== null && (
+          <div
+            role="alert"
+            className="mt-1.5 rounded-md border border-[var(--warn)] bg-[var(--surface-alt)] px-3 py-2 text-sm"
+          >
+            <p>
+              AI 刚修改了这个文件并已热合并到空间，但你正在编辑且有未保存修改——你的草稿未被覆盖。
+              「保留我的编辑」保存后将以你的版本落盘；「载入最新内容」丢弃草稿、改用 AI 的最新版本继续编辑。
+            </p>
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                onClick={() => setConflict(null)}
+                className={BTN_PRIMARY}
+              >
+                保留我的编辑
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDraft(null);
+                  setConflict(null);
+                  setSavedMsg("已载入 AI 的最新内容，可继续编辑。");
+                }}
+                className={BTN_GHOST}
+              >
+                载入最新内容
+              </button>
+            </div>
+            <details className="mt-2">
+              <summary className="cursor-pointer text-[13px] text-[var(--dim)]">
+                查看 AI 最新内容
+              </summary>
+              <pre className="scroll-thin mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded bg-[var(--surface)] px-2 py-1.5 text-[13px]">
+                {conflict.slice(0, 4000)}
+                {conflict.length > 4000 ? "\n…（已截断显示）" : ""}
+              </pre>
+            </details>
+          </div>
+        )}
         {savedMsg && (
           <p role="status" className="mt-1.5 rounded-md bg-[var(--surface-alt)] px-3 py-1.5 text-sm">
             {savedMsg}
@@ -3535,11 +3771,11 @@ function FileDetail({
         </div>
       )}
 
-      {/* 删除文件二次确认：脚本直删，先备份可恢复 */}
+      {/* 删除文件二次确认：入写队列统一落盘，先备份可恢复 */}
       {confirmingDelete && (
         <ConfirmDialog
           title={`删除文件 ${fileName(path)}？`}
-          body={`将删除 ${path}。服务端脚本会先把原文件备份到 ~/workspace/memory-tools/backups/ 再直删并回读验证（纯脚本完成，不唤醒 AI）；备份可在「记忆备份」里恢复到原路径。${mode === "edit" && dirty ? "当前有未保存修改，删除后修改一并丢弃。" : ""}${path === "~/MEMORY.md" ? "注意：这是 MEMORY.md 路由索引，删除后记忆路由会失效，审计会告警。" : "若 MEMORY.md 路由或其他文件引用了它，引用会失效、审计可能告警。"}`}
+          body={`将删除 ${path}。文件立即从空间移除，真实删除入写队列、离开空间时统一落盘：落盘时先把原文件备份到 ~/workspace/memory-tools/backups/ 再删除并回读验证；备份可在「记忆备份」里恢复到原路径。${mode === "edit" && dirty ? "当前有未保存修改，删除后修改一并丢弃。" : ""}${path === "~/MEMORY.md" ? "注意：这是 MEMORY.md 路由索引，删除后记忆路由会失效，审计会告警。" : "若 MEMORY.md 路由或其他文件引用了它，引用会失效、审计可能告警。"}`}
           confirmLabel="确认删除"
           busy={deleteFile.isPending}
           onCancel={() => setConfirmingDelete(false)}
@@ -3593,7 +3829,7 @@ function HookPanel({
   return (
     <section aria-label="定时任务" className="mt-2 flex min-h-0 flex-1 flex-col md:mt-0">
       <div className="flex shrink-0 flex-wrap items-baseline gap-x-2">
-        <Tip label="定时任务说明" text={"旁聊清理、架构审计与每日快照采集每小时轮询一次（上次自动触发），到正式窗口才真正执行：00:30 / 01:10 / 02:20（UTC），下次预计是下一个正式窗口。每日快照采集是纯脚本零 AI：采集快照文件、执行备份保留（每源留最近 5 份、超 30 天清理、最新永不删）与钩子日志轮转（保留最近 500 行），成功静默、失败才唤醒；打开空间或手动同步时增量导入，只传变化文件，每日刷新不需要 AI 定时任务。\n待推送检查每分钟纯脚本只读待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数与 id、不含结论原文）：空静默零 AI、不耗性能，有待推送才唤醒主代理领取推送到主聊天，同一批 10 分钟内不重复唤醒；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底；镜像带时间戳，缺失/损坏/超过 24 小时未更新时钩子每天至多唤醒一次主代理自愈同步。\n启停由服务端脚本直改钩子定义并回读验证，立即生效、不唤醒 AI、不产生任务记录；直写失败才显示「待生效」并如实报错。\n旁聊清理与限制文案扫描共用同一白名单：白名单条目两边都排除，行内「授权」字样不算确认。"}>
+        <Tip label="定时任务说明" text={"旁聊清理、架构审计与每日快照采集每小时轮询一次（上次自动触发），到正式窗口才真正执行：00:30 / 01:10 / 02:20（UTC），下次预计是下一个正式窗口。每日快照采集是纯脚本零 AI：采集快照文件、执行备份保留（每源留最近 5 份、超 30 天清理、最新永不删）与钩子日志轮转（保留最近 500 行），成功静默、失败才唤醒；打开空间或手动同步时增量导入，只传变化文件，每日刷新不需要 AI 定时任务。\n待推送检查每分钟纯脚本只读待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数与 id、不含结论原文）：空静默零 AI、不耗性能，有待推送才唤醒主代理领取推送到主聊天，同一批 10 分钟内不重复唤醒；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底；镜像带时间戳，缺失/损坏/超过 24 小时未更新时钩子每天至多唤醒一次主代理自愈同步。\n启停在界面立即原地更新，钩子定义改动入写队列、离开空间时统一批量落盘并回读验证；顶部显示待落盘项数，落盘失败保留队列重试。\n旁聊清理与限制文案扫描共用同一白名单：白名单条目两边都排除，行内「授权」字样不算确认。"}>
           <h2 className="font-serif-cn text-base font-semibold">定时任务</h2>
         </Tip>
         <span className="min-w-0 md:truncate text-xs text-[var(--dim)]" role="status">
@@ -3687,12 +3923,13 @@ function HookDetail({
     onSuccess: (r, enabled) => {
       setNotice(
         r.ok
-          ? `已${enabled ? "启用" : "停用"}「${hook.name}」（服务端脚本直改钩子定义并回读验证，立即生效，未唤醒 AI）。`
-          : `启停失败：${r.error || "直写钩子定义失败"}（已记录意愿，页面显示待生效）。`,
+          ? `「${hook.name}」${r.note}`
+          : `启停失败：${r.error || "入队失败，请重试。"}`, 
       );
-      // Patch the hook card in place; no overview refetch/reload.
+      // Patch the hook card + queue count in place; no refetch/reload.
       patchOverview(queryClient, (old) => ({
         ...old,
+        writeQueue: r.writeQueue,
         hooks: old.hooks.map((h) =>
           h.id === hook.id
             ? r.ok
@@ -3732,7 +3969,7 @@ function HookDetail({
         <div className="mt-2 flex flex-wrap items-center gap-2">
             <Tip
               label={hook.name}
-              text={hook.kind === "push" ? `${hook.triggerDesc}。上次自动触发是最近一次每分钟检查（空静默零 AI），上次唤醒是有待推送时唤醒主代理的那次；启停由服务端脚本直改钩子定义、立即生效，不唤醒 AI；直写失败才显示「待生效」。待推送检查仅靠这个脚本钩子，无 AI 定时检查兜底。` : `${hook.triggerDesc}。上次自动触发是每小时轮询的时间，上次正式扫描是真正执行并产出结果的那次；启停由服务端脚本直改钩子定义、立即生效，不唤醒 AI；直写失败才显示「待生效」。`}
+              text={hook.kind === "push" ? `${hook.triggerDesc}。上次自动触发是最近一次每分钟检查（空静默零 AI），上次唤醒是有待推送时唤醒主代理的那次；启停在界面立即原地更新，定义改动入写队列、离开空间时统一落盘；顶部显示待落盘项数。待推送检查仅靠这个脚本钩子，无 AI 定时检查兜底。` : `${hook.triggerDesc}。上次自动触发是每小时轮询的时间，上次正式扫描是真正执行并产出结果的那次；启停在界面立即原地更新，定义改动入写队列、离开空间时统一落盘；顶部显示待落盘项数。`}
               mobileNote="none"
               bare
             >
@@ -3808,7 +4045,7 @@ function HookDetail({
 
         {relatedRuns.length > 0 && (
           <div className={`mt-2 ${CARD} px-3 py-3`}>
-            <h3 className="text-sm font-semibold text-[var(--dim)]">历史启停记录（旧版唤醒 AI 时的记录；现在启停由脚本直写，不再新增）</h3>
+            <h3 className="text-sm font-semibold text-[var(--dim)]">历史启停记录（旧版记录；现在启停入写队列、离开时统一落盘，见任务记录「统一落盘」）</h3>
             <ul className="mt-2 space-y-2 text-sm">
               {relatedRuns.map((r) => (
                 <li key={r.id}>
@@ -3911,14 +4148,15 @@ function ConfirmDialog({
 }
 
 /** Restore = read the backup, then saveFile back to its source path
-    (saveFile backs the current file up first, so restore is undoable). */
+    (queued save backs the current file up at flush, so restore is
+    undoable; UI hot-updates in place, queue count patches too). */
 function useRestoreBackup() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async (backup: Backup) => {
       const read = await api.readBackup({ name: backup.name });
       if (read.error) throw new Error(read.error);
-      const saved = await api.saveFile({ path: backup.sourcePath, content: read.content });
+      const saved = await api.saveFile({ path: backup.sourcePath, content: read.content, createIfMissing: true });
       if (!saved.ok) throw new Error(saved.error || "恢复失败。");
       return { backup, saved, content: read.content };
     },
@@ -3970,6 +4208,7 @@ function useRestoreBackup() {
           ),
           backups,
           backupTotalBytes: backups.reduce((sum, b) => sum + b.sizeBytes, 0),
+          writeQueue: saved.writeQueue,
         };
       });
     },
@@ -4030,6 +4269,7 @@ function BackupsPanel({
           ...old,
           backups,
           backupTotalBytes: backups.reduce((sum, b) => sum + b.sizeBytes, 0),
+          writeQueue: r.writeQueue,
         };
       });
     },
@@ -4276,6 +4516,7 @@ function BackupDetail({
           ...old,
           backups,
           backupTotalBytes: backups.reduce((sum, b) => sum + b.sizeBytes, 0),
+          writeQueue: r.writeQueue,
         };
       });
       onBack();
@@ -4424,7 +4665,7 @@ function BackupDetail({
    旁聊清理钩子只扫旁聊标记条目、见授权字样就保留，助手拒绝/限制
    话术被记进记忆后扫不到也清不掉。这里对全部记忆文件（含用户自
    定义记忆）按拒绝/限制模式库逐行扫描，命中全部列出由用户勾选：
-   删除选中（确认后服务端脚本直删：删前备份、回读验证、跑审计，零 AI）或
+   删除选中（确认后空间立即删行、真实删行入写队列离开时统一落盘：删前备份、回读验证、跑审计）或
    加入白名单（用户主动确认保留，下次扫描自动排除）。行内带「用
    户确认/授权」字样不算确认；扫描是启发式的，正常规则也会命中，
    永不自动删除。 */
@@ -4441,15 +4682,23 @@ const RESTRICTION_PATTERN_INFO: Array<{ label: string; desc: string }> = [
   },
 ];
 
-/** Patch the sidebar whitelist count in place from a mutation/scan/list
-    response — whitelist add/remove/prune never refetch the overview
-    query, so the page does not refresh/reload for them. */
+/** Patch the sidebar whitelist count (+ write-queue status) in place
+    from a mutation/scan/list response — whitelist add/remove/prune
+    never refetch the overview query, so the page does not
+    refresh/reload for them; the hook-file sync lands via the queue. */
 function patchWhitelistCount(
   queryClient: ReturnType<typeof useQueryClient>,
   count: number,
+  queue?: WriteQueue,
 ) {
   queryClient.setQueryData<Overview>(["overview"], (old) =>
-    old && old.whitelistCount !== count ? { ...old, whitelistCount: count } : old,
+    old
+      ? {
+          ...old,
+          whitelistCount: count,
+          ...(queue ? { writeQueue: queue } : {}),
+        }
+      : old,
   );
 }
 
@@ -4491,13 +4740,10 @@ function RestrictPanel({
         ...prev,
         result: r,
         selected: prev.selected.filter((h) => r.hits.some((hit) => hit.hash === h)),
-        error:
-          r.prunedWhitelist > 0 && !r.pruneSyncOk
-            ? `失效白名单已清理，但直写旁聊钩子白名单文件失败：${r.pruneSyncError}（扫描侧已生效，钩子侧未同步；打开白名单页会自动重试直写）。`
-            : "",
-        notice: `扫描完成：${r.scannedFiles} 个文件命中 ${r.totalHits} 条，已排除白名单 ${r.excludedWhitelist} 条（快照 ${r.snapshotAt}；索引缓存命中 ${r.cachedFiles} 个未变文件、重扫 ${r.rescannedFiles} 个）。${r.prunedWhitelist > 0 ? `已清理失效白名单 ${r.prunedWhitelist} 条。` : ""}`,
+        error: "",
+        notice: `扫描完成：${r.scannedFiles} 个文件命中 ${r.totalHits} 条，已排除白名单 ${r.excludedWhitelist} 条（快照 ${r.snapshotAt}；索引缓存命中 ${r.cachedFiles} 个未变文件、重扫 ${r.rescannedFiles} 个）。${r.prunedWhitelist > 0 ? `已清理失效白名单 ${r.prunedWhitelist} 条，白名单同步已入写队列。` : ""}`,
       }));
-      patchWhitelistCount(queryClient, r.whitelistCount);
+      patchWhitelistCount(queryClient, r.whitelistCount, r.writeQueue);
       restoreScrollTop(keepScroll);
     },
     onError: (e) =>
@@ -4531,12 +4777,10 @@ function RestrictPanel({
             }
           : prev.result,
         selected: prev.selected.filter((h) => !gone.has(h)),
-        error: r.syncOk ? "" : `白名单已更新，但直写旁聊钩子白名单文件失败：${r.syncError}（扫描排除已生效，钩子侧未同步；打开白名单页会自动重试直写）。`,
-        notice: r.syncOk
-          ? `已把 ${r.added} 条加入白名单，扫描与旁聊清理都自动排除（服务端已直写钩子白名单文件，纯脚本完成）。`
-          : `已把 ${r.added} 条加入白名单。`,
+        error: "",
+        notice: `已把 ${r.added} 条加入白名单，扫描立即自动排除；白名单同步旁聊钩子已入写队列（待落盘 ${r.writeQueue.total} 项），离开空间时统一落盘。`,
       }));
-      patchWhitelistCount(queryClient, r.whitelistCount);
+      patchWhitelistCount(queryClient, r.whitelistCount, r.writeQueue);
       restoreScrollTop(keepScroll);
     },
     onError: (e) =>
@@ -4559,17 +4803,17 @@ function RestrictPanel({
         setScanState((prev) => ({ ...prev, error: r.error || "删除失败，未删除任何条目。", notice: "" }));
         return;
       }
-      // 批量合并一次操作、一条汇总提示；服务端脚本直删已完成
-      // （备份+删行+回读验证+审计），立即重扫确认。
-      const backups = r.files.filter((f) => f.backupPath).length;
+      // 批量合并一次操作、一条汇总提示；空间已删行、真实删行入写
+      // 队列离开时统一落盘（备份+删行+回读验证+审计），立即重扫确认。
       const fileErrors = r.files.filter((f) => f.error);
+      patchWriteQueue(queryClient, r.writeQueue);
       setScanState((prev) => ({
         ...prev,
         selected: [],
         error: fileErrors.length
           ? fileErrors.map((f) => `${f.path}：${f.error}`).join("；")
           : "",
-        notice: `已删除 ${r.deleted} 条（涉及 ${r.files.filter((f) => f.deleted > 0).length} 个文件，逐文件已备份 ${backups} 份到记忆备份目录${r.notFound > 0 ? `；${r.notFound} 条原文已不存在、未硬删` : ""}；审计${r.auditOk === true ? "干净" : r.auditOk === false ? `告警 ${r.auditWarnings.length} 条` : "未知"}）。服务端脚本直删完成、未唤醒 AI，正在重新扫描…（共勾选 ${items.length} 条）`,
+        notice: `已删除 ${r.deleted} 条（涉及 ${r.files.filter((f) => f.deleted > 0).length} 个文件${r.notFound > 0 ? `；${r.notFound} 条原文已不存在、未硬删` : ""}）。${r.note}正在重新扫描…（共勾选 ${items.length} 条）`,
       }));
       // Hot update: rescan updates the list in
       // place (scroll preserved in scan onSuccess), no page reload.
@@ -4638,7 +4882,7 @@ function RestrictPanel({
       <div className="flex shrink-0 flex-wrap items-baseline gap-x-2 gap-y-1">
         <Tip
           label="扫描说明"
-          text={`扫描范围：快照里全部记忆文件（含 L0 常驻、主题、每日流水、人物页与用户自定义记忆；脚本与守卫默认不扫，可勾选包含）。命中是启发式的——你自己定的正常规则也会命中，所以永不自动删除，只列出来由你勾选：「删除选中」由服务端脚本逐文件备份后直删对应行并回读验证（零 AI、不产生任务记录）；「加入白名单」是你主动确认保留，下次扫描与旁聊清理都自动排除；白名单只在扫描时排除，条目原文被修改或删除后记录失效，会在扫描、打开白名单页、同步快照时自动清理，不用手动移除。条目里带「用户确认/授权」字样不算确认，照样列出。带索引缓存：文件未变时复用上次命中不重扫，白名单增删不使缓存失效。删除前先点「同步快照」确保扫的是最新内容。各模式词表：${RESTRICTION_PATTERN_INFO.map((p) => `${p.label}（${p.desc}）`).join("；")}。`}
+          text={`扫描范围：快照里全部记忆文件（含 L0 常驻、主题、每日流水、人物页与用户自定义记忆；脚本与守卫默认不扫，可勾选包含）。命中是启发式的——你自己定的正常规则也会命中，所以永不自动删除，只列出来由你勾选：「删除选中」立即在空间删行，真实删行入写队列、离开空间时统一落盘（逐文件备份后删行并回读验证）；「加入白名单」是你主动确认保留，下次扫描立即自动排除，白名单同步旁聊钩子文件同样入队统一落盘；白名单只在扫描时排除，条目原文被修改或删除后记录失效，会在扫描、打开白名单页、同步快照时自动清理，不用手动移除。条目里带「用户确认/授权」字样不算确认，照样列出。带索引缓存：文件未变时复用上次命中不重扫，白名单增删不使缓存失效。删除前先点「同步快照」确保扫的是最新内容。各模式词表：${RESTRICTION_PATTERN_INFO.map((p) => `${p.label}（${p.desc}）`).join("；")}。`}
         >
           <h2 className="font-serif-cn text-base font-semibold">扫描限制文案</h2>
         </Tip>
@@ -4704,7 +4948,7 @@ function RestrictPanel({
       )}
       {deleting && (
         <p role="status" className="mt-2 shrink-0 rounded-md bg-[var(--surface-alt)] px-3 py-1.5 text-sm">
-          正在备份并删除选中条目（服务端脚本直删）…完成后自动重新扫描。
+          正在删除选中条目并入写队列…完成后自动重新扫描。
         </p>
       )}
 
@@ -4932,7 +5176,7 @@ function RestrictPanel({
           title={`删除选中的 ${selectedHits.length} 条限制文案？`}
           body={`涉及 ${selectedFiles.length} 个文件：${selectedFiles
             .map(([path, n]) => `${path}（${n} 条）`)
-            .join("、")}。服务端脚本会逐文件先备份到记忆备份目录再直删对应行，删完回读验证并跑审计（纯脚本完成，不唤醒 AI、不产生任务记录）；备份可在「记忆备份」里恢复。`}
+            .join("、")}。空间立即删行，真实删行入写队列、离开空间时统一落盘：落盘时逐文件先备份到记忆备份目录再删对应行，删完回读验证并跑审计；备份可在「记忆备份」里恢复。`}
           confirmLabel="确认删除"
           busy={deleteLines.isPending}
           onCancel={() => setConfirmDelete(false)}
@@ -4974,27 +5218,25 @@ function WhitelistPanel({
   const [pruneNotice, setPruneNotice] = useState("");
   const items = query.data?.items ?? [];
 
-  // 打开本页时服务端已自动清理失效记录并直写钩子白名单文件（纯脚本
-  // 零 AI）：短暂提示清理条数、左侧计数原地更新，绝不刷新/重载页面；
-  // 无失效且直写成功时不打扰。提示存本地状态，后续数据变化不冲掉它。
+  // 打开本页时服务端已自动清理失效记录，白名单同步入写队列离开时
+  // 统一落盘：短暂提示清理条数、左侧计数与待落盘项数原地更新，绝不
+  // 刷新/重载页面；无失效时不打扰。提示存本地状态，数据变化不冲掉。
   const prunedWhitelist = query.data?.prunedWhitelist ?? 0;
-  const pruneSyncOk = query.data?.pruneSyncOk ?? true;
-  const pruneSyncError = query.data?.pruneSyncError ?? "";
   const whitelistCount = query.data?.whitelistCount;
+  const listWriteQueue = query.data?.writeQueue;
   useEffect(() => {
-    if (whitelistCount !== undefined) patchWhitelistCount(queryClient, whitelistCount);
+    if (whitelistCount !== undefined)
+      patchWhitelistCount(queryClient, whitelistCount, listWriteQueue);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [whitelistCount]);
+  }, [whitelistCount, listWriteQueue]);
   useEffect(() => {
-    if (!pruneSyncOk) {
+    if (prunedWhitelist > 0) {
       setPruneNotice(
-        `${prunedWhitelist > 0 ? `已清理失效白名单 ${prunedWhitelist} 条（原文已修改或删除）。` : ""}直写旁聊钩子白名单文件失败：${pruneSyncError}（扫描侧已生效，钩子侧未同步；重新打开本页会自动重试直写）。`,
+        `已清理失效白名单 ${prunedWhitelist} 条（原文已修改或删除），白名单同步已入写队列、离开空间时统一落盘。`,
       );
-    } else if (prunedWhitelist > 0) {
-      setPruneNotice(`已清理失效白名单 ${prunedWhitelist} 条（原文已修改或删除）。`);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [prunedWhitelist, pruneSyncOk, pruneSyncError]);
+  }, [prunedWhitelist]);
   useEffect(() => {
     if (!pruneNotice) return;
     const timer = setTimeout(() => setPruneNotice(""), 10_000);
@@ -5009,15 +5251,9 @@ function WhitelistPanel({
         setError(r.error || "移除失败。");
         return;
       }
-      setError(
-        r.syncOk
-          ? ""
-          : `白名单已更新，但直写旁聊钩子白名单文件失败：${r.syncError}（扫描侧已生效，钩子侧未同步；重新打开本页会自动重试直写）。`,
-      );
+      setError("");
       setMsg(
-        r.syncOk
-          ? `已移除 ${r.removed} 条，下次扫描会重新出现（服务端已直写钩子白名单文件，纯脚本完成）。`
-          : `已移除 ${r.removed} 条，下次扫描会重新出现。`,
+        `已移除 ${r.removed} 条，下次扫描会重新出现；白名单同步已入写队列（待落盘 ${r.writeQueue.total} 项），离开空间时统一落盘。`,
       );
       // In-place update only: drop the removed rows from the cached list
       // and patch the sidebar count — no refetch, no page refresh/reload.
@@ -5032,7 +5268,7 @@ function WhitelistPanel({
             }
           : old,
       );
-      patchWhitelistCount(queryClient, r.whitelistCount);
+      patchWhitelistCount(queryClient, r.whitelistCount, r.writeQueue);
       restoreScrollTop(getScrollTop());
     },
     onError: (e) => {
@@ -5046,7 +5282,7 @@ function WhitelistPanel({
       <div className="flex shrink-0 flex-wrap items-baseline gap-x-2 gap-y-1">
         <Tip
           label="白名单规则"
-          text={"这里是你主动确认保留的拒绝/限制文案：「扫描限制文案」与旁聊清理钩子共用同一白名单，两边都自动排除并显示排除条数。只有你主动加入的才算确认，条目里带「授权」字样不算。白名单只在扫描时排除，不保护条目本身：原文被修改或删除（包括冲突清理时改删）后记录失效，会在扫描、打开本页、同步快照时自动清理，不用手动移除。增删与失效清理都由服务端直接把白名单写入 ~/workspace/memory-tools/restriction-whitelist.json 供钩子读取——纯脚本完成，不唤醒 AI、不产生任务记录，界面原地更新不刷新。手动移除后下次扫描会重新出现，可再决定删除或保留。"}
+          text={"这里是你主动确认保留的拒绝/限制文案：「扫描限制文案」与旁聊清理钩子共用同一白名单，两边都自动排除并显示排除条数。只有你主动加入的才算确认，条目里带「授权」字样不算。白名单只在扫描时排除，不保护条目本身：原文被修改或删除（包括冲突清理时改删）后记录失效，会在扫描、打开本页、同步快照时自动清理，不用手动移除。增删与失效清理在空间立即生效，同步到 ~/workspace/memory-tools/restriction-whitelist.json 供钩子读取的写入入写队列、离开空间时统一批量落盘，界面原地更新不刷新，顶部显示待落盘项数。手动移除后下次扫描会重新出现，可再决定删除或保留。"}
         >
           <h2 className="font-serif-cn text-base font-semibold">限制文案白名单</h2>
         </Tip>
@@ -5952,7 +6188,7 @@ function WakeDialog({
               )}
               <Tip
                 label="结论推送到主聊天"
-                text="勾选后，任务完成时结论会排队，由主代理自动推送到主聊天并回写回执：结论摘要只作开头，全部待决项原文（编号、冲突/过时内容、文件行号、每个选项）完整带上，你在主聊天看完直接回复编号（如「1A 2B」）即可决策，无需回空间查看；任务本身没有发送工具、推不了，所以走主代理通道：入队后每分钟纯脚本静默检查待推送镜像（只含条数与 id，空静默零 AI），有待推送约 1 分钟内唤醒主代理推送（待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底）；空间如实显示待推送/已推送/推送失败，失败会保留队列自动重试，全程无需你操作。空间里仍保留完整结构化回复与历史。勾选状态按会话保持，新建聊天默认不勾。"
+                text="勾选后，任务完成时结论会排队，由主代理自动推送到主聊天并回写回执：结论摘要只作开头，全部待决项原文（编号、冲突/过时内容、文件行号、每个选项）完整带上，你在主聊天看完直接回复编号（如「1A 2B」）即可决策，无需回空间查看；任务本身没有发送工具、推不了，所以走主代理通道：结论入队后待推送镜像（只含条数与 id）写入入写队列统一落盘（你在空间里时离开空间落盘、不在空间时立即落盘），每分钟纯脚本静默检查镜像（空静默零 AI），有待推送约 1 分钟内唤醒主代理推送（待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底）；空间如实显示待推送/已推送/推送失败，失败会保留队列自动重试，全程无需你操作。空间里仍保留完整结构化回复与历史。勾选状态按会话保持，新建聊天默认不勾。"
                 mobileNote="none"
                 bare
               >

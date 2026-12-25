@@ -141,3 +141,101 @@ export const restrictionScanCache = sqliteTable("restriction_scan_cache", {
     .notNull()
     .$defaultFn(() => new Date()),
 });
+
+/**
+ * Cache for path-referenced owner images (~/workspace/your_files/xxx.jpg).
+ * The space runtime cannot read the owner's home files directly — the
+ * privileged handler runs in an isolated sandbox whose filesystem does
+ * not contain the real home (live privileged read returns empty), so a
+ * direct fs read of the image always fails in production even though it
+ * works in builder sandbox tests. The bytes therefore arrive through
+ * the same channel as the memory snapshot: the owner's Muse agent is
+ * woken once per image, reads the real file on the host and pushes it
+ * back via saveImagePreview (token-gated); bytes live in ctx.blobs,
+ * only the blob key is stored here. Later previews serve from cache
+ * with zero AI; 「重新读取」 forces a fresh fetch.
+ */
+export const imagePreviews = sqliteTable("image_previews", {
+  /** Canonical ~/… path of the referenced image. */
+  path: text("path").primaryKey(),
+  blobKey: text("blob_key").notNull().default(""),
+  mimeType: text("mime_type").notNull().default(""),
+  sizeBytes: integer("size_bytes").notNull().default(0),
+  status: text("status", { enum: ["pending", "ready", "failed"] })
+    .notNull()
+    .default("pending"),
+  error: text("error").notNull().default(""),
+  /** Unguessable per-fetch callback token; only the spawned agent sees
+      it. Cleared once the bytes land so a replay cannot overwrite. */
+  token: text("token").notNull().default(""),
+  requestedAt: integer("requested_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+/**
+ * Write queue for every operation that must land in the owner's real
+ * home (whitelist JSON, pending-push mirror, file save/delete,
+ * restriction-line delete, hook toggle, backup delete). The space
+ * runtime's privileged filesystem is an isolated sandbox, not the
+ * owner's home, so direct privileged writes silently landed in the
+ * sandbox ( root cause). Operations now update the space
+ * snapshot/DB optimistically (UI hot-updates in place, never
+ * reloads) and enqueue here; when the owner leaves the space / the
+ * page hides, ONE batched wake applies the whole queue to the real
+ * home and receipts each op via saveWriteQueueResult. Failed ops
+ * stay queued for retry; same dedupe_key pending ops merge/replace
+ * (latest whitelist/mirror/hook state, latest save per file).
+ */
+export const writeQueue = sqliteTable("write_queue", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  kind: text("kind", {
+    enum: [
+      "whitelist-sync",
+      "pending-mirror",
+      "save-file",
+      "delete-file",
+      "delete-lines",
+      "hook-toggle",
+      "delete-backups",
+    ],
+  }).notNull(),
+  dedupeKey: text("dedupe_key").notNull().default(""),
+  payloadJson: text("payload_json").notNull().default("{}"),
+  payloadHash: text("payload_hash").notNull().default(""),
+  summary: text("summary").notNull().default(""),
+  status: text("status", { enum: ["pending", "flushing", "done", "failed"] })
+    .notNull()
+    .default("pending"),
+  batchId: text("batch_id").notNull().default(""),
+  /** Unguessable per-batch callback token; only the flushed agent sees it. */
+  token: text("token").notNull().default(""),
+  attempts: integer("attempts").notNull().default(0),
+  error: text("error").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  appliedAt: integer("applied_at", { mode: "timestamp_ms" }),
+});
+
+/**
+ * Small key/value state: last page heartbeat (decides whether an
+ * enqueue may auto-flush because nobody is in the space) and the
+ * external snapshot version counter (bumped only when an agent /
+ * script import stores a new snapshot, so the open page can hot-merge
+ * AI edits in place without mistaking its own optimistic edits for
+ * external changes).
+ */
+export const appState = sqliteTable("app_state", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull().default(""),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});

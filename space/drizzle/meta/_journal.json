@@ -71,6 +71,20 @@
       "when": 1798190538651,
       "tag": "0010_add_restriction_scan_cache",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1798195193336,
+      "tag": "0011_add_image_previews_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1798195932097,
+      "tag": "0012_add_write_queue_and_app_state",
+      "breakpoints": true
     }
   ]
 }
