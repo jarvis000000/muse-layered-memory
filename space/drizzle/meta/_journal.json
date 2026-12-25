@@ -64,6 +64,13 @@
       "when": 1798189325085,
       "tag": "0009_add_pending_push_queue",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1798190538651,
+      "tag": "0010_add_restriction_scan_cache",
+      "breakpoints": true
     }
   ]
 }

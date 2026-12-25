@@ -12,6 +12,7 @@ and the run token from the wake message. Exits non-zero and prints no
 snapshot when MEMORY.md is unreadable, so an empty state can never be
 pushed as if it were real data.
 """
+import hashlib
 import json
 import os
 import re
@@ -63,12 +64,27 @@ HOOKS = [
         "formalHour": 0,
         "formalMinute": 0,
     },
+    {
+        "id": "memory-snapshot-daily",
+        "kind": "daily",
+        "name": "每日快照采集与维护（纯脚本）",
+        "triggerDesc": "每小时纯脚本轮询 · 每天 02:20（UTC）后采集一次快照到 ~/workspace/memory-tools/memory-snapshot.json（零 AI，打开空间/手动同步时增量导入，只传变化文件），同时执行备份保留（每源文件留最近 5 份、超 30 天清理、最新一份永不删）与记忆钩子日志轮转（保留最近 500 行）；成功静默，失败才唤醒 Muse",
+        "scriptPath": "~/hooks/scripts/memory-snapshot-daily.sh",
+        "extraPaths": [
+            "~/workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py",
+            "~/workspace/ts-spaces/memory-manager/tools/backup_retention.py",
+            "~/hooks/logs/memory-snapshot-daily.jsonl",
+        ],
+        "formalHour": 2,
+        "formalMinute": 20,
+    },
 ]
 
 SCRIPT_EXTRA = [
     "hooks/scripts/side-chat-memory-daily-cleanup.sh",
     "hooks/scripts/memory-architecture-audit.sh",
     "hooks/scripts/memory-pending-push-watch.sh",
+    "hooks/scripts/memory-snapshot-daily.sh",
     "workspace/memory-tools/memory_audit.py",
     "workspace/side-chat-memory-guard/README.md",
     "workspace/side-chat-memory-guard/authorized-hashes.txt",
@@ -101,9 +117,11 @@ EXTRA_CATEGORIES = [
      ["hooks/definitions/side-chat-memory-daily-cleanup.json",
       "hooks/definitions/memory-architecture-audit.json",
       "hooks/definitions/memory-pending-push-watch.json",
+      "hooks/definitions/memory-snapshot-daily.json",
       "hooks/logs/side-chat-memory-daily-cleanup.jsonl",
       "hooks/logs/memory-architecture-audit.jsonl",
       "hooks/logs/memory-pending-push-watch.jsonl",
+      "hooks/logs/memory-snapshot-daily.jsonl",
       "workspace/memory-tools/pending-push.json",
       "hooks/state/baseline-hashes.txt",
       "hooks/state/candidates.json",
@@ -122,7 +140,8 @@ EXTRA_CATEGORIES = [
      [".MEMORY.md.new"]),
     ("记忆方案与采集工具", "记忆方案文档与快照采集脚本（修改前自动备份）",
      ["workspace/your_files/memory-system-reuse-guide.md",
-      "workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py"]),
+      "workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py",
+      "workspace/ts-spaces/memory-manager/tools/backup_retention.py"]),
 ]
 
 # A file larger than this is listed with truncated content and cannot be
@@ -170,6 +189,9 @@ def file_info(rel, group, scene, readonly=False, with_content=True):
         "modifiedAt": fmt(st.st_mtime * 1000),
         "readonly": readonly,
         "truncated": truncated,
+        # sha256 of the full raw text: incremental import only transfers
+        # files whose hash changed; the restriction scan caches per hash.
+        "contentHash": hashlib.sha256(raw.encode("utf8")).hexdigest(),
         "content": content,
     }
 
@@ -312,8 +334,10 @@ def guess_source_name(name):
 def collect_backups(managed_paths):
     """List ~/workspace/memory-tools/backups/ newest first.
 
-    Backups are created before every page edit / organize / modify and
-    are never auto-cleared; the space's 记忆备份 nav manages them.
+    Backups are created before every page edit / organize / modify.
+    Retention (owner-approved , tools/backup_retention.py run
+    by the memory-snapshot-daily hook): per source file keep the newest
+    5, delete older-than-30-days, never delete the newest copy.
     """
     backup_dir = os.path.join(HOME, BACKUP_DIR_REL)
     try:
@@ -392,7 +416,7 @@ def run_audit():
 def classify(hook_id, row):
     payload = row.get("payload") or {}
     messages = [str(l.get("message", "")) for l in (row.get("script_logs") or [])]
-    is_formal_log = any(re.search(r"daily scan|daily audit|baseline established", m) for m in messages)
+    is_formal_log = any(re.search(r"daily scan|daily audit|baseline established|daily snapshot", m) for m in messages)
     has_candidates = isinstance(payload.get("candidates"), (int, list))
     has_warnings = isinstance(payload.get("warnings"), int)
     formal = is_formal_log or has_candidates or has_warnings or row.get("outcome") == "wake"
@@ -410,6 +434,13 @@ def classify(hook_id, row):
             result += "；AGENTS.md 规则节丢失"
         elif payload.get("rule_ok") is True and formal:
             result += "；规则节在位"
+    elif hook_id == "memory-snapshot-daily":
+        if isinstance(payload.get("files"), int):
+            result = (f"已采集快照 {payload['files']} 个文件"
+                      f" · 备份保留删除 {payload.get('backupsDeleted', 0)} 个"
+                      f" · 日志轮转 {payload.get('logsRotated', 0)} 个（纯脚本零 AI）")
+        elif payload.get("error"):
+            result = f"每日采集/维护失败，已唤醒 Muse：{payload['error']}"
     elif hook_id == "memory-pending-push-watch":
         if isinstance(payload.get("count"), int):
             result = ("无待推送，静默零 AI" if payload["count"] == 0
@@ -443,8 +474,13 @@ def classify(hook_id, row):
             "side-chat memory cleanup candidates found": "发现候选，已唤醒 Muse 核实",
             "memory architecture audit warnings": "审计有告警，已唤醒 Muse 处理",
             "no pending pushes": "无待推送，静默零 AI",
-            "pending-push mirror missing": "待推送镜像不存在，本轮静默（仅靠每分钟脚本钩子检查，无 AI 定时检查兜底）",
+            "pending-push mirror missing": "待推送镜像不存在，已唤醒主代理自愈同步（每天至多一次）",
             "memory pending pushes waiting": "有待推送，已唤醒主代理推送到主聊天",
+            "daily snapshot collected": "每日快照已采集（纯脚本零 AI）",
+            "pending-push mirror self-heal": "待推送镜像缺失/损坏/过期，已唤醒主代理自愈同步",
+            "daily snapshot failed": "每日快照采集失败，已唤醒 Muse",
+            "already collected today": "今天已采集过，本轮跳过",
+            "before daily snapshot window": "未到每日采集时间，本轮跳过",
             "pending pushes already woken within 10 minutes": "同一批待推送 10 分钟内已唤醒过，本轮静默不重复唤醒",
         }
         result = reason_map.get(row.get("reason", ""), row.get("reason") or row.get("outcome") or "")

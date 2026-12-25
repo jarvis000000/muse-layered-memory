@@ -4,7 +4,17 @@ Use whenever the user asks to organize, audit, clean, search, record, or
 activate memory — in the main chat or any side chat. This skill is the entry
 point; the scheme itself lives in the files below, always open them first.
 
-## Sources of truth (open before acting)
+## Sources of truth (tiered reading, save tokens)
+
+- Small tasks (record/search/one topic): read only `~/MEMORY.md` routing +
+  the target topic file. Do not read the full scheme.
+- Full organize/audit/scheme change: also read architecture + AGENTS memory
+  section. Organize incrementally: hash topic files first, read only changed
+  + related files, not all topics every time.
+- Single source of truth: scheme rules live in memory-architecture.md;
+  this skill and the reuse guide only reference it, never restate rules
+  that can drift. Space slug / repo below are this user's instances;
+  reusers substitute their own.
 
 - `~/MEMORY.md` — routing index only: which scenario opens which file.
 - `~/memory/topics/memory-architecture.md` — full scheme design and rules.

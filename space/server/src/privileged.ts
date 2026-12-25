@@ -4,6 +4,7 @@ import {
   z,
 } from "@hatch/space-sdk";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { access, mkdir, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
@@ -30,6 +31,7 @@ export const Contracts = definePrivilegedContracts({
         modifiedAt: z.string(),
         readonly: z.boolean(),
         truncated: z.boolean(),
+        contentHash: z.string(),
       })),
       groupOrder: z.array(z.string()),
       memoryChars: z.number(),
@@ -130,6 +132,65 @@ export const Contracts = definePrivilegedContracts({
     }),
     response: z.object({ ok: z.boolean(), error: z.string() }),
   },
+  // Incremental import of ~/workspace/memory-tools/memory-snapshot.json
+  // (written daily by the pure-script memory-snapshot-daily hook, zero
+  // AI). The server sends the hashes it already stores; only new/changed
+  // files (and backups) come back with content, unchanged ones are
+  // metadata-only. capturedAt not newer than `sinceCapturedAt` returns
+  // unchanged=true with no file payload at all.
+  readCollectedSnapshot: {
+    request: z.object({
+      sinceCapturedAt: z.string().max(40),
+      knownHashes: z.array(z.object({
+        path: z.string().max(200),
+        hash: z.string().max(80),
+      })).max(600),
+      knownBackups: z.array(z.string().max(200)).max(600),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      unchanged: z.boolean(),
+      capturedAt: z.string(),
+      groupOrder: z.array(z.string()),
+      memoryChars: z.number(),
+      topicCount: z.number(),
+      dailyCount: z.number(),
+      peopleCount: z.number(),
+      auditOk: z.boolean().nullable(),
+      auditOutput: z.string(),
+      auditWarnings: z.array(z.string()),
+      hooks: z.array(z.object({
+        id: z.string(),
+        kind: z.enum(["daily", "push"]),
+        name: z.string(),
+        enabled: z.boolean().nullable(),
+        pollIntervalSecs: z.number(),
+        triggerDesc: z.string(),
+        scriptPath: z.string(),
+        extraPaths: z.array(z.string()),
+        lastPollAt: z.string(),
+        lastFormalAt: z.string(),
+        lastFormalResult: z.string(),
+        nextFormalAt: z.string(),
+        records: z.array(z.object({
+          at: z.string(), label: z.string(), result: z.string(), dryRun: z.boolean(),
+        })),
+      })),
+      files: z.array(z.object({
+        path: z.string(), group: z.string(), scene: z.string(),
+        sizeBytes: z.number(), chars: z.number(), modifiedAt: z.string(),
+        readonly: z.boolean(), truncated: z.boolean(), contentHash: z.string(),
+        content: z.string(), changed: z.boolean(),
+      })),
+      backups: z.array(z.object({
+        name: z.string(), sizeBytes: z.number(), modifiedAt: z.string(),
+        sourcePath: z.string(), truncated: z.boolean(),
+        content: z.string(), changed: z.boolean(),
+      })),
+      backupDir: z.string(),
+      error: z.string(),
+    }),
+  },
   searchMemoryFiles: {
     request: z.object({ keyword: z.string().min(1).max(100) }),
     response: z.object({
@@ -167,6 +228,7 @@ async function resolveHome(): Promise<string> {
 type FileOut = {
   path: string; group: string; scene: string; sizeBytes: number;
   chars: number; modifiedAt: string; readonly: boolean; truncated: boolean;
+  contentHash: string;
 };
 
 /** Files larger than this are listed truncated and cannot be edited in the
@@ -194,6 +256,7 @@ const SCRIPT_EXTRA = [
   "hooks/scripts/side-chat-memory-daily-cleanup.sh",
   "hooks/scripts/memory-architecture-audit.sh",
   "hooks/scripts/memory-pending-push-watch.sh",
+  "hooks/scripts/memory-snapshot-daily.sh",
   "workspace/memory-tools/memory_audit.py",
   "workspace/side-chat-memory-guard/README.md",
   "workspace/side-chat-memory-guard/authorized-hashes.txt",
@@ -206,9 +269,11 @@ const EXTRA_EXACT = [
   "hooks/definitions/side-chat-memory-daily-cleanup.json",
   "hooks/definitions/memory-architecture-audit.json",
   "hooks/definitions/memory-pending-push-watch.json",
+  "hooks/definitions/memory-snapshot-daily.json",
   "hooks/logs/side-chat-memory-daily-cleanup.jsonl",
   "hooks/logs/memory-architecture-audit.jsonl",
   "hooks/logs/memory-pending-push-watch.jsonl",
+  "hooks/logs/memory-snapshot-daily.jsonl",
   "workspace/memory-tools/pending-push.json",
   "hooks/state/baseline-hashes.txt",
   "hooks/state/candidates.json",
@@ -223,6 +288,7 @@ const EXTRA_EXACT = [
   ".MEMORY.md.new",
   "workspace/your_files/memory-system-reuse-guide.md",
   "workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py",
+  "workspace/ts-spaces/memory-manager/tools/backup_retention.py",
 ];
 
 const EXTRA_PATTERNS: RegExp[] = [
@@ -256,8 +322,9 @@ function isInventoried(rel: string): boolean {
 
 /* ---------------- 记忆备份：~/workspace/memory-tools/backups/ ----------------
    Every page edit / organize / modify backs the original file up here
-   first. Nothing ever auto-clears this directory — it only grows until
-   the owner deletes or clears backups from the space. Backup names carry
+   first. Retention (owner-approved , daily script hook):
+   per source keep newest 5, delete >30 days, never the newest copy.
+   Backup names carry
    the original relative path ("/" encoded as "__", so same-named files
    like NOTES.md/SKILL.md/GOAL.md stay distinguishable) + timestamp:
      example-file.md.pre-edit.bak
@@ -354,16 +421,17 @@ async function fileInfo(
     const abs = join(home, rel);
     const s = await stat(abs);
     if (!s.isFile()) return null;
-    const chars = (await readFile(abs, "utf8")).length;
+    const raw = await readFile(abs, "utf8");
     return {
       path: `~/${rel}`,
       group,
       scene,
       sizeBytes: s.size,
-      chars,
+      chars: raw.length,
       modifiedAt: fmtShanghai(s.mtimeMs),
       readonly,
-      truncated: chars > CONTENT_CAP,
+      truncated: raw.length > CONTENT_CAP,
+      contentHash: createHash("sha256").update(raw, "utf8").digest("hex"),
     };
   } catch {
     return null;
@@ -471,13 +539,27 @@ const HOOKS = [
     formalHour: 0,
     formalMinute: 0,
   },
+  {
+    id: "memory-snapshot-daily",
+    kind: "daily",
+    name: "每日快照采集与维护（纯脚本）",
+    triggerDesc: "每小时纯脚本轮询 · 每天 02:20（UTC）后采集一次快照到 ~/workspace/memory-tools/memory-snapshot.json（零 AI，打开空间/手动同步时增量导入，只传变化文件），同时执行备份保留（每源文件留最近 5 份、超 30 天清理、最新一份永不删）与记忆钩子日志轮转（保留最近 500 行）；成功静默，失败才唤醒 Muse",
+    scriptPath: "~/hooks/scripts/memory-snapshot-daily.sh",
+    extraPaths: [
+      "~/workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py",
+      "~/workspace/ts-spaces/memory-manager/tools/backup_retention.py",
+      "~/hooks/logs/memory-snapshot-daily.jsonl",
+    ],
+    formalHour: 2,
+    formalMinute: 20,
+  },
 ] as const;
 
 function classifyRecord(hookId: string, row: LogRow): { label: string; result: string; formal: boolean } {
   const payload = row.payload ?? {};
   const messages = (row.script_logs ?? []).map((l) => String(l.message ?? ""));
   const isFormalLog = messages.some((m) =>
-    /daily scan|daily audit|baseline established/.test(m),
+    /daily scan|daily audit|baseline established|daily snapshot/.test(m),
   );
   const hasCandidates = typeof payload.candidates === "number" || Array.isArray(payload.candidates);
   const hasWarnings = typeof payload.warnings === "number";
@@ -500,6 +582,12 @@ function classifyRecord(hookId: string, row: LogRow): { label: string; result: s
     }
     if (payload.rule_ok === false) result += "；AGENTS.md 规则节丢失";
     else if (payload.rule_ok === true && formal) result += "；规则节在位";
+  } else if (hookId === "memory-snapshot-daily") {
+    if (typeof payload.files === "number") {
+      result = `已采集快照 ${payload.files} 个文件 · 备份保留删除 ${typeof payload.backupsDeleted === "number" ? payload.backupsDeleted : 0} 个 · 日志轮转 ${typeof payload.logsRotated === "number" ? payload.logsRotated : 0} 个（纯脚本零 AI）`;
+    } else if (typeof payload.error === "string" && payload.error) {
+      result = `每日采集/维护失败，已唤醒 Muse：${payload.error}`;
+    }
   } else if (hookId === "memory-pending-push-watch") {
     if (typeof payload.count === "number") {
       result =
@@ -531,8 +619,13 @@ function classifyRecord(hookId: string, row: LogRow): { label: string; result: s
       "side-chat memory cleanup candidates found": "发现候选，已唤醒 Muse 核实",
       "memory architecture audit warnings": "审计有告警，已唤醒 Muse 处理",
       "no pending pushes": "无待推送，静默零 AI",
-      "pending-push mirror missing": "待推送镜像不存在，本轮静默（仅靠每分钟脚本钩子检查，无 AI 定时检查兜底）",
+      "pending-push mirror missing": "待推送镜像不存在，已唤醒主代理自愈同步（每天至多一次）",
       "memory pending pushes waiting": "有待推送，已唤醒主代理推送到主聊天",
+      "daily snapshot collected": "每日快照已采集（纯脚本零 AI）",
+      "pending-push mirror self-heal": "待推送镜像缺失/损坏/过期，已唤醒主代理自愈同步",
+      "daily snapshot failed": "每日快照采集失败，已唤醒 Muse",
+      "already collected today": "今天已采集过，本轮跳过",
+      "before daily snapshot window": "未到每日采集时间，本轮跳过",
       "pending pushes already woken within 10 minutes": "同一批待推送 10 分钟内已唤醒过，本轮静默不重复唤醒",
     };
     result = reasonMap[row.reason ?? ""] ?? row.reason ?? row.outcome ?? "";
@@ -789,9 +882,11 @@ async function listManagedFiles(home: string) {
         "hooks/definitions/side-chat-memory-daily-cleanup.json",
         "hooks/definitions/memory-architecture-audit.json",
         "hooks/definitions/memory-pending-push-watch.json",
+        "hooks/definitions/memory-snapshot-daily.json",
         "hooks/logs/side-chat-memory-daily-cleanup.jsonl",
         "hooks/logs/memory-architecture-audit.jsonl",
         "hooks/logs/memory-pending-push-watch.jsonl",
+        "hooks/logs/memory-snapshot-daily.jsonl",
         "hooks/state/baseline-hashes.txt",
         "hooks/state/candidates.json",
         "hooks/state/last-scan-date",
@@ -1049,13 +1144,136 @@ export const handlers = definePrivilegedHandlers(Contracts, {
       await mkdir(dir, { recursive: true });
       const target = join(dir, "pending-push.json");
       const tmp = join(dir, `.pending-push.json.tmp-${process.pid}`);
-      // Count + ids only — never conclusion text.
-      await writeFile(tmp, `${JSON.stringify({ count, ids })}\n`, "utf8");
+      // Count + ids + timestamp only — never conclusion text. The
+      // timestamp lets the watch hook detect a stale/corrupt mirror
+      // and wake the main agent once to re-sync (self-heal).
+      await writeFile(
+        tmp,
+        `${JSON.stringify({ count, ids, updatedAt: new Date().toISOString() })}\n`,
+        "utf8",
+      );
       await rename(tmp, target);
       return { ok: true, error: "" };
     } catch (e) {
       return { ok: false, error: `待推送镜像写入失败：${e instanceof Error ? e.message : String(e)}` };
     }
+  },
+
+
+  readCollectedSnapshot: async ({ sinceCapturedAt, knownHashes, knownBackups }) => {
+    const empty = {
+      ok: false, unchanged: false, capturedAt: "", groupOrder: [] as string[],
+      memoryChars: 0, topicCount: 0, dailyCount: 0, peopleCount: 0,
+      auditOk: null as boolean | null, auditOutput: "", auditWarnings: [] as string[],
+      hooks: [] as Array<{
+        id: string; kind: "daily" | "push"; name: string;
+        enabled: boolean | null; pollIntervalSecs: number; triggerDesc: string;
+        scriptPath: string; extraPaths: string[]; lastPollAt: string;
+        lastFormalAt: string; lastFormalResult: string; nextFormalAt: string;
+        records: Array<{ at: string; label: string; result: string; dryRun: boolean }>;
+      }>,
+      files: [] as Array<{
+        path: string; group: string; scene: string; sizeBytes: number;
+        chars: number; modifiedAt: string; readonly: boolean;
+        truncated: boolean; contentHash: string; content: string; changed: boolean;
+      }>,
+      backups: [] as Array<{
+        name: string; sizeBytes: number; modifiedAt: string;
+        sourcePath: string; truncated: boolean; content: string; changed: boolean;
+      }>,
+      backupDir: BACKUP_DIR_DISPLAY, error: "",
+    };
+    const home = await resolveHome();
+    let raw: string;
+    try {
+      raw = await readFile(join(home, "workspace/memory-tools/memory-snapshot.json"), "utf8");
+    } catch (e) {
+      return { ...empty, error: `读不到每日脚本采集的快照文件：${e instanceof Error ? e.message : String(e)}` };
+    }
+    let data: Record<string, unknown>;
+    try {
+      data = JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      return { ...empty, error: "每日脚本采集的快照文件不是合法 JSON，已拒绝导入。" };
+    }
+    const capturedAt = typeof data.capturedAt === "string" ? data.capturedAt : "";
+    const filesIn = Array.isArray(data.files) ? data.files : [];
+    if (!capturedAt || filesIn.length === 0 || typeof data.memoryChars !== "number" || data.memoryChars <= 0) {
+      return { ...empty, error: "每日脚本采集的快照为空或不完整，已拒绝导入。" };
+    }
+    // Same or older capture than the server already stores: transfer nothing.
+    if (sinceCapturedAt && capturedAt <= sinceCapturedAt) {
+      return { ...empty, ok: true, unchanged: true, capturedAt };
+    }
+    const known = new Map(knownHashes.map((k) => [k.path, k.hash]));
+    const knownBackupSet = new Set(knownBackups);
+    const str = (v: unknown) => (typeof v === "string" ? v : "");
+    const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+    const files = filesIn.flatMap((f) => {
+      if (!f || typeof f !== "object") return [];
+      const r = f as Record<string, unknown>;
+      const path = str(r.path);
+      if (!path) return [];
+      const contentHash = str(r.contentHash);
+      const changed = !contentHash || known.get(path) !== contentHash;
+      return [{
+        path, group: str(r.group), scene: str(r.scene),
+        sizeBytes: num(r.sizeBytes), chars: num(r.chars),
+        modifiedAt: str(r.modifiedAt), readonly: r.readonly === true,
+        truncated: r.truncated === true, contentHash,
+        // Incremental: unchanged files carry no content across the channel.
+        content: changed ? str(r.content) : "",
+        changed,
+      }];
+    });
+    const backupsIn = Array.isArray(data.backups) ? data.backups : [];
+    const backups = backupsIn.flatMap((b) => {
+      if (!b || typeof b !== "object") return [];
+      const r = b as Record<string, unknown>;
+      const name = str(r.name);
+      if (!name) return [];
+      const changed = !knownBackupSet.has(name);
+      return [{
+        name, sizeBytes: num(r.sizeBytes), modifiedAt: str(r.modifiedAt),
+        sourcePath: str(r.sourcePath), truncated: r.truncated === true,
+        content: changed ? str(r.content) : "",
+        changed,
+      }];
+    });
+    const hooksIn = Array.isArray(data.hooks) ? data.hooks : [];
+    const hooks = hooksIn.flatMap((h) => {
+      if (!h || typeof h !== "object") return [];
+      const r = h as Record<string, unknown>;
+      const recordsIn = Array.isArray(r.records) ? r.records : [];
+      return [{
+        id: str(r.id),
+        kind: (r.kind === "push" ? "push" : "daily") as "daily" | "push",
+        name: str(r.name),
+        enabled: typeof r.enabled === "boolean" ? r.enabled : null,
+        pollIntervalSecs: num(r.pollIntervalSecs) || 3600,
+        triggerDesc: str(r.triggerDesc), scriptPath: str(r.scriptPath),
+        extraPaths: Array.isArray(r.extraPaths) ? r.extraPaths.map(str) : [],
+        lastPollAt: str(r.lastPollAt), lastFormalAt: str(r.lastFormalAt),
+        lastFormalResult: str(r.lastFormalResult), nextFormalAt: str(r.nextFormalAt),
+        records: recordsIn.flatMap((rec) => {
+          if (!rec || typeof rec !== "object") return [];
+          const q = rec as Record<string, unknown>;
+          return [{ at: str(q.at), label: str(q.label), result: str(q.result), dryRun: q.dryRun === true }];
+        }),
+      }];
+    });
+    return {
+      ok: true, unchanged: false, capturedAt,
+      groupOrder: Array.isArray(data.groupOrder) ? data.groupOrder.map(str) : [],
+      memoryChars: num(data.memoryChars), topicCount: num(data.topicCount),
+      dailyCount: num(data.dailyCount), peopleCount: num(data.peopleCount),
+      auditOk: typeof data.auditOk === "boolean" ? data.auditOk : null,
+      auditOutput: str(data.auditOutput),
+      auditWarnings: Array.isArray(data.auditWarnings) ? data.auditWarnings.map(str) : [],
+      hooks, files, backups,
+      backupDir: str(data.backupDir) || BACKUP_DIR_DISPLAY,
+      error: "",
+    };
   },
 
   searchMemoryFiles: async ({ keyword }) => {

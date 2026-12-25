@@ -122,3 +122,18 @@ export const meta = sqliteTable("meta", {
   snapshot: text("snapshot").notNull().default(""),
   refreshedAt: text("refreshed_at").notNull().default(""),
 });
+
+/**
+ * Restriction-scan index cache: per-file hits keyed by content hash.
+ * A file whose hash is unchanged since the last scan reuses its cached
+ * hits instead of a full line-by-line regex rescan (whitelist filtering
+ * is applied after, so whitelist changes never stale the cache).
+ */
+export const restrictionScanCache = sqliteTable("restriction_scan_cache", {
+  path: text("path").primaryKey(),
+  contentHash: text("content_hash").notNull().default(""),
+  hitsJson: text("hits_json").notNull().default("[]"),
+  scannedAt: integer("scanned_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});

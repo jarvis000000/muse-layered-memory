@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source "$HATCH_HOOK_RUNTIME"
+
+# Memory daily snapshot collect + maintenance (, owner approved
+# "全部优化都执行"). Pure script, zero AI on success: hourly poll, formal
+# run once per UTC day after 02:20 (replaces the old AI daily
+# refresh cron memory-manager-daily-refresh).
+#   1. Collect snapshot -> ~/workspace/memory-tools/memory-snapshot.json
+#      (atomic tmp+rename). The space imports it incrementally (only
+#      contentHash-changed files) on open / manual sync, zero AI.
+#      NOTE: memory-snapshot.json is deliberately NOT inventoried by the
+#      collector itself (it contains the whole snapshot; listing it
+#      would recurse).
+#   2. Backup retention: per source keep newest 5, delete >30 days,
+#      never the newest copy (tools/backup_retention.py).
+#   3. Rotate memory hook logs to the last 500 lines.
+# Success = silent. Failure = wake main agent at most once per day
+# (collect still retries hourly). Payload carries counts/errors only,
+# never memory content. Dry-run validates everything, writes nothing.
+
+TODAY="$(TZ=UTC date +%F)"
+NOW_HM="$(TZ=UTC date +%H%M)"
+STATE_DIR="${HATCH_HOOK_STATE_DIR:-$HOME/hooks/state/memory-snapshot-daily}"
+mkdir -p "$STATE_DIR"
+LAST_RUN_FILE="$STATE_DIR/last-run-date"
+LAST_WAKE_FILE="$STATE_DIR/last-wake-date"
+DRY="${HATCH_HOOK_DRY_RUN:-0}"
+
+if [ "$DRY" != "1" ]; then
+  if [ -f "$LAST_RUN_FILE" ] && [ "$(cat "$LAST_RUN_FILE")" = "$TODAY" ]; then
+    silent "already collected today" "{\"date\":\"$TODAY\"}"
+    exit 0
+  fi
+  if [ "$NOW_HM" -lt 0220 ]; then
+    silent "before daily snapshot window" "{\"date\":\"$TODAY\"}"
+    exit 0
+  fi
+fi
+
+SPACE_TOOLS="$HOME/workspace/ts-spaces/memory-manager/tools"
+COLLECTOR="$SPACE_TOOLS/collect_memory_snapshot.py"
+RETENTION="$SPACE_TOOLS/backup_retention.py"
+SNAPSHOT="$HOME/workspace/memory-tools/memory-snapshot.json"
+mkdir -p "$HOME/workspace/memory-tools"
+
+fail() {
+  local msg="$1"
+  local payload
+  payload="$(jq -cn --arg date "$TODAY" --arg error "$msg" '{date:$date,error:$error}')"
+  log "daily snapshot failed" "$payload"
+  if [ "$DRY" = "1" ]; then
+    wake "daily snapshot failed" "$payload"
+    exit 0
+  fi
+  # Wake at most once per day; hourly retries continue silently.
+  if [ -f "$LAST_WAKE_FILE" ] && [ "$(cat "$LAST_WAKE_FILE")" = "$TODAY" ]; then
+    silent "daily snapshot failed (already woken today, retrying hourly)" "$payload"
+    exit 0
+  fi
+  printf '%s' "$TODAY" > "$LAST_WAKE_FILE"
+  wake "daily snapshot failed" "$payload"
+  exit 0
+}
+
+# 1. Collect (to temp, validate, atomic rename).
+TMP_SNAP="$(mktemp "$HOME/workspace/memory-tools/.memory-snapshot.json.tmp-XXXXXX")"
+TMP_ERR="$(mktemp "$HOME/workspace/memory-tools/.collector-err-XXXXXX")"
+trap 'rm -f "$TMP_SNAP" "$TMP_ERR"' EXIT
+set +e
+python3 "$COLLECTOR" > "$TMP_SNAP" 2> "$TMP_ERR"
+COLLECT_STATUS=$?
+COLLECT_ERR="$(cat "$TMP_ERR")"
+set -e
+if [ "$COLLECT_STATUS" -ne 0 ]; then
+  fail "collector exit $COLLECT_STATUS: $(printf '%s' "$COLLECT_ERR" | head -c 300)"
+fi
+FILES_COUNT="$(jq -r 'if (.files | type) == "array" and (.memoryChars // 0) > 0 then (.files | length) else -1 end' "$TMP_SNAP" 2>/dev/null || echo -1)"
+FILES_COUNT="${FILES_COUNT:--1}"
+if [ "$FILES_COUNT" -le 0 ]; then
+  fail "collector produced empty/invalid snapshot (files=$FILES_COUNT), not overwriting previous snapshot"
+fi
+if [ "$DRY" != "1" ]; then
+  mv "$TMP_SNAP" "$SNAPSHOT"
+  trap - EXIT
+fi
+
+# 2. Backup retention (keep newest 5 per source, >30 days deleted,
+#    newest copy never deleted).
+set +e
+if [ "$DRY" = "1" ]; then
+  RETENTION_OUT="$(python3 "$RETENTION" --dry-run 2>&1)"
+else
+  RETENTION_OUT="$(python3 "$RETENTION" 2>&1)"
+fi
+RETENTION_STATUS=$?
+set -e
+if [ "$RETENTION_STATUS" -ne 0 ]; then
+  fail "backup retention exit $RETENTION_STATUS: $(printf '%s' "$RETENTION_OUT" | head -c 300)"
+fi
+BACKUPS_DELETED="$(printf '%s' "$RETENTION_OUT" | jq -r '.deleted // 0' 2>/dev/null || echo 0)"
+
+# 3. Rotate memory hook logs: keep last 500 lines each.
+LOGS_ROTATED=0
+for log_id in side-chat-memory-daily-cleanup memory-architecture-audit memory-pending-push-watch memory-snapshot-daily; do
+  LOG_FILE="$HOME/hooks/logs/$log_id.jsonl"
+  [ -f "$LOG_FILE" ] || continue
+  LINES="$(wc -l < "$LOG_FILE" | tr -d ' ')"
+  if [ "$LINES" -gt 500 ]; then
+    LOGS_ROTATED=$((LOGS_ROTATED + 1))
+    if [ "$DRY" != "1" ]; then
+      TMP_LOG="$(mktemp "$HOME/hooks/logs/.rotate-XXXXXX")"
+      tail -n 500 "$LOG_FILE" > "$TMP_LOG"
+      mv "$TMP_LOG" "$LOG_FILE"
+    fi
+  fi
+done
+
+PAYLOAD="$(jq -cn --arg date "$TODAY" --argjson files "$FILES_COUNT" \
+  --argjson backupsDeleted "$BACKUPS_DELETED" --argjson logsRotated "$LOGS_ROTATED" \
+  '{date:$date,files:$files,backupsDeleted:$backupsDeleted,logsRotated:$logsRotated}')"
+log "daily snapshot collected" "$PAYLOAD"
+if [ "$DRY" != "1" ]; then
+  printf '%s' "$TODAY" > "$LAST_RUN_FILE"
+fi
+silent "daily snapshot collected" "$PAYLOAD"

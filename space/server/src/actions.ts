@@ -30,6 +30,10 @@ const fileOut = z.object({
   // inventory, but editing it in the space is blocked so a save cannot
   // destroy the part that was not carried in. Older snapshots default false.
   truncated: z.boolean().default(false),
+  // sha256 of full content (collector/privileged). Incremental import
+  // transfers only files whose hash changed; scan cache keys on it.
+  // Older snapshots default "" (treated as changed once, then hashed).
+  contentHash: z.string().default(""),
 });
 
 const hookOut = z.object({
@@ -150,7 +154,9 @@ async function loadRuns(ctx: Ctx) {
 }
 
 /** One file in ~/workspace/memory-tools/backups/. Backups are made before
-    every edit/organize/modify and never auto-cleared; sourcePath is the
+    every edit/organize/modify; retention (owner-approved ):
+    per source keep newest 5, delete >30 days, never the newest copy,
+    run daily by the pure-script hook. sourcePath is the
     guessed original memory file ("" when unrecognized), used for restore. */
 const backupOut = z.object({
   name: z.string(),
@@ -261,10 +267,12 @@ function snapshotAgeMs(capturedAt: string): number {
 const COLLECTOR =
   "~/workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py";
 
+const COLLECTED_SNAPSHOT = "~/workspace/memory-tools/memory-snapshot.json";
+
 function snapshotPushInstruction(token: string): string {
   return [
-    `最后刷新空间快照：运行 python3 ${COLLECTOR} > /tmp/memory-snapshot.json（脚本读不到 ~/MEMORY.md 时会报错退出，不要推送空数据），`,
-    `然后调用 saveSnapshot 动作，参数 stateBase64 传 {"$file": "/tmp/memory-snapshot.json"}、token 传 ${token}。`,
+    `最后刷新空间快照：优先用纯脚本钩子每日采集的 ${COLLECTED_SNAPSHOT}（检查其 capturedAt 在 26 小时内且 files 非空即可直接用，不要重复采集）；该文件不存在/过期/为空时才运行 python3 ${COLLECTOR} > /tmp/memory-snapshot.json 重新采集（脚本读不到 ~/MEMORY.md 时会报错退出，不要推送空数据）。`,
+    `然后调用 saveSnapshot 动作，参数 stateBase64 传 {"$file": "<快照文件路径>"}、token 传 ${token}。服务端按 contentHash 增量合并：未变化文件保留已存内容。`,
     "saveSnapshot 返回 ok=false 时不要声称刷新成功，在结果摘要里写明失败原因。",
   ].join("");
 }
@@ -281,7 +289,7 @@ async function startSnapshotRefresh(ctx: Ctx, reason: string) {
   const message = [
     "用户在「记忆管理」空间里要求同步记忆快照。空间运行时读不到用户 home 里的记忆文件，需要你把真实数据推送进空间。",
     snapshotPushInstruction(token),
-    `推送成功后通过 saveTaskResult 写回结果（runId=${run.id}，sessionId=${sessionId}，token=${token}，summary 写清盘点文件总数与分类数（确认 L0 含 ~/workspace/system/system_prompt.md）、MEMORY.md 字数、主题/每日流水/人物页数量、审计结果、三个钩子的状态（旁聊清理/架构审计上次正式扫描、待推送检查上次唤醒）），不要给用户发聊天消息。`,
+    `推送成功后通过 saveTaskResult 写回结果（runId=${run.id}，sessionId=${sessionId}，token=${token}，summary 写清盘点文件总数与分类数（确认 L0 含 ~/workspace/system/system_prompt.md）、MEMORY.md 字数、主题/每日流水/人物页数量、审计结果、四个钩子的状态（旁聊清理/架构审计/每日快照采集上次正式扫描、待推送检查上次唤醒）），不要给用户发聊天消息。`,
     "遵守 ~/AGENTS.md 的 side-chat-no-memory:v1：只同步文件清单、内容与钩子记录，不复述被清理内容。",
   ].join("\n");
   const result = await ctx.agent.spawnTask(message, {
@@ -298,7 +306,9 @@ async function startSnapshotRefresh(ctx: Ctx, reason: string) {
   return { ok: result.ok, runId: run.id };
 }
 
-/** Spawn a snapshot refresh when data is missing/stale, throttled to 30 min. */
+/** Spawn an agent snapshot refresh only when data is missing/stale >12h
+    AND the zero-AI script-snapshot import did not already fix it (the
+    import runs first in loadOverview), throttled to 30 min. */
 async function maybeAutoRefresh(ctx: Ctx, snapshot: Snapshot | null) {
   const stale = !snapshot || snapshotAgeMs(snapshot.capturedAt) > 12 * 3600_000;
   if (!stale) return;
@@ -311,6 +321,108 @@ async function maybeAutoRefresh(ctx: Ctx, snapshot: Snapshot | null) {
     .limit(1);
   if (last && Date.now() - last.createdAt.getTime() < 30 * 60_000) return;
   await startSnapshotRefresh(ctx, snapshot ? "快照已超过 12 小时，打开页面时自动同步" : "尚无快照，打开页面时自动同步");
+}
+
+/**
+ * Persist a validated snapshot + derived summary, prune stale whitelist
+ * records, sync the pending-push mirror and wake the push relay if
+ * conclusions are queued. Shared by saveSnapshot (agent push) and the
+ * zero-AI incremental import of the script-collected snapshot file.
+ */
+async function storeSnapshot(
+  ctx: Ctx,
+  parsed: Snapshot,
+): Promise<{ summary: string; prunedWhitelist: number }> {
+  const db = ctx.db<typeof schema>();
+  await db
+    .insert(schema.memorySnapshot)
+    .values({ id: 1, stateJson: JSON.stringify(parsed), capturedAt: parsed.capturedAt, updatedAt: new Date() })
+    .onConflictDoUpdate({
+      target: schema.memorySnapshot.id,
+      set: { stateJson: JSON.stringify(parsed), capturedAt: parsed.capturedAt, updatedAt: new Date() },
+    });
+  const prune = await pruneStaleWhitelist(ctx, parsed);
+  const summary = `MEMORY.md ${parsed.memoryChars} 字 · 盘点文件 ${parsed.files.length} 个 · 分类 ${parsed.groupOrder.length} 类 · 主题 ${parsed.topicCount} · 每日流水 ${parsed.dailyCount} · 人物 ${parsed.peopleCount} · 记忆备份 ${parsed.backups.length} 个 · 审计${parsed.auditOk === true ? "干净告警 0" : parsed.auditOk === false ? `告警 ${parsed.auditWarnings.length}` : "未知"} · ${parsed.hooks.map((h) => `${h.name}上次正式扫描 ${h.lastFormalAt || "无"}`).join("；")}${prune.pruned > 0 ? ` · 已清理失效白名单 ${prune.pruned} 条${prune.syncOk ? "" : `（同步钩子失败：${prune.syncError}）`}` : ""} · 快照采集于 ${parsed.capturedAt}`;
+  await db
+    .insert(schema.meta)
+    .values({ id: 1, snapshot: summary, refreshedAt: parsed.capturedAt })
+    .onConflictDoUpdate({ target: schema.meta.id, set: { snapshot: summary, refreshedAt: parsed.capturedAt } });
+  await syncPendingMirror(ctx);
+  await wakePushRelay(ctx, "同步快照完成时检查待推送队列");
+  ctx.invalidateQueries();
+  return { summary, prunedWhitelist: prune.pruned };
+}
+
+/**
+ * Zero-AI incremental import of the snapshot file the pure-script
+ * memory-snapshot-daily hook collects every day at 02:20
+ * (~/workspace/memory-tools/memory-snapshot.json). Only files/backups
+ * whose contentHash changed cross the privileged channel with content;
+ * unchanged ones keep the content already stored. Returns ok=false
+ * (never throws) when the privileged channel cannot reach the file —
+ * callers then fall back to the agent-collect path for manual sync.
+ */
+async function importCollectedSnapshot(
+  ctx: Ctx,
+): Promise<{ ok: boolean; unchanged: boolean; changedFiles: number; totalFiles: number; capturedAt: string; summary: string; error: string }> {
+  const fail = (error: string) => ({ ok: false, unchanged: false, changedFiles: 0, totalFiles: 0, capturedAt: "", summary: "", error });
+  try {
+    const stored = await loadSnapshot(ctx);
+    const result = await ctx.executePrivileged(Contracts.readCollectedSnapshot, {
+      sinceCapturedAt: stored?.capturedAt ?? "",
+      knownHashes: (stored?.files ?? [])
+        .filter((f) => f.contentHash)
+        .map((f) => ({ path: f.path, hash: f.contentHash })),
+      knownBackups: (stored?.backups ?? []).map((b) => b.name),
+    });
+    if (!result.ok) return fail(result.error || "导入脚本采集快照失败。");
+    if (result.unchanged) {
+      return { ok: true, unchanged: true, changedFiles: 0, totalFiles: stored?.files.length ?? 0, capturedAt: result.capturedAt, summary: `快照已是最新（脚本采集于 ${result.capturedAt}），无变化文件需导入。`, error: "" };
+    }
+    const oldFiles = new Map((stored?.files ?? []).map((f) => [f.path, f]));
+    const oldBackups = new Map((stored?.backups ?? []).map((b) => [b.name, b]));
+    let changedFiles = 0;
+    const candidate = {
+      files: result.files.map((f) => {
+        if (f.changed) changedFiles += 1;
+        return {
+          path: f.path, group: f.group, scene: f.scene, sizeBytes: f.sizeBytes,
+          chars: f.chars, modifiedAt: f.modifiedAt, readonly: f.readonly,
+          truncated: f.truncated, contentHash: f.contentHash,
+          content: f.changed ? f.content : (oldFiles.get(f.path)?.content ?? ""),
+        };
+      }),
+      groupOrder: result.groupOrder,
+      memoryChars: result.memoryChars,
+      topicCount: result.topicCount,
+      dailyCount: result.dailyCount,
+      peopleCount: result.peopleCount,
+      auditOk: result.auditOk,
+      auditOutput: result.auditOutput,
+      auditWarnings: result.auditWarnings,
+      hooks: result.hooks,
+      backups: result.backups.map((b) => ({
+        name: b.name, sizeBytes: b.sizeBytes, modifiedAt: b.modifiedAt,
+        sourcePath: b.sourcePath, truncated: b.truncated,
+        content: b.changed ? b.content : (oldBackups.get(b.name)?.content ?? ""),
+      })),
+      backupDir: result.backupDir || BACKUP_DIR,
+      capturedAt: result.capturedAt,
+    };
+    const validated = snapshotSchema.safeParse(candidate);
+    if (!validated.success) {
+      return fail(`脚本采集快照校验失败，已拒绝导入：${validated.error.issues[0]?.message ?? "格式错误"}`);
+    }
+    const { summary } = await storeSnapshot(ctx, validated.data);
+    return {
+      ok: true, unchanged: false, changedFiles,
+      totalFiles: validated.data.files.length, capturedAt: result.capturedAt,
+      summary: `已增量导入每日脚本采集快照（采集于 ${result.capturedAt}，${validated.data.files.length} 个文件中 ${changedFiles} 个变化、其余未传内容，零 AI）。${summary}`,
+      error: "",
+    };
+  } catch (e) {
+    return fail(`导入脚本采集快照失败：${e instanceof Error ? e.message : String(e)}`);
+  }
 }
 
 async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>> {
@@ -327,6 +439,15 @@ async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>>
     loadSnapshot(ctx),
     db.select({ hash: schema.restrictionWhitelist.hash }).from(schema.restrictionWhitelist),
   ]);
+  // Daily snapshot is collected by a pure script hook (zero AI); import
+  // it incrementally on open when the stored snapshot is over an hour
+  // old. Failure is silent here — the stored snapshot still serves and
+  // manual 同步快照 can fall back to waking Muse.
+  let snapshotFresh = snapshot;
+  if (!snapshot || snapshotAgeMs(snapshot.capturedAt) > 3600_000) {
+    const imported = await importCollectedSnapshot(ctx);
+    if (imported.ok && !imported.unchanged) snapshotFresh = await loadSnapshot(ctx);
+  }
   const whitelistCount = whitelistRows.length;
   const desired = new Map(desiredRows.map((r) => [r.hookId, r.desiredEnabled === 1]));
   const withDesired = (hooks: Snapshot["hooks"]) =>
@@ -370,12 +491,14 @@ async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>>
     liveError = `实时读取本机记忆失败：${e instanceof Error ? e.message : String(e)}`;
   }
 
-  // Live read unavailable in this runtime: serve the snapshot Muse pushed.
-  if (snapshot) {
+  // Live read unavailable in this runtime: serve the stored snapshot
+  // (script-collected + incrementally imported, or agent-pushed).
+  if (snapshotFresh) {
+    const snapshot = snapshotFresh;
     await maybeAutoRefresh(ctx, snapshot);
     return {
       isOwner: true,
-      files: snapshot.files.map((f) => ({ path: f.path, group: f.group, scene: f.scene, sizeBytes: f.sizeBytes, chars: f.chars, modifiedAt: f.modifiedAt, readonly: f.readonly, truncated: f.truncated })),
+      files: snapshot.files.map((f) => ({ path: f.path, group: f.group, scene: f.scene, sizeBytes: f.sizeBytes, chars: f.chars, modifiedAt: f.modifiedAt, readonly: f.readonly, truncated: f.truncated, contentHash: f.contentHash })),
       groupOrder: snapshot.groupOrder,
       memoryChars: snapshot.memoryChars,
       topicCount: snapshot.topicCount,
@@ -403,7 +526,7 @@ async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>>
     };
   }
 
-  await maybeAutoRefresh(ctx, null);
+  await maybeAutoRefresh(ctx, snapshotFresh);
   return {
     ...EMPTY_OVERVIEW,
     isOwner: true,
@@ -922,7 +1045,7 @@ async function pruneStaleWhitelist(
    把待推送结论（摘要 + 待决编号询问 + sessionId）存入 pending_pushes
    队列；推送由有发送能力的主代理执行——主代理用 listPendingPushes
    领取、推送到主聊天、再用 markPushed 回写回执。入队时、每次
-   saveSnapshot 后、每日刷新 cron（refreshMemory）时都会唤醒一次
+   saveSnapshot 后、打开空间/手动同步（refreshMemory）时都会唤醒一次
    「待推送提醒」把队列内容呈给主代理检查；界面按队列如实显示
    待推送/已推送/推送失败，用户全程无需操作、没有手动重试。 */
 
@@ -1033,8 +1156,11 @@ async function claimablePushes(ctx: Ctx): Promise<PendingPushRow[]> {
  * claim a push: its job is only to surface the queued content to the main
  * agent, which claims via listPendingPushes, pushes to the main chat and
  * confirms via markPushed. Deduped per queue contents per day so
- * saveSnapshot/open-page triggers don't spam; the daily refresh re-wakes
- * the next day if entries are still queued.
+ * saveSnapshot/open-page triggers don't spam; the next day's open or
+ * manual sync re-wakes if entries are still queued. The pending-push
+ * mirror also carries updatedAt: the per-minute watch hook wakes the
+ * main agent once (throttled to once per day) to re-sync a missing,
+ * corrupt or >24h-stale mirror (self-heal).
  */
 async function wakePushRelay(ctx: Ctx, reason: string): Promise<boolean> {
   try {
@@ -1050,7 +1176,7 @@ async function wakePushRelay(ctx: Ctx, reason: string): Promise<boolean> {
       .slice(0, 64000);
     const message = [
       `【待推送提醒 · 给主代理】「记忆管理」空间有 ${pending.length} 条结论勾选了「结论推送到主聊天」、已排队待推送（触发：${reason}）。唤醒任务环境没有 chat.send_message，任务自己推送必然失败，所以推送必须由有发送能力的主代理完成。`,
-      "主代理请这样处理：调用本空间的 listPendingPushes 领取待推送条目，把每条推送到主聊天。推送内容口径：结论摘要只作开头，必须包含全部待决项原文（编号、冲突/过时内容、文件行号、每个选项），使用户在主聊天看完即可回复编号决策、无需回空间查看——不得只推摘要、不得删减或改写待决项与编号；pushText 已按此口径组装，可原样发送。推送成功后调用 markPushed {id, ok:true} 回写回执；推送失败调用 markPushed {id, ok:false, error:原因}，条目会保留在队列里下次自动重试。处理完把待推送镜像 ~/workspace/memory-tools/pending-push.json 同步为剩余状态（只写 {\"count\":剩余条数,\"ids\":[剩余id]}，全部推完写 {\"count\":0,\"ids\":[]}，不含结论原文）——每分钟静默钩子只读这个镜像，空静默零 AI、有才唤醒；服务端入队/回执时也会同步镜像，但若服务端写不到用户 home，以你这次同步为准。用户在主聊天回复编号后，主代理按 memory-management skill 执行并把结果同步回空间会话。用户无需任何操作。",
+      "主代理请这样处理：调用本空间的 listPendingPushes 领取待推送条目，把每条推送到主聊天。推送内容口径：结论摘要只作开头，必须包含全部待决项原文（编号、冲突/过时内容、文件行号、每个选项），使用户在主聊天看完即可回复编号决策、无需回空间查看——不得只推摘要、不得删减或改写待决项与编号；pushText 已按此口径组装，可原样发送。推送成功后调用 markPushed {id, ok:true} 回写回执；推送失败调用 markPushed {id, ok:false, error:原因}，条目会保留在队列里下次自动重试。处理完把待推送镜像 ~/workspace/memory-tools/pending-push.json 同步为剩余状态（只写 {\"count\":剩余条数,\"ids\":[剩余id],\"updatedAt\":当前 ISO 时间}，全部推完写 count 0、ids 空数组并带 updatedAt，不含结论原文）——每分钟静默钩子只读这个镜像，空静默零 AI、有才唤醒；服务端入队/回执时也会同步镜像，但若服务端写不到用户 home，以你这次同步为准。用户在主聊天回复编号后，主代理按 memory-management skill 执行并把结果同步回空间会话。用户无需任何操作。",
       "如果你是被唤醒的后台任务、没有发送消息的工具：不要尝试推送、不要声称已推送、不要调用 markPushed；只需在最终回复里把下面待推送内容完整呈给主代理，并注明「待主代理推送到主聊天后回写 markPushed」。不要改动任何记忆文件，不要重跑原任务。",
       listing,
     ].join("\n\n");
@@ -1119,34 +1245,50 @@ async function sweepPendingPushes(ctx: Ctx) {
 
 export const Actions = {
   getOverview: defineAction({
-    description: "返回记忆空间总览：VM 上全部可读的记忆相关文件盘点（L0 常驻含 system_prompt.md、路由主题、人物页、每日流水，以及系统文档/对齐综合/自我改进/技能/目标/钩子状态/配置/Hermes 等各自成类，全部可编辑，密钥不纳入）、审计结果、三个记忆钩子（旁聊清理/架构审计/每分钟待推送检查）的触发记录与最近唤醒任务（仅用户可见）。",
+    description: "返回记忆空间总览：VM 上全部可读的记忆相关文件盘点（L0 常驻含 system_prompt.md、路由主题、人物页、每日流水，以及系统文档/对齐综合/自我改进/技能/目标/钩子状态/配置/Hermes 等各自成类，全部可编辑，密钥不纳入）、审计结果、四个记忆钩子（旁聊清理/架构审计/每分钟待推送检查/每日纯脚本快照采集与维护）的触发记录与最近唤醒任务（仅用户可见）。",
     request: z.object({}),
     response: overviewResponse,
-    privileged: [Contracts.readMemoryState, Contracts.writePendingMirror],
+    privileged: [Contracts.readMemoryState, Contracts.writePendingMirror, Contracts.readCollectedSnapshot],
     async handler(ctx) {
       return loadOverview(ctx);
     },
   }),
 
   readFile: defineAction({
-    description: "打开盘点范围内的一个文件全文供查看编辑（全部可编辑；系统/派生类文件可能被运行时或后台覆盖，保存前自动备份）。",
-    request: z.object({ path: z.string().min(1).max(200) }),
+    description: "打开盘点范围内的一个文件供查看编辑（全部可编辑；系统/派生类文件可能被运行时或后台覆盖，保存前自动备份）。大文件可分页：传 offset/limit 只取一段，返回 totalChars 与 hasMore；不传则返回全文。",
+    request: z.object({
+      path: z.string().min(1).max(200),
+      offset: z.number().int().min(0).max(2_000_000).default(0),
+      limit: z.number().int().min(1).max(1_000_000).optional(),
+    }),
     response: z.object({
       path: z.string(),
       content: z.string(),
       sizeBytes: z.number(),
       modifiedAt: z.string(),
       readonly: z.boolean(),
+      totalChars: z.number(),
+      offset: z.number(),
+      hasMore: z.boolean(),
       error: z.string(),
     }),
     privileged: [Contracts.readMemoryFile],
     async handler(ctx, args) {
+      const page = (full: string) => {
+        const slice = args.limit ? full.slice(args.offset, args.offset + args.limit) : full.slice(args.offset);
+        return {
+          content: slice,
+          totalChars: full.length,
+          offset: args.offset,
+          hasMore: args.offset + slice.length < full.length,
+        };
+      };
       if (!isOwner(ctx)) {
-        return { path: args.path, content: "", sizeBytes: 0, modifiedAt: "", readonly: true, error: "只有用户能打开记忆文件。" };
+        return { path: args.path, content: "", sizeBytes: 0, modifiedAt: "", readonly: true, totalChars: 0, offset: 0, hasMore: false, error: "只有用户能打开记忆文件。" };
       }
       try {
         const live = await ctx.executePrivileged(Contracts.readMemoryFile, { path: args.path });
-        if (!live.error) return live;
+        if (!live.error) return { ...live, ...page(live.content) };
       } catch {
         // fall through to snapshot
       }
@@ -1155,14 +1297,14 @@ export const Actions = {
       if (file) {
         return {
           path: file.path,
-          content: file.content,
+          ...page(file.content),
           sizeBytes: file.sizeBytes,
           modifiedAt: file.modifiedAt,
           readonly: file.readonly,
           error: "",
         };
       }
-      return { path: args.path, content: "", sizeBytes: 0, modifiedAt: "", readonly: true, error: "实时读取不可用，快照里也没有这个文件；请先同步快照。" };
+      return { path: args.path, content: "", sizeBytes: 0, modifiedAt: "", readonly: true, totalChars: 0, offset: 0, hasMore: false, error: "实时读取不可用，快照里也没有这个文件；请先同步快照。" };
     },
   }),
 
@@ -1258,7 +1400,7 @@ export const Actions = {
   }),
 
   readBackup: defineAction({
-    description: "打开一个记忆备份全文供只读查看（备份在 ~/workspace/memory-tools/backups/，不会自动清空）。",
+    description: "打开一个记忆备份全文供只读查看（备份在 ~/workspace/memory-tools/backups/；保留策略：每源文件留最近 5 份、超 30 天由每日纯脚本钩子自动清理、最新一份永不删）。",
     request: z.object({ name: z.string().min(1).max(200) }),
     response: z.object({
       name: z.string(),
@@ -1300,7 +1442,7 @@ export const Actions = {
   }),
 
   deleteBackups: defineAction({
-    description: "删除选中的记忆备份，或清空 ~/workspace/memory-tools/backups/ 全部备份（all=true）；备份不会自动清空，删除不可恢复。",
+    description: "删除选中的记忆备份，或清空 ~/workspace/memory-tools/backups/ 全部备份（all=true）；另有自动保留策略（每源文件留最近 5 份、超 30 天清理、最新一份永不删），手动删除不可恢复。",
     request: z.object({
       names: z.array(z.string().min(1).max(200)).max(500).default([]),
       all: z.boolean().default(false),
@@ -1443,7 +1585,7 @@ export const Actions = {
   }),
 
   wakeMuse: defineAction({
-    description: "唤醒 Muse 执行整理/修改/检索记忆、运行审计或立即旁聊清理扫描（派发指令引用 ~/workspace/custom-skills/memory-management/SKILL.md 作为整理/审计协议入口）；整理内置重复/冲突/过时条目整理（明确重复合并正本、冲突与无法核实/需删除的过时编号列出待用户回复编号决策、过时能核实的原地更新标注日期，历史流水不因旧而删），整理与审计的 input 为可选补充提示词（不填按默认指令，也可填上一轮待决项的编号回复如「1A 2B」）；回复强制结构化（结论先行、重复/冲突待决/过时/其他变更分节、每条文件+行号+处理结果或待决问题、待决项编号带选项，禁止原始日志倾倒）；pushToMain=true 时任务本身不推送（唤醒任务环境没有 chat.send_message，让任务自己推送必然失败）：任务只回写结构化结论，服务端把结论（摘要+待决编号询问+sessionId）存入待推送队列，由有发送能力的主代理用 listPendingPushes 领取、推送到主聊天并用 markPushed 回写回执；入队时服务端同步待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数与 id），每分钟纯脚本钩子只读镜像、空静默零 AI、有待推送才唤醒主代理领取推送（待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底）；saveSnapshot 与每日刷新也会唤醒主代理检查队列，空间如实显示待推送/已推送/推送失败，用户无需操作（空间仍保留完整回复）；同一对话框多次发送共用一个 sessionId，每次发送是该会话下的一轮，派发时自动附带该会话最近 20 轮上下文（约 3 万字上限，截断会声明），结果回写到空间的任务记录。",
+    description: "唤醒 Muse 执行整理/修改/检索记忆、运行审计或立即旁聊清理扫描（派发指令引用 ~/workspace/custom-skills/memory-management/SKILL.md 作为整理/审计协议入口）；整理内置重复/冲突/过时条目整理（明确重复合并正本、冲突与无法核实/需删除的过时编号列出待用户回复编号决策、过时能核实的原地更新标注日期，历史流水不因旧而删），整理与审计的 input 为可选补充提示词（不填按默认指令，也可填上一轮待决项的编号回复如「1A 2B」）；回复强制结构化（结论先行、重复/冲突待决/过时/其他变更分节、每条文件+行号+处理结果或待决问题、待决项编号带选项，禁止原始日志倾倒）；pushToMain=true 时任务本身不推送（唤醒任务环境没有 chat.send_message，让任务自己推送必然失败）：任务只回写结构化结论，服务端把结论（摘要+待决编号询问+sessionId）存入待推送队列，由有发送能力的主代理用 listPendingPushes 领取、推送到主聊天并用 markPushed 回写回执；入队时服务端同步待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数与 id），每分钟纯脚本钩子只读镜像、空静默零 AI、有待推送才唤醒主代理领取推送（待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底）；saveSnapshot、打开空间与手动同步也会唤醒主代理检查队列，空间如实显示待推送/已推送/推送失败，用户无需操作（空间仍保留完整回复）；同一对话框多次发送共用一个 sessionId，每次发送是该会话下的一轮，派发时自动附带该会话最近 20 轮上下文（约 3 万字上限，截断会声明），结果回写到空间的任务记录。",
     request: z.object({
       kind: z.enum(["organize", "modify", "search", "audit", "cleanup"]),
       input: z.string().max(2000).default(""),
@@ -1582,7 +1724,7 @@ export const Actions = {
   }),
 
   saveSnapshot: defineAction({
-    description: "保存 Muse 从本机采集的真实记忆快照（文件清单与内容、审计结果、钩子触发记录），供页面在实时读取不可用时展示；空数据会被拒绝；保存后自动清理原文已修改/删除的失效限制文案白名单记录并同步旁聊钩子；若有勾选推送的结论在待推送队列里，同时唤醒主代理领取推送到主聊天。",
+    description: "保存 Muse 从本机采集的真实记忆快照（文件清单与内容、审计结果、钩子触发记录），供页面在实时读取不可用时展示；空数据会被拒绝；按 contentHash 增量合并（未变化文件可不带内容、保留已存内容）；保存后自动清理原文已修改/删除的失效限制文案白名单记录并同步旁聊钩子；若有勾选推送的结论在待推送队列里，同时唤醒主代理领取推送到主聊天。每日快照由纯脚本钩子采集、打开空间时零 AI 增量导入，本动作是手动/兜底通道。",
     request: z.object({
       stateBase64: z.string().min(100).max(12_000_000),
       token: z.string().max(100).default(""),
@@ -1621,32 +1763,30 @@ export const Actions = {
       } catch (e) {
         return { ok: false, summary: "", error: `快照解析失败，已拒绝：${e instanceof Error ? e.message : String(e)}`, prunedWhitelist: 0 };
       }
-      await db
-        .insert(schema.memorySnapshot)
-        .values({ id: 1, stateJson: JSON.stringify(parsed), capturedAt: parsed.capturedAt, updatedAt: new Date() })
-        .onConflictDoUpdate({
-          target: schema.memorySnapshot.id,
-          set: { stateJson: JSON.stringify(parsed), capturedAt: parsed.capturedAt, updatedAt: new Date() },
-        });
-      // Fresh snapshot in: drop whitelist records whose original line
-      // was edited/deleted, and re-sync the hook JSON.
-      const prune = await pruneStaleWhitelist(ctx, parsed);
-      const summary = `MEMORY.md ${parsed.memoryChars} 字 · 盘点文件 ${parsed.files.length} 个 · 分类 ${parsed.groupOrder.length} 类 · 主题 ${parsed.topicCount} · 每日流水 ${parsed.dailyCount} · 人物 ${parsed.peopleCount} · 记忆备份 ${parsed.backups.length} 个 · 审计${parsed.auditOk === true ? "干净告警 0" : parsed.auditOk === false ? `告警 ${parsed.auditWarnings.length}` : "未知"} · ${parsed.hooks.map((h) => `${h.name}上次正式扫描 ${h.lastFormalAt || "无"}`).join("；")}${prune.pruned > 0 ? ` · 已清理失效白名单 ${prune.pruned} 条${prune.syncOk ? "" : `（同步钩子失败：${prune.syncError}）`}` : ""} · 快照采集于 ${parsed.capturedAt}`;
-      await db
-        .insert(schema.meta)
-        .values({ id: 1, snapshot: summary, refreshedAt: parsed.capturedAt })
-        .onConflictDoUpdate({ target: schema.meta.id, set: { snapshot: summary, refreshedAt: parsed.capturedAt } });
-      // Snapshot landed: if conclusions are queued for the main chat,
-      // wake the main-agent channel to claim and push them.
-      await syncPendingMirror(ctx);
-      await wakePushRelay(ctx, "同步快照完成时检查待推送队列");
-      ctx.invalidateQueries();
-      return { ok: true, summary, error: "", prunedWhitelist: prune.pruned };
+      // Incremental merge: an incoming file whose contentHash matches
+      // the stored one may omit content; keep the stored content then.
+      const stored = await loadSnapshot(ctx);
+      if (stored) {
+        const oldByPath = new Map(stored.files.map((f) => [f.path, f]));
+        for (const f of parsed.files) {
+          const old = oldByPath.get(f.path);
+          if (old && f.contentHash && old.contentHash === f.contentHash && !f.content) {
+            f.content = old.content;
+          }
+        }
+        const oldBackups = new Map(stored.backups.map((b) => [b.name, b]));
+        for (const b of parsed.backups) {
+          const old = oldBackups.get(b.name);
+          if (old && !b.content && !b.truncated) b.content = old.content;
+        }
+      }
+      const { summary, prunedWhitelist } = await storeSnapshot(ctx, parsed);
+      return { ok: true, summary, error: "", prunedWhitelist };
     },
   }),
 
   scanRestrictions: defineAction({
-    description: "扫描全部记忆文件（含 L0、主题、每日流水、人物页与用户自定义记忆，脚本与守卫默认不扫）里的拒绝/限制话术，逐行列出命中供用户勾选删除或加入白名单；白名单条目自动排除并计数，原文已修改/删除的失效白名单记录自动清理并同步旁聊钩子，授权标记不算确认、永不自动删除命中行。",
+    description: "扫描全部记忆文件（含 L0、主题、每日流水、人物页与用户自定义记忆，脚本与守卫默认不扫）里的拒绝/限制话术，逐行列出命中供用户勾选删除或加入白名单；带索引缓存：文件 contentHash 未变时复用上次命中、不重扫（白名单过滤在缓存之后，白名单增删不使缓存失效），返回 cachedFiles/rescannedFiles；白名单条目自动排除并计数，原文已修改/删除的失效白名单记录自动清理并同步旁聊钩子，授权标记不算确认、永不自动删除命中行。",
     request: z.object({ includeScripts: z.boolean().default(false) }),
     response: z.object({
       hits: z.array(restrictionHitOut),
@@ -1660,6 +1800,8 @@ export const Actions = {
       prunedWhitelist: z.number(),
       pruneSyncOk: z.boolean(),
       pruneSyncError: z.string(),
+      cachedFiles: z.number(),
+      rescannedFiles: z.number(),
       error: z.string(),
     }),
     async handler(ctx, args) {
@@ -1676,6 +1818,8 @@ export const Actions = {
         prunedWhitelist: 0,
         pruneSyncOk: true,
         pruneSyncError: "",
+        cachedFiles: 0,
+        rescannedFiles: 0,
       };
       if (!isOwner(ctx)) return { ...empty, error: "只有用户能扫描限制文案。" };
       const snapshot = await loadSnapshot(ctx);
@@ -1696,11 +1840,22 @@ export const Actions = {
       let excludedWhitelist = 0;
       let scannedFiles = 0;
       let truncatedFiles = 0;
+      let cachedFiles = 0;
+      let rescannedFiles = 0;
       const HIT_CAP = 3000;
-      for (const f of snapshot.files) {
-        if (!args.includeScripts && f.group.startsWith("脚本与守卫")) continue;
-        scannedFiles += 1;
-        if (f.truncated) truncatedFiles += 1;
+      // Index cache: unchanged files (same contentHash) reuse their
+      // cached hits; only changed/new files get the line-by-line scan.
+      const cacheRows = await db.select().from(schema.restrictionScanCache).limit(1000);
+      const cacheByPath = new Map(cacheRows.map((r) => [r.path, r]));
+      const livePaths = new Set(snapshot.files.map((f) => f.path));
+      for (const row of cacheRows) {
+        if (!livePaths.has(row.path)) {
+          await db.delete(schema.restrictionScanCache).where(eq(schema.restrictionScanCache.path, row.path));
+        }
+      }
+      type CachedHit = z.infer<typeof restrictionHitOut>;
+      const scanOneFile = (f: Snapshot["files"][number]): CachedHit[] => {
+        const out: CachedHit[] = [];
         const lines = f.content.split("\n");
         for (let i = 0; i < lines.length; i++) {
           const line = lines[i] ?? "";
@@ -1716,15 +1871,47 @@ export const Actions = {
           }
           if (labels.length === 0) continue;
           const text = line.trim().slice(0, 2000);
-          const hash = restrictionHash(f.path, text);
-          if (whitelist.has(hash)) {
+          out.push({ hash: restrictionHash(f.path, text), path: f.path, group: f.group, line: i + 1, text, labels, matched });
+        }
+        return out;
+      };
+      for (const f of snapshot.files) {
+        if (!args.includeScripts && f.group.startsWith("脚本与守卫")) continue;
+        scannedFiles += 1;
+        if (f.truncated) truncatedFiles += 1;
+        const cacheKey = f.contentHash || restrictionHash(f.path, f.content);
+        let fileHits: CachedHit[] | null = null;
+        const cached = cacheByPath.get(f.path);
+        if (cached && cached.contentHash === cacheKey) {
+          try {
+            const parsedCache: unknown = JSON.parse(cached.hitsJson);
+            if (Array.isArray(parsedCache)) fileHits = parsedCache as CachedHit[];
+          } catch {
+            fileHits = null;
+          }
+        }
+        if (fileHits) {
+          cachedFiles += 1;
+          // Group may have moved since caching; hits carry current group.
+          fileHits = fileHits.map((h) => ({ ...h, group: f.group }));
+        } else {
+          rescannedFiles += 1;
+          fileHits = scanOneFile(f);
+          await db
+            .insert(schema.restrictionScanCache)
+            .values({ path: f.path, contentHash: cacheKey, hitsJson: JSON.stringify(fileHits), scannedAt: new Date() })
+            .onConflictDoUpdate({
+              target: schema.restrictionScanCache.path,
+              set: { contentHash: cacheKey, hitsJson: JSON.stringify(fileHits), scannedAt: new Date() },
+            });
+        }
+        for (const hit of fileHits) {
+          if (whitelist.has(hit.hash)) {
             excludedWhitelist += 1;
             continue;
           }
           totalHits += 1;
-          if (hits.length < HIT_CAP) {
-            hits.push({ hash, path: f.path, group: f.group, line: i + 1, text, labels, matched });
-          }
+          if (hits.length < HIT_CAP) hits.push(hit);
         }
       }
       return {
@@ -1739,6 +1926,8 @@ export const Actions = {
         prunedWhitelist: prune.pruned,
         pruneSyncOk: prune.syncOk,
         pruneSyncError: prune.syncError,
+        cachedFiles,
+        rescannedFiles,
         error: "",
       };
     },
@@ -2054,27 +2243,42 @@ export const Actions = {
   }),
 
   refreshMemory: defineAction({
-    description: "唤醒 Muse 采集本机真实记忆文件与钩子记录并推送快照到空间（每日定时与手动同步都走这里）；同时检查待推送队列，有勾选推送的结论排队时唤醒主代理领取推送到主聊天并回写 markPushed；只报告是否成功唤醒，不把空数据报成刷新成功。",
-    request: z.object({}),
+    description: "同步记忆快照，零 AI 优先：先增量导入纯脚本钩子每日 02:20 采集的 ~/workspace/memory-tools/memory-snapshot.json（只传 contentHash 变化的文件）。mode=auto（定时调用）只做零 AI 导入、绝不唤醒 AI；mode=manual（页面「同步快照」按钮）导入失败时才唤醒 Muse 采集推送兜底。同时检查待推送队列，有勾选推送的结论排队时唤醒主代理领取推送到主聊天并回写 markPushed。每日刷新不再需要 AI 定时任务：脚本钩子采集 + 打开空间/手动同步时增量导入。",
+    request: z.object({
+      mode: z.enum(["auto", "manual"]).default("auto"),
+    }),
     response: z.object({ ok: z.boolean(), snapshotAt: z.string(), summary: z.string() }),
-    privileged: [Contracts.writePendingMirror],
-    async handler(ctx) {
+    privileged: [Contracts.writePendingMirror, Contracts.readCollectedSnapshot],
+    async handler(ctx, args) {
       // Scheduled and post-submit runs arrive as the owner's delegate
       // (isOwner true); a missing or non-owner viewer is never authorized.
       if (!isOwner(ctx)) {
         return { ok: false, snapshotAt: "", summary: "只有用户能刷新。" };
       }
-      const snapshot = await loadSnapshot(ctx);
-      const { ok } = await startSnapshotRefresh(ctx, "手动/定时同步快照");
-      // Daily cron lands here: queued main-chat pushes get their daily
-      // main-agent wake even if no snapshot sync happened in between.
+      // Zero-AI path first: import the script-collected snapshot file.
+      const imported = await importCollectedSnapshot(ctx);
       await syncPendingMirror(ctx);
       await wakePushRelay(ctx, "每日刷新/手动同步时检查待推送队列");
+      if (imported.ok) {
+        return { ok: true, snapshotAt: imported.capturedAt, summary: imported.summary };
+      }
+      if (args.mode === "auto") {
+        // Scheduled path never wakes AI: the daily script hook keeps
+        // collecting, and the next open/manual sync imports it.
+        const snapshot = await loadSnapshot(ctx);
+        return {
+          ok: false,
+          snapshotAt: snapshot?.capturedAt ?? "",
+          summary: `零 AI 导入脚本采集快照未成功（${imported.error}），定时刷新不唤醒 AI；每日纯脚本钩子仍在采集，打开空间或手动点「同步快照」时会再导入。`,
+        };
+      }
+      const snapshot = await loadSnapshot(ctx);
+      const { ok } = await startSnapshotRefresh(ctx, "手动同步快照（零 AI 导入不可用，唤醒 Muse 采集兜底）");
       return {
         ok,
         snapshotAt: snapshot?.capturedAt ?? "",
         summary: ok
-          ? `已唤醒 Muse 采集并推送最新快照${snapshot ? `（当前快照采集于 ${snapshot.capturedAt}）` : "（当前尚无快照）"}，完成后页面自动更新。`
+          ? `零 AI 导入不可用（${imported.error}），已唤醒 Muse 采集并推送最新快照${snapshot ? `（当前快照采集于 ${snapshot.capturedAt}）` : "（当前尚无快照）"}，完成后页面自动更新。`
           : "唤醒 Muse 失败，快照未刷新。",
       };
     },

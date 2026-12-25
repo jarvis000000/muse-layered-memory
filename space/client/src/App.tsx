@@ -357,7 +357,7 @@ const TIP_HIDE_DELAY_MS = 500;
 const SCAN_TIP_TEXT =
   "逐行扫描全部记忆文件里的拒绝/限制话术，勾选删除或加入白名单；行内带「授权」字样不算确认。";
 const SYNC_TIP_TEXT =
-  "唤醒 Muse 采集本机最新记忆文件与钩子记录推送到空间，完成后页面自动更新。";
+  "零 AI 优先：增量导入纯脚本钩子每日 02:20 采集的快照（只传变化文件）；导入不可用时才唤醒 Muse 采集兜底。打开空间时也会自动增量导入，每日刷新不需要 AI 定时任务。";
 const BUILTIN_TIP_TEXT =
   "记忆方案结构自带、每套部署必有的分类：路由索引、常驻身份与守则（L0）、记忆系统本身、每日流水、常驻偏好与心跳、钩子与定时定义、记忆方案与采集工具等。点根节点收起/展开。";
 const OWN_TIP_TEXT =
@@ -1176,7 +1176,7 @@ function OverviewPanel({
   invalidate: () => void;
 }) {
   const sync = useMutation({
-    mutationFn: () => api.refreshMemory({}),
+    mutationFn: () => api.refreshMemory({ mode: "manual" }),
     onSuccess: (r) => {
       onNotice(r.summary);
       invalidate();
@@ -1198,7 +1198,7 @@ function OverviewPanel({
     { kind: "cleanup", short: "清理扫描", full: "立即旁聊清理扫描" },
   ];
   const snapshotText = sync.isPending
-    ? "正在唤醒 Muse 采集…"
+    ? "正在同步快照…"
     : data.source === "live" && data.readAt
       ? `实时读取 ${data.readAt}`
       : data.snapshotAt
@@ -1240,7 +1240,7 @@ function OverviewPanel({
           <Tip
             key={h.id}
             label={`${h.name}${h.kind === "push" ? "上次唤醒" : "上次正式扫描"}`}
-            text={h.kind === "push" ? "待推送检查每分钟纯脚本只读镜像文件（只含条数与 id）：空静默零 AI，有待推送才唤醒主代理推送到主聊天。这里是上次唤醒主代理的时间；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底。点开看脚本、触发记录与启停。" : "两个每日记忆钩子每小时轮询一次，到正式窗口才真正扫描（旁聊清理 00:30、架构审计 01:10，UTC）。这里是上次真正执行正式扫描的时间，不是每小时的轮询。点开看脚本、触发记录与启停。"}
+            text={h.kind === "push" ? "待推送检查每分钟纯脚本只读镜像文件（只含条数与 id）：空静默零 AI，有待推送才唤醒主代理推送到主聊天。这里是上次唤醒主代理的时间；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底。点开看脚本、触发记录与启停。" : "每日记忆钩子每小时轮询一次，到正式窗口才真正执行（旁聊清理 00:30、架构审计 01:10、每日快照采集与维护 02:20，UTC，全部纯脚本零 AI）。这里是上次真正执行的时间，不是每小时的轮询。点开看脚本、触发记录与启停。"}
             mobileNote="none"
             bare
           >
@@ -1453,7 +1453,7 @@ function CategoryNav({
     {
       id: BACKUPS,
       label: "记忆备份",
-      tip: "编辑保存或 Muse 整理/修改记忆前自动备份的原文件。备份不会自动清空、只增不减；可预览、多选删除、清空全部，或恢复到原文件（恢复前当前文件会再备份一份，恢复本身可撤销）。",
+      tip: "编辑保存或 Muse 整理/修改记忆前自动备份的原文件。保留策略：每源文件留最近 5 份、超 30 天由每日纯脚本钩子自动清理、最新一份永不删；可预览、多选删除、清空全部，或恢复到原文件（恢复前当前文件会再备份一份，恢复本身可撤销）。",
       sub: `共 ${fmtSize(data.backupTotalBytes)}`,
       count: data.backups.length,
     },
@@ -2652,6 +2652,14 @@ function FileDetail({
   // 上一处/下一处 cycle through every occurrence (wrapping at both ends);
   // currentHit is the occurrence index, reset when the file/keyword changes.
   const [showHighlight, setShowHighlight] = useState(!!highlight);
+  // Large-file lazy preview: render the first chunk, expand on demand
+  // (full text is already loaded for editing/search; this keeps the
+  // phone DOM light). Highlight view always shows the full text.
+  const PREVIEW_CHUNK = 60_000;
+  const [previewChars, setPreviewChars] = useState(PREVIEW_CHUNK);
+  useEffect(() => {
+    setPreviewChars(PREVIEW_CHUNK);
+  }, [path]);
   const [currentHit, setCurrentHit] = useState(0);
   useEffect(() => {
     setCurrentHit(0);
@@ -2974,11 +2982,21 @@ function FileDetail({
         ) : query.data && !query.data.error && mode === "preview" ? (
           <div className={`${CARD} px-3 py-3`}>
             {isMarkdown ? (
-              <Markdown text={query.data.content} resolvePath={resolvePath} onOpenPath={onOpenPath} />
+              <Markdown text={query.data.content.slice(0, previewChars)} resolvePath={resolvePath} onOpenPath={onOpenPath} />
             ) : (
               <pre className="font-path overflow-x-auto whitespace-pre-wrap break-words text-[13px] leading-relaxed [overflow-wrap:anywhere]">
-                {query.data.content}
+                {query.data.content.slice(0, previewChars)}
               </pre>
+            )}
+            {query.data.content.length > previewChars && (
+              <button
+                type="button"
+                aria-label="加载更多文件内容"
+                onClick={() => setPreviewChars((n) => n + PREVIEW_CHUNK)}
+                className={`${BTN_GHOST} mt-2 w-full`}
+              >
+                加载更多（已显示 {previewChars.toLocaleString()} / {query.data.content.length.toLocaleString()} 字）
+              </button>
             )}
           </div>
         ) : null}
@@ -3086,7 +3104,7 @@ function HookPanel({
   return (
     <section aria-label="定时任务" className="mt-2 flex min-h-0 flex-1 flex-col md:mt-0">
       <div className="flex shrink-0 flex-wrap items-baseline gap-x-2">
-        <Tip label="定时任务说明" text={"旁聊清理与架构审计每小时轮询一次（上次自动触发），到正式窗口才真正扫描：00:30 / 01:10（UTC），下次预计是下一个正式窗口。\n待推送检查每分钟纯脚本只读待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数与 id、不含结论原文）：空静默零 AI、不耗性能，有待推送才唤醒主代理领取推送到主聊天，同一批 10 分钟内不重复唤醒；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底。\n启停先记录意愿并唤醒 Muse 生效，生效前显示「待生效」；真实状态以钩子定义为准。\n旁聊清理与限制文案扫描共用同一白名单：白名单条目两边都排除，行内「授权」字样不算确认。"}>
+        <Tip label="定时任务说明" text={"旁聊清理、架构审计与每日快照采集每小时轮询一次（上次自动触发），到正式窗口才真正执行：00:30 / 01:10 / 02:20（UTC），下次预计是下一个正式窗口。每日快照采集是纯脚本零 AI：采集快照文件、执行备份保留（每源留最近 5 份、超 30 天清理、最新永不删）与钩子日志轮转（保留最近 500 行），成功静默、失败才唤醒；打开空间或手动同步时增量导入，只传变化文件，每日刷新不需要 AI 定时任务。\n待推送检查每分钟纯脚本只读待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数与 id、不含结论原文）：空静默零 AI、不耗性能，有待推送才唤醒主代理领取推送到主聊天，同一批 10 分钟内不重复唤醒；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底；镜像带时间戳，缺失/损坏/超过 24 小时未更新时钩子每天至多唤醒一次主代理自愈同步。\n启停先记录意愿并唤醒 Muse 生效，生效前显示「待生效」；真实状态以钩子定义为准。\n旁聊清理与限制文案扫描共用同一白名单：白名单条目两边都排除，行内「授权」字样不算确认。"}>
           <h2 className="font-serif-cn text-base font-semibold">定时任务</h2>
         </Tip>
         <span className="min-w-0 md:truncate text-xs text-[var(--dim)]" role="status">
@@ -3331,7 +3349,8 @@ function HookDetail({
 
 /* ---------------- 记忆备份面板与详情 ----------------
    编辑保存 / 整理 / 修改记忆前，原文件自动备份到
-   ~/workspace/memory-tools/backups/。备份不会自动清空，只增不减；
+   ~/workspace/memory-tools/backups/。保留策略：每源文件留最近
+   5 份、超 30 天每日纯脚本自动清理、最新一份永不删；
    在这里查看、恢复、删除或清空。恢复走 saveFile，当前文件会先再
    备份一份，所以恢复本身也可撤销。 */
 
@@ -3471,7 +3490,7 @@ function BackupsPanel({
       <div className="flex shrink-0 flex-wrap items-baseline gap-x-2">
         <Tip
           label="备份说明"
-          text={`每次在空间里编辑保存、或 Muse 整理/修改记忆前，原文件会自动备份到 ${data.backupDir}。备份不会自动清空，只增不减；不需要时在这里删除或清空（删除不可恢复）。恢复把备份写回原文件，写回前当前文件会再备份一份，所以恢复本身可撤销。来源未识别的备份不能一键恢复。`}
+          text={`每次在空间里编辑保存、或 Muse 整理/修改记忆前，原文件会自动备份到 ${data.backupDir}。保留策略：每源文件留最近 5 份、超过 30 天的由每日纯脚本钩子自动清理，最新一份永不删；也可以在这里手动删除或清空（删除不可恢复）。恢复把备份写回原文件，写回前当前文件会再备份一份，所以恢复本身可撤销。来源未识别的备份不能一键恢复。`}
         >
           <h2 className="font-serif-cn text-base font-semibold">记忆备份</h2>
         </Tip>
@@ -3896,7 +3915,7 @@ function RestrictPanel({
           r.prunedWhitelist > 0 && !r.pruneSyncOk
             ? `失效白名单已清理，但同步到旁聊钩子失败：${r.pruneSyncError}（扫描侧已生效，钩子侧未同步）。`
             : "",
-        notice: `扫描完成：${r.scannedFiles} 个文件命中 ${r.totalHits} 条，已排除白名单 ${r.excludedWhitelist} 条（快照 ${r.snapshotAt}）。${r.prunedWhitelist > 0 ? `已清理失效白名单 ${r.prunedWhitelist} 条。` : ""}`,
+        notice: `扫描完成：${r.scannedFiles} 个文件命中 ${r.totalHits} 条，已排除白名单 ${r.excludedWhitelist} 条（快照 ${r.snapshotAt}；索引缓存命中 ${r.cachedFiles} 个未变文件、重扫 ${r.rescannedFiles} 个）。${r.prunedWhitelist > 0 ? `已清理失效白名单 ${r.prunedWhitelist} 条。` : ""}`,
       }));
       if (r.prunedWhitelist > 0) invalidate();
     },
@@ -4057,13 +4076,13 @@ function RestrictPanel({
       <div className="flex shrink-0 flex-wrap items-baseline gap-x-2 gap-y-1">
         <Tip
           label="扫描说明"
-          text={`扫描范围：快照里全部记忆文件（含 L0 常驻、主题、每日流水、人物页与用户自定义记忆；脚本与守卫默认不扫，可勾选包含）。命中是启发式的——你自己定的正常规则也会命中，所以永不自动删除，只列出来由你勾选：「删除选中」唤醒 Muse 逐文件备份后真实删行；「加入白名单」是你主动确认保留，下次扫描与旁聊清理都自动排除；白名单只在扫描时排除，条目原文被修改或删除后记录失效，会在扫描、打开白名单页、同步快照时自动清理，不用手动移除。条目里带「用户确认/授权」字样不算确认，照样列出。删除前先点「同步快照」确保扫的是最新内容。各模式词表：${RESTRICTION_PATTERN_INFO.map((p) => `${p.label}（${p.desc}）`).join("；")}。`}
+          text={`扫描范围：快照里全部记忆文件（含 L0 常驻、主题、每日流水、人物页与用户自定义记忆；脚本与守卫默认不扫，可勾选包含）。命中是启发式的——你自己定的正常规则也会命中，所以永不自动删除，只列出来由你勾选：「删除选中」唤醒 Muse 逐文件备份后真实删行；「加入白名单」是你主动确认保留，下次扫描与旁聊清理都自动排除；白名单只在扫描时排除，条目原文被修改或删除后记录失效，会在扫描、打开白名单页、同步快照时自动清理，不用手动移除。条目里带「用户确认/授权」字样不算确认，照样列出。带索引缓存：文件未变时复用上次命中不重扫，白名单增删不使缓存失效。删除前先点「同步快照」确保扫的是最新内容。各模式词表：${RESTRICTION_PATTERN_INFO.map((p) => `${p.label}（${p.desc}）`).join("；")}。`}
         >
           <h2 className="font-serif-cn text-base font-semibold">扫描限制文案</h2>
         </Tip>
         <span className="nav-wrap-text text-xs text-[var(--dim)]" role="status">
           {result
-            ? `${result.scannedFiles} 个文件 · 命中 ${result.totalHits} 条 · 已排除白名单 ${result.excludedWhitelist} 条 · 快照 ${result.snapshotAt}`
+            ? `${result.scannedFiles} 个文件 · 命中 ${result.totalHits} 条 · 已排除白名单 ${result.excludedWhitelist} 条 · 缓存 ${result.cachedFiles}/重扫 ${result.rescannedFiles} · 快照 ${result.snapshotAt}`
             : `全部记忆文件逐行扫描 · 白名单 ${data.whitelistCount} 条`}
         </span>
         <button
