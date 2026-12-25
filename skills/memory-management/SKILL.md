@@ -52,3 +52,5 @@ user's stated requirement.
 Side chats are no-memory by default; organizing/auditing the scheme itself is
 authorized work, but side-chat content is not recorded without explicit
 named authorization. This skill covers the memory scheme only.
+
+待推送队列必须有定时检查才成立：建每 10 分钟 cron 调用空间 listPendingPushes，队列空静默，有待推送完整发主聊天并 markPushed 回执。skill 本身不会让主聊天定时读队列。
