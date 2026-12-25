@@ -300,9 +300,11 @@ no_auth = re.compile(r"未授权|未经授权|无授权|没有授权|未获授�
 strong_auth = re.compile(r"明确授权|授权部署|授权记录|用户[^，。；]*授权|已授权", re.I)
 
 def is_authorized(line):
+    if no_auth.search(line):  # 否定词优先：用户未授权/没有授权绝不能被 strong_auth 误判
+        return False
     if strong_auth.search(line):
         return True
-    return bool(auth.search(line)) and not no_auth.search(line)
+    return bool(auth.search(line))
 candidates, all_hashes = [], []
 
 def consider(kind, rel, line_no, text):
@@ -453,10 +455,10 @@ if [ -f "$LAST_WAKE_FILE" ]; then
   PREV_DATE="$(jq -r '.date // ""' "$LAST_WAKE_FILE")"
   if [ "$PREV_HASH" = "$HASH" ] && [ -n "$PREV_DATE" ]; then
     DAYS="$(python3 -c "
+import sys
 from datetime import date
-y,m,d = map(int, '$PREV_DATE'.split('-'))
-print((date.fromisoformat('$TODAY') - date(y,m,d)).days)
-")"
+print((date.fromisoformat(sys.argv[1]) - date.fromisoformat(sys.argv[2])).days)
+" "$TODAY" "$PREV_DATE")"
     if [ "$DAYS" -lt 7 ]; then
       SHOULD_WAKE=0
     fi
@@ -606,7 +608,8 @@ Actions 清单（实测版）：
 6. 跳转后返回列表断链 → 导航历史栈恢复视图/对话/搜索/滚动。
 7. 规则只写进计划没落到执行层（钩子 prompt、审计脚本、AGENTS）→ 三处同步并在下一周期真跑验证。
 8. 把某个用户的业务结构当通用方案照抄（人物管理、运营层、固定主题清单）→ 核心只保留逐层记忆，其余按新用户实际需求增减。
-9. 历史/统计按每次发送计数、恢复只恢复单条 → 以 session_id 为基准建模：发送是会话下的轮次，历史与统计按会话，恢复恢复整段会话。
+9. 授权正则否定词优先：`用户[^，。；]*授权` 会匹配「用户未授权」，否定词（未授权/没有授权/未经授权）必须最先检查并直接判未授权；状态文件字段进 Python 一律走 sys.argv 传参，禁止字符串拼接进 `python3 -c` 代码。
+10. 历史/统计按每次发送计数、恢复只恢复单条 → 以 session_id 为基准建模：发送是会话下的轮次，历史与统计按会话，恢复恢复整段会话。
 
 ---
 
