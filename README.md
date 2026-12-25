@@ -100,6 +100,12 @@ MIT — reuse, adapt, and share improvements.
 
 MIT——欢迎复用、改造与分享改进。
 
+## Space source / 空间源码
+
+`space/` contains the desensitized source of the memory management space (personal examples, names, dates and timezone replaced; configure your own). `skills/memory-management/` is the companion skill.
+
+`space/` 为记忆管理空间脱敏源码（个人示例、称呼、日期、时区已替换为通用值，请按需配置）；`skills/memory-management/` 为配套 skill。
+
 ## Acknowledgements / 致谢
 
 本项目认可并感谢 [LINUX DO](https://linux.do/) 社区，欢迎在 LINUX DO 进行开源推广与交流。
