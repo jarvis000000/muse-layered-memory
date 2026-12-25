@@ -38,11 +38,11 @@ A panel-style file manager space mirrors the whole structure:
 - Scheduled-task cards for the two guard hooks: status, last automatic poll, last formal scan, next run, trigger history, enable/disable.
 - Mobile-adapted layout, container-internal scrolling, back-stack navigation that never breaks the memory chain.
 
-![Memory management space — main view](docs/images/screenshot-main.jpg)
+![Memory management space — main view](docs/images/screenshot-main.svg)
 
-![File detail / edit view](docs/images/screenshot-edit.jpg)
+![File detail / edit view](docs/images/screenshot-edit.svg)
 
-![Wake-Muse dialog with session context](docs/images/screenshot-dialog.jpg)
+![Wake-Muse dialog with session context](docs/images/screenshot-dialog.svg)
 
 ![Session context model](docs/images/session-context.svg)
 
