@@ -1,0 +1,54 @@
+# Memory management (layered memory scheme)
+
+Use whenever the user asks to organize, audit, clean, search, record, or
+activate memory — in the main chat or any side chat. This skill is the entry
+point; the scheme itself lives in the files below, always open them first.
+
+## Sources of truth (open before acting)
+
+- `~/MEMORY.md` — routing index only: which scenario opens which file.
+- `~/memory/topics/memory-architecture.md` — full scheme design and rules.
+- `~/AGENTS.md` memory section — core rules incl. duplicate/conflict gate.
+- Memory management space `ji-yi-guan-li` — inventory, edit, wake actions,
+  restriction-copy scan + whitelist, backups, scheduled-task records.
+- Reuse guide / GitHub: `jarvis000000/muse-layered-memory`.
+
+## Organize memory (整理记忆)
+
+1. Inventory via MEMORY.md routing + topic files; backup before changes.
+2. Built-in three passes, every time:
+   - Duplicates: same fact in multiple places → merge to one canonical entry.
+   - Conflicts: contradictory values/rules or conflict with the user's
+     current explicit requirement → list (file/line/text/recommendation),
+     ask the user, delete/merge only after permission.
+   - Outdated: snapshots >7 days unverified, done/cancelled still "in
+     progress", superseded conclusions, expired reminders, stale
+     "latest/current" → update in place with date when verifiable, else list
+     for user confirmation. Daily流水 is history, never delete for age.
+3. Whitelist (restriction copies) only excludes scans; it never exempts an
+   entry from conflict/outdated handling. Modified entries leave the
+   whitelist; stale whitelist records are pruned.
+4. Report structured and auditable: conclusion first, then sections
+   (duplicates / conflicts awaiting decision / outdated / other changes),
+   each item file+line+what changed or what decision is needed. No raw log
+   dumps. Decisions needed from the user are explicit questions with options.
+
+## Audit memory (记忆审计)
+
+Run `~/workspace/memory-tools/memory_audit.py` (script-only) plus the user's
+supplementary focus if given; report alerts with type+location, fix mechanical
+index/reference errors, ask before splitting/merging content.
+
+## Record / activate gate
+
+Before writing a new entry and when activating memory: check target + related
+routed files for duplicates/conflicts (incl. vs the user's current
+requirement). Clear duplicate/conflict → show entries, ask, then clean with
+permission. Never silently add, never silently keep old memory over the
+user's stated requirement.
+
+## Side-chat boundary
+
+Side chats are no-memory by default; organizing/auditing the scheme itself is
+authorized work, but side-chat content is not recorded without explicit
+named authorization. This skill covers the memory scheme only.
