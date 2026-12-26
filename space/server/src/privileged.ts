@@ -5,18 +5,30 @@ import {
 } from "@hatch/space-sdk";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { access, mkdir, open, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { access, lstat, open, readFile, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, relative, sep } from "node:path";
+import {
+  SCRIPT_EXTRA,
+  guessSourceName,
+  isAllowedBackupName,
+  isAllowedSnapshotBackup,
+  isInventoried,
+  isReadonlyScriptPath,
+  normalizeManagedPath,
+} from "./pathPolicy";
 
-// Live, zero-AI access to the user's memory files and the two memory hooks
-// on this machine. Paths are whitelist-checked here; the client can only
-// ever name a file in the inventory below. Everything in the inventory is
-// editable (owner's explicit call: do not block editing just because the
-// runtime/background jobs may restore or overwrite a file — the page warns
-// about that and every save backs the original up first). The only
-// exclusion is secrets/credentials, which are never listed. Keep the
-// inventory in sync with tools/collect_memory_snapshot.py.
+// Live, zero-AI READ access to the user's memory files and the memory
+// hooks on this machine. Paths are whitelist-checked here (pathPolicy.ts
+// is the single inventory source); the client can only ever name a file
+// in that inventory. This module is read-only: every write that must
+// land in the real home goes through the write queue and the mechanical
+// apply_write_queue.py script, never through a privileged handler
+// (the old write contracts were unused and have been removed).
+// Execution-class scripts are listed readonly (owner decision 1.3 A:
+// 脚本只读不可编辑); ordinary memory text stays editable via the queue.
+// Secrets/credentials are never listed. Keep the inventory in sync with
+// tools/collect_memory_snapshot.py.
 
 export const Contracts = definePrivilegedContracts({
   readMemoryState: {
@@ -75,67 +87,28 @@ export const Contracts = definePrivilegedContracts({
     }),
   },
   readBackupFile: {
-    request: z.object({ name: z.string().max(200) }),
+    request: z.object({ name: z.string().max(255) }),
     response: z.object({
       name: z.string(),
       content: z.string(),
       sizeBytes: z.number(),
       modifiedAt: z.string(),
       sourcePath: z.string(),
-      error: z.string(),
-    }),
-  },
-  deleteBackupFiles: {
-    request: z.object({
-      names: z.array(z.string().max(200)).max(500),
-      all: z.boolean(),
-    }),
-    response: z.object({
-      ok: z.boolean(),
-      deleted: z.array(z.string()),
-      failed: z.array(z.string()),
+      // True when the backup is larger than the 1,000,000-char channel
+      // cap and content is only a prefix — restoring from it would
+      // destroy the rest, so callers must refuse to restore.
+      truncated: z.boolean(),
       error: z.string(),
     }),
   },
   readMemoryFile: {
-    request: z.object({ path: z.string().max(200) }),
+    request: z.object({ path: z.string().max(300) }),
     response: z.object({
       path: z.string(),
       content: z.string(),
       sizeBytes: z.number(),
       modifiedAt: z.string(),
       readonly: z.boolean(),
-      error: z.string(),
-    }),
-  },
-  writeMemoryFile: {
-    request: z.object({
-      path: z.string().max(200),
-      content: z.string().max(1_000_000),
-    }),
-    response: z.object({
-      ok: z.boolean(),
-      backupPath: z.string(),
-      backupName: z.string(),
-      backupSizeBytes: z.number(),
-      backupModifiedAt: z.string(),
-      sizeBytes: z.number(),
-      modifiedAt: z.string(),
-      error: z.string(),
-    }),
-  },
-  // Delete one inventoried file straight from disk — zero AI. The
-  // original is backed up to backups/ first (same naming as edits, so
-  // 记忆备份 can restore it); if the backup cannot be written the
-  // delete is aborted. Readback: the file must be gone afterwards.
-  deleteMemoryFile: {
-    request: z.object({ path: z.string().max(200) }),
-    response: z.object({
-      ok: z.boolean(),
-      backupPath: z.string(),
-      backupName: z.string(),
-      backupSizeBytes: z.number(),
-      backupModifiedAt: z.string(),
       error: z.string(),
     }),
   },
@@ -153,17 +126,6 @@ export const Contracts = definePrivilegedContracts({
       error: z.string(),
     }),
   },
-  // Pending-push mirror for the 1-minute silent hook: count + ids only,
-  // never conclusion text. The hook reads only this file (zero AI when
-  // empty). It is the only scheduled pending-push check — there is no
-  // periodic AI cron fallback if this write cannot reach the owner's home.
-  writePendingMirror: {
-    request: z.object({
-      count: z.number().int().min(0).max(1000),
-      ids: z.array(z.number().int().positive()).max(1000),
-    }),
-    response: z.object({ ok: z.boolean(), error: z.string() }),
-  },
   // Incremental import of ~/workspace/memory-tools/memory-snapshot.json
   // (written daily by the pure-script memory-snapshot-daily hook, zero
   // AI). The server sends the hashes it already stores; only new/changed
@@ -174,10 +136,10 @@ export const Contracts = definePrivilegedContracts({
     request: z.object({
       sinceCapturedAt: z.string().max(40),
       knownHashes: z.array(z.object({
-        path: z.string().max(200),
+        path: z.string().max(300),
         hash: z.string().max(80),
-      })).max(600),
-      knownBackups: z.array(z.string().max(200)).max(600),
+      })).max(2000),
+      knownBackups: z.array(z.string().max(255)).max(1000),
     }),
     response: z.object({
       ok: z.boolean(),
@@ -223,26 +185,6 @@ export const Contracts = definePrivilegedContracts({
       error: z.string(),
     }),
   },
-  // Restriction-whitelist mirror for the side-chat cleanup hook. The
-  // server writes the full user-confirmed whitelist straight to
-  // ~/workspace/memory-tools/restriction-whitelist.json through this
-  // script channel on every add/remove/prune — zero AI, no wake task,
-  // no task record. Atomic tmp+rename with readback verification.
-  writeRestrictionWhitelist: {
-    request: z.object({
-      entries: z.array(z.object({
-        hash: z.string().min(1).max(100),
-        path: z.string().min(1).max(200),
-        line: z.number().int().min(0),
-        snippet: z.string().max(500),
-      })).max(2000),
-    }),
-    response: z.object({
-      ok: z.boolean(),
-      error: z.string(),
-      count: z.number(),
-    }),
-  },
   searchMemoryFiles: {
     request: z.object({ keyword: z.string().min(1).max(100) }),
     response: z.object({
@@ -250,67 +192,6 @@ export const Contracts = definePrivilegedContracts({
         z.object({ path: z.string(), line: z.number(), snippet: z.string() }),
       ),
       total: z.number(),
-      error: z.string(),
-    }),
-  },
-  // Hook enable/disable straight to the definition JSON — zero AI
-  // ( audit: toggling a hook is a one-field file edit, it
-  // never needed an agent wake + task record). Only the four memory
-  // hooks are toggleable from this space; atomic tmp+rename with
-  // readback verification of the enabled flag.
-  setHookEnabled: {
-    request: z.object({
-      hookId: z.enum([
-        "side-chat-memory-daily-cleanup",
-        "memory-architecture-audit",
-        "memory-pending-push-watch",
-        "memory-snapshot-daily",
-      ]),
-      enabled: z.boolean(),
-    }),
-    response: z.object({
-      ok: z.boolean(),
-      enabled: z.boolean().nullable(),
-      error: z.string(),
-    }),
-  },
-  // Delete user-selected restriction lines straight from the files —
-  // zero AI ( audit: backup + delete exact lines + verify
-  // is mechanical; only judgment work wakes Muse). Per file: backup
-  // to backups/ first, delete lines whose trimmed text matches the
-  // selected text (closest to the scanned line number when a text
-  // repeats, one occurrence per selected item), plus conservative
-  // subordinate quote/claim/source sub-lines; atomic write, readback
-  // verification, then the architecture audit script. Lines that no
-  // longer exist are reported as notFound, never guessed at.
-  deleteRestrictionLines: {
-    request: z.object({
-      items: z
-        .array(
-          z.object({
-            path: z.string().min(1).max(200),
-            line: z.number().int().min(1),
-            text: z.string().min(1).max(2000),
-          }),
-        )
-        .min(1)
-        .max(500),
-    }),
-    response: z.object({
-      ok: z.boolean(),
-      deleted: z.number(),
-      notFound: z.number(),
-      files: z.array(
-        z.object({
-          path: z.string(),
-          deleted: z.number(),
-          notFound: z.number(),
-          backupPath: z.string(),
-          error: z.string(),
-        }),
-      ),
-      auditOk: z.boolean().nullable(),
-      auditWarnings: z.array(z.string()),
       error: z.string(),
     }),
   },
@@ -370,96 +251,17 @@ type HookOut = {
   records: Array<{ at: string; label: string; result: string; dryRun: boolean }>;
 };
 
-const MANAGED_ROOT = [
-  "MEMORY.md",
-  "IDENTITY.md",
-  "USER.md",
-  "SOUL.md",
-  "AGENTS.md",
-  "HEARTBEAT.md",
-  "TOOLS.md",
-  "PROACTIVE_PREFERENCES.md",
-];
-const SCRIPT_EXTRA = [
-  "hooks/scripts/side-chat-memory-daily-cleanup.sh",
-  "hooks/scripts/memory-architecture-audit.sh",
-  "hooks/scripts/memory-pending-push-watch.sh",
-  "hooks/scripts/memory-snapshot-daily.sh",
-  "workspace/memory-tools/memory_audit.py",
-  "workspace/side-chat-memory-guard/README.md",
-  "workspace/side-chat-memory-guard/authorized-hashes.txt",
-];
-
-/** Exact extra inventory files (glob categories are matched by pattern). */
-const EXTRA_EXACT = [
-  "workspace/system/system_prompt.md",
-  "assets/onboarding_tour/memory_import.md",
-  "hooks/definitions/side-chat-memory-daily-cleanup.json",
-  "hooks/definitions/memory-architecture-audit.json",
-  "hooks/definitions/memory-pending-push-watch.json",
-  "hooks/definitions/memory-snapshot-daily.json",
-  "hooks/logs/side-chat-memory-daily-cleanup.jsonl",
-  "hooks/logs/memory-architecture-audit.jsonl",
-  "hooks/logs/memory-pending-push-watch.jsonl",
-  "hooks/logs/memory-snapshot-daily.jsonl",
-  "workspace/memory-tools/pending-push.json",
-  "hooks/state/baseline-hashes.txt",
-  "hooks/state/candidates.json",
-  "hooks/state/last-scan-date",
-  ".hermes/memories/MEMORY.md",
-  ".hermes/memories/USER.md",
-  ".hermes/SOUL.md",
-  "config/skills.yaml",
-  "config/home.yaml",
-  "config/workspace-state.json",
-  "user/voice_lifecycle.json",
-  ".MEMORY.md.new",
-  "workspace/your_files/memory-system-reuse-guide.md",
-  "workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py",
-  "workspace/ts-spaces/memory-manager/tools/backup_retention.py",
-];
-
-const EXTRA_PATTERNS: RegExp[] = [
-  /^docs\/[\w./-]+\.md$/,
-  /^dreams\/[\w./-]+\.md$/,
-  /^workspace\/self_improvement\/[\w.-]+\/NOTES\.md$/,
-  /^workspace\/custom-skills\/[\w.-]+\/(SKILL\.md|skill\.yaml)$/,
-  /^workspace\/goals\/[\w.-]+\/GOAL\.md$/,
-  /^workspace\/cron\.d\/minutely\/heartbeat[\w@.:-]*\.md$/,
-  /^workspace\/cron\.d\/minutely\/memory-pending-push-check[\w@.:-]*\.md$/,
-  /^workspace\/cron\.d\/daily\/memory-manager-[\w@.:-]*\.md$/,
-  /^\.hermes\/pending\/memory\/[\w.-]+\.json$/,
-];
-
-function isManagedMd(rel: string): boolean {
-  if (MANAGED_ROOT.includes(rel)) return true;
-  if (/^memory\/topics\/[\w.-]+\.md$/.test(rel)) return true;
-  if (/^memory\/people\/[\w.-]+\.md$/.test(rel)) return true;
-  if (/^memory\/groups\/[\w.-]+\.md$/.test(rel)) return true;
-  if (/^memory\/\d{4}-\d{2}-\d{2}\.md$/.test(rel)) return true;
-  return false;
-}
-
-/** Every inventoried file is readable AND editable in the space. */
-function isInventoried(rel: string): boolean {
-  if (rel.includes("..")) return false;
-  if (isManagedMd(rel)) return true;
-  if (SCRIPT_EXTRA.includes(rel) || EXTRA_EXACT.includes(rel)) return true;
-  return EXTRA_PATTERNS.some((re) => re.test(rel));
-}
-
 /* ---------------- 记忆备份：~/workspace/memory-tools/backups/ ----------------
    Every page edit / organize / modify backs the original file up here
    first. Retention (owner-approved , daily script hook):
    per source keep newest 5, delete >30 days, never the newest copy.
-   Backup names carry
-   the original relative path ("/" encoded as "__", so same-named files
-   like NOTES.md/SKILL.md/GOAL.md stay distinguishable) + timestamp:
-     example-file.md.pre-edit.bak
-     example-preferences.md.pre-edit.bak (older naming)
-     example-topic.md.page-edit.bak
-     MEMORY-backup.md
-     MEMORY-backup.md (older page-edit naming) */
+   Backup names carry the original relative path ("/" encoded as "__",
+   so same-named files like NOTES.md/SKILL.md/GOAL.md stay
+   distinguishable) + UTC timestamp with a microsecond/random suffix
+   (same-second backups cannot overwrite each other) + kind:
+     memory__topics__example.md.20261226-031500-123456.pre-edit.bak
+   Older second-precision and page-edit names still parse (see
+   guessSourceName in pathPolicy.ts). Names may contain Unicode. */
 
 const BACKUP_DIR_REL = "workspace/memory-tools/backups";
 export const BACKUP_DIR_DISPLAY = `~/${BACKUP_DIR_REL}/`;
@@ -467,25 +269,6 @@ export const BACKUP_DIR_DISPLAY = `~/${BACKUP_DIR_REL}/`;
 type BackupOut = {
   name: string; sizeBytes: number; modifiedAt: string; sourcePath: string;
 };
-
-function isBackupName(name: string): boolean {
-  return /^\.?[\w][\w.-]*$/.test(name) && !name.includes("..");
-}
-
-/** Original filename guessed from a backup name, or "" when unrecognized. */
-function guessSourceName(name: string): string {
-  const patterns: Array<[RegExp, (m: RegExpExecArray) => string]> = [
-    [/^(.+)\.\d{8}-\d{6}\..+$/, (m) => (m[1] ?? "").replaceAll("__", "/")],
-    [/^(.+)-\d{4}-\d{2}-\d{2}(?:-\d{2}-\d{2}-\d{2})?-page-edit\.md$/, (m) => `${m[1]}.md`],
-    [/^(.+)-\d{4}-\d{2}-\d{2}-.+\.md$/, (m) => `${m[1]}.md`],
-    [/^(.+)-\d{4}-\d{2}-\d{2}\.md$/, (m) => `${m[1]}.md`],
-  ];
-  for (const [re, build] of patterns) {
-    const m = re.exec(name);
-    if (m) return build(m);
-  }
-  return "";
-}
 
 /** Managed path for a guessed source name, only when the basename is unique. */
 function matchSourcePath(sourceName: string, managedPaths: string[]): string {
@@ -505,10 +288,13 @@ async function listBackups(home: string, managedPaths: string[]): Promise<Backup
   }
   const entries: Array<BackupOut & { mtimeMs: number }> = [];
   for (const name of names) {
-    if (!isBackupName(name)) continue;
+    if (!isAllowedBackupName(name)) continue;
     try {
-      const s = await stat(join(home, BACKUP_DIR_REL, name));
-      if (!s.isFile()) continue;
+      const abs = join(home, BACKUP_DIR_REL, name);
+      const s = await lstat(abs);
+      // A symlinked backup could point anywhere; never list/follow it.
+      if (!s.isFile() || s.isSymbolicLink()) continue;
+      if (!(await realpathWithin(home, abs, BACKUP_DIR_REL))) continue;
       entries.push({
         name,
         sizeBytes: s.size,
@@ -524,10 +310,12 @@ async function listBackups(home: string, managedPaths: string[]): Promise<Backup
   return entries.map(({ mtimeMs: _mtimeMs, ...rest }) => rest);
 }
 
+/** Display formatting only: Asia/Shanghai (UTC+8). Stored/transferred
+    timestamps are UTC ISO8601 with Z; this renders them for the page. */
 function fmtShanghai(epochMs: number): string {
   if (!epochMs) return "";
   return new Date(epochMs).toLocaleString("zh-CN", {
-    timeZone: "UTC",
+    timeZone: "Asia/Shanghai",
     hour12: false,
     year: "numeric",
     month: "2-digit",
@@ -538,18 +326,69 @@ function fmtShanghai(epochMs: number): string {
   });
 }
 
+/**
+ * Resolve `abs` and verify the real path stays inside the owner's home
+ * (and, when `allowedRelDir` is given, inside that subdirectory).
+ * Returns the home-relative real path (POSIX separators), or null when
+ * the target escapes — e.g. an inventoried name that is a symlink to
+ * somewhere outside the inventory/home. Every privileged file read
+ * goes through this before IO (3.3).
+ */
+async function realpathWithin(
+  home: string,
+  abs: string,
+  allowedRelDir?: string,
+): Promise<string | null> {
+  try {
+    const [homeReal, targetReal] = await Promise.all([
+      realpath(home),
+      realpath(abs),
+    ]);
+    const rel = relative(homeReal, targetReal).split(sep).join("/");
+    if (!rel || rel === ".." || rel.startsWith("../")) return null;
+    if (
+      allowedRelDir &&
+      rel !== allowedRelDir &&
+      !rel.startsWith(`${allowedRelDir}/`)
+    ) {
+      return null;
+    }
+    return rel;
+  } catch {
+    return null;
+  }
+}
+
+/** Read an inventoried file only if its real path is still inside the
+    home and still inventoried (or exactly the named path, for listed
+    files whose names fall outside the pattern inventory). */
+async function readInventoriedText(
+  home: string,
+  rel: string,
+): Promise<string | null> {
+  const abs = join(home, rel);
+  const realRel = await realpathWithin(home, abs);
+  if (!realRel || (realRel !== rel && !isInventoried(realRel))) return null;
+  try {
+    return await readFile(abs, "utf8");
+  } catch {
+    return null;
+  }
+}
+
 async function fileInfo(
   home: string,
   rel: string,
   group: string,
   scene: string,
-  readonly = false,
+  readonly?: boolean,
 ): Promise<FileOut | null> {
   try {
     const abs = join(home, rel);
     const s = await stat(abs);
     if (!s.isFile()) return null;
-    const raw = await readFile(abs, "utf8");
+    const raw = await readInventoriedText(home, rel);
+    if (raw === null) return null;
     return {
       path: `~/${rel}`,
       group,
@@ -557,7 +396,8 @@ async function fileInfo(
       sizeBytes: s.size,
       chars: raw.length,
       modifiedAt: fmtShanghai(s.mtimeMs),
-      readonly,
+      // Execution-class scripts are readonly in the inventory (1.3 A).
+      readonly: readonly ?? isReadonlyScriptPath(rel),
       truncated: raw.length > CONTENT_CAP,
       contentHash: createHash("sha256").update(raw, "utf8").digest("hex"),
     };
@@ -590,7 +430,12 @@ function parseRouting(memoryText: string) {
   return { routes, groupOrder };
 }
 
-function runAudit(home: string): Promise<{ ok: boolean | null; output: string; warnings: string[] }> {
+async function runAudit(home: string): Promise<{ ok: boolean | null; output: string; warnings: string[] }> {
+  const scriptRel = "workspace/memory-tools/memory_audit.py";
+  const realRel = await realpathWithin(home, join(home, scriptRel));
+  if (!realRel || (realRel !== scriptRel && !isInventoried(realRel))) {
+    return { ok: null, output: "审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）", warnings: [] };
+  }
   return new Promise((resolve) => {
     execFile(
       "python3",
@@ -631,7 +476,7 @@ const HOOKS = [
     id: "side-chat-memory-daily-cleanup",
     kind: "daily",
     name: "旁聊默认不记忆 + 每日清理",
-    triggerDesc: "每小时纯脚本轮询 · 每天 00:30（UTC）后正式扫一次 · 无异常静默零 AI，有候选才唤醒 Muse 核实清理",
+    triggerDesc: "每小时纯脚本轮询 · 每天 00:30（Asia/Shanghai，UTC+8）后正式扫一次 · 无异常静默零 AI，有候选才唤醒 Muse 核实清理",
     scriptPath: "~/hooks/scripts/side-chat-memory-daily-cleanup.sh",
     extraPaths: [
       "~/workspace/side-chat-memory-guard/README.md",
@@ -645,7 +490,7 @@ const HOOKS = [
     id: "memory-architecture-audit",
     kind: "daily",
     name: "记忆架构审计",
-    triggerDesc: "每小时纯脚本轮询 · 每天 01:10（UTC）后正式扫一次 · 跑 memory_audit.py，干净静默，有新告警才唤醒 Muse",
+    triggerDesc: "每小时纯脚本轮询 · 每天 01:10（Asia/Shanghai，UTC+8）后正式扫一次 · 跑 memory_audit.py，干净静默，有新告警才唤醒 Muse",
     scriptPath: "~/hooks/scripts/memory-architecture-audit.sh",
     extraPaths: [
       "~/workspace/memory-tools/memory_audit.py",
@@ -671,7 +516,7 @@ const HOOKS = [
     id: "memory-snapshot-daily",
     kind: "daily",
     name: "每日快照采集与维护（纯脚本）",
-    triggerDesc: "每小时纯脚本轮询 · 每天 02:20（UTC）后采集一次快照到 ~/workspace/memory-tools/memory-snapshot.json（零 AI，打开空间/手动同步时增量导入，只传变化文件），同时执行备份保留（每源文件留最近 5 份、超 30 天清理、最新一份永不删）与记忆钩子日志轮转（保留最近 500 行）；成功静默，失败才唤醒 Muse",
+    triggerDesc: "每小时纯脚本轮询 · 每天 02:20（Asia/Shanghai，UTC+8）后采集一次快照到 ~/workspace/memory-tools/memory-snapshot.json（零 AI，打开空间/手动同步时增量导入，只传变化文件），同时执行备份保留（每源文件留最近 5 份、超 30 天清理、最新一份永不删）与记忆钩子日志轮转（保留最近 500 行）；成功静默，失败才唤醒 Muse",
     scriptPath: "~/hooks/scripts/memory-snapshot-daily.sh",
     extraPaths: [
       "~/workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py",
@@ -691,7 +536,16 @@ function classifyRecord(hookId: string, row: LogRow): { label: string; result: s
   );
   const hasCandidates = typeof payload.candidates === "number" || Array.isArray(payload.candidates);
   const hasWarnings = typeof payload.warnings === "number";
-  const formal = isFormalLog || hasCandidates || hasWarnings || row.outcome === "wake";
+  const auditFailed =
+    hookId === "memory-architecture-audit" &&
+    (row.outcome === "failed" ||
+      row.outcome === "error" ||
+      (typeof payload.error === "string" && payload.error !== "") ||
+      payload.ok === false ||
+      /audit[^.]*\b(fail|failed|failure|error)\b|审计(执行)?失败/i.test(row.reason ?? "") ||
+      messages.some((m) => /audit[^.]*\b(fail|failed|failure|error)\b|审计(执行)?失败/i.test(m)));
+  const formal =
+    isFormalLog || hasCandidates || hasWarnings || auditFailed || row.outcome === "wake";
 
   let result = "";
   if (hookId === "side-chat-memory-daily-cleanup") {
@@ -723,6 +577,14 @@ function classifyRecord(hookId: string, row: LogRow): { label: string; result: s
           ? "无待推送，静默零 AI"
           : `待推送 ${payload.count} 条${row.outcome === "wake" ? "，已唤醒主代理推送到主聊天" : ""}`;
     }
+  } else if (auditFailed) {
+    // The audit itself failed to execute — distinct from "ran and
+    // found warnings"; never report it as clean or as a warning count.
+    const detail =
+      typeof payload.error === "string" && payload.error
+        ? payload.error
+        : (row.reason ?? "");
+    result = `审计执行失败，已唤醒 Muse 处理${detail ? `：${detail}` : ""}`;
   } else {
     if (typeof payload.warnings === "number") {
       result = payload.warnings === 0 ? "审计干净，告警 0" : `审计告警 ${payload.warnings} 条，已唤醒 Muse 处理`;
@@ -744,6 +606,9 @@ function classifyRecord(hookId: string, row: LogRow): { label: string; result: s
       "baseline established; pre-existing entries not retroactively cleaned": "已建立基线，部署前条目不回溯清理",
       "no unauthorized side-chat memory candidates": "无疑似未授权旁聊记忆候选",
       "memory architecture audit clean": "审计干净，告警 0",
+      "memory architecture audit failed": "审计执行失败，已唤醒 Muse 处理",
+      "audit script failed": "审计执行失败，已唤醒 Muse 处理",
+      "memory architecture audit error": "审计执行失败，已唤醒 Muse 处理",
       "side-chat memory cleanup candidates found": "发现候选，已唤醒 Muse 核实",
       "memory architecture audit warnings": "审计有告警，已唤醒 Muse 处理",
       "no pending pushes": "无待推送，静默零 AI",
@@ -782,8 +647,12 @@ async function readHook(home: string, def: (typeof HOOKS)[number]): Promise<Hook
   let enabled: boolean | null = null;
   let pollIntervalSecs = 3600;
   try {
+    const defRel = `hooks/definitions/${def.id}.json`;
+    if (!(await realpathWithin(home, join(home, defRel), "hooks/definitions"))) {
+      throw new Error("hook definition realpath outside hooks/definitions");
+    }
     const raw = JSON.parse(
-      await readFile(join(home, `hooks/definitions/${def.id}.json`), "utf8"),
+      await readFile(join(home, defRel), "utf8"),
     ) as Record<string, unknown>;
     if (typeof raw.enabled === "boolean") enabled = raw.enabled;
     if (typeof raw.poll_interval_secs === "number") pollIntervalSecs = raw.poll_interval_secs;
@@ -793,7 +662,11 @@ async function readHook(home: string, def: (typeof HOOKS)[number]): Promise<Hook
 
   let rows: LogRow[] = [];
   try {
-    const text = await readFile(join(home, `hooks/logs/${def.id}.jsonl`), "utf8");
+    const logRel = `hooks/logs/${def.id}.jsonl`;
+    if (!(await realpathWithin(home, join(home, logRel), "hooks/logs"))) {
+      throw new Error("hook log realpath outside hooks/logs");
+    }
+    const text = await readFile(join(home, logRel), "utf8");
     rows = text
       .split("\n")
       .filter(Boolean)
@@ -848,12 +721,7 @@ async function readHook(home: string, def: (typeof HOOKS)[number]): Promise<Hook
 }
 
 async function listManagedFiles(home: string) {
-  let memoryText = "";
-  try {
-    memoryText = await readFile(join(home, "MEMORY.md"), "utf8");
-  } catch {
-    memoryText = "";
-  }
+  const memoryText = (await readInventoriedText(home, "MEMORY.md")) ?? "";
   const { routes, groupOrder } = parseRouting(memoryText);
   const files: Array<FileOut> = [];
   const seen = new Set<string>();
@@ -920,7 +788,7 @@ async function listManagedFiles(home: string) {
 
   // Extra inventory categories — mirror of EXTRA_CATEGORIES in
   // tools/collect_memory_snapshot.py. Each kind gets its own category;
-  // everything is editable, secrets are never listed.
+  // scripts are readonly, secrets are never listed.
   async function walkMd(relDir: string): Promise<string[]> {
     const out: string[] = [];
     async function rec(dir: string) {
@@ -1065,15 +933,16 @@ async function listManagedFiles(home: string) {
     },
     {
       group: "记忆方案与采集工具",
-      scene: "记忆方案文档与快照采集脚本（修改前自动备份）",
+      scene: "记忆方案文档与快照采集脚本（脚本只读不可编辑）",
       rels: [
         "workspace/your_files/memory-system-reuse-guide.md",
         "workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py",
+        "workspace/ts-spaces/memory-manager/tools/backup_retention.py",
       ],
     },
     {
       group: "脚本与守卫",
-      scene: "记忆清理/审计脚本与守卫（可编辑；改坏会影响定时清理与审计，修改前自动备份）",
+      scene: "记忆清理/审计脚本与守卫（只读不可编辑；改坏会影响定时清理与审计）",
       rels: SCRIPT_EXTRA,
     },
   ];
@@ -1101,6 +970,19 @@ async function listManagedFiles(home: string) {
     dailyCount: daily.length,
     peopleCount: people.filter((n) => n !== "INDEX.md").length,
   };
+}
+
+/** Parse a snapshot capturedAt: UTC ISO8601 with Z (current), or the
+    legacy "YYYY/MM/DD HH:mm:ss" Asia/Shanghai wall time. NaN if neither. */
+function parseCapturedAtMs(value: string): number {
+  if (!value) return Number.NaN;
+  if (value.includes("T")) return Date.parse(value);
+  const m = /^(\d{4})\/(\d{2})\/(\d{2}) (\d{2}):(\d{2}):(\d{2})$/.exec(value);
+  if (!m) return Number.NaN;
+  return (
+    Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6])) -
+    8 * 3600_000
+  );
 }
 
 export const handlers = definePrivilegedHandlers(Contracts, {
@@ -1149,13 +1031,20 @@ export const handlers = definePrivilegedHandlers(Contracts, {
 
   readMemoryFile: async ({ path }) => {
     const home = await resolveHome();
-    const rel = path.replace(/^~\//, "");
-    if (!isInventoried(rel)) {
+    const canonical = normalizeManagedPath(path);
+    if (!canonical) {
       return { path, content: "", sizeBytes: 0, modifiedAt: "", readonly: true, error: "这个路径不在记忆管理范围内，不能打开。" };
     }
+    const rel = canonical.slice(2);
     try {
       const abs = join(home, rel);
-      const [raw, s] = await Promise.all([readFile(abs, "utf8"), stat(abs)]);
+      const [raw, s] = await Promise.all([
+        readInventoriedText(home, rel),
+        stat(abs),
+      ]);
+      if (raw === null) {
+        return { path, content: "", sizeBytes: 0, modifiedAt: "", readonly: true, error: "这个路径不在记忆管理范围内，不能打开。" };
+      }
       const truncated = raw.length > CONTENT_CAP;
       const marker = `\n\n[空间快照截断：全文 ${raw.length} 字，只带入部分内容，此文件不能在空间里编辑，以免保存时丢失其余部分。]\n`;
       return {
@@ -1167,111 +1056,11 @@ export const handlers = definePrivilegedHandlers(Contracts, {
           : raw,
         sizeBytes: s.size,
         modifiedAt: fmtShanghai(s.mtimeMs),
-        readonly: false,
+        readonly: isReadonlyScriptPath(rel),
         error: "",
       };
     } catch (e) {
-      return { path, content: "", sizeBytes: 0, modifiedAt: "", readonly: false, error: `打开失败：${e instanceof Error ? e.message : String(e)}` };
-    }
-  },
-
-  writeMemoryFile: async ({ path, content }) => {
-    const home = await resolveHome();
-    const rel = path.replace(/^~\//, "");
-    const noBackup = { backupPath: "", backupName: "", backupSizeBytes: 0, backupModifiedAt: "" };
-    if (!isInventoried(rel)) {
-      return { ok: false, ...noBackup, sizeBytes: 0, modifiedAt: "", error: "这个路径不在可编辑的记忆文件范围内。" };
-    }
-    try {
-      const abs = join(home, rel);
-      const backupDir = join(home, BACKUP_DIR_REL);
-      await mkdir(backupDir, { recursive: true });
-      // <原文件相对路径，/ 编码为 __>.<YYYYMMDD-HHMMSS>.pre-edit.bak — the
-      // space parses this back to the exact source file for 记忆备份/restore,
-      // so same-named files (NOTES.md/SKILL.md/GOAL.md) stay distinguishable.
-      const stamp = new Date()
-        .toLocaleString("sv-SE", { timeZone: "UTC", hour12: false })
-        .replace(/[-: ]/g, "")
-        .replace(/^(\d{8})(\d{6})$/, "$1-$2");
-      const backupName = `${rel.replaceAll("/", "__")}.${stamp}.pre-edit.bak`;
-      let backup = noBackup;
-      try {
-        const old = await readFile(abs, "utf8");
-        await writeFile(join(backupDir, backupName), old, "utf8");
-        const bs = await stat(join(backupDir, backupName));
-        backup = {
-          backupPath: `~/workspace/memory-tools/backups/${backupName}`,
-          backupName,
-          backupSizeBytes: bs.size,
-          backupModifiedAt: fmtShanghai(bs.mtimeMs),
-        };
-      } catch {
-        backup = noBackup;
-      }
-      await writeFile(abs, content, "utf8");
-      const s = await stat(abs);
-      return { ok: true, ...backup, sizeBytes: s.size, modifiedAt: fmtShanghai(s.mtimeMs), error: "" };
-    } catch (e) {
-      return { ok: false, ...noBackup, sizeBytes: 0, modifiedAt: "", error: `保存失败：${e instanceof Error ? e.message : String(e)}` };
-    }
-  },
-
-  deleteMemoryFile: async ({ path }) => {
-    const home = await resolveHome();
-    const rel = path.replace(/^~\//, "");
-    const noBackup = { backupPath: "", backupName: "", backupSizeBytes: 0, backupModifiedAt: "" };
-    if (!isInventoried(rel)) {
-      return { ok: false, ...noBackup, error: "这个路径不在记忆管理范围内，未删除。" };
-    }
-    try {
-      const abs = join(home, rel);
-      const s = await stat(abs);
-      if (!s.isFile()) {
-        return { ok: false, ...noBackup, error: "目标不是文件，未删除。" };
-      }
-      // Backup first; a failed backup aborts the delete (never lose
-      // the only copy). Same naming as edits so 记忆备份 can restore.
-      const backupDir = join(home, BACKUP_DIR_REL);
-      await mkdir(backupDir, { recursive: true });
-      const stamp = new Date()
-        .toLocaleString("sv-SE", { timeZone: "UTC", hour12: false })
-        .replace(/[-: ]/g, "")
-        .replace(/^(\d{8})(\d{6})$/, "$1-$2");
-      const backupName = `${rel.replaceAll("/", "__")}.${stamp}.pre-edit.bak`;
-      const original = await readFile(abs);
-      await writeFile(join(backupDir, backupName), original);
-      const bs = await stat(join(backupDir, backupName));
-      if (bs.size !== original.length) {
-        return { ok: false, ...noBackup, error: "备份写入不完整，已中止删除，原文件未动。" };
-      }
-      await unlink(abs);
-      // Readback verification: the file must really be gone.
-      let gone = false;
-      try {
-        await access(abs);
-      } catch {
-        gone = true;
-      }
-      if (!gone) {
-        return {
-          ok: false,
-          backupPath: `~/workspace/memory-tools/backups/${backupName}`,
-          backupName,
-          backupSizeBytes: bs.size,
-          backupModifiedAt: fmtShanghai(bs.mtimeMs),
-          error: "删除后回读发现文件仍在，删除未生效（备份已生成）。",
-        };
-      }
-      return {
-        ok: true,
-        backupPath: `~/workspace/memory-tools/backups/${backupName}`,
-        backupName,
-        backupSizeBytes: bs.size,
-        backupModifiedAt: fmtShanghai(bs.mtimeMs),
-        error: "",
-      };
-    } catch (e) {
-      return { ok: false, ...noBackup, error: `删除失败，原文件未动：${e instanceof Error ? e.message : String(e)}` };
+      return { path, content: "", sizeBytes: 0, modifiedAt: "", readonly: isReadonlyScriptPath(rel), error: `打开失败：${e instanceof Error ? e.message : String(e)}` };
     }
   },
 
@@ -1305,6 +1094,15 @@ export const handlers = definePrivilegedHandlers(Contracts, {
     for (const home of homeCandidates()) {
       let handle;
       try {
+        // Symlink escape check: the real path must stay inside one of
+        // the allowed image directories of this home candidate.
+        const realRel = await realpathWithin(home, join(home, rel));
+        if (
+          !realRel ||
+          !/^(workspace\/your_files|workspace\/user|user\/media_library\/image)\/.+\.(jpe?g|png|gif|webp)$/i.test(realRel)
+        ) {
+          continue;
+        }
         handle = await open(join(home, rel), "r");
         const s = await handle.stat();
         if (!s.isFile()) continue;
@@ -1329,14 +1127,22 @@ export const handlers = definePrivilegedHandlers(Contracts, {
   },
   readBackupFile: async ({ name }) => {
     const home = await resolveHome();
-    if (!isBackupName(name)) {
-      return { name, content: "", sizeBytes: 0, modifiedAt: "", sourcePath: "", error: "备份文件名不合法。" };
-    }
+    const fail = (error: string) => ({
+      name, content: "", sizeBytes: 0, modifiedAt: "", sourcePath: "",
+      truncated: false, error,
+    });
+    if (!isAllowedBackupName(name)) return fail("备份文件名不合法。");
     try {
       const abs = join(home, BACKUP_DIR_REL, name);
-      const [content, s, listed] = await Promise.all([
+      const s = await lstat(abs);
+      if (!s.isFile() || s.isSymbolicLink()) {
+        return fail("备份不是普通文件（或为符号链接），已拒绝打开。");
+      }
+      if (!(await realpathWithin(home, abs, BACKUP_DIR_REL))) {
+        return fail("备份真实路径不在备份目录内，已拒绝打开。");
+      }
+      const [content, listed] = await Promise.all([
         readFile(abs, "utf8"),
-        stat(abs),
         listManagedFiles(home),
       ]);
       return {
@@ -1348,63 +1154,15 @@ export const handlers = definePrivilegedHandlers(Contracts, {
           guessSourceName(name),
           listed.files.map((f) => f.path),
         ),
+        // Consistent with the 1,000,000-char slice above: a larger
+        // backup is truncated and must never be restored from here.
+        truncated: s.size > 1_000_000,
         error: "",
       };
     } catch (e) {
-      return { name, content: "", sizeBytes: 0, modifiedAt: "", sourcePath: "", error: `打开备份失败：${e instanceof Error ? e.message : String(e)}` };
+      return fail(`打开备份失败：${e instanceof Error ? e.message : String(e)}`);
     }
   },
-
-  deleteBackupFiles: async ({ names, all }) => {
-    const home = await resolveHome();
-    try {
-      const targets = all
-        ? (await readdir(join(home, BACKUP_DIR_REL))).filter(isBackupName)
-        : names.filter(isBackupName);
-      const deleted: string[] = [];
-      const failed: string[] = [];
-      for (const name of targets) {
-        try {
-          const abs = join(home, BACKUP_DIR_REL, name);
-          const s = await stat(abs);
-          if (!s.isFile()) {
-            failed.push(name);
-            continue;
-          }
-          await unlink(abs);
-          deleted.push(name);
-        } catch {
-          failed.push(name);
-        }
-      }
-      return { ok: true, deleted, failed, error: "" };
-    } catch (e) {
-      return { ok: false, deleted: [], failed: [], error: `删除备份失败：${e instanceof Error ? e.message : String(e)}` };
-    }
-  },
-
-  writePendingMirror: async ({ count, ids }) => {
-    const home = await resolveHome();
-    try {
-      const dir = join(home, "workspace/memory-tools");
-      await mkdir(dir, { recursive: true });
-      const target = join(dir, "pending-push.json");
-      const tmp = join(dir, `.pending-push.json.tmp-${process.pid}`);
-      // Count + ids + timestamp only — never conclusion text. The
-      // timestamp lets the watch hook detect a stale/corrupt mirror
-      // and wake the main agent once to re-sync (self-heal).
-      await writeFile(
-        tmp,
-        `${JSON.stringify({ count, ids, updatedAt: new Date().toISOString() })}\n`,
-        "utf8",
-      );
-      await rename(tmp, target);
-      return { ok: true, error: "" };
-    } catch (e) {
-      return { ok: false, error: `待推送镜像写入失败：${e instanceof Error ? e.message : String(e)}` };
-    }
-  },
-
 
   readCollectedSnapshot: async ({ sinceCapturedAt, knownHashes, knownBackups }) => {
     const empty = {
@@ -1432,7 +1190,17 @@ export const handlers = definePrivilegedHandlers(Contracts, {
     const home = await resolveHome();
     let raw: string;
     try {
-      raw = await readFile(join(home, "workspace/memory-tools/memory-snapshot.json"), "utf8");
+      const snapshotAbs = join(home, "workspace/memory-tools/memory-snapshot.json");
+      if (!(await realpathWithin(home, snapshotAbs, "workspace/memory-tools"))) {
+        return { ...empty, error: "每日脚本采集的快照文件真实路径不在 ~/workspace/memory-tools/ 内，已拒绝导入。" };
+      }
+      const s = await stat(snapshotAbs);
+      // Collector caps its output at 8 MB; anything far beyond that is
+      // not a snapshot we should pull across the channel.
+      if (s.size > 16 * 1024 * 1024) {
+        return { ...empty, error: `每日脚本采集的快照文件过大（${(s.size / 1024 / 1024).toFixed(1)} MB），已拒绝导入。` };
+      }
+      raw = await readFile(snapshotAbs, "utf8");
     } catch (e) {
       return { ...empty, error: `读不到每日脚本采集的快照文件：${e instanceof Error ? e.message : String(e)}` };
     }
@@ -1447,45 +1215,84 @@ export const handlers = definePrivilegedHandlers(Contracts, {
     if (!capturedAt || filesIn.length === 0 || typeof data.memoryChars !== "number" || data.memoryChars <= 0) {
       return { ...empty, error: "每日脚本采集的快照为空或不完整，已拒绝导入。" };
     }
-    // Same or older capture than the server already stores: transfer nothing.
-    if (sinceCapturedAt && capturedAt <= sinceCapturedAt) {
+    if (filesIn.length > 2000) {
+      return { ...empty, error: `每日脚本采集的快照文件数 ${filesIn.length} 超过上限 2000，已拒绝导入。` };
+    }
+    // Same or older capture than the server already stores: transfer
+    // nothing. Compare as instants (UTC ISO8601 Z), not raw strings, so
+    // legacy-format stored values still compare correctly.
+    const capturedMs = parseCapturedAtMs(capturedAt);
+    const sinceMs = parseCapturedAtMs(sinceCapturedAt);
+    if (
+      sinceCapturedAt &&
+      (Number.isFinite(capturedMs) && Number.isFinite(sinceMs)
+        ? capturedMs <= sinceMs
+        : capturedAt <= sinceCapturedAt)
+    ) {
       return { ...empty, ok: true, unchanged: true, capturedAt };
     }
     const known = new Map(knownHashes.map((k) => [k.path, k.hash]));
     const knownBackupSet = new Set(knownBackups);
     const str = (v: unknown) => (typeof v === "string" ? v : "");
     const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
-    const files = filesIn.flatMap((f) => {
-      if (!f || typeof f !== "object") return [];
+    const files: typeof empty.files = [];
+    let responseChars = 0;
+    for (const f of filesIn) {
+      if (!f || typeof f !== "object") {
+        return { ...empty, error: "每日脚本采集的快照含非法文件条目，已整份拒绝导入。" };
+      }
       const r = f as Record<string, unknown>;
       const path = str(r.path);
-      if (!path) return [];
+      // Any path outside the managed inventory rejects the whole
+      // snapshot, naming the offending path (1.2).
+      if (!path || normalizeManagedPath(path) !== path) {
+        return { ...empty, error: `每日脚本采集的快照含管理范围外路径 ${path || "(空)"}，已整份拒绝导入。` };
+      }
       const contentHash = str(r.contentHash);
       const changed = !contentHash || known.get(path) !== contentHash;
-      return [{
+      const content = changed ? str(r.content) : "";
+      responseChars += content.length;
+      files.push({
         path, group: str(r.group), scene: str(r.scene),
         sizeBytes: num(r.sizeBytes), chars: num(r.chars),
-        modifiedAt: str(r.modifiedAt), readonly: r.readonly === true,
+        modifiedAt: str(r.modifiedAt),
+        readonly: r.readonly === true || isReadonlyScriptPath(path),
         truncated: r.truncated === true, contentHash,
         // Incremental: unchanged files carry no content across the channel.
-        content: changed ? str(r.content) : "",
+        content,
         changed,
-      }];
-    });
+      });
+    }
     const backupsIn = Array.isArray(data.backups) ? data.backups : [];
-    const backups = backupsIn.flatMap((b) => {
-      if (!b || typeof b !== "object") return [];
+    if (backupsIn.length > 1000) {
+      return { ...empty, error: `每日脚本采集的快照备份数 ${backupsIn.length} 超过上限 1000，已拒绝导入。` };
+    }
+    const backups: typeof empty.backups = [];
+    for (const b of backupsIn) {
+      if (!b || typeof b !== "object") {
+        return { ...empty, error: "每日脚本采集的快照含非法备份条目，已整份拒绝导入。" };
+      }
       const r = b as Record<string, unknown>;
       const name = str(r.name);
-      if (!name) return [];
+      const sourcePath = str(r.sourcePath);
+      if (!isAllowedSnapshotBackup(name, sourcePath)) {
+        return { ...empty, error: `每日脚本采集的快照含非法备份条目 ${name || "(空)"}（源路径 ${sourcePath || "(空)"}），已整份拒绝导入。` };
+      }
       const changed = !knownBackupSet.has(name);
-      return [{
+      const content = changed ? str(r.content) : "";
+      responseChars += content.length;
+      backups.push({
         name, sizeBytes: num(r.sizeBytes), modifiedAt: str(r.modifiedAt),
-        sourcePath: str(r.sourcePath), truncated: r.truncated === true,
-        content: changed ? str(r.content) : "",
+        sourcePath, truncated: r.truncated === true,
+        content,
         changed,
-      }];
-    });
+      });
+    }
+    // Response size cap: changed content crossing the channel stays
+    // bounded even if the collector file itself was within limits.
+    if (responseChars > 8_000_000) {
+      return { ...empty, error: `每日脚本采集的快照变化内容过大（约 ${(responseChars / 1024 / 1024).toFixed(1)} MB），已拒绝导入。` };
+    }
     const hooksIn = Array.isArray(data.hooks) ? data.hooks : [];
     const hooks = hooksIn.flatMap((h) => {
       if (!h || typeof h !== "object") return [];
@@ -1522,183 +1329,6 @@ export const handlers = definePrivilegedHandlers(Contracts, {
     };
   },
 
-  writeRestrictionWhitelist: async ({ entries }) => {
-    const home = await resolveHome();
-    try {
-      const dir = join(home, "workspace/memory-tools");
-      await mkdir(dir, { recursive: true });
-      const target = join(dir, "restriction-whitelist.json");
-      const tmp = join(dir, `.restriction-whitelist.json.tmp-${process.pid}`);
-      const payload = {
-        version: 1,
-        source: "memory-manager restriction whitelist (user-confirmed in UI)",
-        updatedAt: new Date().toISOString(),
-        count: entries.length,
-        hashes: entries.map((e) => e.hash),
-        entries,
-      };
-      await writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
-      await rename(tmp, target);
-      // Readback verification: valid JSON, count/hashes/entries agree
-      // with what was written. A mismatch is reported, never hidden.
-      const back = JSON.parse(await readFile(target, "utf8")) as {
-        count?: unknown;
-        hashes?: unknown;
-        entries?: unknown;
-      };
-      const hashes = Array.isArray(back.hashes) ? back.hashes : [];
-      const backEntries = Array.isArray(back.entries) ? back.entries : [];
-      const verified =
-        back.count === entries.length &&
-        hashes.length === entries.length &&
-        backEntries.length === entries.length &&
-        entries.every((e, i) => hashes[i] === e.hash);
-      if (!verified) {
-        return { ok: false, error: "白名单文件回读验证不一致。", count: entries.length };
-      }
-      return { ok: true, error: "", count: entries.length };
-    } catch (e) {
-      return {
-        ok: false,
-        error: `白名单文件直写失败：${e instanceof Error ? e.message : String(e)}`,
-        count: entries.length,
-      };
-    }
-  },
-
-  setHookEnabled: async ({ hookId, enabled }) => {
-    const home = await resolveHome();
-    try {
-      const target = join(home, `hooks/definitions/${hookId}.json`);
-      const raw = JSON.parse(await readFile(target, "utf8")) as Record<string, unknown>;
-      if (raw.id !== hookId) {
-        return { ok: false, enabled: null, error: `钩子定义 id 不匹配（${String(raw.id)}），未改动。` };
-      }
-      raw.enabled = enabled;
-      raw.updated_at_ms = Date.now();
-      const tmp = join(home, `hooks/definitions/.${hookId}.json.tmp-${process.pid}`);
-      await writeFile(tmp, `${JSON.stringify(raw, null, 2)}\n`, "utf8");
-      await rename(tmp, target);
-      const back = JSON.parse(await readFile(target, "utf8")) as Record<string, unknown>;
-      if (back.enabled !== enabled) {
-        return { ok: false, enabled: typeof back.enabled === "boolean" ? back.enabled : null, error: "钩子定义回读验证不一致。" };
-      }
-      return { ok: true, enabled, error: "" };
-    } catch (e) {
-      return { ok: false, enabled: null, error: `钩子启停直写失败：${e instanceof Error ? e.message : String(e)}` };
-    }
-  },
-
-  deleteRestrictionLines: async ({ items }) => {
-    const home = await resolveHome();
-    const byPath = new Map<string, typeof items>();
-    for (const it of items) {
-      const list = byPath.get(it.path);
-      if (list) list.push(it);
-      else byPath.set(it.path, [it]);
-    }
-    const files: Array<{ path: string; deleted: number; notFound: number; backupPath: string; error: string }> = [];
-    let deletedTotal = 0;
-    let notFoundTotal = 0;
-    for (const [path, fileItems] of byPath) {
-      const rel = path.replace(/^~\//, "");
-      if (!isInventoried(rel)) {
-        files.push({ path, deleted: 0, notFound: fileItems.length, backupPath: "", error: "不在记忆管理范围内，未删除。" });
-        notFoundTotal += fileItems.length;
-        continue;
-      }
-      try {
-        const abs = join(home, rel);
-        const original = await readFile(abs, "utf8");
-        const lines = original.split("\n");
-        const removeIdx = new Set<number>();
-        let deleted = 0;
-        let notFound = 0;
-        for (const it of fileItems) {
-          // Exact trimmed-text match (scan text is trim+slice(2000));
-          // repeats resolve to the occurrence nearest the scanned line.
-          let best = -1;
-          let bestDist = Number.POSITIVE_INFINITY;
-          for (let i = 0; i < lines.length; i++) {
-            if (removeIdx.has(i)) continue;
-            const line = lines[i] ?? "";
-            if (line.trim().slice(0, 2000) !== it.text) continue;
-            const dist = Math.abs(i + 1 - it.line);
-            if (dist < bestDist) {
-              bestDist = dist;
-              best = i;
-            }
-          }
-          if (best < 0) {
-            notFound += 1;
-            continue;
-          }
-          removeIdx.add(best);
-          deleted += 1;
-          // Conservative subordinate lines only: indented
-          // quote/claim/source continuations directly below.
-          for (let j = best + 1; j < lines.length; j++) {
-            const sub = lines[j] ?? "";
-            if (/^\s+(quote|claim|sources?|原文|来源)\s*[:：]/i.test(sub)) removeIdx.add(j);
-            else break;
-          }
-        }
-        if (deleted === 0) {
-          files.push({ path, deleted: 0, notFound, backupPath: "", error: "" });
-          notFoundTotal += notFound;
-          continue;
-        }
-        const backupDir = join(home, BACKUP_DIR_REL);
-        await mkdir(backupDir, { recursive: true });
-        const stamp = new Date()
-          .toLocaleString("sv-SE", { timeZone: "UTC", hour12: false })
-          .replace(/[-: ]/g, "")
-          .replace(/^(\d{8})(\d{6})$/, "$1-$2");
-        const backupName = `${rel.replaceAll("/", "__")}.${stamp}.pre-edit.bak`;
-        await writeFile(join(backupDir, backupName), original, "utf8");
-        const kept = lines.filter((_, i) => !removeIdx.has(i));
-        const tmp = `${abs}.tmp-${process.pid}`;
-        await writeFile(tmp, kept.join("\n"), "utf8");
-        await rename(tmp, abs);
-        // Readback verification: each deleted text's occurrence count
-        // must drop by exactly the number deleted for that text.
-        const back = await readFile(abs, "utf8");
-        const countOf = (text: string, target: string) =>
-          text.split("\n").filter((l) => l.trim().slice(0, 2000) === target).length;
-        const perText = new Map<string, number>();
-        for (const it of fileItems) perText.set(it.text, (perText.get(it.text) ?? 0) + 1);
-        let verified = true;
-        for (const [text, wanted] of perText) {
-          const gone = countOf(original, text) - countOf(back, text);
-          if (gone < 0 || gone > wanted) verified = false;
-        }
-        files.push({
-          path,
-          deleted,
-          notFound,
-          backupPath: `~/workspace/memory-tools/backups/${backupName}`,
-          error: verified ? "" : "回读验证异常：删除后原文计数不符合预期，请查看备份核对。",
-        });
-        deletedTotal += deleted;
-        notFoundTotal += notFound;
-      } catch (e) {
-        files.push({ path, deleted: 0, notFound: fileItems.length, backupPath: "", error: `删除失败：${e instanceof Error ? e.message : String(e)}` });
-        notFoundTotal += fileItems.length;
-      }
-    }
-    const audit = deletedTotal > 0 ? await runAudit(home) : { ok: null, output: "", warnings: [] as string[] };
-    const anyError = files.some((f) => f.error);
-    return {
-      ok: deletedTotal > 0 || !anyError,
-      deleted: deletedTotal,
-      notFound: notFoundTotal,
-      files,
-      auditOk: audit.ok,
-      auditWarnings: audit.warnings,
-      error: anyError && deletedTotal === 0 ? "未能删除任何条目，详见各文件结果。" : "",
-    };
-  },
-
   searchMemoryFiles: async ({ keyword }) => {
     const home = await resolveHome();
     try {
@@ -1708,12 +1338,8 @@ export const handlers = definePrivilegedHandlers(Contracts, {
       let total = 0;
       for (const f of files) {
         const rel = f.path.replace(/^~\//, "");
-        let text = "";
-        try {
-          text = await readFile(join(home, rel), "utf8");
-        } catch {
-          continue;
-        }
+        const text = await readInventoriedText(home, rel);
+        if (text === null) continue;
         const lines = text.split("\n");
         for (let i = 0; i < lines.length; i++) {
           const line = lines[i] ?? "";

@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [ -z "${HATCH_HOOK_RUNTIME:-}" ] || [ ! -f "$HATCH_HOOK_RUNTIME" ]; then
+  echo "fail: HATCH_HOOK_RUNTIME missing or unreadable" >&2
+  exit 2
+fi
+source "$HATCH_HOOK_RUNTIME"
+for tool in date jq python3; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "fail: required tool missing: $tool" >&2
+    log "hook dependency missing" "{\"tool\":\"$tool\",\"hook\":\"memory-architecture-audit\"}" || true
+    wake "hook dependency missing: $tool" "{\"tool\":\"$tool\",\"hook\":\"memory-architecture-audit\"}"
+    exit 0
+  fi
+done
+
+# Memory architecture daily audit. Polls hourly, formally scans once
+# per Asia/Shanghai calendar day after 01:10. Script-only, zero AI
+# when clean; wakes an agent only on new/changed warnings (same
+# warnings re-remind at most every 7 days) or on execution failure.
+# Payload carries warning types/locations only, never memory content.
+#
+# Exit-code contract of memory_audit.py: 0 = clean, 1 = warnings
+# (with "- ..." lines). Anything else — exit 2+, exit 1 without
+# warning lines, missing script, or output containing "错误:" — is an
+# execution failure, reported distinctly from warnings.
+
+TODAY="$(TZ=Asia/Shanghai date +%F)"
+NOW_HM="$(TZ=Asia/Shanghai date +%H%M)"
+STATE_DIR="${HATCH_HOOK_STATE_DIR:-$HOME/hooks/state/memory-architecture-audit}"
+mkdir -p "$STATE_DIR"
+LAST_SCAN_FILE="$STATE_DIR/last-scan-date"
+LAST_WAKE_FILE="$STATE_DIR/last-wake.json"
+DRY="${HATCH_HOOK_DRY_RUN:-0}"
+
+if [ "$DRY" != "1" ]; then
+  if [ -f "$LAST_SCAN_FILE" ] && [ "$(cat "$LAST_SCAN_FILE")" = "$TODAY" ]; then
+    silent "already scanned today" "{\"date\":\"$TODAY\"}"
+    exit 0
+  fi
+  if [ "$NOW_HM" -lt 0110 ]; then
+    silent "before daily scan window" "{\"date\":\"$TODAY\"}"
+    exit 0
+  fi
+fi
+
+AUDIT="$HOME/workspace/memory-tools/memory_audit.py"
+if [ ! -f "$AUDIT" ]; then
+  OUTPUT="错误: 审计脚本不存在（~/workspace/memory-tools/memory_audit.py）"
+  STATUS=2
+else
+  set +e
+  OUTPUT="$(python3 "$AUDIT" 2>&1)"
+  STATUS=$?
+  set -e
+fi
+
+WARNINGS_JSON="$(printf '%s\n' "$OUTPUT" | python3 -c '
+import json, sys
+lines = [l.strip()[2:] for l in sys.stdin if l.strip().startswith("- ")]
+print(json.dumps(lines, ensure_ascii=False))
+')"
+COUNT="$(printf '%s' "$WARNINGS_JSON" | jq 'length')"
+case "$COUNT" in ''|*[!0-9]*) COUNT=0 ;; esac
+
+IS_FAILURE=0
+if [ "$STATUS" -ne 0 ] && [ "$STATUS" -ne 1 ]; then
+  IS_FAILURE=1
+elif [ "$STATUS" -eq 1 ] && [ "$COUNT" -eq 0 ]; then
+  IS_FAILURE=1
+elif printf '%s' "$OUTPUT" | grep -q '错误[:：]'; then
+  IS_FAILURE=1
+fi
+
+if [ "$IS_FAILURE" = "1" ]; then
+  # Execution failure: do not mark today scanned (hourly retry), but
+  # wake at most once per day for the same failure.
+  TAIL="$(printf '%s' "$OUTPUT" | tail -n 1 | head -c 300)"
+  PAYLOAD="$(jq -cn --arg date "$TODAY" --argjson status "$STATUS" \
+    --arg error "错误: 审计执行失败（exit $STATUS）：$TAIL" \
+    '{date:$date,status:$status,error:$error,execution_failed:true}')"
+  log "daily audit execution failed" "$PAYLOAD"
+  PREV_FAIL_DATE=""
+  if [ -f "$LAST_WAKE_FILE" ]; then
+    PREV_FAIL_DATE="$(jq -r 'if .execution_failed then (.date // "") else "" end' "$LAST_WAKE_FILE" 2>/dev/null || echo "")"
+  fi
+  if [ "$DRY" != "1" ] && [ "$PREV_FAIL_DATE" = "$TODAY" ]; then
+    silent "daily audit execution failed (already woken today, retrying hourly)" "$PAYLOAD"
+    exit 0
+  fi
+  if [ "$DRY" != "1" ]; then
+    printf '{"date":"%s","execution_failed":true}' "$TODAY" > "$LAST_WAKE_FILE"
+  fi
+  wake "memory architecture audit execution failed" "$PAYLOAD"
+  exit 0
+fi
+
+if [ "$DRY" != "1" ]; then
+  printf '%s' "$TODAY" > "$LAST_SCAN_FILE"
+fi
+
+if [ "$STATUS" -eq 0 ]; then
+  log "daily audit clean" "{\"date\":\"$TODAY\",\"status\":\"ok\"}"
+  silent "memory architecture audit clean" "{\"date\":\"$TODAY\",\"warnings\":0}"
+  exit 0
+fi
+
+HASH="$(printf '%s' "$WARNINGS_JSON" | python3 -c '
+import hashlib, sys
+print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())
+')"
+log "daily audit warnings" "{\"date\":\"$TODAY\",\"warnings\":$COUNT,\"hash\":\"$HASH\"}"
+
+# Wake on new/changed warnings; repeat at most every 7 days if unchanged.
+SHOULD_WAKE=1
+if [ -f "$LAST_WAKE_FILE" ]; then
+  PREV_HASH="$(jq -r '.hash // ""' "$LAST_WAKE_FILE" 2>/dev/null || echo "")"
+  PREV_DATE="$(jq -r '.date // ""' "$LAST_WAKE_FILE" 2>/dev/null || echo "")"
+  if [ "$PREV_HASH" = "$HASH" ] && [ -n "$PREV_DATE" ]; then
+    DAYS="$(python3 -c "
+import sys
+from datetime import date
+try:
+    print((date.fromisoformat(sys.argv[1]) - date.fromisoformat(sys.argv[2])).days)
+except ValueError:
+    print(999)
+" "$TODAY" "$PREV_DATE")"
+    case "$DAYS" in ''|*[!0-9-]*) DAYS=999 ;; esac
+    if [ "$DAYS" -lt 7 ]; then
+      SHOULD_WAKE=0
+    fi
+  fi
+fi
+
+if [ "$SHOULD_WAKE" = "1" ]; then
+  if [ "$DRY" != "1" ]; then
+    printf '{"date":"%s","hash":"%s"}' "$TODAY" "$HASH" > "$LAST_WAKE_FILE"
+  fi
+  PAYLOAD="$(jq -cn --arg date "$TODAY" --argjson warnings "$WARNINGS_JSON" '{date:$date,warnings:$warnings}')"
+  wake "memory architecture audit warnings" "$PAYLOAD"
+else
+  silent "same warnings as last wake, within 7-day repeat window" "{\"date\":\"$TODAY\",\"warnings\":$COUNT}"
+fi

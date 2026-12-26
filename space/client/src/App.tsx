@@ -148,14 +148,14 @@ function fileName(path: string): string {
   return path.split("/").pop() ?? path;
 }
 
-/** 脚本与守卫不是记忆正文：左侧单独成卡，不进「全部文件」（但可编辑）。 */
+/** 脚本与守卫不是记忆正文：左侧单独成卡，不进「全部文件」，只读展示、不可保存。 */
 function isScriptGroup(group: string): boolean {
   return group.startsWith("脚本与守卫");
 }
 
 /* 盘点分类（ 补齐）：VM 上可读的记忆相关文件逐类单独成组，
-   全部可编辑。系统/派生/后台生成类文件可能被运行时或后台任务自动恢复
-   或覆盖——页面标注风险、保存前自动备份，但不禁止修改。唯一不纳入的
+   记忆文本可编辑；执行类脚本只读展示、不可保存，修改走宿主机/运维通道。
+   系统/派生/后台生成类文件可能被运行时或后台任务自动恢复或覆盖——页面标注风险、保存前自动备份。唯一不纳入的
    是密钥凭据文件。L0 含 ~/workspace/system/system_prompt.md（系统基础
    提示词快照）与 TOOLS.md；此前漏掉是因为白名单只收 MEMORY.md 路由里
    的 L0 四件套。 */
@@ -947,8 +947,14 @@ export function App() {
   // server no-ops when the queue is empty and never double-wakes a
   // flushing batch). Returning to the foreground hot-merges whatever
   // landed meanwhile — never a page reload.
+  const lastFlushOnLeaveRef = useRef(0);
   useEffect(() => {
     const flushOnLeave = () => {
+      // visibilitychange(hidden) and pagehide usually fire back-to-back
+      // on leave; send at most one flush per second.
+      const now = Date.now();
+      if (now - lastFlushOnLeaveRef.current < 1000) return;
+      lastFlushOnLeaveRef.current = now;
       try {
         void fetch("./actions", {
           method: "POST",
@@ -1814,7 +1820,7 @@ function CategoryNav({
     {
       id: scriptGroup ?? "__scripts__",
       label: "脚本与守卫",
-      tip: "记忆方案的脚本与守卫文件（钩子脚本、审计与采集工具等），不是记忆正文，所以单独成卡、不进「全部文件」。全部可编辑，保存前自动备份；改脚本会影响钩子与审计的实际运行。",
+      tip: "记忆方案的脚本与守卫文件（钩子脚本、审计与采集工具等），不是记忆正文，所以单独成卡、不进「全部文件」。执行类脚本只读展示、不可保存，修改走宿主机/运维通道（改脚本会影响钩子与审计的实际运行，所以不在空间里直接改）。",
       sub: "",
       count: scriptCount,
     },
@@ -2376,7 +2382,7 @@ function InventoryPanel({
       <div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1">
         <Tip
           label="盘点口径"
-          text={`VM 上可读、与记忆/身份/偏好/目标/技能/系统说明相关的文本文件逐类收录，全部可编辑，包括 system_prompt.md 与脚本与守卫；唯一不纳入的是密钥凭据。新增文件落在已收录目录与命名规则内，下次同步快照自动出现；规则外新目录需新增分类。\nsystem_prompt.md（~/workspace/system/system_prompt.md）是系统基础提示词快照、不是用户记忆正文，也不在 MEMORY.md 路由里；此前白名单只收路由 L0 四件套所以漏了，现已补进 L0，TOOLS.md 一并补齐。系统/派生/后台生成类文件${OVERWRITE_NOTE}单个文件超过 95 万字时快照只能带入部分内容，为免保存丢失其余部分，该文件需让 Muse 在本机直接修改（当前${truncatedCount > 0 ? `有 ${truncatedCount} 个此类文件` : "没有此类文件"}）。\nHermes：${HERMES_NOTE}${(counts.get(HERMES_GROUP) ?? 0) === 0 ? "当前这台 VM 上没有收录到 Hermes 记忆文件，分类列表里没有这一类是正常的。" : ""}\n未收录项及原因：\n${EXCLUDED.map((e) => `- ${e.what}：${e.why}`).join("\n")}`}
+          text={`VM 上可读、与记忆/身份/偏好/目标/技能/系统说明相关的文本文件逐类收录：记忆文本可编辑（包括 system_prompt.md）；执行类脚本只读展示、不可保存，修改走宿主机/运维通道；唯一不纳入的是密钥凭据。新增文件落在已收录目录与命名规则内，下次同步快照自动出现；规则外新目录需新增分类。\nsystem_prompt.md（~/workspace/system/system_prompt.md）是系统基础提示词快照、不是用户记忆正文，也不在 MEMORY.md 路由里；此前白名单只收路由 L0 四件套所以漏了，现已补进 L0，TOOLS.md 一并补齐。系统/派生/后台生成类文件${OVERWRITE_NOTE}单个文件超过 95 万字时快照只能带入部分内容，为免保存丢失其余部分，该文件需让 Muse 在本机直接修改（当前${truncatedCount > 0 ? `有 ${truncatedCount} 个此类文件` : "没有此类文件"}）。\nHermes：${HERMES_NOTE}${(counts.get(HERMES_GROUP) ?? 0) === 0 ? "当前这台 VM 上没有收录到 Hermes 记忆文件，分类列表里没有这一类是正常的。" : ""}\n未收录项及原因：\n${EXCLUDED.map((e) => `- ${e.what}：${e.why}`).join("\n")}`}
         >
           <h2 className="font-serif-cn text-base font-semibold">盘点范围</h2>
         </Tip>
@@ -4584,6 +4590,11 @@ function BackupDetail({
             " · 来源未识别（不能一键恢复）"
           )}
         </p>
+        {truncated && (
+          <p role="status" className="mt-1.5 rounded-md bg-[var(--surface-alt)] px-3 py-1.5 text-[13px] text-[var(--warn)]">
+            这个备份内容较大、未随快照推送完整内容，不能一键恢复；需要恢复时请让 Muse 在本机从备份目录处理。
+          </p>
+        )}
         <p className="font-path mt-0.5 truncate text-xs text-[var(--dim)]" title={`${backupDir}${name}`}>
           {backupDir}
           {name}

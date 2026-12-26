@@ -25,14 +25,24 @@ import re
 import sys
 import time
 
-HOME = os.path.expanduser("~")
+HOME = os.environ.get("MEMORY_TOOLS_HOME") or os.path.expanduser("~")
 BACKUP_DIR = os.path.join(HOME, "workspace/memory-tools/backups")
+# Unicode letters/digits allowed; ".." and separators rejected below.
 NAME_RE = re.compile(r"^\.?[\w][\w.-]*$")
+
+
+def is_backup_name(name):
+    return (isinstance(name, str) and bool(name) and ".." not in name
+            and "/" not in name and "\\" not in name
+            and not any(ord(c) < 32 or ord(c) == 127 for c in name)
+            and bool(NAME_RE.match(name)))
 
 
 def guess_source_name(name):
     """Mirror of guess_source_name in collect_memory_snapshot.py."""
-    m = re.match(r"^(.+)\.\d{8}-\d{6}\..+$", name)
+    # New: <rel__encoded>.<YYYYMMDD-HHMMSS-ffffff>.<kind>.bak
+    # Old: <rel__encoded>.<YYYYMMDD-HHMMSS>.<kind>.bak (compatible)
+    m = re.match(r"^(.+)\.\d{8}-\d{6}(?:-\d{6}|-[\w]+)?\..+$", name)
     if m:
         return m.group(1).replace("__", "/")
     m = re.match(r"^(.+)-\d{4}-\d{2}-\d{2}(?:-\d{2}-\d{2}-\d{2})?-page-edit\.md$", name)
@@ -52,8 +62,13 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--keep", type=int, default=5)
     ap.add_argument("--max-age-days", type=float, default=30)
-    ap.add_argument("--dir", default=BACKUP_DIR)
+    ap.add_argument("--dir", default="")
+    ap.add_argument("--home", default="")
     args = ap.parse_args()
+    if not args.dir:
+        home = os.path.expanduser(args.home) if args.home else HOME
+        args.dir = os.path.join(home, "workspace/memory-tools/backups")
+    args.keep = max(1, args.keep)
 
     try:
         names = os.listdir(args.dir)
@@ -64,11 +79,13 @@ def main():
 
     groups = {}
     for name in names:
-        if not NAME_RE.match(name) or ".." in name:
+        if not is_backup_name(name):
             continue
         abs_path = os.path.join(args.dir, name)
+        if os.path.islink(abs_path):
+            continue  # never follow/delete through a symlink
         try:
-            st = os.stat(abs_path)
+            st = os.lstat(abs_path)
         except OSError:
             continue
         if not os.path.isfile(abs_path):
@@ -83,7 +100,7 @@ def main():
     kept = 0
     deleted = []
     for entries in groups.values():
-        entries.sort(reverse=True)  # newest first
+        entries.sort(key=lambda e: (e[0], e[1]), reverse=True)  # newest first
         for rank, (mtime, name) in enumerate(entries):
             beyond_keep = rank >= args.keep
             too_old = (now - mtime) > max_age

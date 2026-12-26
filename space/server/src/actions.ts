@@ -1,6 +1,12 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { count, desc, eq, inArray } from "drizzle-orm";
+import { and, count, desc, eq, inArray, notExists, sql } from "drizzle-orm";
 import { Contracts } from "@space/privileged";
+import {
+  isAllowedBackupName,
+  isAllowedSnapshotBackup,
+  isReadonlyScriptPath,
+  normalizeManagedPath,
+} from "./pathPolicy";
 import * as schema from "./schema";
 
 // Owner-only memory management. The space runtime cannot read the owner's
@@ -117,7 +123,7 @@ const KIND_LABELS: Record<string, string> = {
 function fmtTime(d: Date | null): string {
   if (!d) return "";
   return d.toLocaleString("zh-CN", {
-    timeZone: "UTC",
+    timeZone: "Asia/Shanghai",
     hour12: false,
     month: "2-digit",
     day: "2-digit",
@@ -196,7 +202,12 @@ async function expireStaleRuns(ctx: Ctx): Promise<number> {
         token: "",
         finishedAt: new Date(),
       })
-      .where(eq(schema.taskRuns.id, r.id));
+      .where(
+        and(
+          eq(schema.taskRuns.id, r.id),
+          eq(schema.taskRuns.status, "running"),
+        ),
+      );
   }
   return stale.length;
 }
@@ -289,11 +300,29 @@ const EMPTY_OVERVIEW: z.infer<typeof overviewResponse> = {
   error: "",
 };
 
+/** Snapshot file path: canonical "~/<rel>" inside the managed
+    inventory (pathPolicy). Anything else rejects the whole snapshot
+    and names the offending path — presence in a snapshot never makes
+    an out-of-inventory path acceptable (1.2). */
+const managedPathSchema = z.string().superRefine((path, ctx) => {
+  if (normalizeManagedPath(path) !== path) {
+    ctx.addIssue({
+      code: "custom",
+      message: `非法快照文件路径（不在记忆管理范围内）：${path}`,
+    });
+  }
+});
+
 const snapshotSchema = z.object({
   files: z
-    .array(fileOut.extend({ content: z.string().max(1_000_000) }))
+    .array(
+      fileOut.extend({
+        path: managedPathSchema,
+        content: z.string().max(1_000_000),
+      }),
+    )
     .min(1)
-    .max(500),
+    .max(2000),
   groupOrder: z.array(z.string()).max(80),
   memoryChars: z.number().int().min(1),
   topicCount: z.number().int().min(0),
@@ -306,37 +335,148 @@ const snapshotSchema = z.object({
   // Older snapshots predate backup management; default keeps them valid
   // until the next sync pushes the real backup list.
   backups: z
-    .array(backupOut.extend({ content: z.string().max(400_000) }))
-    .max(500)
+    .array(
+      backupOut
+        .extend({ content: z.string().max(400_000) })
+        .superRefine((backup, ctx) => {
+          if (!isAllowedSnapshotBackup(backup.name, backup.sourcePath)) {
+            ctx.addIssue({
+              code: "custom",
+              message: `非法快照备份条目：${backup.name}（源路径 ${backup.sourcePath || "(空)"}）`,
+            });
+          }
+        }),
+    )
+    .max(1000)
     .default([]),
   backupDir: z.string().max(200).default(BACKUP_DIR),
   capturedAt: z.string().min(1).max(40),
 });
 type Snapshot = z.infer<typeof snapshotSchema>;
 
-async function loadSnapshot(ctx: Ctx): Promise<Snapshot | null> {
+async function loadSnapshotRow(
+  ctx: Ctx,
+): Promise<{ snapshot: Snapshot | null; stateJson: string } | null> {
   const db = ctx.db<typeof schema>();
   const [row] = await db
     .select()
     .from(schema.memorySnapshot)
     .where(eq(schema.memorySnapshot.id, 1));
-  if (!row?.stateJson) return null;
+  if (!row) return null;
+  if (!row.stateJson) return { snapshot: null, stateJson: row.stateJson };
   try {
     const parsed = snapshotSchema.safeParse(JSON.parse(row.stateJson));
-    return parsed.success ? parsed.data : null;
+    if (!parsed.success) return { snapshot: null, stateJson: row.stateJson };
+    // Execution-class scripts are readonly regardless of what an older
+    // snapshot/collector recorded (1.3 A).
+    for (const f of parsed.data.files) {
+      if (isReadonlyScriptPath(f.path)) f.readonly = true;
+    }
+    return { snapshot: parsed.data, stateJson: row.stateJson };
   } catch {
-    return null;
+    return { snapshot: null, stateJson: row.stateJson };
   }
 }
 
-/** Age of a "2026/12/25 09:52:51" UTC timestamp, in ms. */
-function snapshotAgeMs(capturedAt: string): number {
+async function loadSnapshot(ctx: Ctx): Promise<Snapshot | null> {
+  return (await loadSnapshotRow(ctx))?.snapshot ?? null;
+}
+
+/**
+ * Compare-and-swap write of the single snapshot row (3.9): the update
+ * only lands if state_json still equals what the caller based its
+ * read-modify-write on; on a lost race the caller retries once with a
+ * fresh read instead of silently clobbering the concurrent write.
+ * Returns false when the row changed underneath (or appeared).
+ */
+async function casWriteSnapshot(
+  ctx: Ctx,
+  prevStateJson: string | null,
+  snapshot: Snapshot,
+): Promise<boolean> {
+  const db = ctx.db<typeof schema>();
+  const stateJson = JSON.stringify(snapshot);
+  if (prevStateJson === null) {
+    const inserted = await db
+      .insert(schema.memorySnapshot)
+      .values({
+        id: 1,
+        stateJson,
+        capturedAt: snapshot.capturedAt,
+        updatedAt: new Date(),
+      })
+      .onConflictDoNothing()
+      .returning({ id: schema.memorySnapshot.id });
+    return inserted.length > 0;
+  }
+  const updated = await db
+    .update(schema.memorySnapshot)
+    .set({ stateJson, capturedAt: snapshot.capturedAt, updatedAt: new Date() })
+    .where(
+      and(
+        eq(schema.memorySnapshot.id, 1),
+        eq(schema.memorySnapshot.stateJson, prevStateJson),
+      ),
+    )
+    .returning({ id: schema.memorySnapshot.id });
+  return updated.length > 0;
+}
+
+/**
+ * Optimistic read-modify-write of the stored snapshot with one retry
+ * (3.9). `mutate` runs against a fresh snapshot on each attempt and
+ * returns false to abort without writing (validation failure); its
+ * captured result variables must be reset per attempt by the caller.
+ * Returns "ok" | "aborted" | "conflict" | "missing".
+ */
+async function updateSnapshotOptimistic(
+  ctx: Ctx,
+  mutate: (snapshot: Snapshot) => boolean,
+): Promise<"ok" | "aborted" | "conflict" | "missing"> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const row = await loadSnapshotRow(ctx);
+    if (!row?.snapshot) return "missing";
+    if (!mutate(row.snapshot)) return "aborted";
+    if (await casWriteSnapshot(ctx, row.stateJson, row.snapshot)) return "ok";
+  }
+  return "conflict";
+}
+
+/** Parse a capturedAt instant: UTC ISO8601 with Z (current storage /
+    transport format), or the legacy "YYYY/MM/DD HH:mm:ss"
+    Asia/Shanghai wall time from older snapshots. NaN if neither. */
+function parseCapturedAtMs(capturedAt: string): number {
+  if (!capturedAt) return Number.NaN;
+  if (capturedAt.includes("T")) return Date.parse(capturedAt);
   const m = /^(\d{4})\/(\d{2})\/(\d{2}) (\d{2}):(\d{2}):(\d{2})$/.exec(capturedAt);
-  if (!m) return Number.POSITIVE_INFINITY;
-  const epoch =
+  if (!m) return Number.NaN;
+  return (
     Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6])) -
-    8 * 3600_000;
-  return Date.now() - epoch;
+    8 * 3600_000
+  );
+}
+
+function snapshotAgeMs(capturedAt: string): number {
+  const epoch = parseCapturedAtMs(capturedAt);
+  return Number.isFinite(epoch) ? Date.now() - epoch : Number.POSITIVE_INFINITY;
+}
+
+/** Display form of a stored capturedAt: Asia/Shanghai (UTC+8). Storage
+    and transport stay UTC ISO8601 with Z; only the page-facing string
+    is converted. Unparseable values pass through unchanged. */
+function fmtCapturedAt(capturedAt: string): string {
+  const epoch = parseCapturedAtMs(capturedAt);
+  if (!Number.isFinite(epoch)) return capturedAt;
+  return new Date(epoch).toLocaleString("zh-CN", {
+    timeZone: "Asia/Shanghai",
+    hour12: false,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
 }
 
 const COLLECTOR =
@@ -410,21 +550,49 @@ async function pageRecentlyActive(ctx: Ctx): Promise<boolean> {
 
 /** External snapshot version: bumped ONLY by storeSnapshot (agent push /
     script import), never by the owner's optimistic queued edits, so the
-    open page can tell "AI edited files" apart from its own edits. */
+    open page can tell "AI edited files" apart from its own edits.
+    The composed version lives in app_state (snapshot_version) so the
+    getRuns hot path never loads/parses the full snapshot just to read
+    capturedAt (2.6); the first call after upgrade backfills it once
+    from the stored snapshot + counter. */
 async function snapshotVersionOf(ctx: Ctx): Promise<string> {
+  const stored = await appStateGet(ctx, "snapshot_version");
+  if (stored) return stored;
   const [counter, snapshot] = await Promise.all([
     appStateGet(ctx, "snapshot_external_version"),
     loadSnapshot(ctx),
   ]);
-  return `${snapshot?.capturedAt ?? ""}|${counter || "0"}`;
+  const version = `${snapshot?.capturedAt ?? ""}|${counter || "0"}`;
+  await appStateSet(ctx, "snapshot_version", version);
+  return version;
 }
 
-async function bumpSnapshotVersion(ctx: Ctx): Promise<void> {
-  const current = Number(await appStateGet(ctx, "snapshot_external_version"));
+async function bumpSnapshotVersion(
+  ctx: Ctx,
+  capturedAt: string,
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  // Atomic counter increment (no read-modify-write race), then publish
+  // the composed version the poll path reads.
+  const [row] = await db
+    .insert(schema.appState)
+    .values({
+      key: "snapshot_external_version",
+      value: "1",
+      updatedAt: new Date(),
+    })
+    .onConflictDoUpdate({
+      target: schema.appState.key,
+      set: {
+        value: sql`CAST(${schema.appState.value} AS INTEGER) + 1`,
+        updatedAt: new Date(),
+      },
+    })
+    .returning({ value: schema.appState.value });
   await appStateSet(
     ctx,
-    "snapshot_external_version",
-    String((Number.isFinite(current) ? current : 0) + 1),
+    "snapshot_version",
+    `${capturedAt}|${row?.value ?? "1"}`,
   );
 }
 
@@ -449,7 +617,13 @@ async function expireStaleWriteOps(ctx: Ctx): Promise<void> {
         batchId: "",
         updatedAt: new Date(),
       })
-      .where(eq(schema.writeQueue.id, r.id));
+      .where(
+        and(
+          eq(schema.writeQueue.id, r.id),
+          eq(schema.writeQueue.status, "flushing"),
+          eq(schema.writeQueue.batchId, r.batchId),
+        ),
+      );
   }
 }
 
@@ -583,19 +757,6 @@ async function enqueueWriteOp(
   return loadWriteQueueSummary(ctx);
 }
 
-function writeOpLabel(kind: string): string {
-  const labels: Record<string, string> = {
-    "whitelist-sync": "同步白名单到旁聊钩子文件",
-    "pending-mirror": "同步待推送镜像",
-    "save-file": "保存文件",
-    "delete-file": "删除文件",
-    "delete-lines": "删除限制文案行",
-    "hook-toggle": "钩子启停",
-    "delete-backups": "删除记忆备份",
-  };
-  return labels[kind] ?? kind;
-}
-
 function writeFlushMessage(
   batchId: string,
   token: string,
@@ -603,27 +764,16 @@ function writeFlushMessage(
   sessionId: string,
   ops: WriteOpRow[],
 ): string {
-  const list = ops
-    .map((o) => `- opId=${o.id} [${writeOpLabel(o.kind)}] ${o.summary}`)
-    .join("\n");
+  // Mechanical dispatch only (1.1): the agent runs the apply script and
+  // relays its JSON receipt verbatim. All per-op judgment (backup,
+  // conflict checks, atomic writes, audit) lives in the script, never
+  // in this prompt.
   return [
-    `用户离开了「记忆管理」空间（或点了立即落盘），空间里攒下的写操作需要你一次性落盘到用户真实 home。空间运行时写不了 home 文件，这些操作已在空间界面原地生效，现在由你批量执行真实写入并逐项回执。共 ${ops.length} 项：`,
-    list,
-    `第一步：调用 getWriteQueueBatch 动作取全部操作载荷（batchId=${batchId}，token=${token}），按返回的 ops 顺序逐项执行。载荷里的路径都是 ~/… 形式，展开为用户 home。不要给用户发聊天消息。`,
-    [
-      "逐项执行口径（用脚本完成，逐项回读验证，单项失败不要中断其余项）：",
-      "- whitelist-sync：把 payload.entries 写成 ~/workspace/memory-tools/restriction-whitelist.json，格式 {\"count\":条数,\"hashes\":[全部 hash],\"entries\":[{hash,path,line,snippet}],\"updatedAt\":\"当前 UTC 时间 ISO 字符串\"}，原子写（先写临时文件再 rename），回读验证 count 与 hashes 一致。",
-      "- pending-mirror：把 {\"count\":payload.count,\"ids\":payload.ids,\"updatedAt\":\"当前 UTC 时间 ISO 字符串\"} 原子写到 ~/workspace/memory-tools/pending-push.json（只含条数与 id，绝不写结论原文），回读验证。镜像有待推送时每分钟钩子会唤醒主代理推送，你不要自己推送结论。",
-      "- save-file：先算当前文件 sha256（文件不存在按空处理）。当前哈希 == payload.newHash 说明已是目标内容，直接算成功（不要重复备份）。当前哈希 != payload.baseHash 且 != payload.newHash 说明文件在入队后被其他修改（AI/手动）改过：不要覆盖，该项回执 ok=false、error 写明「冲突：文件已被其他修改，未覆盖」，保留在队列等用户决定。其余情况先把原文件备份到 ~/workspace/memory-tools/backups/（文件名「<原文件相对路径，/ 换成 __>.<YYYYMMDD-HHMMSS>.pre-edit.bak」），再把 payload.content 全文原样写入（不增删字符），回读验证哈希 == payload.newHash，回执 note 写备份路径。",
-      "- delete-file：文件已不存在算成功；存在则先按上面命名备份到 backups/（备份失败或不完整就不要删、回执失败），再删除并回读验证已消失，回执 note 写备份路径。只删 payload.path 这一个文件。",
-      "- delete-lines：逐文件先按上面命名备份，再按 payload.items 的原文精确匹配删行（同文多处删离 item.line 最近的一处，连同其后从属的 quote/claim/来源子行一起删）；原文已不存在的条目算已完成、note 注明未找到条数，不要硬删相近行。删后回读验证目标行已消失。",
-      "- hook-toggle：改 ~/hooks/definitions/<payload.hookId>.json 的 enabled 为 payload.enabled（只改这一字段，其余原样保留），回读验证已生效。",
-      "- delete-backups：只删 ~/workspace/memory-tools/backups/ 目录里的文件：payload.all=true 删目录内全部文件（但不要删本批前面几项刚生成的备份），否则只删 payload.names 列出的；已不存在算完成。绝不删目录本身和任何记忆正文。",
-      "涉及记忆文件改动（save-file/delete-file/delete-lines）时，全部执行完跑 python3 ~/workspace/memory-tools/memory_audit.py，把审计结果写进回执 summary 与任务摘要；审计告警不要擅自扩大改动范围。",
-    ].join("\n"),
-    snapshotPushInstruction(token),
-    `最后回执：调用 saveWriteQueueResult（batchId=${batchId}，token=${token}，results 逐项 {opId, ok, error, note}，summary 一句话汇总落盘结果与审计结果），失败项 ok=false 并写清原因（会保留在队列重试，不要假装成功）。然后通过 saveTaskResult 写回任务记录（runId=${runId}，sessionId=${sessionId}，token=${token}，summary 写清成功/失败项数、每项结果与备份位置）。`,
-    "遵守 ~/AGENTS.md 的 side-chat-no-memory:v1：只执行队列里的写入，不复述被删内容。",
+    `「记忆管理」空间有 ${ops.length} 项写操作需要落盘到用户真实 home。不要给用户发聊天消息，不要询问用户。`,
+    `运行：python3 ~/workspace/memory-tools/apply_write_queue.py --batch ${batchId} --token ${token}`,
+    "把脚本输出的 JSON 原样传给 saveWriteQueueResult 动作（batchId、token 用上面的值，results/summary/audit 用脚本输出的原值）按 results 逐项回执；不要自行解析/增删 ops，不要逐条判断内容。",
+    "脚本失败（非零退出或输出 ok=false）时如实回传：把失败原因原样写进 saveWriteQueueResult 的 summary（results 用脚本输出的原值，没有就传空数组），不要声称成功，不要自行改走逐条手动执行。",
+    `最后通过 saveTaskResult 写回任务记录（runId=${runId}，sessionId=${sessionId}，token=${token}，summary 一句话写清脚本回执的成功/失败项数与审计结果）。`,
   ].join("\n");
 }
 
@@ -688,47 +838,94 @@ async function flushWriteQueue(
   const token = crypto.randomUUID();
   const sessionId = crypto.randomUUID();
   const now = new Date();
-  for (const op of targets) {
+  const claimedRows = await db
+    .update(schema.writeQueue)
+    .set({
+      status: "flushing",
+      batchId,
+      token,
+      attempts: sql`${schema.writeQueue.attempts} + 1`,
+      error: "",
+      updatedAt: now,
+    })
+    .where(
+      and(
+        inArray(
+          schema.writeQueue.id,
+          targets.map((o) => o.id),
+        ),
+        inArray(schema.writeQueue.status, ["pending", "failed"]),
+        notExists(
+          db
+            .select({ one: sql`1` })
+            .from(schema.writeQueue)
+            .where(eq(schema.writeQueue.status, "flushing")),
+        ),
+      ),
+    )
+    .returning({ id: schema.writeQueue.id });
+  const claimedIds = new Set(claimedRows.map((r) => r.id));
+  const claimed = targets.filter((o) => claimedIds.has(o.id));
+  if (claimed.length === 0) {
+    // Lost the claim race (another flush is in flight) or every target
+    // changed state underneath us: never double-wake.
+    const nowFlushing = await db
+      .select({ id: schema.writeQueue.id })
+      .from(schema.writeQueue)
+      .where(eq(schema.writeQueue.status, "flushing"))
+      .limit(1);
+    return {
+      ok: true,
+      flushed: 0,
+      alreadyFlushing: nowFlushing.length > 0,
+      runId: 0,
+      writeQueue: await loadWriteQueueSummary(ctx),
+      error: "",
+    };
+  }
+  const input = claimed.map((o) => o.summary).join("；").slice(0, 500);
+  let run: typeof schema.taskRuns.$inferSelect | undefined;
+  let result: Awaited<ReturnType<typeof ctx.agent.spawnTask>>;
+  try {
+    [run] = await db
+      .insert(schema.taskRuns)
+      .values({ kind: "writeback", sessionId, input, status: "running", token })
+      .returning();
+    result = await ctx.agent.spawnTask(
+      writeFlushMessage(batchId, token, run?.id ?? 0, sessionId, claimed),
+      { expectsAction: "saveWriteQueueResult", dedupeKey: `memory-writeback-${batchId}` },
+    );
+  } catch (e) {
+    // Never leave a claimed batch stranded in flushing on an
+    // unexpected throw: fall through to the failure rollback below.
+    result = {
+      ok: false,
+      error: e instanceof Error ? e.message : String(e),
+    };
+  }
+  if (!result.ok) {
     await db
       .update(schema.writeQueue)
       .set({
-        status: "flushing",
-        batchId,
-        token,
-        attempts: op.attempts + 1,
-        error: "",
-        updatedAt: now,
+        status: "failed",
+        error: `唤醒 Muse 落盘失败：${result.error}（已保留在队列，下次离开空间或点「立即落盘」重试）`,
+        batchId: "",
+        token: "",
+        updatedAt: new Date(),
       })
-      .where(eq(schema.writeQueue.id, op.id));
-  }
-  const input = targets.map((o) => o.summary).join("；").slice(0, 500);
-  const [run] = await db
-    .insert(schema.taskRuns)
-    .values({ kind: "writeback", sessionId, input, status: "running", token })
-    .returning();
-  const result = await ctx.agent.spawnTask(
-    writeFlushMessage(batchId, token, run?.id ?? 0, sessionId, targets),
-    { expectsAction: "saveWriteQueueResult", dedupeKey: `memory-writeback-${batchId}` },
-  );
-  if (!result.ok) {
-    for (const op of targets) {
-      await db
-        .update(schema.writeQueue)
-        .set({
-          status: "failed",
-          error: `唤醒 Muse 落盘失败：${result.error}（已保留在队列，下次离开空间或点「立即落盘」重试）`,
-          batchId: "",
-          token: "",
-          updatedAt: new Date(),
-        })
-        .where(eq(schema.writeQueue.id, op.id));
-    }
+      .where(
+        and(
+          eq(schema.writeQueue.batchId, batchId),
+          eq(schema.writeQueue.token, token),
+          eq(schema.writeQueue.status, "flushing"),
+        ),
+      );
     if (run) {
       await db
         .update(schema.taskRuns)
         .set({
           status: "failed",
-          summary: `唤醒 Muse 落盘失败：${result.error}。${targets.length} 项写操作已保留在队列重试。`,
+          summary: `唤醒 Muse 落盘失败：${result.error}。${claimed.length} 项写操作已保留在队列重试。`,
           finishedAt: new Date(),
         })
         .where(eq(schema.taskRuns.id, run.id));
@@ -744,7 +941,7 @@ async function flushWriteQueue(
   }
   return {
     ok: true,
-    flushed: targets.length,
+    flushed: claimed.length,
     alreadyFlushing: false,
     runId: run?.id ?? 0,
     writeQueue: await loadWriteQueueSummary(ctx),
@@ -791,6 +988,7 @@ async function applyPendingWriteOpsToSnapshot(
     }
     if (row.kind === "save-file") {
       const path = String(payload.path ?? "");
+      if (isReadonlyScriptPath(path)) continue;
       const content = String(payload.content ?? "");
       let file = snapshot.files.find((f) => f.path === path);
       if (!file) {
@@ -924,22 +1122,31 @@ async function storeSnapshot(
   // reload/refetch just because files changed; it notices the external
   // snapshot version via the lightweight poll and patches data in place
   // without touching route, scroll, search or edit state.
-  await applyPendingWriteOpsToSnapshot(ctx, parsed);
   const db = ctx.db<typeof schema>();
-  await db
-    .insert(schema.memorySnapshot)
-    .values({ id: 1, stateJson: JSON.stringify(parsed), capturedAt: parsed.capturedAt, updatedAt: new Date() })
-    .onConflictDoUpdate({
-      target: schema.memorySnapshot.id,
-      set: { stateJson: JSON.stringify(parsed), capturedAt: parsed.capturedAt, updatedAt: new Date() },
-    });
+  // CAS write with one retry (3.9): if a concurrent optimistic edit or
+  // snapshot store landed first, re-apply the queued ops on top of the
+  // incoming snapshot and write against the fresh row instead of
+  // clobbering it blindly.
+  let storedOk = false;
+  for (let attempt = 0; attempt < 2 && !storedOk; attempt++) {
+    await applyPendingWriteOpsToSnapshot(ctx, parsed);
+    const row = await loadSnapshotRow(ctx);
+    storedOk = await casWriteSnapshot(
+      ctx,
+      row ? row.stateJson : null,
+      parsed,
+    );
+  }
+  if (!storedOk) {
+    throw new Error("快照写入冲突：并发写入后重试仍未成功，请重新同步。");
+  }
   const prune = await pruneStaleWhitelist(ctx, parsed);
-  const summary = `MEMORY.md ${parsed.memoryChars} 字 · 盘点文件 ${parsed.files.length} 个 · 分类 ${parsed.groupOrder.length} 类 · 主题 ${parsed.topicCount} · 每日流水 ${parsed.dailyCount} · 人物 ${parsed.peopleCount} · 记忆备份 ${parsed.backups.length} 个 · 审计${parsed.auditOk === true ? "干净告警 0" : parsed.auditOk === false ? `告警 ${parsed.auditWarnings.length}` : "未知"} · ${parsed.hooks.map((h) => `${h.name}上次正式扫描 ${h.lastFormalAt || "无"}`).join("；")}${prune.pruned > 0 ? ` · 已清理失效白名单 ${prune.pruned} 条（白名单同步已入写队列，离开空间时统一落盘）` : ""} · 快照采集于 ${parsed.capturedAt}`;
+  const summary = `MEMORY.md ${parsed.memoryChars} 字 · 盘点文件 ${parsed.files.length} 个 · 分类 ${parsed.groupOrder.length} 类 · 主题 ${parsed.topicCount} · 每日流水 ${parsed.dailyCount} · 人物 ${parsed.peopleCount} · 记忆备份 ${parsed.backups.length} 个 · 审计${parsed.auditOk === true ? "干净告警 0" : parsed.auditOk === false ? `告警 ${parsed.auditWarnings.length}` : "未知"} · ${parsed.hooks.map((h) => `${h.name}上次正式扫描 ${h.lastFormalAt || "无"}`).join("；")}${prune.pruned > 0 ? ` · 已清理失效白名单 ${prune.pruned} 条（白名单同步已入写队列，离开空间时统一落盘）` : ""} · 快照采集于 ${fmtCapturedAt(parsed.capturedAt)}（Asia/Shanghai）`;
   await db
     .insert(schema.meta)
     .values({ id: 1, snapshot: summary, refreshedAt: parsed.capturedAt })
     .onConflictDoUpdate({ target: schema.meta.id, set: { snapshot: summary, refreshedAt: parsed.capturedAt } });
-  await bumpSnapshotVersion(ctx);
+  await bumpSnapshotVersion(ctx, parsed.capturedAt);
   await enqueuePendingMirror(ctx);
   return { summary, prunedWhitelist: prune.pruned };
 }
@@ -947,6 +1154,7 @@ async function storeSnapshot(
 /**
  * Zero-AI incremental import of the snapshot file the pure-script
  * memory-snapshot-daily hook collects every day at 02:20
+ * (Asia/Shanghai, UTC+8)
  * (~/workspace/memory-tools/memory-snapshot.json). Only files/backups
  * whose contentHash changed cross the privileged channel with content;
  * unchanged ones keep the content already stored. Returns ok=false
@@ -963,12 +1171,25 @@ async function importCollectedSnapshot(
       sinceCapturedAt: stored?.capturedAt ?? "",
       knownHashes: (stored?.files ?? [])
         .filter((f) => f.contentHash)
+        .slice(0, 2000)
         .map((f) => ({ path: f.path, hash: f.contentHash })),
-      knownBackups: (stored?.backups ?? []).map((b) => b.name),
+      knownBackups: (stored?.backups ?? []).slice(0, 1000).map((b) => b.name),
     });
     if (!result.ok) return fail(result.error || "导入脚本采集快照失败。");
+    // Response caps (2.5), enforced again on this side of the channel.
+    if (result.files.length > 2000 || result.backups.length > 1000) {
+      return fail(
+        `脚本采集快照条目过多（文件 ${result.files.length}、备份 ${result.backups.length}），已拒绝导入。`,
+      );
+    }
+    const responseChars =
+      result.files.reduce((sum, f) => sum + f.content.length, 0) +
+      result.backups.reduce((sum, b) => sum + b.content.length, 0);
+    if (responseChars > 8_000_000) {
+      return fail("脚本采集快照变化内容过大，已拒绝导入。");
+    }
     if (result.unchanged) {
-      return { ok: true, unchanged: true, changedFiles: 0, totalFiles: stored?.files.length ?? 0, capturedAt: result.capturedAt, summary: `快照已是最新（脚本采集于 ${result.capturedAt}），无变化文件需导入。`, error: "" };
+      return { ok: true, unchanged: true, changedFiles: 0, totalFiles: stored?.files.length ?? 0, capturedAt: result.capturedAt, summary: `快照已是最新（脚本采集于 ${fmtCapturedAt(result.capturedAt)} Asia/Shanghai），无变化文件需导入。`, error: "" };
     }
     const oldFiles = new Map((stored?.files ?? []).map((f) => [f.path, f]));
     const oldBackups = new Map((stored?.backups ?? []).map((b) => [b.name, b]));
@@ -978,7 +1199,8 @@ async function importCollectedSnapshot(
         if (f.changed) changedFiles += 1;
         return {
           path: f.path, group: f.group, scene: f.scene, sizeBytes: f.sizeBytes,
-          chars: f.chars, modifiedAt: f.modifiedAt, readonly: f.readonly,
+          chars: f.chars, modifiedAt: f.modifiedAt,
+          readonly: f.readonly || isReadonlyScriptPath(f.path),
           truncated: f.truncated, contentHash: f.contentHash,
           content: f.changed ? f.content : (oldFiles.get(f.path)?.content ?? ""),
         };
@@ -1002,13 +1224,13 @@ async function importCollectedSnapshot(
     };
     const validated = snapshotSchema.safeParse(candidate);
     if (!validated.success) {
-      return fail(`脚本采集快照校验失败，已拒绝导入：${validated.error.issues[0]?.message ?? "格式错误"}`);
+      return fail(`脚本采集快照校验失败，已整份拒绝导入：${validated.error.issues[0]?.message ?? "格式错误"}`);
     }
     const { summary } = await storeSnapshot(ctx, validated.data);
     return {
       ok: true, unchanged: false, changedFiles,
       totalFiles: validated.data.files.length, capturedAt: result.capturedAt,
-      summary: `已增量导入每日脚本采集快照（采集于 ${result.capturedAt}，${validated.data.files.length} 个文件中 ${changedFiles} 个变化、其余未传内容，零 AI）。${summary}`,
+      summary: `已增量导入每日脚本采集快照（采集于 ${fmtCapturedAt(result.capturedAt)} Asia/Shanghai，${validated.data.files.length} 个文件中 ${changedFiles} 个变化、其余未传内容，零 AI）。${summary}`,
       error: "",
     };
   } catch (e) {
@@ -1048,7 +1270,7 @@ async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>>
     // Overview must never fail because of the queue self-heal.
   }
   const db = ctx.db<typeof schema>();
-  const [desiredRows, metaRows, runs, snapshot, whitelistRows, writeQueue, snapshotVersion] =
+  const [desiredRows, metaRows, runs, snapshot, whitelistRows, writeQueue, initialSnapshotVersion] =
     await Promise.all([
       db.select().from(schema.hookDesired),
       db.select().from(schema.meta).where(eq(schema.meta.id, 1)),
@@ -1063,9 +1285,13 @@ async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>>
   // old. Failure is silent here — the stored snapshot still serves and
   // manual 同步快照 can fall back to waking Muse.
   let snapshotFresh = snapshot;
+  let snapshotVersion = initialSnapshotVersion;
   if (!snapshot || snapshotAgeMs(snapshot.capturedAt) > 3600_000) {
     const imported = await importCollectedSnapshot(ctx);
-    if (imported.ok && !imported.unchanged) snapshotFresh = await loadSnapshot(ctx);
+    if (imported.ok && !imported.unchanged) {
+      snapshotFresh = await loadSnapshot(ctx);
+      snapshotVersion = await snapshotVersionOf(ctx);
+    }
   }
   const whitelistCount = whitelistRows.length;
   const desired = new Map(desiredRows.map((r) => [r.hookId, r.desiredEnabled === 1]));
@@ -1109,8 +1335,8 @@ async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>>
       runs,
       writeQueue,
       snapshotVersion,
-      readAt: snapshot.capturedAt,
-      snapshotAt: snapshot.capturedAt,
+      readAt: fmtCapturedAt(snapshot.capturedAt),
+      snapshotAt: fmtCapturedAt(snapshot.capturedAt),
       source: "snapshot",
       error: "",
     };
@@ -1132,7 +1358,10 @@ async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>>
         auditOutput: live.auditOutput,
         auditWarnings: live.auditWarnings,
         hooks: withDesired(live.hooks),
-        backups: live.backups.map((b) => ({ ...b, truncated: false })),
+        backups: live.backups.map((b) => ({
+          ...b,
+          truncated: b.sizeBytes > 400_000,
+        })),
         backupDir: live.backupDir || BACKUP_DIR,
         backupTotalBytes: live.backups.reduce((sum, b) => sum + b.sizeBytes, 0),
         whitelistCount,
@@ -1140,7 +1369,7 @@ async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>>
         writeQueue,
         snapshotVersion,
         readAt: live.readAt,
-        snapshotAt: metaRows[0]?.refreshedAt ?? "",
+        snapshotAt: fmtCapturedAt(metaRows[0]?.refreshedAt ?? ""),
         source: "live",
         error: live.error,
       };
@@ -1157,7 +1386,7 @@ async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>>
     runs,
     writeQueue,
     snapshotVersion,
-    snapshotAt: metaRows[0]?.refreshedAt ?? "",
+    snapshotAt: fmtCapturedAt(metaRows[0]?.refreshedAt ?? ""),
     error: `${liveError} 空间里还没有快照：每日纯脚本钩子采集后打开页面会自动导入，或点「同步快照」立即同步。`,
   };
 }
@@ -1176,7 +1405,7 @@ const CONTEXT_CHAR_BUDGET = 30_000;
 function fmtTimeFull(d: Date | null): string {
   if (!d) return "";
   return d.toLocaleString("zh-CN", {
-    timeZone: "UTC",
+    timeZone: "Asia/Shanghai",
     hour12: false,
     year: "numeric",
     month: "2-digit",
@@ -1936,7 +2165,7 @@ async function loadImagePreviewRow(ctx: Ctx, path: string) {
 
 export const Actions = {
   getOverview: defineAction({
-    description: "返回记忆空间总览：VM 上全部可读的记忆相关文件盘点（L0 常驻含 system_prompt.md、路由主题、人物页、每日流水，以及系统文档/对齐综合/自我改进/技能/目标/钩子状态/配置/Hermes 等各自成类，全部可编辑，密钥不纳入）、审计结果、四个记忆钩子（旁聊清理/架构审计/每分钟待推送检查/每日纯脚本快照采集与维护）的触发记录、最近唤醒任务、写队列状态（待落盘/落盘中/落盘失败项数）与外部快照版本（仅用户可见）。数据以空间快照为准，快照上叠加尚未落盘的写队列操作；滞留超过 10 分钟的待落盘操作会在打开时后台批量落盘一次。",
+    description: "返回记忆空间总览：VM 上全部可读的记忆相关文件盘点（L0 常驻含 system_prompt.md、路由主题、人物页、每日流水，以及系统文档/对齐综合/自我改进/技能/目标/钩子状态/配置/Hermes 等各自成类，普通文本可编辑、执行类脚本只读，密钥不纳入）、审计结果、四个记忆钩子（旁聊清理/架构审计/每分钟待推送检查/每日纯脚本快照采集与维护）的触发记录、最近唤醒任务、写队列状态（待落盘/落盘中/落盘失败项数）与外部快照版本（仅用户可见）。数据以空间快照为准，快照上叠加尚未落盘的写队列操作；滞留超过 10 分钟的待落盘操作会在打开时后台批量落盘一次。",
     request: z.object({}),
     response: overviewResponse,
     privileged: [Contracts.readMemoryState, Contracts.readCollectedSnapshot],
@@ -1969,7 +2198,7 @@ export const Actions = {
   }),
 
   flushWriteQueue: defineAction({
-    description: "统一落盘写队列：把攒下的全部写真实 home 的操作（白名单同步、待推送镜像、文件保存/删除、删限制文案行、钩子启停、删备份）一次性批量唤醒 Muse 落盘到用户真实 home 并逐项回执（saveWriteQueueResult）。页面在用户离开空间/页面隐藏时自动调用（reason=leave），也可手动点「立即落盘」（reason=manual）；落盘失败项保留在队列，下次离开/手动时重试。队列为空或已在落盘时不重复唤醒。仅用户可触发。",
+    description: "统一落盘写队列：把攒下的全部写真实 home 的操作（白名单同步、待推送镜像、文件保存/删除、删限制文案行、钩子启停、删备份）一次性批量唤醒 Muse，机械运行 ~/workspace/memory-tools/apply_write_queue.py --batch <id> --token <token> 落盘并把脚本输出 JSON 原样传给 saveWriteQueueResult 逐项回执。页面在用户离开空间/页面隐藏时自动调用（reason=leave），也可手动点「立即落盘」（reason=manual）；落盘失败项保留在队列，下次离开/手动时重试。队列为空或已在落盘时不重复唤醒（并发抢占原子化）。仅用户可触发。",
     request: z.object({
       reason: z.enum(["leave", "manual"]).default("manual"),
     }),
@@ -1997,7 +2226,7 @@ export const Actions = {
   }),
 
   getWriteQueueBatch: defineAction({
-    description: "被唤醒落盘的 Muse 取本批写队列全部操作载荷（batchId+token 校验，token 在落盘派发里下发）：返回 ops 数组（opId、kind、summary、payloadJson，payloadJson 是 JSON 字符串、解析后即载荷），按顺序逐项落盘到用户真实 home（口径见派发指令：保存/删除/删行先备份、保存冲突不覆盖、白名单/镜像原子写、钩子只改 enabled、删备份只动备份目录），全部完成后调用 saveWriteQueueResult 逐项回执。",
+    description: "落盘脚本 apply_write_queue.py 取本批写队列全部操作载荷（batchId+token 校验，token 在落盘派发里下发，12 分钟过期）：返回 ops 数组（opId、kind、summary、payloadJson，payloadJson 是 JSON 字符串、解析后即载荷）。被唤醒的 Muse 不直接调用本动作逐条执行，只运行脚本并原样回传脚本输出。",
     request: z.object({
       batchId: z.string().min(1).max(100),
       token: z.string().min(1).max(100),
@@ -2028,6 +2257,18 @@ export const Actions = {
       if (valid.length === 0) {
         return { ok: false, ops: [], error: "落盘批次不存在或 token 无效/已过期。" };
       }
+      if (
+        valid.some(
+          (r) => Date.now() - r.updatedAt.getTime() > WRITE_FLUSH_TIMEOUT_MS,
+        )
+      ) {
+        await expireStaleWriteOps(ctx);
+        return {
+          ok: false,
+          ops: [],
+          error: "落盘 token 已超时（12 分钟），本批已置为落盘失败保留重试。",
+        };
+      }
       return {
         ok: true,
         ops: valid.map((r) => ({
@@ -2042,10 +2283,14 @@ export const Actions = {
   }),
 
   saveWriteQueueResult: defineAction({
-    description: "被唤醒落盘的 Muse 逐项回执写队列落盘结果（batchId+token 校验）：results 每项 {opId, ok, error, note}，ok=true 标记已落盘，ok=false 保留在队列等下次离开/手动重试（error 写清原因，如保存冲突未覆盖）；summary 一句话汇总。回执后空间队列计数原地更新，失败项在页面显示落盘失败保留重试，不要假装成功。",
+    description: "落盘脚本回执：被唤醒的 Muse 把 apply_write_queue.py 输出的 JSON 原样传回（batchId+token 校验，12 分钟过期；results 每项 {opId, ok, error, note}，summary/audit 为脚本原值）。results 必须覆盖本批全部 opId，漏项保持落盘中不置完成；save-file/delete-file/delete-lines 的 ok 回执 note 必须含备份路径（~/workspace/memory-tools/backups/<备份名>）才置已落盘，缺失按失败保留重试；ok=false 保留在队列等下次离开/手动重试。不要假装成功。",
     request: z.object({
       batchId: z.string().min(1).max(100),
       token: z.string().min(1).max(100),
+      // Script receipt passed through verbatim: {ok, summary,
+      // results:[{opId,ok,error,note}], audit}.
+      ok: z.boolean().optional(),
+      audit: z.unknown().optional(),
       results: z
         .array(
           z.object({
@@ -2086,13 +2331,87 @@ export const Actions = {
           error: "落盘批次不存在或 token 无效/已过期，回执未接受。",
         };
       }
+      // Token 时效 (3.8): a receipt arriving after the 12-minute flush
+      // window is rejected and the batch is failed-retained, never
+      // silently applied late.
+      if (
+        [...valid.values()].some(
+          (r) => Date.now() - r.updatedAt.getTime() > WRITE_FLUSH_TIMEOUT_MS,
+        )
+      ) {
+        await expireStaleWriteOps(ctx);
+        return {
+          ok: false,
+          done: 0,
+          failed: 0,
+          writeQueue: await loadWriteQueueSummary(ctx),
+          error: "落盘回执已超时（12 分钟），未接受；本批已置为落盘失败保留重试。",
+        };
+      }
+      const now = new Date();
+      // Script-level failure with no per-op results: fail the whole
+      // batch (retained for retry) with the script's own summary.
+      if (args.ok === false && args.results.length === 0) {
+        await db
+          .update(schema.writeQueue)
+          .set({
+            status: "failed",
+            error:
+              args.summary.trim() ||
+              "落盘脚本执行失败（未注明原因），已保留在队列重试。",
+            batchId: "",
+            token: "",
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(schema.writeQueue.batchId, args.batchId),
+              eq(schema.writeQueue.token, args.token),
+              eq(schema.writeQueue.status, "flushing"),
+            ),
+          );
+        return {
+          ok: true,
+          done: 0,
+          failed: valid.size,
+          writeQueue: await loadWriteQueueSummary(ctx),
+          error: "",
+        };
+      }
+      const receipted = new Set(args.results.map((r) => r.opId));
+      const missing = [...valid.keys()].filter((id) => !receipted.has(id));
+      const unknown = [...receipted].filter((id) => !valid.has(id));
+      // A successful save/delete must name its backup: note has to
+      // contain ~/workspace/memory-tools/backups/<legal backup name>.
+      // Explicit no-op receipts (already target content / file already
+      // gone) legitimately have no backup to name.
+      const backupNoteOk = (kind: string, note: string): boolean => {
+        if (/已是目标内容|文件已不存在|原文已不存在|no-?op|already/i.test(note)) {
+          return true;
+        }
+        const m = /backups\/([^\s"'）)]+)/.exec(note);
+        if (m?.[1] && isAllowedBackupName(m[1])) return true;
+        // delete-backups creates no new backup; naming the deleted
+        // backup file itself is its receipt evidence.
+        return kind === "delete-backups" && /\.bak\b/.test(note);
+      };
+      const needsBackupNote = new Set([
+        "save-file",
+        "delete-file",
+        "delete-lines",
+        "delete-backups",
+      ]);
       let done = 0;
       let failed = 0;
-      const now = new Date();
+      const problems: string[] = [];
       for (const result of args.results) {
         const op = valid.get(result.opId);
         if (!op) continue;
-        if (result.ok) {
+        const missingBackup =
+          result.ok &&
+          needsBackupNote.has(op.kind) &&
+          !backupNoteOk(op.kind, result.note);
+        if (result.ok && !missingBackup) {
           done += 1;
           await db
             .update(schema.writeQueue)
@@ -2104,7 +2423,13 @@ export const Actions = {
               appliedAt: now,
               updatedAt: now,
             })
-            .where(eq(schema.writeQueue.id, op.id));
+            .where(
+              and(
+                eq(schema.writeQueue.id, op.id),
+                eq(schema.writeQueue.status, "flushing"),
+                eq(schema.writeQueue.batchId, args.batchId),
+              ),
+            );
           // Hook toggle landed: clear the recorded desired state so the
           // page never shows a phantom 待生效 afterwards.
           if (op.kind === "hook-toggle") {
@@ -2121,39 +2446,59 @@ export const Actions = {
           }
         } else {
           failed += 1;
+          if (missingBackup) {
+            problems.push(
+              `opId=${op.id}（${op.kind}）回执缺少备份路径，未置已落盘`,
+            );
+          }
           await db
             .update(schema.writeQueue)
             .set({
               status: "failed",
-              error:
-                result.error.trim() ||
-                "落盘失败（执行者未注明原因），已保留在队列，下次离开空间或点「立即落盘」重试。",
+              error: missingBackup
+                ? "落盘回执缺少备份路径（note 须含 ~/workspace/memory-tools/backups/<备份名>），未置已落盘，已保留在队列重试。"
+                : result.error.trim() ||
+                  "落盘失败（执行者未注明原因），已保留在队列，下次离开空间或点「立即落盘」重试。",
               batchId: "",
               token: "",
               updatedAt: now,
             })
-            .where(eq(schema.writeQueue.id, op.id));
+            .where(
+              and(
+                eq(schema.writeQueue.id, op.id),
+                eq(schema.writeQueue.status, "flushing"),
+                eq(schema.writeQueue.batchId, args.batchId),
+              ),
+            );
         }
       }
-      // Ops the agent forgot to receipt stay flushing until the stale
-      // sweep marks them failed-retained; never silently done. Ops
-      // enqueued during this batch land in a follow-up batch right away
-      // when nobody is in the space.
+      // Missing opIds stay flushing (never silently done) until a
+      // complete receipt arrives or the stale sweep fails them for
+      // retry. Ops enqueued during this batch land in a follow-up
+      // batch right away when nobody is in the space.
+      if (missing.length > 0) {
+        problems.push(
+          `回执漏项 opId=${missing.join(",")}，已保持落盘中，未置完成`,
+        );
+      }
+      if (unknown.length > 0) {
+        problems.push(`回执含本批外 opId=${unknown.join(",")}，已忽略`);
+      }
       await maybeAutoFlushWriteQueue(ctx);
       return {
-        ok: true,
+        ok: problems.length === 0,
         done,
         failed,
         writeQueue: await loadWriteQueueSummary(ctx),
-        error: "",
+        error: problems.join("；"),
       };
     },
   }),
 
   readFile: defineAction({
-    description: "打开盘点范围内的一个文件供查看编辑（全部可编辑；系统/派生类文件可能被运行时或后台覆盖，落盘前自动备份）。内容以空间快照为准（叠加尚未落盘的写队列编辑与 AI 最近推送的状态）。大文件可分页：传 offset/limit 只取一段，返回 totalChars 与 hasMore；不传则返回全文。",
+    description: "打开盘点范围内的一个文件供查看编辑（普通记忆文本可编辑，执行类脚本只读；系统/派生类文件可能被运行时或后台覆盖，落盘前自动备份）。内容以空间快照为准（叠加尚未落盘的写队列编辑与 AI 最近推送的状态）。大文件可分页：传 offset/limit 只取一段，返回 totalChars 与 hasMore；不传则返回全文。",
     request: z.object({
-      path: z.string().min(1).max(200),
+      path: z.string().min(1).max(300),
       offset: z.number().int().min(0).max(2_000_000).default(0),
       limit: z.number().int().min(1).max(1_000_000).optional(),
     }),
@@ -2182,11 +2527,15 @@ export const Actions = {
       if (!isOwner(ctx)) {
         return { path: args.path, content: "", sizeBytes: 0, modifiedAt: "", readonly: true, totalChars: 0, offset: 0, hasMore: false, error: "只有用户能打开记忆文件。" };
       }
+      const path = normalizeManagedPath(args.path);
+      if (!path) {
+        return { path: args.path, content: "", sizeBytes: 0, modifiedAt: "", readonly: true, totalChars: 0, offset: 0, hasMore: false, error: "这个路径不在记忆管理范围内，不能打开。" };
+      }
       // Snapshot first: it carries queued optimistic edits and the last
       // AI-pushed state; live privileged read (sandbox FS in prod) only
       // serves files the snapshot does not have yet.
       const snapshot = await loadSnapshot(ctx);
-      const file = snapshot?.files.find((f) => f.path === args.path);
+      const file = snapshot?.files.find((f) => f.path === path);
       if (file) {
         return {
           path: file.path,
@@ -2198,7 +2547,7 @@ export const Actions = {
         };
       }
       try {
-        const live = await ctx.executePrivileged(Contracts.readMemoryFile, { path: args.path });
+        const live = await ctx.executePrivileged(Contracts.readMemoryFile, { path });
         if (!live.error) return { ...live, ...page(live.content) };
       } catch {
         // fall through to the honest error below
@@ -2208,9 +2557,9 @@ export const Actions = {
   }),
 
   saveFile: defineAction({
-    description: "保存编辑后的文件内容（盘点范围内全部可编辑，包括 system_prompt.md 与脚本；系统/派生类文件可能被运行时或后台恢复覆盖）：内容立即存入空间快照、界面原地热更新不刷新，真实文件写入入写队列——用户离开空间/页面隐藏时统一批量唤醒 Muse 落盘（落盘前自动备份到 ~/workspace/memory-tools/backups/，文件入队后被 AI/手动改动则冲突不覆盖、保留队列等用户决定）。同一文件多次保存只保留最新一份待落盘。返回 writeQueue 供界面显示待落盘项数。",
+    description: "保存编辑后的文件内容（普通记忆文本可编辑，包括 system_prompt.md；执行类脚本只读、保存会被拒绝；系统/派生类文件可能被运行时或后台恢复覆盖）：路径先经管理范围校验，内容立即存入空间快照、界面原地热更新不刷新，真实文件写入入写队列——用户离开空间/页面隐藏时统一批量唤醒 Muse 运行 apply_write_queue.py 落盘（落盘前自动备份到 ~/workspace/memory-tools/backups/，文件入队后被 AI/手动改动则冲突不覆盖、保留队列等用户决定）。同一文件多次保存只保留最新一份待落盘。返回 writeQueue 供界面显示待落盘项数。",
     request: z.object({
-      path: z.string().min(1).max(200),
+      path: z.string().min(1).max(300),
       content: z.string().max(1_000_000),
       // Restore-from-backup after the source file was deleted in the
       // space: recreate the snapshot entry (only for paths a backup or
@@ -2234,66 +2583,96 @@ export const Actions = {
       if (!isOwner(ctx)) {
         return { ok: false, ...noBackup, sizeBytes: 0, modifiedAt: "", note: "", error: "只有用户能编辑记忆文件。", writeQueue: EMPTY_WRITE_QUEUE };
       }
-      const snapshot = await loadSnapshot(ctx);
-      let file = snapshot?.files.find((f) => f.path === args.path);
+      // Entry-point path policy (1.2): snapshot presence alone never
+      // authorizes a path.
+      const path = normalizeManagedPath(args.path);
+      if (!path) {
+        return { ok: false, ...noBackup, sizeBytes: 0, modifiedAt: "", note: "", error: `这个路径不在记忆管理范围内，未保存：${args.path}`, writeQueue: await loadWriteQueueSummary(ctx) };
+      }
+      // Execution-class scripts are readonly (1.3 A).
+      if (isReadonlyScriptPath(path)) {
+        return { ok: false, ...noBackup, sizeBytes: 0, modifiedAt: "", note: "", error: "执行类脚本只读，不能在空间里编辑保存。", writeQueue: await loadWriteQueueSummary(ctx) };
+      }
+      const queuedDelete =
+        args.createIfMissing &&
+        (await loadPendingWriteOp(ctx, `delete-file:${path}`)) !== null;
+      let baseContent: string | null = null;
       let recreated = false;
-      if (snapshot && !file && args.createIfMissing) {
-        const knownManaged =
-          snapshot.backups.some((b) => b.sourcePath === args.path) ||
-          (await loadPendingWriteOp(ctx, `delete-file:${args.path}`)) !== null;
-        if (knownManaged && !args.path.includes("..")) {
-          file = {
-            path: args.path,
-            group: "恢复文件",
-            scene: "由备份恢复，落盘后下次快照自动归类",
-            sizeBytes: 0,
-            chars: 0,
-            modifiedAt: "",
-            readonly: false,
-            truncated: false,
-            contentHash: "",
-            content: "",
-          };
-          snapshot.files.push(file);
-          recreated = true;
+      let modifiedAt = "";
+      let abortError = "";
+      const outcome = await updateSnapshotOptimistic(ctx, (snapshot) => {
+        baseContent = null;
+        recreated = false;
+        modifiedAt = "";
+        abortError = "";
+        let file = snapshot.files.find((f) => f.path === path);
+        if (!file && args.createIfMissing) {
+          const knownManaged =
+            queuedDelete ||
+            snapshot.backups.some((b) => b.sourcePath === path);
+          if (knownManaged) {
+            file = {
+              path,
+              group: "恢复文件",
+              scene: "由备份恢复，落盘后下次快照自动归类",
+              sizeBytes: 0,
+              chars: 0,
+              modifiedAt: "",
+              readonly: false,
+              truncated: false,
+              contentHash: "",
+              content: "",
+            };
+            snapshot.files.push(file);
+            recreated = true;
+          }
         }
+        if (!file || file.readonly) {
+          abortError = "快照里没有这个可编辑文件，保存失败；请先同步快照再重试。";
+          return false;
+        }
+        if (file.truncated) {
+          abortError = "这个文件太大，快照里只带入了部分内容，在空间里保存会丢失其余部分，已阻止保存；请让 Muse 在本机直接修改。";
+          return false;
+        }
+        baseContent = file.content;
+        modifiedAt = file.modifiedAt;
+        file.content = args.content;
+        file.chars = args.content.length;
+        file.sizeBytes = new TextEncoder().encode(args.content).length;
+        file.contentHash = "";
+        if (path === "~/MEMORY.md") snapshot.memoryChars = args.content.length;
+        return true;
+      });
+      if (outcome !== "ok" || baseContent === null) {
+        return {
+          ok: false, ...noBackup, sizeBytes: 0, modifiedAt: "", note: "",
+          error:
+            abortError ||
+            (outcome === "conflict"
+              ? "保存冲突：快照被并发更新，重试仍未成功，请刷新后重试。"
+              : "尚无快照，保存失败；请先同步快照再重试。"),
+          writeQueue: await loadWriteQueueSummary(ctx),
+        };
       }
-      if (!snapshot || !file || file.readonly) {
-        return { ok: false, ...noBackup, sizeBytes: 0, modifiedAt: "", note: "", error: "快照里没有这个可编辑文件，保存失败；请先同步快照再重试。", writeQueue: await loadWriteQueueSummary(ctx) };
-      }
-      if (file.truncated) {
-        return { ok: false, ...noBackup, sizeBytes: 0, modifiedAt: "", note: "", error: "这个文件太大，快照里只带入了部分内容，在空间里保存会丢失其余部分，已阻止保存；请让 Muse 在本机直接修改。", writeQueue: await loadWriteQueueSummary(ctx) };
-      }
-      // Optimistic snapshot update (hot update, page never reloads) +
-      // enqueue the real-home write. baseHash lets the flush detect a
-      // file changed by AI/manual edits after enqueue and refuse to
-      // overwrite it (conflict stays queued for the owner to decide).
-      const baseHash = await sha256Hex(file.content);
+      // baseHash lets the apply script detect a file changed by
+      // AI/manual edits after enqueue and refuse to overwrite it.
+      const baseHash = await sha256Hex(baseContent);
       const newHash = await sha256Hex(args.content);
-      file.content = args.content;
-      file.chars = args.content.length;
-      file.sizeBytes = new TextEncoder().encode(args.content).length;
-      file.contentHash = "";
-      if (args.path === "~/MEMORY.md") snapshot.memoryChars = args.content.length;
-      const db = ctx.db<typeof schema>();
-      await db
-        .update(schema.memorySnapshot)
-        .set({ stateJson: JSON.stringify(snapshot), updatedAt: new Date() })
-        .where(eq(schema.memorySnapshot.id, 1));
       if (!recreated) {
-        await cancelPendingWriteOps(ctx, `delete-file:${args.path}`);
+        await cancelPendingWriteOps(ctx, `delete-file:${path}`);
       }
       const writeQueue = await enqueueWriteOp(ctx, {
         kind: "save-file",
-        dedupeKey: `save-file:${args.path}`,
-        payload: { path: args.path, content: args.content, baseHash, newHash },
-        summary: `保存文件 ${args.path}`,
+        dedupeKey: `save-file:${path}`,
+        payload: { path, content: args.content, baseHash, newHash },
+        summary: `保存文件 ${path}`,
       });
       return {
         ok: true,
         ...noBackup,
-        sizeBytes: file.sizeBytes,
-        modifiedAt: file.modifiedAt,
+        sizeBytes: new TextEncoder().encode(args.content).length,
+        modifiedAt,
         note: `已保存到空间并入写队列（待落盘 ${writeQueue.total} 项），离开空间时统一落盘到真实文件，落盘前自动备份。`,
         error: "",
         writeQueue,
@@ -2302,8 +2681,8 @@ export const Actions = {
   }),
 
   deleteFile: defineAction({
-    description: "删除盘点范围内的一个文件：立即从空间快照移除、列表原地更新不刷新，真实删除入写队列——用户离开空间/页面隐藏时统一批量唤醒 Muse 落盘（先备份到 ~/workspace/memory-tools/backups/、备份失败中止删除、删后回读验证，备份可在「记忆备份」里恢复）。同步清理该文件扫描缓存与失效白名单（白名单同步同样入队）。界面删除前必须二次确认。返回 writeQueue 供界面显示待落盘项数。",
-    request: z.object({ path: z.string().min(1).max(200) }),
+    description: "删除盘点范围内的一个文件：路径先经管理范围校验，立即从空间快照移除、列表原地更新不刷新，真实删除入写队列——用户离开空间/页面隐藏时统一批量唤醒 Muse 运行 apply_write_queue.py 落盘（先备份到 ~/workspace/memory-tools/backups/、备份失败中止删除、删后回读验证，备份可在「记忆备份」里恢复）。同步清理该文件扫描缓存与失效白名单（白名单同步同样入队）。界面删除前必须二次确认。返回 writeQueue 供界面显示待落盘项数。",
+    request: z.object({ path: z.string().min(1).max(300) }),
     response: z.object({
       ok: z.boolean(),
       backupPath: z.string(),
@@ -2320,28 +2699,44 @@ export const Actions = {
       if (!isOwner(ctx)) {
         return { ok: false, ...noBackup, prunedWhitelist: 0, note: "", error: "只有用户能删除记忆文件。", writeQueue: EMPTY_WRITE_QUEUE };
       }
-      const snapshot = await loadSnapshot(ctx);
-      if (!snapshot || !snapshot.files.some((f) => f.path === args.path)) {
-        return { ok: false, ...noBackup, prunedWhitelist: 0, note: "", error: "快照里没有这个文件，未删除；请先同步快照再重试。", writeQueue: await loadWriteQueueSummary(ctx) };
+      const path = normalizeManagedPath(args.path);
+      if (!path) {
+        return { ok: false, ...noBackup, prunedWhitelist: 0, note: "", error: `这个路径不在记忆管理范围内，未删除：${args.path}`, writeQueue: await loadWriteQueueSummary(ctx) };
       }
-      snapshot.files = snapshot.files.filter((f) => f.path !== args.path);
-      if (args.path === "~/MEMORY.md") snapshot.memoryChars = 0;
+      if (isReadonlyScriptPath(path)) {
+        return { ok: false, ...noBackup, prunedWhitelist: 0, note: "", error: "执行类脚本只读，不可编辑也不可删除；修改走宿主机/运维通道。", writeQueue: await loadWriteQueueSummary(ctx) };
+      }
+      let afterDelete: Snapshot | null = null;
+      const outcome = await updateSnapshotOptimistic(ctx, (snapshot) => {
+        afterDelete = null;
+        if (!snapshot.files.some((f) => f.path === path)) return false;
+        snapshot.files = snapshot.files.filter((f) => f.path !== path);
+        if (path === "~/MEMORY.md") snapshot.memoryChars = 0;
+        afterDelete = snapshot;
+        return true;
+      });
+      if (outcome !== "ok" || !afterDelete) {
+        return {
+          ok: false, ...noBackup, prunedWhitelist: 0, note: "",
+          error:
+            outcome === "conflict"
+              ? "删除冲突：快照被并发更新，重试仍未成功，请刷新后重试。"
+              : "快照里没有这个文件，未删除；请先同步快照再重试。",
+          writeQueue: await loadWriteQueueSummary(ctx),
+        };
+      }
       const db = ctx.db<typeof schema>();
       await db
-        .update(schema.memorySnapshot)
-        .set({ stateJson: JSON.stringify(snapshot), updatedAt: new Date() })
-        .where(eq(schema.memorySnapshot.id, 1));
-      await db
         .delete(schema.restrictionScanCache)
-        .where(eq(schema.restrictionScanCache.path, args.path));
+        .where(eq(schema.restrictionScanCache.path, path));
       // Deleting cancels any queued save for this file.
-      await cancelPendingWriteOps(ctx, `save-file:${args.path}`);
-      const prune = await pruneStaleWhitelist(ctx, snapshot);
+      await cancelPendingWriteOps(ctx, `save-file:${path}`);
+      const prune = await pruneStaleWhitelist(ctx, afterDelete);
       const writeQueue = await enqueueWriteOp(ctx, {
         kind: "delete-file",
-        dedupeKey: `delete-file:${args.path}`,
-        payload: { path: args.path },
-        summary: `删除文件 ${args.path}（落盘前先备份）`,
+        dedupeKey: `delete-file:${path}`,
+        payload: { path },
+        summary: `删除文件 ${path}（落盘前先备份）`,
       });
       return {
         ok: true,
@@ -2459,9 +2854,9 @@ export const Actions = {
           const db = ctx.db<typeof schema>();
           await db
             .update(schema.imagePreviews)
-            .set({ status: "failed", error: "读取图片超时，请重试。", updatedAt: new Date() })
+            .set({ status: "failed", error: "读取图片超时，请重试。", token: "", updatedAt: new Date() })
             .where(eq(schema.imagePreviews.path, path));
-          // Token intentionally kept: a late agent save still lands.
+          // Token cleared: a late agent save is rejected (3.8).
           return fail(path, "读取图片超时，请重试。");
         }
         return { path, status: "pending", url: "", mimeType: "", sizeBytes: 0, error: "" };
@@ -2487,6 +2882,20 @@ export const Actions = {
         return { ok: false, error: "图片回写 token 无效或已过期。" };
       }
       const db = ctx.db<typeof schema>();
+      // Token 时效 (3.8): late image write-backs past the pending
+      // window are rejected and the preview is marked failed.
+      if (Date.now() - row.requestedAt.getTime() > IMAGE_PENDING_TIMEOUT_MS) {
+        await db
+          .update(schema.imagePreviews)
+          .set({
+            status: "failed",
+            error: "读取图片超时，请重试。",
+            token: "",
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.imagePreviews.path, path));
+        return { ok: false, error: "图片回写 token 已超时，已拒绝。" };
+      }
       if (args.error && !args.dataBase64) {
         // Never surface absolute home paths in the page.
         const clean = args.error.replace(/\/home\/[^\s"'）)]+/g, "~/…").slice(0, 300);
@@ -2518,7 +2927,7 @@ export const Actions = {
 
   readBackup: defineAction({
     description: "打开一个记忆备份全文供只读查看（备份在 ~/workspace/memory-tools/backups/；保留策略：每源文件留最近 5 份、超 30 天由每日纯脚本钩子自动清理、最新一份永不删）。内容以空间快照为准。",
-    request: z.object({ name: z.string().min(1).max(200) }),
+    request: z.object({ name: z.string().min(1).max(255) }),
     response: z.object({
       name: z.string(),
       content: z.string(),
@@ -2532,6 +2941,9 @@ export const Actions = {
     async handler(ctx, args) {
       if (!isOwner(ctx)) {
         return { name: args.name, content: "", sizeBytes: 0, modifiedAt: "", sourcePath: "", truncated: false, error: "只有用户能打开记忆备份。" };
+      }
+      if (!isAllowedBackupName(args.name)) {
+        return { name: args.name, content: "", sizeBytes: 0, modifiedAt: "", sourcePath: "", truncated: false, error: "备份文件名不合法。" };
       }
       const snapshot = await loadSnapshot(ctx);
       const backup = snapshot?.backups.find((b) => b.name === args.name);
@@ -2550,7 +2962,14 @@ export const Actions = {
       }
       try {
         const live = await ctx.executePrivileged(Contracts.readBackupFile, { name: args.name });
-        if (!live.error) return { ...live, truncated: false };
+        if (!live.error) {
+          return {
+            ...live,
+            error: live.truncated
+              ? "这个备份超过 1 MB，空间里只带入了截断内容，禁止用截断内容恢复；文件本身还在备份目录里，请让 Muse 在本机恢复。"
+              : "",
+          };
+        }
       } catch {
         // fall through to the honest error below
       }
@@ -2572,7 +2991,7 @@ export const Actions = {
   deleteBackups: defineAction({
     description: "删除选中的记忆备份，或清空 ~/workspace/memory-tools/backups/ 全部备份（all=true）：立即从空间快照移除、列表原地更新不刷新，真实删除入写队列——用户离开空间/页面隐藏时统一批量唤醒 Muse 落盘（只删备份目录内文件）。另有自动保留策略（每源文件留最近 5 份、超 30 天清理、最新一份永不删），手动删除不可恢复。返回 writeQueue 供界面显示待落盘项数。",
     request: z.object({
-      names: z.array(z.string().min(1).max(200)).max(500).default([]),
+      names: z.array(z.string().min(1).max(255)).max(500).default([]),
       all: z.boolean().default(false),
     }),
     response: z.object({
@@ -2587,26 +3006,31 @@ export const Actions = {
       if (!isOwner(ctx)) {
         return { ok: false, deleted: [], failed: [], note: "", error: "只有用户能删除记忆备份。", writeQueue: EMPTY_WRITE_QUEUE };
       }
-      const isBackupName = (n: string) => /^\.?[\w][\w.-]*$/.test(n) && !n.includes("..");
-      const names = [...new Set(args.names.filter(isBackupName))];
+      const names = [...new Set(args.names.filter(isAllowedBackupName))];
+      const invalidNames = [...new Set(args.names.filter((n) => !isAllowedBackupName(n)))];
       if (!args.all && names.length === 0) {
-        return { ok: false, deleted: [], failed: [], note: "", error: "没有选中要删除的备份。", writeQueue: await loadWriteQueueSummary(ctx) };
+        return { ok: false, deleted: [], failed: invalidNames, note: "", error: "没有选中要删除的备份（或备份名不合法）。", writeQueue: await loadWriteQueueSummary(ctx) };
       }
-      const snapshot = await loadSnapshot(ctx);
-      if (!snapshot) {
-        return { ok: false, deleted: [], failed: names, note: "", error: "尚无快照，删除失败；请先同步快照再重试。", writeQueue: await loadWriteQueueSummary(ctx) };
+      let targets: string[] = [];
+      const outcome = await updateSnapshotOptimistic(ctx, (snapshot) => {
+        targets = args.all
+          ? snapshot.backups.map((b) => b.name)
+          : names.filter((n) => snapshot.backups.some((b) => b.name === n));
+        snapshot.backups = args.all
+          ? []
+          : snapshot.backups.filter((b) => !targets.includes(b.name));
+        return true;
+      });
+      if (outcome !== "ok") {
+        return {
+          ok: false, deleted: [], failed: names, note: "",
+          error:
+            outcome === "conflict"
+              ? "删除冲突：快照被并发更新，重试仍未成功，请刷新后重试。"
+              : "尚无快照，删除失败；请先同步快照再重试。",
+          writeQueue: await loadWriteQueueSummary(ctx),
+        };
       }
-      const targets = args.all
-        ? snapshot.backups.map((b) => b.name)
-        : names.filter((n) => snapshot.backups.some((b) => b.name === n));
-      snapshot.backups = args.all
-        ? []
-        : snapshot.backups.filter((b) => !targets.includes(b.name));
-      const db = ctx.db<typeof schema>();
-      await db
-        .update(schema.memorySnapshot)
-        .set({ stateJson: JSON.stringify(snapshot), updatedAt: new Date() })
-        .where(eq(schema.memorySnapshot.id, 1));
       // Merge with any already-queued backup deletion (one op total).
       const existing = await loadPendingWriteOp(ctx, "delete-backups");
       let payload: { names: string[]; all: boolean } = { names: targets, all: args.all };
@@ -2632,7 +3056,9 @@ export const Actions = {
       return {
         ok: true,
         deleted: targets,
-        failed: args.all ? [] : names.filter((n) => !targets.includes(n)),
+        failed: args.all
+          ? invalidNames
+          : [...invalidNames, ...names.filter((n) => !targets.includes(n))],
         note: `已从空间移除并入写队列（待落盘 ${writeQueue.total} 项），离开空间时统一落盘删除备份目录里的真实文件。`,
         error: "",
         writeQueue,
@@ -2733,20 +3159,19 @@ export const Actions = {
           target: schema.hookDesired.hookId,
           set: { desiredEnabled: args.enabled ? 1 : 0, requestedAt: new Date() },
         });
-      const snapshot = await loadSnapshot(ctx);
-      const hook = snapshot?.hooks.find((h) => h.id === args.hookId);
-      if (snapshot && hook) {
+      let hookName = "";
+      await updateSnapshotOptimistic(ctx, (snapshot) => {
+        const hook = snapshot.hooks.find((h) => h.id === args.hookId);
+        if (!hook) return false;
+        hookName = hook.name;
         hook.enabled = args.enabled;
-        await db
-          .update(schema.memorySnapshot)
-          .set({ stateJson: JSON.stringify(snapshot), updatedAt: new Date() })
-          .where(eq(schema.memorySnapshot.id, 1));
-      }
+        return true;
+      });
       const writeQueue = await enqueueWriteOp(ctx, {
         kind: "hook-toggle",
         dedupeKey: `hook-toggle:${args.hookId}`,
         payload: { hookId: args.hookId, enabled: args.enabled },
-        summary: `${args.enabled ? "启用" : "停用"}钩子 ${hook?.name ?? args.hookId}`,
+        summary: `${args.enabled ? "启用" : "停用"}钩子 ${hookName || args.hookId}`,
       });
       return {
         ok: true,
@@ -2834,6 +3259,13 @@ export const Actions = {
       ) {
         return { ok: false };
       }
+      // Token 时效 (3.8): results arriving after the 10-minute run
+      // window are rejected and the run is expired to failed, even if
+      // no poll happened in between to sweep it.
+      if (Date.now() - run.createdAt.getTime() > RUN_TIMEOUT_MS) {
+        await expireStaleRuns(ctx);
+        return { ok: false };
+      }
       const now = new Date();
       await db
         .update(schema.taskRuns)
@@ -2883,6 +3315,16 @@ export const Actions = {
           .select()
           .from(schema.taskRuns)
           .where(eq(schema.taskRuns.token, args.token));
+        if (
+          run &&
+          run.status === "running" &&
+          Date.now() - run.createdAt.getTime() > RUN_TIMEOUT_MS
+        ) {
+          // Token 时效 (3.8): expired callback tokens are rejected and
+          // the run is swept to timeout-failed.
+          await expireStaleRuns(ctx);
+          return { ok: false, summary: "", error: "快照推送 token 已超时（10 分钟），已拒绝；任务已标记超时失败。", prunedWhitelist: 0 };
+        }
         authorized = !!run && run.status === "running";
       }
       if (!authorized) {
@@ -2895,7 +3337,7 @@ export const Actions = {
         const json: unknown = JSON.parse(new TextDecoder().decode(bytes));
         const result = snapshotSchema.safeParse(json);
         if (!result.success) {
-          return { ok: false, summary: "", error: `快照数据不完整，已拒绝：${result.error.issues[0]?.message ?? "格式错误"}`, prunedWhitelist: 0 };
+          return { ok: false, summary: "", error: `快照数据不完整或含非法路径，已整份拒绝：${result.error.issues[0]?.message ?? "格式错误"}`, prunedWhitelist: 0 };
         }
         parsed = result.data;
       } catch (e) {
@@ -2918,8 +3360,16 @@ export const Actions = {
           if (old && !b.content && !b.truncated) b.content = old.content;
         }
       }
-      const { summary, prunedWhitelist } = await storeSnapshot(ctx, parsed);
-      return { ok: true, summary, error: "", prunedWhitelist };
+      try {
+        const { summary, prunedWhitelist } = await storeSnapshot(ctx, parsed);
+        return { ok: true, summary, error: "", prunedWhitelist };
+      } catch (e) {
+        return {
+          ok: false, summary: "",
+          error: `快照保存失败：${e instanceof Error ? e.message : String(e)}`,
+          prunedWhitelist: 0,
+        };
+      }
     },
   }),
 
@@ -3063,7 +3513,7 @@ export const Actions = {
         scannedFiles,
         truncatedFiles,
         capped: totalHits > hits.length,
-        snapshotAt: snapshot.capturedAt,
+        snapshotAt: fmtCapturedAt(snapshot.capturedAt),
         patterns,
         prunedWhitelist: prune.pruned,
         pruneSyncOk: prune.syncOk,
@@ -3144,7 +3594,7 @@ export const Actions = {
         .array(
           z.object({
             hash: z.string().min(1).max(100),
-            path: z.string().min(1).max(200),
+            path: z.string().min(1).max(300),
             line: z.number().int().min(0),
             text: z.string().min(1).max(2000),
           }),
@@ -3165,10 +3615,11 @@ export const Actions = {
       if (!isOwner(ctx))
         return { ok: false, added: 0, error: "只有用户能管理限制文案白名单。", syncOk: false, syncError: "", whitelistCount: 0, writeQueue: EMPTY_WRITE_QUEUE };
       const seen = new Set<string>();
-      const valid = args.items.filter((it) => {
-        if (restrictionHash(it.path, it.text) !== it.hash || seen.has(it.hash)) return false;
+      const valid = args.items.flatMap((it) => {
+        const path = normalizeManagedPath(it.path);
+        if (!path || restrictionHash(path, it.text) !== it.hash || seen.has(it.hash)) return [];
         seen.add(it.hash);
-        return true;
+        return [{ ...it, path }];
       });
       if (valid.length === 0) {
         return { ok: false, added: 0, error: "条目校验失败（内容与扫描结果不一致），请重新扫描后再加入白名单。", syncOk: false, syncError: "", whitelistCount: 0, writeQueue: await loadWriteQueueSummary(ctx) };
@@ -3237,7 +3688,7 @@ export const Actions = {
         .array(
           z.object({
             hash: z.string().min(1).max(100),
-            path: z.string().min(1).max(200),
+            path: z.string().min(1).max(300),
             line: z.number().int().min(1),
             text: z.string().min(1).max(2000),
           }),
@@ -3276,13 +3727,24 @@ export const Actions = {
       if (!isOwner(ctx)) {
         return { ok: false, ...empty, error: "只有用户能删除限制文案。", writeQueue: EMPTY_WRITE_QUEUE };
       }
-      const valid = args.items.filter((it) => restrictionHash(it.path, it.text) === it.hash);
+      // Entry-point path policy (1.2): every item path must be inside
+      // the managed inventory; one illegal path rejects the batch.
+      const normalizedItems: typeof args.items = [];
+      for (const it of args.items) {
+        const path = normalizeManagedPath(it.path);
+        if (!path) {
+          return { ok: false, ...empty, error: `条目路径不在记忆管理范围内，未删除任何条目：${it.path}`, writeQueue: await loadWriteQueueSummary(ctx) };
+        }
+        if (isReadonlyScriptPath(path)) {
+          return { ok: false, ...empty, error: `执行类脚本只读，不能删行：${path}`, writeQueue: await loadWriteQueueSummary(ctx) };
+        }
+        normalizedItems.push({ ...it, path });
+      }
+      const valid = normalizedItems.filter(
+        (it) => restrictionHash(it.path, it.text) === it.hash,
+      );
       if (valid.length === 0) {
         return { ok: false, ...empty, error: "条目校验失败（内容与扫描结果不一致），请重新扫描后再删除。", writeQueue: await loadWriteQueueSummary(ctx) };
-      }
-      const snapshot = await loadSnapshot(ctx);
-      if (!snapshot) {
-        return { ok: false, ...empty, error: "尚无记忆快照，未删除任何条目；请先同步快照再重试。", writeQueue: await loadWriteQueueSummary(ctx) };
       }
       // Optimistic snapshot removal (hot update; rescan cannot
       // resurrect deleted lines) + enqueue the real-file deletion.
@@ -3292,63 +3754,75 @@ export const Actions = {
         if (list) list.push(it);
         else byPath.set(it.path, [it]);
       }
-      const files: typeof empty.files = [];
+      let files: typeof empty.files = [];
       let deleted = 0;
       let notFound = 0;
-      for (const [path, fileItems] of byPath) {
-        const file = snapshot.files.find((f) => f.path === path);
-        let fileDeleted = 0;
-        let fileNotFound = 0;
-        if (!file) {
-          fileNotFound = fileItems.length;
-        } else if (file.truncated) {
-          // Snapshot only carries part of the file: queue the deletion
-          // against the real file, count as queued.
-          fileDeleted = fileItems.length;
-        } else {
-          const lines = file.content.split("\n");
-          const removeIdx = new Set<number>();
-          for (const it of fileItems) {
-            let best = -1;
-            let bestDist = Number.POSITIVE_INFINITY;
-            for (let i = 0; i < lines.length; i++) {
-              if (removeIdx.has(i)) continue;
-              if ((lines[i] ?? "").trim().slice(0, 2000) !== it.text) continue;
-              const dist = Math.abs(i + 1 - it.line);
-              if (dist < bestDist) {
-                bestDist = dist;
-                best = i;
+      const outcome = await updateSnapshotOptimistic(ctx, (snapshot) => {
+        files = [];
+        deleted = 0;
+        notFound = 0;
+        for (const [path, fileItems] of byPath) {
+          const file = snapshot.files.find((f) => f.path === path);
+          let fileDeleted = 0;
+          let fileNotFound = 0;
+          if (!file) {
+            fileNotFound = fileItems.length;
+          } else if (file.truncated) {
+            // Snapshot only carries part of the file: queue the deletion
+            // against the real file, count as queued.
+            fileDeleted = fileItems.length;
+          } else {
+            const lines = file.content.split("\n");
+            const removeIdx = new Set<number>();
+            for (const it of fileItems) {
+              let best = -1;
+              let bestDist = Number.POSITIVE_INFINITY;
+              for (let i = 0; i < lines.length; i++) {
+                if (removeIdx.has(i)) continue;
+                if ((lines[i] ?? "").trim().slice(0, 2000) !== it.text) continue;
+                const dist = Math.abs(i + 1 - it.line);
+                if (dist < bestDist) {
+                  bestDist = dist;
+                  best = i;
+                }
+              }
+              if (best < 0) {
+                fileNotFound += 1;
+                continue;
+              }
+              fileDeleted += 1;
+              removeIdx.add(best);
+              for (let j = best + 1; j < lines.length; j++) {
+                if (/^\s+(quote|claim|sources?|原文|来源)\s*[:：]/i.test(lines[j] ?? ""))
+                  removeIdx.add(j);
+                else break;
               }
             }
-            if (best < 0) {
-              fileNotFound += 1;
-              continue;
-            }
-            fileDeleted += 1;
-            removeIdx.add(best);
-            for (let j = best + 1; j < lines.length; j++) {
-              if (/^\s+(quote|claim|sources?|原文|来源)\s*[:：]/i.test(lines[j] ?? ""))
-                removeIdx.add(j);
-              else break;
+            if (removeIdx.size > 0) {
+              file.content = lines.filter((_, i) => !removeIdx.has(i)).join("\n");
+              file.chars = file.content.length;
+              file.sizeBytes = new TextEncoder().encode(file.content).length;
+              file.contentHash = "";
+              if (path === "~/MEMORY.md") snapshot.memoryChars = file.content.length;
             }
           }
-          if (removeIdx.size > 0) {
-            file.content = lines.filter((_, i) => !removeIdx.has(i)).join("\n");
-            file.chars = file.content.length;
-            file.sizeBytes = new TextEncoder().encode(file.content).length;
-            file.contentHash = "";
-            if (path === "~/MEMORY.md") snapshot.memoryChars = file.content.length;
-          }
+          deleted += fileDeleted;
+          notFound += fileNotFound;
+          files.push({ path, deleted: fileDeleted, notFound: fileNotFound, backupPath: "", error: "" });
         }
-        deleted += fileDeleted;
-        notFound += fileNotFound;
-        files.push({ path, deleted: fileDeleted, notFound: fileNotFound, backupPath: "", error: "" });
+        return true;
+      });
+      if (outcome !== "ok") {
+        return {
+          ok: false, ...empty,
+          error:
+            outcome === "conflict"
+              ? "删除冲突：快照被并发更新，重试仍未成功，请刷新后重试。"
+              : "尚无记忆快照，未删除任何条目；请先同步快照再重试。",
+          writeQueue: await loadWriteQueueSummary(ctx),
+        };
       }
       const db = ctx.db<typeof schema>();
-      await db
-        .update(schema.memorySnapshot)
-        .set({ stateJson: JSON.stringify(snapshot), updatedAt: new Date() })
-        .where(eq(schema.memorySnapshot.id, 1));
       for (const path of byPath.keys()) {
         await db
           .delete(schema.restrictionScanCache)
@@ -3481,7 +3955,7 @@ export const Actions = {
   }),
 
   refreshMemory: defineAction({
-    description: "同步记忆快照，零 AI 优先：先增量导入纯脚本钩子每日 02:20 采集的 ~/workspace/memory-tools/memory-snapshot.json（只传 contentHash 变化的文件），导入后打开着的页面原地热合并、不刷新。mode=auto（定时调用）只做零 AI 导入（页面不在空间且写队列有滞留操作时，统一批量落盘一次）；mode=manual（页面「同步快照」按钮）导入失败时才唤醒 Muse 采集推送兜底。待推送镜像写入入写队列统一落盘，每分钟纯脚本钩子发现待推送后唤醒主代理领取推送（零 AI 检查）。每日刷新不需要 AI 定时任务：脚本钩子采集 + 打开空间/手动同步时增量导入。",
+    description: "同步记忆快照，零 AI 优先：先增量导入纯脚本钩子每日 02:20（Asia/Shanghai，UTC+8）采集的 ~/workspace/memory-tools/memory-snapshot.json（只传 contentHash 变化的文件），导入后打开着的页面原地热合并、不刷新。mode=auto（定时调用）只做零 AI 导入（页面不在空间且写队列有滞留操作时，统一批量落盘一次）；mode=manual（页面「同步快照」按钮）导入失败时才唤醒 Muse 采集推送兜底。待推送镜像写入入写队列统一落盘，每分钟纯脚本钩子发现待推送后唤醒主代理领取推送（零 AI 检查）。每日刷新不需要 AI 定时任务：脚本钩子采集 + 打开空间/手动同步时增量导入。",
     request: z.object({
       mode: z.enum(["auto", "manual"]).default("auto"),
     }),
@@ -3519,7 +3993,7 @@ export const Actions = {
         ok,
         snapshotAt: snapshot?.capturedAt ?? "",
         summary: ok
-          ? `零 AI 导入不可用（${imported.error}），已唤醒 Muse 采集并推送最新快照${snapshot ? `（当前快照采集于 ${snapshot.capturedAt}）` : "（当前尚无快照）"}，完成后页面原地热更新、不刷新。`
+          ? `零 AI 导入不可用（${imported.error}），已唤醒 Muse 采集并推送最新快照${snapshot ? `（当前快照采集于 ${fmtCapturedAt(snapshot.capturedAt)} Asia/Shanghai）` : "（当前尚无快照）"}，完成后页面原地热更新、不刷新。`
           : "唤醒 Muse 失败，快照未刷新。",
       };
     },

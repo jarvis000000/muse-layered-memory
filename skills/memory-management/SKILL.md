@@ -19,8 +19,10 @@ point; the scheme itself lives in the files below, always open them first.
 - `~/MEMORY.md` — routing index only: which scenario opens which file.
 - `~/memory/topics/memory-architecture.md` — full scheme design and rules.
 - `~/AGENTS.md` memory section — core rules incl. duplicate/conflict gate.
-- Memory management space `ji-yi-guan-li` — inventory, edit, wake actions,
-  restriction-copy scan + whitelist, backups, scheduled-task records.
+- Memory management space `<your-space-slug>` — inventory, edit, wake
+  actions, restriction-copy scan + whitelist, backups, scheduled-task
+  records. (Configurable placeholder: substitute your own space slug on
+  deployment; the reference deployment uses `ji-yi-guan-li`.)
 - Reuse guide / GitHub: `jarvis000000/muse-layered-memory`.
 
 ## Organize memory (整理记忆)
@@ -76,3 +78,25 @@ named authorization. This skill covers the memory scheme only.
 审视清单：盘点全部唤醒AI入口（定时+事件触发），逐个问脚本能否实现；能脚本直写/直删的绝不唤醒AI（如白名单同步、文件增删、计数更新）。
 
 重复检查先跑脚本 `~/workspace/memory-tools/find_duplicates.py`（归一化完全重复+4-gram高相似候选，纯脚本零AI），AI只确认候选是否真重复并合并，不靠通读猜重复。
+
+## Deployment checklist (scripts — copy explicitly, nothing self-installs)
+
+Copy these three repo scripts to `~/workspace/memory-tools/` and verify each
+runs; a missing copy means the corresponding flow does not exist:
+
+- `tools/find_duplicates.py` → `~/workspace/memory-tools/find_duplicates.py`
+  (fast duplicate-candidate scan, ~1s, script-only).
+- `space/tools/apply_write_queue.py` →
+  `~/workspace/memory-tools/apply_write_queue.py` (write-queue flush
+  executor: flush only dispatches a mechanical instruction to run it and
+  return the per-item receipt; never hand-apply queued writes item by item).
+- `tools/check_update.py` → `~/workspace/memory-tools/check_update.py`
+  (daily update check: hook `memory-repo-update-check` polls hourly, checks
+  once a day via `git ls-remote`, silent when up to date, wakes to report
+  and ask when an update exists, never auto-pulls; the space's About card
+  shows local/remote versions with check/pull buttons).
+
+Editable scope, everywhere: memory text is editable; executable scripts are
+read-only display in the space and cannot be saved there — script changes go
+through the host/ops channel. Times are stored in UTC and displayed in
+Asia/Shanghai.

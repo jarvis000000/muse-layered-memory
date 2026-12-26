@@ -1,6 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
+if [ -z "${HATCH_HOOK_RUNTIME:-}" ] || [ ! -f "$HATCH_HOOK_RUNTIME" ]; then
+  echo "fail: HATCH_HOOK_RUNTIME missing or unreadable" >&2
+  exit 2
+fi
 source "$HATCH_HOOK_RUNTIME"
+for tool in date jq python3; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "fail: required tool missing: $tool" >&2
+    log "hook dependency missing" "{\"tool\":\"$tool\",\"hook\":\"memory-snapshot-daily\"}" || true
+    wake "hook dependency missing: $tool" "{\"tool\":\"$tool\",\"hook\":\"memory-snapshot-daily\"}"
+    exit 0
+  fi
+done
 
 # Memory daily snapshot collect + maintenance (, owner approved
 # "全部优化都执行"). Pure script, zero AI on success: hourly poll, formal
@@ -71,19 +83,21 @@ set +e
 python3 "$COLLECTOR" > "$TMP_SNAP" 2> "$TMP_ERR"
 COLLECT_STATUS=$?
 COLLECT_ERR="$(cat "$TMP_ERR")"
+rm -f "$TMP_ERR"
 set -e
 if [ "$COLLECT_STATUS" -ne 0 ]; then
   fail "collector exit $COLLECT_STATUS: $(printf '%s' "$COLLECT_ERR" | head -c 300)"
 fi
 FILES_COUNT="$(jq -r 'if (.files | type) == "array" and (.memoryChars // 0) > 0 then (.files | length) else -1 end' "$TMP_SNAP" 2>/dev/null || echo -1)"
 FILES_COUNT="${FILES_COUNT:--1}"
+case "$FILES_COUNT" in ''|*[!0-9-]*) FILES_COUNT=-1 ;; esac
 if [ "$FILES_COUNT" -le 0 ]; then
   fail "collector produced empty/invalid snapshot (files=$FILES_COUNT), not overwriting previous snapshot"
 fi
 if [ "$DRY" != "1" ]; then
   mv "$TMP_SNAP" "$SNAPSHOT"
-  trap - EXIT
 fi
+rm -f "$TMP_SNAP" "$TMP_ERR"
 
 # 2. Backup retention (keep newest 5 per source, >30 days deleted,
 #    newest copy never deleted).
@@ -99,10 +113,11 @@ if [ "$RETENTION_STATUS" -ne 0 ]; then
   fail "backup retention exit $RETENTION_STATUS: $(printf '%s' "$RETENTION_OUT" | head -c 300)"
 fi
 BACKUPS_DELETED="$(printf '%s' "$RETENTION_OUT" | jq -r '.deleted // 0' 2>/dev/null || echo 0)"
+case "$BACKUPS_DELETED" in ''|*[!0-9]*) BACKUPS_DELETED=0 ;; esac
 
 # 3. Rotate memory hook logs: keep last 500 lines each.
 LOGS_ROTATED=0
-for log_id in side-chat-memory-daily-cleanup memory-architecture-audit memory-pending-push-watch memory-snapshot-daily; do
+for log_id in side-chat-memory-daily-cleanup memory-architecture-audit memory-pending-push-watch memory-snapshot-daily memory-repo-update-check; do
   LOG_FILE="$HOME/hooks/logs/$log_id.jsonl"
   [ -f "$LOG_FILE" ] || continue
   LINES="$(wc -l < "$LOG_FILE" | tr -d ' ')"
@@ -110,8 +125,11 @@ for log_id in side-chat-memory-daily-cleanup memory-architecture-audit memory-pe
     LOGS_ROTATED=$((LOGS_ROTATED + 1))
     if [ "$DRY" != "1" ]; then
       TMP_LOG="$(mktemp "$HOME/hooks/logs/.rotate-XXXXXX")"
-      tail -n 500 "$LOG_FILE" > "$TMP_LOG"
-      mv "$TMP_LOG" "$LOG_FILE"
+      if tail -n 500 "$LOG_FILE" > "$TMP_LOG"; then
+        mv "$TMP_LOG" "$LOG_FILE"
+      else
+        rm -f "$TMP_LOG"
+      fi
     fi
   fi
 done

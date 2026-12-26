@@ -12,16 +12,24 @@ and the run token from the wake message. Exits non-zero and prints no
 snapshot when MEMORY.md is unreadable, so an empty state can never be
 pushed as if it were real data.
 """
+import argparse
 import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
-HOME = os.path.expanduser("~")
-SH = timezone(timedelta(hours=8))
+# Home override for tests: --home or $MEMORY_TOOLS_HOME (default real ~).
+HOME = os.environ.get("MEMORY_TOOLS_HOME") or os.path.expanduser("~")
+
+# Snapshot caps (shared contract): at most 2000 files, ~8MB total
+# content; overflow is omitted and marked truncated. Daily logs keep
+# full text only for the most recent 90 days, older ones metadata-only.
+MAX_FILES = 2000
+TOTAL_CONTENT_CAP = 8_000_000
+DAILY_FULL_DAYS = 90
 
 HOOKS = [
     {
@@ -85,19 +93,51 @@ SCRIPT_EXTRA = [
     "hooks/scripts/memory-architecture-audit.sh",
     "hooks/scripts/memory-pending-push-watch.sh",
     "hooks/scripts/memory-snapshot-daily.sh",
+    "hooks/scripts/memory-repo-update-check.sh",
     "workspace/memory-tools/memory_audit.py",
+    "workspace/memory-tools/apply_write_queue.py",
+    "workspace/memory-tools/check_update.py",
     "workspace/side-chat-memory-guard/README.md",
     "workspace/side-chat-memory-guard/authorized-hashes.txt",
 ]
 
+# Executable scripts are collected for display only and marked
+# readonly:true (owner decision plan A: scripts are not editable in
+# the space / write queue). Keep in sync with apply_write_queue.py.
+SCRIPT_RELS = {
+    "hooks/scripts/side-chat-memory-daily-cleanup.sh",
+    "hooks/scripts/memory-architecture-audit.sh",
+    "hooks/scripts/memory-pending-push-watch.sh",
+    "hooks/scripts/memory-snapshot-daily.sh",
+    "hooks/scripts/memory-repo-update-check.sh",
+    "workspace/memory-tools/memory_audit.py",
+    "workspace/memory-tools/collect_memory_snapshot.py",
+    "workspace/memory-tools/backup_retention.py",
+    "workspace/memory-tools/apply_write_queue.py",
+    "workspace/memory-tools/check_update.py",
+    "workspace/memory-tools/find_duplicates.py",
+    "workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py",
+    "workspace/ts-spaces/memory-manager/tools/backup_retention.py",
+    "workspace/ts-spaces/memory-manager/tools/apply_write_queue.py",
+}
+
+
+def is_script_rel(rel):
+    if rel in SCRIPT_RELS:
+        return True
+    if rel.startswith("hooks/scripts/") and rel.endswith(".sh"):
+        return True
+    return rel.endswith((".sh", ".py")) and (
+        rel.startswith("workspace/memory-tools/") or "/tools/" in rel
+        or rel.startswith("hooks/")
+    )
+
 # Full VM inventory of readable memory-related files ( owner asked
 # why ~/workspace/system/system_prompt.md was not in L0 and whether every
 # readable memory-related file is listed). Each kind gets its own category.
-# Everything listed here is EDITABLE in the space (owner explicitly asked:
-# do not block editing just because the runtime/background jobs may restore
-# or overwrite a file; the page warns about that and every save backs the
-# original up first). The only exclusion is secrets/credentials, which are
-# never collected. Keep this list in sync with privileged.ts.
+# Listed files are editable in the space EXCEPT executable scripts,
+# which are readonly:true (owner decision plan A). Secrets/credentials
+# are never collected. Keep this list in sync with privileged.ts.
 # (group, scene, [glob patterns relative to home])
 EXTRA_CATEGORIES = [
     ("常驻偏好与心跳", "心跳检查清单 / 主动消息偏好（常驻文件）",
@@ -118,10 +158,12 @@ EXTRA_CATEGORIES = [
       "hooks/definitions/memory-architecture-audit.json",
       "hooks/definitions/memory-pending-push-watch.json",
       "hooks/definitions/memory-snapshot-daily.json",
+      "hooks/definitions/memory-repo-update-check.json",
       "hooks/logs/side-chat-memory-daily-cleanup.jsonl",
       "hooks/logs/memory-architecture-audit.jsonl",
       "hooks/logs/memory-pending-push-watch.jsonl",
       "hooks/logs/memory-snapshot-daily.jsonl",
+      "hooks/logs/memory-repo-update-check.jsonl",
       "workspace/memory-tools/pending-push.json",
       "hooks/state/baseline-hashes.txt",
       "hooks/state/candidates.json",
@@ -141,7 +183,8 @@ EXTRA_CATEGORIES = [
     ("记忆方案与采集工具", "记忆方案文档与快照采集脚本（修改前自动备份）",
      ["workspace/your_files/memory-system-reuse-guide.md",
       "workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py",
-      "workspace/ts-spaces/memory-manager/tools/backup_retention.py"]),
+      "workspace/ts-spaces/memory-manager/tools/backup_retention.py",
+      "workspace/ts-spaces/memory-manager/tools/apply_write_queue.py"]),
 ]
 
 # A file larger than this is listed with truncated content and cannot be
@@ -151,33 +194,108 @@ CONTENT_CAP = 950_000
 
 
 def fmt(epoch_ms):
+    """Stored/transferred times are UTC ISO8601 with Z; the frontend
+    converts to Asia/Shanghai for display."""
     if not epoch_ms:
         return ""
-    return datetime.fromtimestamp(epoch_ms / 1000, SH).strftime("%Y/%m/%d %H:%M:%S")
+    return datetime.fromtimestamp(epoch_ms / 1000, timezone.utc) \
+        .isoformat().replace("+00:00", "Z")
+
+
+def utc_now_iso():
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+SECRET_SEGMENTS = {".ssh", ".aws", ".gnupg", ".netrc"}
+SECRET_NAME_RE = re.compile(
+    r"(^\.env($|\.)|credentials|secret|\.(pem|key)$|^id_(rsa|ed25519|ecdsa|dsa)($|\.))",
+    re.I,
+)
+
+
+def is_secret_rel(rel):
+    return any(seg in SECRET_SEGMENTS or SECRET_NAME_RE.search(seg)
+               for seg in rel.split("/"))
+
+
+def safe_rel(raw):
+    """Home-relative path or None. Rejects absolute paths, NUL/control
+    chars, ".." segments, and any "./"/"//" normalization change."""
+    if not isinstance(raw, str) or not raw:
+        return None
+    if any(ord(c) < 32 or ord(c) == 127 for c in raw):
+        return None
+    rel = raw[2:] if raw.startswith("~/") else raw
+    if not rel or rel.startswith(("/", "~")) or "\\" in rel:
+        return None
+    if rel.endswith("/") or "//" in rel:
+        return None
+    if any(p in ("", ".", "..") for p in rel.split("/")):
+        return None
+    if is_secret_rel(rel):
+        return None
+    return rel
+
+
+def contained_abs(rel):
+    """Absolute path iff realpath stays at the lexical home location
+    (symlinks redirecting elsewhere — e.g. to ~/.ssh or ~/.env — and
+    escapes outside home are rejected)."""
+    home_real = os.path.realpath(HOME)
+    real = os.path.realpath(os.path.join(HOME, rel))
+    if real != os.path.join(home_real, rel):
+        return None
+    if os.path.commonpath([home_real, real]) != home_real:
+        return None
+    return real
 
 
 def read_text(rel):
-    with open(os.path.join(HOME, rel), encoding="utf8") as f:
+    rel = safe_rel(rel)
+    if rel is None:
+        raise OSError(f"unsafe path: {rel!r}")
+    abs_path = contained_abs(rel)
+    if abs_path is None:
+        raise OSError(f"path escapes home: ~/{rel}")
+    with open(abs_path, encoding="utf8") as f:
         return f.read()
 
 
+def _daily_is_old(rel):
+    m = re.match(r"^memory/(\d{4})-(\d{2})-(\d{2})\.md$", rel)
+    if not m:
+        return False
+    try:
+        d = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return False
+    return (datetime.now(timezone.utc).date() - d).days > DAILY_FULL_DAYS
+
+
 def file_info(rel, group, scene, readonly=False, with_content=True):
-    abs_path = os.path.join(HOME, rel)
+    rel = safe_rel(rel)
+    if rel is None:
+        return None
+    abs_path = contained_abs(rel)
+    if abs_path is None:
+        return None
     try:
         st = os.stat(abs_path)
         if not os.path.isfile(abs_path):
             return None
         with open(abs_path, encoding="utf8", errors="replace") as f:
-            raw = f.read() if with_content else ""
+            raw = f.read()
     except OSError:
         return None
-    truncated = len(raw) > CONTENT_CAP
-    if truncated:
+    # Daily logs older than 90 days: metadata only (empty content).
+    metadata_only = (not with_content) or _daily_is_old(rel)
+    truncated = metadata_only or len(raw) > CONTENT_CAP
+    if metadata_only:
+        content = ""
+    elif len(raw) > CONTENT_CAP:
         marker = f"\n\n[空间快照截断：全文 {len(raw)} 字，只带入部分内容，此文件不能在空间里编辑，以免保存时丢失其余部分。]\n"
-        if rel.endswith(".jsonl"):
-            content = marker + raw[-CONTENT_CAP:]
-        else:
-            content = raw[:CONTENT_CAP] + marker
+        content = marker + raw[-CONTENT_CAP:] if rel.endswith(".jsonl") \
+            else raw[:CONTENT_CAP] + marker
     else:
         content = raw
     return {
@@ -187,7 +305,7 @@ def file_info(rel, group, scene, readonly=False, with_content=True):
         "sizeBytes": st.st_size,
         "chars": len(raw),
         "modifiedAt": fmt(st.st_mtime * 1000),
-        "readonly": readonly,
+        "readonly": readonly or is_script_rel(rel),
         "truncated": truncated,
         # sha256 of the full raw text: incremental import only transfers
         # files whose hash changed; the restriction scan caches per hash.
@@ -211,9 +329,12 @@ def parse_routing(memory_text):
         row = re.match(r"^\|\s*([^|]+?)\s*\|\s*(.+?)\s*\|$", line)
         if not row or row.group(1) == "场景" or re.match(r"^-+$", row.group(1)):
             continue
-        for p in re.findall(r"~/([\w./-]+\.md)", row.group(2)):
-            if p not in routes:
-                routes[p] = {"group": group, "scene": row.group(1).strip()}
+        # Filter ../, absolute and otherwise illegal routed paths;
+        # Unicode file names are allowed.
+        for p in re.findall(r"~/([^\s`|]+\.md)", row.group(2)):
+            rel = safe_rel(p)
+            if rel is not None and rel not in routes:
+                routes[rel] = {"group": group, "scene": row.group(1).strip()}
     return routes, group_order
 
 
@@ -233,10 +354,11 @@ def collect_files(memory_text):
     seen = set()
 
     def add(rel, group, scene):
-        if rel in seen:
+        rel = safe_rel(rel)
+        if rel is None or rel in seen:
             return
         seen.add(rel)
-        info = file_info(rel, group, scene)
+        info = file_info(rel, group, scene, readonly=is_script_rel(rel))
         if info:
             files.append(info)
 
@@ -286,7 +408,7 @@ def collect_files(memory_text):
 
     for rel in SCRIPT_EXTRA:
         add(rel, "脚本与守卫",
-            "记忆清理/审计脚本与守卫（可编辑；改坏会影响定时清理与审计，修改前自动备份）")
+            "记忆清理/审计脚本与守卫（执行类脚本只读展示，不可编辑）")
 
     order = ["路由索引"] + group_order + [
         "人物页", "每日流水", "未路由主题（审计会告警）",
@@ -296,7 +418,24 @@ def collect_files(memory_text):
         if f["group"] not in present:
             present.append(f["group"])
     files.sort(key=lambda f: present.index(f["group"]))
-    return files, present, len(topics), len(daily), len([n for n in people if n != "INDEX.md"])
+    # Snapshot caps: at most MAX_FILES files and ~TOTAL_CONTENT_CAP
+    # bytes of content in total; overflow content is omitted and the
+    # file (and snapshot) marked truncated.
+    truncated = False
+    if len(files) > MAX_FILES:
+        files = files[:MAX_FILES]
+        truncated = True
+    budget = TOTAL_CONTENT_CAP
+    for f in files:
+        size = len(f["content"].encode("utf8"))
+        if size > budget:
+            f["content"] = ""
+            f["truncated"] = True
+            truncated = True
+        else:
+            budget -= size
+    return (files, present, len(topics), len(daily),
+            len([n for n in people if n != "INDEX.md"]), truncated, budget)
 
 
 BACKUP_DIR_REL = "workspace/memory-tools/backups"
@@ -313,7 +452,9 @@ def guess_source_name(name):
     MEMORY-backup.md -> MEMORY.md
     MEMORY-backup.md -> MEMORY.md
     """
-    m = re.match(r"^(.+)\.\d{8}-\d{6}\..+$", name)
+    # New: <rel__encoded>.<YYYYMMDD-HHMMSS-ffffff>.<kind>.bak
+    # Old: <rel__encoded>.<YYYYMMDD-HHMMSS>.<kind>.bak (still recognized)
+    m = re.match(r"^(.+)\.\d{8}-\d{6}(?:-\d{6}|-[\w]+)?\..+$", name)
     if m:
         # New naming encodes the full relative path with "__" so same-named
         # files (NOTES.md / SKILL.md / GOAL.md ...) stay distinguishable:
@@ -331,7 +472,7 @@ def guess_source_name(name):
     return ""
 
 
-def collect_backups(managed_paths):
+def collect_backups(managed_paths, content_budget=None):
     """List ~/workspace/memory-tools/backups/ newest first.
 
     Backups are created before every page edit / organize / modify.
@@ -351,14 +492,21 @@ def collect_backups(managed_paths):
         by_rel[p.removeprefix("~/")] = p
     entries = []
     for name in names:
-        if not re.match(r"^\.?[\w][\w.-]*$", name) or ".." in name:
+        # Unicode letters/digits allowed; ".." and separators rejected.
+        if not re.match(r"^\.?[\w][\w.-]*$", name) or ".." in name \
+                or "/" in name or "\\" in name:
             continue
         abs_path = os.path.join(backup_dir, name)
+        if os.path.islink(abs_path):
+            continue  # never follow a backup symlink out of the dir
         try:
             st = os.stat(abs_path)
         except OSError:
             continue
         if not os.path.isfile(abs_path):
+            continue
+        if os.path.realpath(abs_path) != os.path.join(
+                os.path.realpath(HOME), BACKUP_DIR_REL, name):
             continue
         guessed = guess_source_name(name)
         matches = ([by_rel[guessed]] if guessed in by_rel
@@ -372,7 +520,8 @@ def collect_backups(managed_paths):
             "_abs": abs_path,
         })
     entries.sort(key=lambda e: -e["_mtime"])
-    budget = BACKUP_CONTENT_TOTAL
+    budget = BACKUP_CONTENT_TOTAL if content_budget is None \
+        else min(BACKUP_CONTENT_TOTAL, max(0, content_budget))
     backups = []
     for e in entries:
         content = ""
@@ -405,11 +554,15 @@ def run_audit():
     try:
         proc = subprocess.run(
             [sys.executable, script], capture_output=True, text=True, timeout=30,
+            env=dict(os.environ, HOME=HOME),
         )
     except Exception as e:  # noqa: BLE001
         return None, f"审计脚本运行失败：{e}", []
     output = (proc.stdout + proc.stderr).strip()
     warnings = [l.strip()[2:] for l in output.split("\n") if l.strip().startswith("- ")]
+    if proc.returncode not in (0, 1) or (proc.returncode == 1 and not warnings):
+        tail = output.split("\n")[-1][:300] if output else f"exit {proc.returncode}"
+        return False, output, warnings + [f"错误：审计执行失败（exit {proc.returncode}）：{tail}"]
     return proc.returncode == 0, output, warnings
 
 
@@ -490,15 +643,16 @@ def classify(hook_id, row):
 
 
 def next_formal(hour, minute, last_formal_ms):
-    now = datetime.now(SH)
+    # Formal windows in HOOKS are UTC; output UTC ISO8601 with Z.
+    now = datetime.now(timezone.utc)
     candidate = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
     formal_today = (
         last_formal_ms
-        and datetime.fromtimestamp(last_formal_ms / 1000, SH).date() == now.date()
+        and datetime.fromtimestamp(last_formal_ms / 1000, timezone.utc).date() == now.date()
     )
     if candidate <= now or formal_today:
         candidate += timedelta(days=1)
-    return candidate.strftime("%Y/%m/%d %H:%M:%S")
+    return candidate.isoformat().replace("+00:00", "Z")
 
 
 def collect_hook(defn):
@@ -546,7 +700,8 @@ def collect_hook(defn):
         "lastFormalAt": fmt(last_formal["row"].get("started_at_ms")) if last_formal else "",
         "lastFormalResult": last_formal["result"] if last_formal else "",
         "nextFormalAt": "" if enabled is False else (
-            (datetime.now(SH) + timedelta(seconds=poll)).strftime("%Y/%m/%d %H:%M:%S")
+            (datetime.now(timezone.utc) + timedelta(seconds=poll))
+            .isoformat().replace("+00:00", "Z")
             if defn.get("kind") == "push" else next_formal(
                 defn["formalHour"], defn["formalMinute"],
                 last_formal["row"].get("started_at_ms", 0) if last_formal else 0,
@@ -564,7 +719,13 @@ def collect_hook(defn):
     }
 
 
-def main():
+def main(argv=None):
+    global HOME
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--home", default="")
+    args = ap.parse_args(argv)
+    if args.home:
+        HOME = os.path.expanduser(args.home)
     try:
         memory_text = read_text("MEMORY.md")
     except OSError as e:
@@ -574,7 +735,8 @@ def main():
         print("~/MEMORY.md 为空，拒绝生成空快照。", file=sys.stderr)
         return 1
 
-    files, group_order, topic_count, daily_count, people_count = collect_files(memory_text)
+    (files, group_order, topic_count, daily_count, people_count,
+     truncated, content_budget) = collect_files(memory_text)
     audit_ok, audit_output, audit_warnings = run_audit()
     snapshot = {
         "files": files,
@@ -587,9 +749,10 @@ def main():
         "auditOutput": audit_output,
         "auditWarnings": audit_warnings,
         "hooks": [collect_hook(h) for h in HOOKS],
-        "backups": collect_backups([f["path"] for f in files]),
+        "backups": collect_backups([f["path"] for f in files], content_budget),
+        "truncated": truncated,
         "backupDir": "~/" + BACKUP_DIR_REL + "/",
-        "capturedAt": datetime.now(SH).strftime("%Y/%m/%d %H:%M:%S"),
+        "capturedAt": utc_now_iso(),
     }
     json.dump(snapshot, sys.stdout, ensure_ascii=False)
     print()
