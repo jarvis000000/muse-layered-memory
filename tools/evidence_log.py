@@ -10,14 +10,19 @@ instead of being hand-formatted by the agent: one file per chat,
 top (the client has no anchor/line jump into a memory file, so
 opening the file must show the latest evidence first). Each section
 title is "## YYYY-MM-DD HH:MM <first sentence of the user's request,
-first 20 chars>" (Asia/Shanghai). The report then attaches ONE
+first 20 chars>" (Asia/Shanghai). Two-level titles: the file's top
+heading is "# 记忆证据 · <chat title>" when --chat-title is passed
+(updated on every append that passes it, so a renamed chat syncs;
+without it the existing heading is kept, defaulting to
+"# 记忆证据（本对话）"). The report then attaches ONE
 native navigation card (memory.item -> this file, title
 「记忆证据（N 条）」, subtitle = section title); the toggle in the
 space About card (evidence-card.json) controls whether the card is
 attached at all.
 
 Subcommands (all print one JSON object):
-  append --chat-id <id> --request "<user request>"
+  append --chat-id <id> [--chat-title "<chat title>"]
+         --request "<user request>"
          --evidence "<path:line — key sentence>" [--evidence ...]
       -> {"file": "~/memory/evidence-xxxxxxxx.md",
           "title": "YYYY-MM-DD HH:MM <...>", "count": N}
@@ -54,6 +59,7 @@ except Exception:  # pragma: no cover - zoneinfo data missing
     SHANGHAI = timezone(timedelta(hours=8))
 
 HEADER = "# 记忆证据（本对话）\n\n"
+_HEADER_RE = re.compile(r"^# 记忆证据(?:（本对话）| · .*)\n\n?")
 MAX_BYTES = 200 * 1024
 EVIDENCE_RE = re.compile(r"^evidence-([A-Za-z0-9_-]+)\.md$")
 _SENTENCE_END = re.compile(r"[。！？.!?\n]")
@@ -82,20 +88,29 @@ def section_title(request, now=None):
     return f"{stamp} {first}"
 
 
+def header_for(chat_title=None, existing=""):
+    """Top heading: chat title wins, else keep existing, else default."""
+    title = re.sub(r"\s+", " ", str(chat_title or "")).strip().lstrip("#").strip()
+    if title:
+        return f"# 记忆证据 · {title}\n\n"
+    m = _HEADER_RE.match(existing or "")
+    return (m.group(0).rstrip("\n") + "\n\n") if m else HEADER
+
+
 def _sections(body):
     """Split an evidence file body into sections (newest first)."""
-    body = body[len(HEADER):] if body.startswith(HEADER) else body
+    body = _HEADER_RE.sub("", body, count=1)
     parts = re.split(r"(?m)^(?=## )", body.strip("\n"))
     return [p.rstrip("\n") for p in parts if p.strip()]
 
 
-def _render(sections):
-    text = HEADER + "\n\n".join(sections) + "\n"
+def _render(sections, header=HEADER):
+    text = header + "\n\n".join(sections) + "\n"
     # Over the cap: drop oldest sections (tail) until it fits; a
     # single oversized section is truncated line-wise from the end.
     while len(text.encode("utf8")) > MAX_BYTES and len(sections) > 1:
         sections = sections[:-1]
-        text = HEADER + "\n\n".join(sections) + "\n"
+        text = header + "\n\n".join(sections) + "\n"
     if len(text.encode("utf8")) > MAX_BYTES:
         lines = text.splitlines()
         while lines and len(("\n".join(lines) + "\n").encode("utf8")) > MAX_BYTES:
@@ -123,7 +138,8 @@ def _atomic_write(path, text):
             tmp.unlink()
 
 
-def append_evidence(home, chat_id, request, evidence, now=None):
+def append_evidence(home, chat_id, request, evidence, now=None,
+                    chat_title=None):
     prefix = chat_prefix(chat_id)
     lines = []
     for item in evidence or []:
@@ -144,7 +160,9 @@ def append_evidence(home, chat_id, request, evidence, now=None):
         try:
             existing = path.read_text(encoding="utf8", errors="replace") \
                 if path.is_file() else ""
-            _atomic_write(path, _render([section] + _sections(existing)))
+            _atomic_write(path, _render(
+                [section] + _sections(existing),
+                header_for(chat_title, existing)))
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
     return {"file": f"~/memory/evidence-{prefix}.md",
@@ -203,6 +221,9 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="cmd", required=True)
     p_append = sub.add_parser("append")
     p_append.add_argument("--chat-id", required=True)
+    p_append.add_argument("--chat-title", default=None,
+                          help="chat title for the file's top heading "
+                               "(updated on every append that passes it)")
     p_append.add_argument("--request", required=True)
     p_append.add_argument("--evidence", action="append", required=True)
     p_cleanup = sub.add_parser("cleanup")
@@ -217,7 +238,8 @@ def main(argv=None):
     try:
         if args.cmd == "append":
             result = append_evidence(home, args.chat_id, args.request,
-                                     args.evidence)
+                                     args.evidence,
+                                     chat_title=args.chat_title)
         elif args.cmd == "cleanup":
             keep = args.keep_chat_ids.split(",") \
                 if args.keep_chat_ids is not None else None

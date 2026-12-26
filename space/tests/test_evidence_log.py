@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """evidence_log.py tests — temp home only.
 
-Covers append (newest section on top, per-chat isolation), title
-(first sentence, 20-char truncation, time first), cleanup (expiry,
+Covers append (newest section on top, per-chat isolation), titles
+(two-level: top heading = chat title, updated on append, default
+fallback; section title first sentence, 20-char truncation, time
+first), cleanup (expiry,
 keep-list orphans, dry-run), list, and the 200KB oldest-section
 truncation.
 """
@@ -90,6 +92,43 @@ class EvidenceLogTest(unittest.TestCase):
         self.assertEqual([f["chatPrefix"] for f in listed],
                          ["aaaaaaaa", "bbbbbbbb"])
 
+    def test_chat_title_top_heading_written_and_updated(self):
+        evidence_log.append_evidence(
+            self.home, "5655aa1a-x", "第一条",
+            ["~/MEMORY.md:57 — 路由"], now=NOW,
+            chat_title="记忆方案部署")
+        text = self.read()
+        self.assertTrue(text.startswith("# 记忆证据 · 记忆方案部署\n\n"))
+        self.assertIn("## 2026-12-26 14:27 第一条", text)
+        # Renamed chat: next append syncs the top heading, history kept.
+        evidence_log.append_evidence(
+            self.home, "5655aa1a-x", "第二条",
+            ["~/AGENTS.md — 旁聊规则"], now=NOW,
+            chat_title="记忆方案部署与证据流水")
+        text = self.read()
+        self.assertTrue(
+            text.startswith("# 记忆证据 · 记忆方案部署与证据流水\n\n"))
+        self.assertEqual(text.count("# 记忆证据"), 1)
+        self.assertLess(text.index("第二条"), text.index("第一条"))
+
+    def test_no_chat_title_keeps_existing_then_default(self):
+        # No title on a new file -> default heading.
+        evidence_log.append_evidence(
+            self.home, "5655aa1a-x", "第一条",
+            ["~/MEMORY.md:57 — 路由"], now=NOW)
+        self.assertTrue(self.read().startswith("# 记忆证据（本对话）\n\n"))
+        # Title set once, then appends without it keep that heading.
+        evidence_log.append_evidence(
+            self.home, "5655aa1a-x", "第二条",
+            ["~/AGENTS.md — 旁聊规则"], now=NOW, chat_title="某会话")
+        evidence_log.append_evidence(
+            self.home, "5655aa1a-x", "第三条",
+            ["~/TOOLS.md — 备注"], now=NOW)
+        text = self.read()
+        self.assertTrue(text.startswith("# 记忆证据 · 某会话\n\n"))
+        self.assertEqual(text.count("# 记忆证据"), 1)
+        self.assertEqual(text.count("## 2026-12-26"), 3)
+
     def test_cleanup_expiry_and_keep_list(self):
         for prefix in ("aaaaaaaa", "bbbbbbbb", "cccccccc"):
             evidence_log.append_evidence(
@@ -137,6 +176,7 @@ class EvidenceLogTest(unittest.TestCase):
         out = subprocess.run(
             [sys.executable, str(REPO / "tools" / "evidence_log.py"),
              "append", "--chat-id", "5655aa1a-5a55",
+             "--chat-title", "证据流水测试",
              "--request", "测试新增一条",
              "--evidence", "~/MEMORY.md:57 — 路由索引",
              "--evidence", "~/AGENTS.md — 旁聊规则"],
@@ -145,6 +185,8 @@ class EvidenceLogTest(unittest.TestCase):
         self.assertEqual(r["file"], "~/memory/evidence-5655aa1a.md")
         self.assertEqual(r["count"], 2)
         self.assertTrue(r["title"].endswith("测试新增一条"))
+        self.assertTrue(self.read().startswith(
+            "# 记忆证据 · 证据流水测试\n\n"))
         out = subprocess.run(
             [sys.executable, str(REPO / "tools" / "evidence_log.py"),
              "list"], capture_output=True, text=True, env=env, check=True)
