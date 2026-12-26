@@ -7,7 +7,11 @@ Canonical copy: repo tools/memory_audit.py, deployed to
 Checks:
 - MEMORY.md is a routing index only: size, content-leakage lines,
   broken references, every topic file routed at least once,
-  routed set == topics directory.
+  routed set == topics directory. Layered loading, no duplicate
+  indexing: MEMORY.md routes only to topic/index files — detail-layer
+  files (memory/materials/*.md, memory/people/<page>.md,
+  memory/groups/<page>.md; INDEX.md excepted) must not be routed
+  from MEMORY.md directly, and no file may be routed twice.
 - Deployment health: the five hook definition files exist
   (~/hooks/definitions/<id>.json); deployed scripts match the repo
   copies by sha256 (repo path from $MEMORY_REPO_DIR, default
@@ -122,6 +126,28 @@ def audit(home, repo_dir, now=None):
                 "memory/people/INDEX.md", "memory/groups/INDEX.md"]:
         if rel in mem and not (home / rel).exists():
             warnings.append(f"broken reference: ~/{rel} does not exist")
+
+    # --- layered loading: no duplicate indexing ---
+    # MEMORY.md (L1) routes to topic/index files only. Detail-layer
+    # files live one level deeper and are reached through their own
+    # index (material library topic, people/groups INDEX.md) by
+    # tag/entry; routing them from MEMORY.md too duplicates the
+    # index and bloats the always-injected layer.
+    all_refs = re.findall(r"~/([\w@.:/-]+\.md)", mem)
+    for rel in sorted(set(all_refs)):
+        m = re.match(r"memory/(materials|people|groups)/([^/]+\.md)$", rel)
+        if m and m.group(2) != "INDEX.md":
+            warnings.append(
+                f"detail-layer file routed from MEMORY.md: ~/{rel} "
+                "(route only via its index file by tag/entry; "
+                "remove the MEMORY.md route)")
+    from collections import Counter
+    for rel, count in sorted(Counter(all_refs).items()):
+        if count > 1:
+            warnings.append(
+                f"duplicate routing in MEMORY.md: ~/{rel} routed "
+                f"{count}x (keep one route; detail entries belong "
+                "in their index file, not MEMORY.md)")
 
     # --- deployment health ---
     for hook_id in HOOK_IDS:

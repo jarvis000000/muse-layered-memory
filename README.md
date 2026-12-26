@@ -21,6 +21,8 @@ A personal agent's memory tends to rot in two directions: everything dumped into
 
 Optional extensions only when actually needed (people/group pages, project workspaces, other agents such as Hermes) — never create empty layers, never copy another user's business structure.
 
+**Layered loading, no duplicate indexing:** `MEMORY.md` routes only to topic/index files. Index topics (material library, people/groups INDEX) route internally by tag/entry to detail files (`memory/materials/<id>.md`, people/group pages); detail files are never routed from `MEMORY.md` directly and nothing is routed twice. Load layer by layer: MEMORY route → search the index by tag → open only the matching detail. The audit warns on violations.
+
 ## Guardrails (script-only, zero AI when clean)
 
 - **Side chats are no-memory by default.** Nothing from a personal side chat enters any memory layer without the user's explicit, named authorization. A daily script-only hook scans for violations and wakes the agent only when it finds candidates; inline authorization wording never passes — retention counts only via the shared whitelist (cyrb53 full-line hash, identical algorithm in space and hook), authorized hashes, or baseline.

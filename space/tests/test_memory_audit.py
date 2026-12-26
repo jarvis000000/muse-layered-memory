@@ -121,5 +121,60 @@ class AuditHealthTest(unittest.TestCase):
         self.assertTrue(any("differs from repo" in w for w in warnings))
 
 
+class LayeredRoutingTest(unittest.TestCase):
+    """MEMORY.md routes to index/topic files only, never detail layer."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        (self.home / "memory/topics").mkdir(parents=True)
+        (self.home / "memory/topics/material-library.md").write_text("# lib\n")
+        (self.home / "memory/materials").mkdir(parents=True)
+        (self.home / "memory/materials/p-001.md").write_text("# P-001\n")
+        (self.home / "memory/people").mkdir(parents=True)
+        (self.home / "memory/people/INDEX.md").write_text("# idx\n")
+        (self.home / "memory/people/someone.md").write_text("# s\n")
+        tools = self.home / "workspace/memory-tools"
+        tools.mkdir(parents=True)
+        now = datetime.now(timezone.utc)
+        (tools / "memory-snapshot.json").write_text(json.dumps(
+            {"capturedAt": now.isoformat().replace("+00:00", "Z"),
+             "files": []}))
+        definitions = self.home / "hooks/definitions"
+        definitions.mkdir(parents=True)
+        for hook_id in audit_mod.HOOK_IDS:
+            (definitions / f"{hook_id}.json").write_text(
+                json.dumps({"id": hook_id, "enabled": True}))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write_memory(self, extra=""):
+        (self.home / "MEMORY.md").write_text(
+            "# MEMORY.md\nintro\nmore\nmore\n"
+            "| 素材 | ~/memory/topics/material-library.md |\n"
+            "| 人物 | ~/memory/people/INDEX.md |\n" + extra)
+
+    def test_index_only_routing_clean(self):
+        self.write_memory()
+        warnings, _ = audit_mod.audit(self.home, self.home / "no-repo")
+        self.assertEqual(warnings, [])
+
+    def test_detail_layer_route_warns(self):
+        self.write_memory("| P-001 | ~/memory/materials/p-001.md |\n"
+                          "| 某人 | ~/memory/people/someone.md |\n")
+        warnings, _ = audit_mod.audit(self.home, self.home / "no-repo")
+        self.assertTrue(any("detail-layer" in w and "p-001" in w
+                            for w in warnings))
+        self.assertTrue(any("detail-layer" in w and "someone" in w
+                            for w in warnings))
+
+    def test_duplicate_routing_warns(self):
+        self.write_memory(
+            "| 素材2 | ~/memory/topics/material-library.md |\n")
+        warnings, _ = audit_mod.audit(self.home, self.home / "no-repo")
+        self.assertTrue(any("duplicate routing" in w for w in warnings))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -43,13 +43,13 @@ Three principles: (1) index and content are separate — only L0 and a small L1 
 
 Deciding a layer takes two questions: *Needed every conversation?* (→ L0/L1 routing) *Long-lived theme or one-day event?* (→ L2 vs L3).
 
-**Index-only `MEMORY.md`:** grouped routing tables (`| Scenario | Open file |`), every L2 file routed at least once, new topic files get a routing row in the same change, target < 4000 chars (more means content leaked in), 3–4 lines of usage notes at the top.
+**Index-only `MEMORY.md`:** grouped routing tables (`| Scenario | Open file |`), every L2 file routed at least once, new topic files get a routing row in the same change, target < 4000 chars (more means content leaked in), 3–4 lines of usage notes at the top. **Layered loading, no duplicate indexing:** `MEMORY.md` routes only to topic/index files; index topics (material library, people/groups INDEX) route internally by tag/entry to detail files (`memory/materials/<id>.md`, people/group pages), which must never be routed from `MEMORY.md` directly and never routed twice. Load layer by layer — MEMORY route → search the index by tag → open only the matching detail; never bulk-load the detail layer. New material: detail into `memory/materials/`, one tagged row in the library index, `MEMORY.md` untouched. The audit warns on detail-layer routes and duplicate routing.
 
 **Topic files:** one theme per file, related content merged; header with trigger conditions and last-organized date; sections as needed (current state / rules with source dates / history / entry points / unverified). Themes follow the user's own life and work — never copy someone else's topic list.
 
 **Writing:** classify first; check side-chat authorization; update existing entries instead of duplicating; **write the topic file first, touch `MEMORY.md` only when routing changes**; read back and verify before claiming "remembered"; secrets never enter any layer.
 
-**Reading:** route via L1, open the L2 file before acting, never decide details from the index alone; volatile state is re-verified after 7 days; if not found, say so — don't invent.
+**Reading:** route via L1, open the L2 file before acting (for index topics, search by tag inside and open only the matching detail), never decide details from the index alone; volatile state is re-verified after 7 days; if not found, say so — don't invent.
 
 **Migrating existing memory:** inventory → back up old `MEMORY.md` → merge its unique content into topic files → rewrite it as a pure index → sync the three enforcement points (`AGENTS.md` core rules, architecture spec file, audit script) → run the audit.
 

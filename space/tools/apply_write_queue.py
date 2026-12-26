@@ -167,7 +167,7 @@ EXTRA_PATTERNS = [
     re.compile(rf"^\.hermes/pending/memory/{_SEG}\.json$"),
 ]
 MANAGED_PATTERNS = [
-    re.compile(r"^memory/(topics|people|groups)/[\w.-]+\.md$"),
+    re.compile(r"^memory/(topics|people|groups|materials)/[\w.-]+\.md$"),
     re.compile(r"^memory/\d{4}-\d{2}-\d{2}\.md$"),
 ]
 
@@ -303,6 +303,7 @@ DEFAULT_INVENTORY_SCOPE = [
     {"id": "memory/topics/*.md", "path": "memory/topics/*.md", "kind": "pattern", "label": "主题文件", "readonly": False},
     {"id": "memory/people/*.md", "path": "memory/people/*.md", "kind": "pattern", "label": "人物页", "readonly": False},
     {"id": "memory/groups/*.md", "path": "memory/groups/*.md", "kind": "pattern", "label": "群组页", "readonly": False},
+    {"id": "memory/materials/*.md", "path": "memory/materials/*.md", "kind": "pattern", "label": "素材详情", "readonly": False},
     {"id": "memory/????-??-??.md", "path": "memory/????-??-??.md", "kind": "pattern", "label": "每日流水", "readonly": False},
     {"id": "docs/**/*.md", "path": "docs/**/*.md", "kind": "pattern", "label": "系统文档", "readonly": False},
     {"id": "assets/onboarding_tour/memory_import.md", "path": "assets/onboarding_tour/memory_import.md", "kind": "file", "label": "系统文档", "readonly": False},

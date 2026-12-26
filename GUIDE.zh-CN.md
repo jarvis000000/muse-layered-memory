@@ -54,7 +54,8 @@ L3 每日流水（搜索召回）     ~/memory/YYYY-MM-DD.md
 
 ### 1.2 可选扩展（按需，不预设）
 
-- **人物/群组页**：用户确实需要长期记住具体的人/群时才建 `~/memory/people/`、`~/memory/groups/`，一人一页 + INDEX.md，并在 L1 加一条路由。没有这个需求就不要建空目录凑层数。
+- **人物/群组页**：用户确实需要长期记住具体的人/群时才建 `~/memory/people/`、`~/memory/groups/`，一人一页 + INDEX.md，并在 L1 加一条路由（只路由 INDEX.md，不路由单页）。没有这个需求就不要建空目录凑层数。
+- **素材库详情**：提示词/素材条目详情放 `~/memory/materials/<id>.md`（详情层），由素材库主题文件（L2 索引）按标签/条目路由；L1 只路由到素材库索引，**不得把每个素材详情再单独索引进 MEMORY.md**。新增素材：详情进 `materials/`、素材库索引加一行带标签，MEMORY.md 不动。
 - **项目工作区文件**：任务数据、表格、脚本状态放 `~/workspace/`，它们是工作文件不是记忆；L2 主题文件只记入口与口径，行动前读工作区最新文件，不凭记忆快照。
 - **派生文件**（如 alignment synthesis）：不是事实源，只作行为校准；与 L1/L2 冲突时以更新、更接近来源的记录为准。
 
@@ -63,6 +64,7 @@ L3 每日流水（搜索召回）     ~/memory/YYYY-MM-DD.md
 - 只写「什么场景使用/打开哪个记忆文件」，**不写记忆正文、摘要或状态快照**。
 - 按场景分组的路由表：`| 场景 | 打开文件 |`，路径用 `~/memory/topics/<slug>.md` 全路径。
 - 每个 L2 主题文件必须在索引中至少出现一次；新增主题文件必须同批加路由行。
+- **逐层加载、不重复索引**：MEMORY.md 只路由到主题/索引文件；索引类主题（素材库、人物/群组 INDEX）内部按标签/条目路由到详情文件；详情文件（`~/memory/materials/*.md`、people/groups 单页）不得再单独出现在 MEMORY.md 路由中，同一文件不得被 MEMORY.md 重复路由。审计脚本对此告警。
 - 体量目标 < 4000 字。超过说明正文泄漏进索引。
 - 开头保留 3–4 行用法说明：先按场景找文件、打开再行动、状态以文件内日期为准、超 7 天重新核实、秘密永不入记忆。
 - 模板见 §2.1。
@@ -88,7 +90,7 @@ L3 每日流水（搜索召回）     ~/memory/YYYY-MM-DD.md
 ### 1.6 读取流程
 
 1. 先用 L1 路由判断场景与文件。
-2. 场景命中时**先打开对应 L2 再行动**，不凭索引猜细节。
+2. 场景命中时**先打开对应 L2 再行动**，不凭索引猜细节；L2 是索引类主题时先在索引内按标签/条目搜索，只打开命中的详情文件，逐层加载、不全量加载详情层。
 3. 易变状态读最新来源文件，L2 快照只作参考。
 4. 找不到用记忆搜索跨层查找；仍找不到明说没有，不编造。
 
@@ -152,11 +154,12 @@ Full design: `~/memory/topics/memory-architecture.md` — open it before changin
 
 - Layered memory: L0 identity/rules (`IDENTITY.md`/`USER.md`/`SOUL.md`/`AGENTS.md`), L1 routing index (`~/MEMORY.md`, injected), L2 topic detail (`~/memory/topics/<slug>.md`, opened on trigger), L3 daily log (`~/memory/YYYY-MM-DD.md`). Optional extensions only when the user actually needs them (people/group pages, project workspace files); do not create empty layers.
 - `MEMORY.md` is a routing index only: it states which scenario opens which file, and holds no memory content, summaries, status snapshots, or facts. Related content is merged into one topic file per theme. Every L2 topic file must be routed from `MEMORY.md` at least once; new topic files get a routing row in the same change.
+- Layered loading, no duplicate indexing: `MEMORY.md` routes only to topic/index files. Index topics (material library, people/groups INDEX) route internally by tag/entry to detail files (`~/memory/materials/<id>.md`, people/group pages); detail files must never be routed from `MEMORY.md` directly, and no file is routed twice. Load layer by layer: MEMORY route → search the index by tag → open only the matching detail, never bulk-load the detail layer. New material: detail into `materials/`, one tagged row in the library index, `MEMORY.md` untouched.
 - Write detail into the topic file first; touch `MEMORY.md` only when routing changes. Read back and verify references before telling the user something is remembered. Update existing entries instead of duplicating; dated snapshots older than 7 days get re-verified before acting.
 - Duplicate/conflict gate on record & activation: before writing a new memory entry, and when activating/opening memory for a task, check the target topic file and related routed files for duplicates and conflicts (same fact stated twice, contradictory values/rules, or an entry conflicting with the user's current explicit requirement). Semantic duplicates/conflicts cannot be found by static scanning; they surface only when memory is loaded/activated, so this gate lives in the agent rules, not a script. If a clear duplicate or conflict is found, do not silently add or act on it: show the user the conflicting entries (file/line) and ask; only after the user allows it, delete/merge the duplicate or superseded entry (backup first, update in place, keep one canonical entry). If the user declines, keep both and note the conflict. The restriction-copy whitelist only excludes entries from scans; it never exempts an entry from this gate — a whitelisted entry that duplicates/conflicts on activation is still shown to the user and, with permission, deleted/merged like any other, and once modified or deleted it leaves the whitelist (stale whitelist hashes are pruned, not kept).
 - When a routing row's scenario matches the current task, open that file before acting; never make detail decisions from the index alone.
 - Side-chat authorization rules still govern every layer; secrets never enter any memory layer.
-- Audit with `~/workspace/memory-tools/memory_audit.py` (script-only): index size/content leakage, broken references, unrouted topic files, index/directory mismatch. The memory management space mirrors this structure for click-to-open/edit, wake-Muse actions, and memory cleanup/audit task trigger records.
+- Audit with `~/workspace/memory-tools/memory_audit.py` (script-only): index size/content leakage, broken references, unrouted topic files, index/directory mismatch, detail-layer files routed from `MEMORY.md`, duplicate routing. The memory management space mirrors this structure for click-to-open/edit, wake-Muse actions, and memory cleanup/audit task trigger records.
 ```
 
 ### 2.3 旁聊默认不记忆规则（写入 ~/AGENTS.md，标记 side-chat-no-memory:v1）

@@ -227,7 +227,7 @@ POLICY_EXTRA_PATTERNS = [
         rf"^workspace/custom-skills/{_SEG}+/(SKILL\.md|skill\.yaml)$",
         rf"^workspace/goals/{_SEG}+/GOAL\.md$",
         rf"^\.hermes/pending/memory/{_SEG}+\.json$",
-        r"^memory/(topics|people|groups)/[\w.-]+\.md$",
+        r"^memory/(topics|people|groups|materials)/[\w.-]+\.md$",
         r"^memory/\d{4}-\d{2}-\d{2}\.md$",
     )
 ] + [
@@ -317,6 +317,7 @@ _DEFAULT_SCOPE_PATHS = (
     "memory/topics/*.md",
     "memory/people/*.md",
     "memory/groups/*.md",
+    "memory/materials/*.md",
     "memory/????-??-??.md",
     "docs/**/*.md",
     "assets/onboarding_tour/memory_import.md",
@@ -838,6 +839,15 @@ def collect_files(memory_text):
         if name != "INDEX.md":
             add("memory/people/" + name, "人物页", "已联系人物（一人一页）")
 
+    # Detail layer (materials): indexed only inside the material-library
+    # topic index, never routed from MEMORY.md directly.
+    materials = [n for n in list_dir("memory/materials")
+                 if n.endswith(".md")]
+    for name in materials:
+        if name != "INDEX.md":
+            add("memory/materials/" + name, "素材详情",
+                "素材库详情（只经素材库索引按标签路由，不进 MEMORY.md）")
+
     daily = sorted(
         [n for n in list_dir("memory") if re.match(r"^\d{4}-\d{2}-\d{2}\.md$", n)],
         reverse=True,
@@ -887,7 +897,7 @@ def collect_files(memory_text):
             "记忆清理/审计脚本与守卫（执行类脚本只读展示，不可编辑）")
 
     order = ["路由索引"] + group_order + [
-        "人物页", "每日流水", "未路由主题（审计会告警）",
+        "人物页", "素材详情", "每日流水", "未路由主题（审计会告警）",
     ] + [group for group, _scene, _patterns in EXTRA_CATEGORIES] \
         + ["自定义盘点范围", "脚本与守卫"]
     present = [g for g in order if any(f["group"] == g for f in files)]

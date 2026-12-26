@@ -150,6 +150,7 @@ function isManagedMd(rel: string): boolean {
   if (/^memory\/topics\/[\p{L}\p{N}_.-]+\.md$/u.test(rel)) return true;
   if (/^memory\/people\/[\p{L}\p{N}_.-]+\.md$/u.test(rel)) return true;
   if (/^memory\/groups\/[\p{L}\p{N}_.-]+\.md$/u.test(rel)) return true;
+  if (/^memory\/materials\/[\p{L}\p{N}_.-]+\.md$/u.test(rel)) return true;
   if (/^memory\/\d{4}-\d{2}-\d{2}\.md$/.test(rel)) return true;
   return false;
 }
@@ -447,6 +448,7 @@ export const DEFAULT_INVENTORY_SCOPE: readonly DefaultScopeEntry[] = [
   scopeEntry("memory/topics/*.md", "pattern", "主题文件"),
   scopeEntry("memory/people/*.md", "pattern", "人物页"),
   scopeEntry("memory/groups/*.md", "pattern", "群组页"),
+  scopeEntry("memory/materials/*.md", "pattern", "素材详情"),
   scopeEntry("memory/????-??-??.md", "pattern", "每日流水"),
   // 系统文档 / 对齐综合（EXTRA_PATTERNS docs + dreams, EXTRA_EXACT onboarding）
   scopeEntry("docs/**/*.md", "pattern", "系统文档"),
@@ -512,6 +514,7 @@ const DEFAULT_COVERED_DIRS = [
   "memory/topics",
   "memory/people",
   "memory/groups",
+  "memory/materials",
 ];
 
 function isUnderOrEqual(path: string, dir: string): boolean {

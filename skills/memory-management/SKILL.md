@@ -17,6 +17,14 @@ point; the scheme itself lives in the files below, always open them first.
   reusers substitute their own.
 
 - `~/MEMORY.md` — routing index only: which scenario opens which file.
+  Layered loading, no duplicate indexing: MEMORY.md routes only to
+  topic/index files; index topics (material library, people/groups
+  INDEX) route by tag/entry to detail files (`~/memory/materials/*.md`,
+  people/group pages), which never appear in MEMORY.md routing and
+  are never routed twice. Load layer by layer: MEMORY route → search
+  the index by tag → open only the matching detail. New material:
+  detail into `~/memory/materials/`, one tagged row in the library
+  index, MEMORY.md untouched. Audit warns on violations.
 - `~/memory/topics/memory-architecture.md` — full scheme design and rules.
 - `~/AGENTS.md` memory section — core rules incl. duplicate/conflict gate.
 - Memory management space `<your-space-slug>` — inventory, edit, wake
