@@ -130,6 +130,7 @@ SCRIPT_EXTRA = [
     "workspace/memory-tools/apply_write_queue.py",
     "workspace/memory-tools/check_update.py",
     "workspace/memory-tools/find_duplicates.py",
+    "workspace/memory-tools/evidence_log.py",
     "workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py",
     "workspace/ts-spaces/memory-manager/tools/backup_retention.py",
     "workspace/ts-spaces/memory-manager/tools/apply_write_queue.py",
@@ -169,6 +170,7 @@ EXTRA_PATTERNS = [
 MANAGED_PATTERNS = [
     re.compile(r"^memory/(topics|people|groups|materials)/[\w.-]+\.md$"),
     re.compile(r"^memory/\d{4}-\d{2}-\d{2}\.md$"),
+    re.compile(r"^memory/evidence-[\w-]+\.md$"),
 ]
 
 SECRET_SEGMENTS = {".ssh", ".aws", ".gnupg", ".netrc"}
@@ -203,6 +205,9 @@ def is_backup_name(name) -> bool:
 
 def is_script_rel(rel: str) -> bool:
     if rel in SCRIPT_EXTRA:
+        return True
+    # Per-chat evidence logs are script-written流水: never queue-edited.
+    if re.match(r"^memory/evidence-[\w-]+\.md$", rel):
         return True
     if rel.startswith("hooks/scripts/") and rel.endswith(".sh"):
         return True
@@ -305,6 +310,7 @@ DEFAULT_INVENTORY_SCOPE = [
     {"id": "memory/groups/*.md", "path": "memory/groups/*.md", "kind": "pattern", "label": "群组页", "readonly": False},
     {"id": "memory/materials/*.md", "path": "memory/materials/*.md", "kind": "pattern", "label": "素材详情", "readonly": False},
     {"id": "memory/????-??-??.md", "path": "memory/????-??-??.md", "kind": "pattern", "label": "每日流水", "readonly": False},
+    {"id": "memory/evidence-*.md", "path": "memory/evidence-*.md", "kind": "pattern", "label": "记忆证据流水", "readonly": True},
     {"id": "docs/**/*.md", "path": "docs/**/*.md", "kind": "pattern", "label": "系统文档", "readonly": False},
     {"id": "assets/onboarding_tour/memory_import.md", "path": "assets/onboarding_tour/memory_import.md", "kind": "file", "label": "系统文档", "readonly": False},
     {"id": "dreams/**/*.md", "path": "dreams/**/*.md", "kind": "pattern", "label": "对齐综合与证据", "readonly": False},
@@ -350,6 +356,7 @@ DEFAULT_INVENTORY_SCOPE = [
     {"id": "workspace/memory-tools/collect_memory_snapshot.py", "path": "workspace/memory-tools/collect_memory_snapshot.py", "kind": "file", "label": "脚本与守卫", "readonly": True},
     {"id": "workspace/memory-tools/backup_retention.py", "path": "workspace/memory-tools/backup_retention.py", "kind": "file", "label": "脚本与守卫", "readonly": True},
     {"id": "workspace/memory-tools/find_duplicates.py", "path": "workspace/memory-tools/find_duplicates.py", "kind": "file", "label": "脚本与守卫", "readonly": True},
+    {"id": "workspace/memory-tools/evidence_log.py", "path": "workspace/memory-tools/evidence_log.py", "kind": "file", "label": "脚本与守卫", "readonly": True},
     {"id": "workspace/side-chat-memory-guard/README.md", "path": "workspace/side-chat-memory-guard/README.md", "kind": "file", "label": "脚本与守卫", "readonly": True},
     {"id": "workspace/side-chat-memory-guard/authorized-hashes.txt", "path": "workspace/side-chat-memory-guard/authorized-hashes.txt", "kind": "file", "label": "脚本与守卫", "readonly": True},
     {"id": "workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py", "path": "workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py", "kind": "file", "label": "记忆方案与采集工具", "readonly": True},
@@ -359,7 +366,7 @@ DEFAULT_INVENTORY_SCOPE = [
 DEFAULT_SCOPE_ID_TO_PATH = {e["id"]: e["path"]
                             for e in DEFAULT_INVENTORY_SCOPE}
 DEFAULT_SCOPE_PATHS = frozenset(DEFAULT_SCOPE_ID_TO_PATH.values())
-# Effective-entries cap for the server payload (63 defaults + up to
+# Effective-entries cap for the server payload (66 defaults + up to
 # 100 customs today; headroom for default-list growth).
 SCOPE_MAX_EFFECTIVE_ENTRIES = 500
 

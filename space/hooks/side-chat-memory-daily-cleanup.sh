@@ -270,6 +270,26 @@ if __name__ == "__main__":
     main(sys.argv)
 PY
 
+# Evidence-log expiry (pure script, zero AI): per-chat evidence
+# files (~/memory/evidence-<chat>.md, written by evidence_log.py)
+# older than 7 days are deleted here. Chat-existence comparison
+# (deleted chat -> delete its evidence file sooner) needs the live
+# chat list, which only Muse can see: when candidates wake Muse,
+# it also runs evidence_log.py cleanup --keep-chat-ids <live ids>.
+# Dry-run only reports. Failure is logged, never blocks the scan.
+EVIDENCE_LOG="$HOME/workspace/memory-tools/evidence_log.py"
+if [ -f "$EVIDENCE_LOG" ]; then
+  EVIDENCE_ARGS="cleanup --days 7"
+  [ "$DRY" = "1" ] && EVIDENCE_ARGS="$EVIDENCE_ARGS --dry-run"
+  if EVIDENCE_OUT="$(python3 "$EVIDENCE_LOG" $EVIDENCE_ARGS 2>/dev/null)"; then
+    EVIDENCE_DELETED="$(printf '%s' "$EVIDENCE_OUT" | jq '.deleted | length' 2>/dev/null || echo 0)"
+    case "$EVIDENCE_DELETED" in ''|*[!0-9]*) EVIDENCE_DELETED=0 ;; esac
+    log "evidence log cleanup" "{\"date\":\"$TODAY\",\"deleted\":$EVIDENCE_DELETED,\"dry_run\":$([ "$DRY" = "1" ] && echo true || echo false)}" || true
+  else
+    log "evidence log cleanup failed" "{\"date\":\"$TODAY\"}" || true
+  fi
+fi
+
 COUNT="$(jq '.candidates | length' "$CANDIDATES_FILE")"
 RULE_OK="$(jq -r '.rule_ok' "$CANDIDATES_FILE")"
 EXCLUDED="$(jq -r '.excluded_whitelist // 0' "$CANDIDATES_FILE")"

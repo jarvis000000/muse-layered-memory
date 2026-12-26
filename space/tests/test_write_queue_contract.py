@@ -825,16 +825,16 @@ class SettingOpsContractTest(unittest.TestCase):
         self.assertIn("inventory-scope.json", note)
         self.assertIn("added=2", note)
         self.assertIn("removed=1", note)
-        # Legacy payload synthesizes effective entries: all 64
+        # Legacy payload synthesizes effective entries: all 66
         # defaults (docs/old.md is not a default entry) + 2 customs.
-        self.assertIn("entries=66", note)
+        self.assertIn("entries=68", note)
         self.assertIn("removedDefaults=0", note)
         data = self.read_scope()
         self.assertEqual(
             set(data), {"version", "entries", "added", "removed",
                         "removedDefaults", "updatedAt"})
         self.assertEqual(data["version"], 1)
-        self.assertEqual(len(data["entries"]), 66)
+        self.assertEqual(len(data["entries"]), 68)
         self.assertEqual(data["added"], ["notes/extra.md", "projects"])
         self.assertEqual(data["removed"], ["docs/old.md"])
         self.assertEqual(data["removedDefaults"], [])
@@ -847,7 +847,7 @@ class SettingOpsContractTest(unittest.TestCase):
         code, r = self.run_ops([self.scope_op(
             [], ["config/skills.yaml", "docs/old.md"])])
         self.assertEqual(code, 0, r)
-        self.assertIn("entries=63", r["results"][0]["note"])
+        self.assertIn("entries=65", r["results"][0]["note"])
         data = self.read_scope()
         self.assertEqual(data["removedDefaults"], ["config/skills.yaml"])
         self.assertNotIn("config/skills.yaml",
@@ -856,7 +856,7 @@ class SettingOpsContractTest(unittest.TestCase):
         code, r = self.run_ops([self.scope_op([], [])], dry_run=True)
         self.assertEqual(code, 0, r)
         self.assertTrue(r["results"][0]["note"].startswith("dry-run"))
-        self.assertIn("entries=64", r["results"][0]["note"])
+        self.assertIn("entries=66", r["results"][0]["note"])
         self.assertEqual(self.read_scope()["removed"], data["removed"])
 
     def test_scope_illegal_paths_rejected(self):
@@ -921,7 +921,7 @@ class SettingOpsContractTest(unittest.TestCase):
         ]
         op = self.server_scope_op(added, removed_defaults)
         entries_n = len(op["payloadJson"]["entries"])
-        self.assertEqual(entries_n, 64 - 3 + 2)
+        self.assertEqual(entries_n, 66 - 3 + 2)
         code, r = self.run_ops([op])
         self.assertEqual(code, 0, r)
         note = r["results"][0]["note"]
@@ -973,7 +973,7 @@ class SettingOpsContractTest(unittest.TestCase):
         self.assertEqual(code, 0, r)
         note = r["results"][0]["note"]
         self.assertTrue(note.startswith("dry-run"), note)
-        self.assertIn("entries=64", note)
+        self.assertIn("entries=66", note)
         self.assertEqual(self.scope_file().read_text(), before)
 
     def test_scope_server_payload_unmapped_removed_default(self):
@@ -982,7 +982,7 @@ class SettingOpsContractTest(unittest.TestCase):
         code, r = self.run_ops([op])
         self.assertEqual(code, 0, r)
         note = r["results"][0]["note"]
-        self.assertRegex(note, r"entries=63(?!\d)")
+        self.assertRegex(note, r"entries=65(?!\d)")
         self.assertIn("added=0", note)
         self.assertIn("removed=1", note)
         self.assertIn("removedDefaults=2", note)

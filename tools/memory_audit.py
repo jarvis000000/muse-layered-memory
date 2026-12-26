@@ -59,6 +59,7 @@ DEPLOYED_PAIRS = [
     ("workspace/memory-tools/backup_retention.py", "space/tools/backup_retention.py"),
     ("workspace/memory-tools/find_duplicates.py", "tools/find_duplicates.py"),
     ("workspace/memory-tools/check_update.py", "tools/check_update.py"),
+    ("workspace/memory-tools/evidence_log.py", "tools/evidence_log.py"),
     ("workspace/custom-skills/memory-management/SKILL.md",
      "skills/memory-management/SKILL.md"),
 ] + [(f"hooks/scripts/{h}.sh", f"space/hooks/{h}.sh") for h in HOOK_IDS]

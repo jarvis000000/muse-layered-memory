@@ -928,6 +928,23 @@ async function listManagedFiles(home: string) {
     await add(`memory/${name}`, "每日流水", "当天事件与来源");
   }
 
+  let evidence: string[] = [];
+  try {
+    evidence = (await readdir(join(home, "memory")))
+      .filter((f) => /^evidence-[\p{L}\p{N}_-]+\.md$/u.test(f))
+      .sort()
+      .reverse();
+  } catch {
+    evidence = [];
+  }
+  for (const name of evidence) {
+    await add(
+      `memory/${name}`,
+      "记忆证据流水",
+      "本对话记忆证据流水（脚本写入，只读展示，最新节置顶）",
+    );
+  }
+
   // Extra inventory categories — mirror of EXTRA_CATEGORIES in
   // tools/collect_memory_snapshot.py. Each kind gets its own category;
   // scripts are readonly, secrets are never listed.
@@ -1098,7 +1115,7 @@ async function listManagedFiles(home: string) {
   }
 
   const order = [
-    "路由索引", ...groupOrder, "人物页", "每日流水", "未路由主题（审计会告警）",
+    "路由索引", ...groupOrder, "人物页", "每日流水", "记忆证据流水", "未路由主题（审计会告警）",
     ...extraCategories.map((c) => c.group),
   ];
   const presentGroups = order.filter((g) => files.some((f) => f.group === g));

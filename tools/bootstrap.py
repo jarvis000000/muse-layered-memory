@@ -65,7 +65,7 @@ HOOK_IDS = [
 ]
 TOOLS = ["memory_audit.py", "collect_memory_snapshot.py",
          "backup_retention.py", "apply_write_queue.py",
-         "find_duplicates.py", "check_update.py"]
+         "find_duplicates.py", "check_update.py", "evidence_log.py"]
 
 
 def inventory(home, repo):

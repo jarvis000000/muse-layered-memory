@@ -4224,7 +4224,7 @@ function AboutPanel({
   });
   const about: About | undefined = query.data;
 
-  // 记忆证据折叠卡片开关：app_state 持久化（默认开=折叠卡片），变更经
+  // 记忆证据卡片开关：app_state 持久化（默认开=汇报附导航卡片），变更经
   // 写队列同步到本机 ~/workspace/memory-tools/evidence-card.json；
   // writeQueue 状态随返回原地更新，待落盘/失败在顶部队列状态可见。
   const evidenceQuery = useQuery({
@@ -4243,7 +4243,7 @@ function AboutPanel({
       setError(r.ok ? "" : r.error || "证据卡片开关同步失败。");
       setNotice(
         r.ok
-          ? `记忆证据折叠卡片已${r.enabled ? "开启（折叠卡片）" : "关闭（展开显示）"}，同步到本机 evidence-card.json 已入写队列（待落盘 ${r.writeQueue.total} 项），离开空间时统一落盘。`
+          ? `记忆证据卡片已${r.enabled ? "开启（附导航卡片）" : "关闭（一行简版证据）"}，同步到本机 evidence-card.json 已入写队列（待落盘 ${r.writeQueue.total} 项），离开空间时统一落盘。`
           : "",
       );
     },
@@ -4528,10 +4528,10 @@ function AboutPanel({
         <div className={`${CARD} mt-2 px-3 py-3`}>
           <div className="flex flex-wrap items-center gap-2">
             <Tip
-              label="记忆证据折叠卡片开关说明"
-              text="开启（默认）时记忆证据以折叠卡片显示，关闭时展开显示。开关在空间内立即生效并持久保存，同时经写队列同步到本机 ~/workspace/memory-tools/evidence-card.json（离开空间时统一落盘，顶部显示待落盘/落盘失败项数，失败保留重试）。"
+              label="记忆证据卡片开关说明"
+              text="开启（默认）时记忆写改删汇报附一张原生导航卡片，点开直达本对话证据流水文件（~/memory/evidence-<对话>.md，最新证据置顶）；关闭时只给一行简版证据。开关在空间内立即生效并持久保存，同时经写队列同步到本机 ~/workspace/memory-tools/evidence-card.json（离开空间时统一落盘，顶部显示待落盘/落盘失败项数，失败保留重试）。"
             >
-              <h3 className="font-serif-cn text-base font-semibold">记忆证据折叠卡片</h3>
+              <h3 className="font-serif-cn text-base font-semibold">记忆证据卡片</h3>
             </Tip>
             <span
               className={CHIP}
@@ -4544,14 +4544,14 @@ function AboutPanel({
               {evidenceQuery.isPending
                 ? "正在读取…"
                 : evidenceEnabled
-                  ? "当前：开（折叠卡片）"
-                  : "当前：关（展开显示）"}
+                  ? "当前：开（附导航卡片）"
+                  : "当前：关（一行简版）"}
             </span>
             <button
               type="button"
               role="switch"
               aria-checked={evidenceEnabled}
-              aria-label="记忆证据折叠卡片开关"
+              aria-label="记忆证据卡片开关"
               disabled={evidenceQuery.isPending || evidenceToggle.isPending}
               onClick={() => evidenceToggle.mutate(!evidenceEnabled)}
               className={`${BTN_GHOST} ml-auto disabled:opacity-50`}
@@ -4559,8 +4559,8 @@ function AboutPanel({
               {evidenceToggle.isPending
                 ? "保存中…"
                 : evidenceEnabled
-                  ? "关闭（展开显示）"
-                  : "开启（折叠卡片）"}
+                  ? "关闭（一行简版）"
+                  : "开启（附导航卡片）"}
             </button>
           </div>
           <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">

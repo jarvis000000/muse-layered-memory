@@ -68,19 +68,11 @@ file's full path and line number and quote the key sentence written;
 for deletions, show the re-check result proving no residue. Saying
 "记好了" alone is not completion. Canonical text: memory-architecture.md
 写入流程第 4 步.
-Presentation: keep the main reply to the conclusion; put file paths, line numbers and quoted key sentences in a default-collapsed expandable HTML widget card, not as a large Markdown block in the body. Markdown `<details>` does not collapse in the Muse web client (tested); do not use it. The card can be toggled in the memory space About section; before reporting evidence read `~/workspace/memory-tools/evidence-card.json` — `enabled=true` (or file missing) means collapsed card, `enabled=false` means one-line brief evidence. Inventory scope is editable in the space and syncs to `~/workspace/memory-tools/inventory-scope.json` (collector applies it next run). Diverged local/remote is handled from the About card (bottom of page): back up local changes, merge remote, keep local deployment changes on conflict and report, re-run check_update, write back state; never force-push or overwrite remote. GitHub updates are optional: no GitHub/clone/git still means the full scheme works (space builds from local source), only automatic update checks are off and About buttons disable with a reason; upgrades are manual downloads per GUIDE §8. Default update model is clone-less: deployment writes `~/workspace/memory-tools/scheme-version.json` (remote commit + time), update check compares it with remote main (public read-only, no account/clone), pull downloads the remote archive and incrementally deploys (back up overwritten files, report local edits first, never touch memory data, update the stamp, rebuild space) — normal users never see divergence; git flow and divergence handling are maintainer-mode only (local clone present).
-
-**紧凑版证据卡片（强制）**：收起态只占一行高度（标题+「展开」按钮），内边距最小、无空白区；展开才显示证据列表。禁止大块空白占位：不得给收起态设 min-height、固定高度、大 padding/margin，或把证据区用 visibility:hidden/opacity:0 隐藏（仍占位）——必须 display:none。直接套用下面模板，只替换证据条目：
-
-```html
-<div style="box-sizing:border-box;margin:0;padding:0;border:1px solid var(--hatch-widget-border);border-radius:8px;background:var(--hatch-widget-surface);color:var(--hatch-widget-text);font-size:13px;line-height:1.45">
-  <button type="button" onclick="var b=this.nextElementSibling,o=b.style.display!=='none';b.style.display=o?'none':'block';this.querySelector('span').textContent=o?'展开 ▾':'收起 ▴'" style="box-sizing:border-box;display:flex;justify-content:space-between;align-items:center;width:100%;margin:0;padding:6px 10px;border:0;background:none;color:inherit;font:inherit;cursor:pointer;text-align:left">记记证据<span style="color:var(--hatch-widget-muted)">展开 ▾</span></button>
-  <div style="display:none;margin:0;padding:0 10px 8px">
-    <div>~/memory/topics/example.md:40 — 「关键原句」</div>
-    <!-- 每条证据一行：完整路径:行号 — 关键原句；删除给复查结果 -->
-  </div>
-</div>
-```
+Presentation (navigation-card scheme, scripted): keep the main reply
+to the conclusion; evidence goes through the script, never
+hand-formatted. Run
+`python3 ~/workspace/memory-tools/evidence_log.py append --chat-id <this chat id> --request "<user's request verbatim>" --evidence "<full path:line — key sentence>"` (repeat `--evidence` per item; deletions give the re-check result). It appends to the per-chat log `~/memory/evidence-<chat-id first 8>.md`, newest section on top, section title `YYYY-MM-DD HH:MM <first sentence of the request, first 20 chars>`, and prints JSON `{file, title, count}`. Then attach ONE native navigation card (`ui.create_navigation_widget`, target `memory.item`, params path = the evidence file without `~/`): title `记忆证据（N 条）`, subtitle = the section title. The card jumps straight to the real local evidence file — no snapshot lag, no new file per report (one log per chat, history kept section by section). Anchors/line jumps into a memory file are NOT supported by the client (a `#anchor` path does not even render), which is why the newest section sits on top. Do NOT use an HTML iframe foldable card (its height never shrinks back after expanding) or Markdown `<details>` (does not collapse in the Muse web client, tested). The card can be toggled in the memory space About section; before reporting evidence read `~/workspace/memory-tools/evidence-card.json` — `enabled=true` (or file missing) means append + navigation card, `enabled=false` means one-line brief evidence in the reply (still append via the script). Cleanup: the daily cleanup hook runs `evidence_log.py cleanup --days 7` script-only (expired logs deleted, zero AI); when woken for cleanup candidates, also run `evidence_log.py cleanup --keep-chat-ids <live chat ids>` so a deleted chat's evidence log is removed too. Evidence logs are inventoried read-only (`memory/evidence-*.md`, 记忆证据流水）.
+Inventory scope is editable in the space and syncs to `~/workspace/memory-tools/inventory-scope.json` (collector applies it next run). Diverged local/remote is handled from the About card (bottom of page): back up local changes, merge remote, keep local deployment changes on conflict and report, re-run check_update, write back state; never force-push or overwrite remote. GitHub updates are optional: no GitHub/clone/git still means the full scheme works (space builds from local source), only automatic update checks are off and About buttons disable with a reason; upgrades are manual downloads per GUIDE §8. Default update model is clone-less: deployment writes `~/workspace/memory-tools/scheme-version.json` (remote commit + time), update check compares it with remote main (public read-only, no account/clone), pull downloads the remote archive and incrementally deploys (back up overwritten files, report local edits first, never touch memory data, update the stamp, rebuild space) — normal users never see divergence; git flow and divergence handling are maintainer-mode only (local clone present).
 
 ## Record / activate gate
 
@@ -110,7 +102,7 @@ Repo files do not install themselves. Building the space alone is not a
 deployment. All of the following must be done and verified; report any
 missing piece as "space built, scheme not fully installed".
 
-### 1. Six tools → `~/workspace/memory-tools/` (verify each runs)
+### 1. Seven tools → `~/workspace/memory-tools/` (verify each runs)
 
 - `tools/memory_audit.py` → `~/workspace/memory-tools/memory_audit.py`:
   index size / content leakage / broken references / unrouted topics /
@@ -143,6 +135,9 @@ missing piece as "space built, scheme not fully installed".
   (ancestor-based update verdict; always one JSON line;
   inconclusive/needs_clone/diverged are never reported as update or
   up-to-date; never auto-pulls).
+- `tools/evidence_log.py` → `~/workspace/memory-tools/evidence_log.py`
+  (per-chat evidence log: append newest-on-top / cleanup expired +
+  deleted-chat logs / list; see Evidence rule).
 
 The snapshot hook references the collector/retention scripts under the
 deployed space tools directory (slug placeholder in the script): keep
@@ -157,7 +152,9 @@ dry-run it. All times Asia/Shanghai (stored UTC, displayed
 Asia/Shanghai):
 
 - `side-chat-memory-daily-cleanup` — hourly poll, formal scan after
-  00:30. Inline authorization wording never passes; retention only via
+  00:30; also deletes evidence logs older than 7 days script-only
+  (`evidence_log.py cleanup`). Inline authorization wording never
+  passes; retention only via
   shared whitelist `~/workspace/memory-tools/restriction-whitelist.json`
   (cyrb53 full-line hash, same algorithm as the space), authorized
   hashes, or baseline.

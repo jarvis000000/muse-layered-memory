@@ -24,7 +24,7 @@ L3 每日流水（搜索召回）     ~/memory/YYYY-MM-DD.md
   钩子 memory-pending-push-watch        每分钟只读待推送镜像（条数/id），有待推送才唤醒
   钩子 memory-snapshot-daily            每小时轮询，每小时采集快照（维护每日 02:20 后） + 备份保留（opt-in 默认关，只报告）+ 日志轮转
   钩子 memory-repo-update-check         每小时轮询，每天首次轮询正式查一次更新（见 §3.4）
-  工具 ~/workspace/memory-tools/ 下六脚本（见 §3.5）
+  工具 ~/workspace/memory-tools/ 下七脚本（见 §3.5）
 
 管理层：
   「记忆管理」空间（全栈 web artifact）  面板型文件管理 + 弹窗唤醒 Muse + 定时任务管理 + 「关于」更新卡片
@@ -220,7 +220,7 @@ Full design: `~/memory/topics/memory-architecture.md` — open it before changin
 - 空间接入：「关于」卡片 + 三个 action——`getAbout` 只读已持久化的检查状态与快照里的钩子记录（本地/远端版本、状态、上次检查、钩子启停与上次正式检查），不唤醒 AI、不联网；`checkUpdate` 唤醒 Muse 运行 `check_update.py` 并经 `saveUpdateCheckResult` 回写（只检查，绝不拉取/合并/部署，已有检查在跑不重复唤醒）；`pullUpdate` 两步确认且永不自动拉取——`confirmed=false` 只返回待确认说明、不唤醒任何任务，界面二次确认后 `confirmed=true` 也只唤醒 Muse 复核版本并报告变更清单（新提交、变更文件、本地未提交改动、部署影响）等用户再次确认，派发明确禁止 `git pull/merge/checkout/reset` 与任何文件改动。真正的拉取与增量部署必须等用户看完清单后另行明确确认，按 §8 runbook 执行。为什么空间按钮不直接 pull：空间运行时是隔离沙箱、没有也不应持有仓库凭据与真实 home 写权限；拉取会改脚本/钩子/skill 并可能与本地改动冲突甚至分叉，属于部署动作，必须先看变更清单、备份本地改动、确认不覆盖记忆数据后由有真实文件权限的 Muse 执行——按钮只负责唤醒报告，把决定权留给用户。
 - 部署验收：钩子已注册启用、dry-run 能跑通比对（无更新静默退出）、「关于」卡片版本与本地克隆实际 commit 一致、定时任务列表含该项。
 
-### 3.5 六个工具脚本（部署到 ~/workspace/memory-tools/，缺一即对应流程不存在）
+### 3.5 七个工具脚本（部署到 ~/workspace/memory-tools/，缺一即对应流程不存在）
 
 | 脚本 | 仓库来源 | 用途 |
 |---|---|---|
@@ -230,8 +230,9 @@ Full design: `~/memory/topics/memory-architecture.md` — open it before changin
 | `apply_write_queue.py` | `space/tools/apply_write_queue.py` | 写队列落盘执行器（`--ops` 临时文件喂入，逐项回执） |
 | `find_duplicates.py` | `tools/find_duplicates.py` | 重复候选快扫（归一化完全重复 + 4-gram 高相似，纯脚本） |
 | `check_update.py` | `tools/check_update.py` | 每日更新检查（祖先判定，见 §3.4） |
+| `evidence_log.py` | `tools/evidence_log.py` | 证据流水：append 写本对话证据文件（最新置顶）/ cleanup 删过期与已删会话流水 / list |
 
-快照钩子优先用 `~/workspace/memory-tools/` 的采集器/保留脚本，旧部署的 `~/workspace/ts-spaces/memory-manager/tools/` 副本仅作 fallback；老部署升级迁移：先把六脚本更新到 memory-tools 并实测，再删或同步 ts-spaces 旧副本——审计会校验 ts-spaces 副本哈希，漂移告警，不要留旧副本遮蔽新脚本。
+快照钩子优先用 `~/workspace/memory-tools/` 的采集器/保留脚本，旧部署的 `~/workspace/ts-spaces/memory-manager/tools/` 副本仅作 fallback；老部署升级迁移：先把七脚本更新到 memory-tools 并实测，再删或同步 ts-spaces 旧副本——审计会校验 ts-spaces 副本哈希，漂移告警，不要留旧副本遮蔽新脚本。
 
 ---
 
@@ -364,27 +365,17 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 
 ## 5. 给复用者 Muse 的建造指令（可直接粘贴）
 
-> **先说清一个实测坑：只建空间不算部署完成。** 本仓库的 skill、钩子脚本、审计程序都是文件和说明，没有任何自安装机制；用 `space/` 源码建出空间，不会自动安装 `memory-management` skill，不会自动注册/启用 5 个钩子（旁聊清理、架构审计、待推送检查、每日快照采集、每日更新检查），不会部署六个工具脚本，也不会把规则写进 `AGENTS.md`。如果用户只说「创建一个记忆空间」，得到的是一个空间壳子：唤醒整理引用的 skill 路径不存在、定时任务卡后面没有钩子、快照采集不会自己跑，却很容易误以为部署完了。部署必须走完下面四步，且以 §6 验收清单为完成门：skill 未装、钩子未注册启用并 dry-run 验证、审计未通过、规则未进 `AGENTS.md`，任何一项缺失都不许报告部署完成，只能报告「空间已建、方案未装完」并列出缺项。
+> **先说清一个实测坑：只建空间不算部署完成。** 本仓库的 skill、钩子脚本、审计程序都是文件和说明，没有任何自安装机制；用 `space/` 源码建出空间，不会自动安装 `memory-management` skill，不会自动注册/启用 5 个钩子（旁聊清理、架构审计、待推送检查、每日快照采集、每日更新检查），不会部署七个工具脚本，也不会把规则写进 `AGENTS.md`。如果用户只说「创建一个记忆空间」，得到的是一个空间壳子：唤醒整理引用的 skill 路径不存在、定时任务卡后面没有钩子、快照采集不会自己跑，却很容易误以为部署完了。部署必须走完下面四步，且以 §6 验收清单为完成门：skill 未装、钩子未注册启用并 dry-run 验证、审计未通过、规则未进 `AGENTS.md`，任何一项缺失都不许报告部署完成，只能报告「空间已建、方案未装完」并列出缺项。
 
 ```text
 请按附件《Muse 通用分层记忆方案》为我部署整套记忆系统，分四步，每步实测验证再汇报。方案是通用的，不要预设我的业务：主题划分按我实际的生活与工作来，可选层（人物页等）我没需求就不要建。
 
-1. 整理记忆：盘点 MEMORY.md、memory/topics、每日流水、L0 文件与现有记忆相关任务；备份原 MEMORY.md；把正文按主题合并迁入主题文件（无归属的按我的实际主题新建），MEMORY.md 改成纯路由索引（只写什么场景打开哪个文件）；同步 AGENTS.md 核心规则、memory/topics/memory-architecture.md 规范；部署审计程序 memory_audit.py 并实跑通过；同时把六脚本部署到 ~/workspace/memory-tools/ 并逐个实测可运行：memory_audit.py（仓库 tools/memory_audit.py 整文件部署）、space/tools/collect_memory_snapshot.py、space/tools/backup_retention.py、space/tools/apply_write_queue.py（落盘三步链：getWriteQueueBatch 取 ops→临时文件→--ops 喂脚本→回执）、tools/find_duplicates.py、tools/check_update.py。
+1. 整理记忆：盘点 MEMORY.md、memory/topics、每日流水、L0 文件与现有记忆相关任务；备份原 MEMORY.md；把正文按主题合并迁入主题文件（无归属的按我的实际主题新建），MEMORY.md 改成纯路由索引（只写什么场景打开哪个文件）；同步 AGENTS.md 核心规则、memory/topics/memory-architecture.md 规范；部署审计程序 memory_audit.py 并实跑通过；同时把七脚本部署到 ~/workspace/memory-tools/ 并逐个实测可运行：memory_audit.py（仓库 tools/memory_audit.py 整文件部署）、space/tools/collect_memory_snapshot.py、space/tools/backup_retention.py、space/tools/apply_write_queue.py（落盘三步链：getWriteQueueBatch 取 ops→临时文件→--ops 喂脚本→回执）、tools/find_duplicates.py、tools/check_update.py、tools/evidence_log.py。
 2. 部署守卫：创建旁聊默认不记忆规则（AGENTS.md 含 side-chat-no-memory:v1 标记与分层核心规则）、守卫 README 与授权哈希文件、5 个钩子（脚本整文件复制仓库 space/hooks/*.sh 到 ~/hooks/scripts/ 后注册启用：side-chat-memory-daily-cleanup 00:30 后正式扫、memory-architecture-audit 01:10 后正式扫、memory-pending-push-watch 每分钟、memory-snapshot-daily 每小时采集、memory-repo-update-check 每天首次轮询查更新且永不自动拉取）；逐个 dry-run 测试后启用，报告上次/下次触发。时刻均为 Asia/Shanghai。
 3. 创建「记忆管理」全栈空间：严格按方案 §4 规格——面板型文件管理、左侧独立卡导航（分类从我的 MEMORY.md 路由自动生成）、双搜索框同时过滤列表、详情子页与返回栈、编辑/预览互斥单按钮、唤醒弹窗对话（新建聊天/历史记录2行摘要/恢复对话/路径可点击跳转）、定时任务管理区（含每日更新检查）、「方案内置管理」的「关于」卡片（本地/远端版本与检查/拉取按钮）、容器内滚动、小圆角紧凑布局。数据层用 Muse 推送快照模式（空间运行时读不到 home 文件时），空数据拒绝、失败明确报错；每小时快照钩子 + 变更预推送 + 打开自动同步（隔离下唤醒推送兜底，失败不静默）。
-4. 证据规矩：此后一切记忆写入/修改/删除的汇报必须给证据——每个变更文件的完整路径+行号+所写关键原句，删除给复查结果；只说「记好了」不算完成（skill 的 Evidence rule 同口径）。证据展示：正文只留结论，路径+行号+原句放默认收起、可点开/收起的折叠卡片（HTML widget），不以大段 Markdown 铺正文；Markdown `<details>` 在 Muse 网页端实测不收起，不要用。验收：调用空间 getOverview 实测返回真实文件数与钩子记录（不要只听建造者自测）；实测打开文件、全文检索、保存备份；把空间入口发我，并请我亲自点击验证界面手感（探针非用户身份进不了页面）。
+4. 证据规矩：此后一切记忆写入/修改/删除的汇报必须给证据——每个变更文件的完整路径+行号+所写关键原句，删除给复查结果；只说「记好了」不算完成（skill 的 Evidence rule 同口径）。证据展示：正文只留结论，证据经 `evidence_log.py append` 写进本对话证据流水，汇报附一张原生导航卡片直达该文件（见下「证据流水与导航卡片」），不以大段 Markdown 铺正文。验收：调用空间 getOverview 实测返回真实文件数与钩子记录（不要只听建造者自测）；实测打开文件、全文检索、保存备份；把空间入口发我，并请我亲自点击验证界面手感（探针非用户身份进不了页面）。
 
-**紧凑版证据卡片（强制）**：收起态只占一行高度（标题+「展开」按钮），内边距最小、无空白区；展开才显示证据列表。禁止大块空白占位：不得给收起态设 min-height、固定高度、大 padding/margin，或把证据区用 visibility:hidden/opacity:0 隐藏（仍占位）——必须 display:none。直接套用下面模板，只替换证据条目：
-
-```html
-<div style="box-sizing:border-box;margin:0;padding:0;border:1px solid var(--hatch-widget-border);border-radius:8px;background:var(--hatch-widget-surface);color:var(--hatch-widget-text);font-size:13px;line-height:1.45">
-  <button type="button" onclick="var b=this.nextElementSibling,o=b.style.display!=='none';b.style.display=o?'none':'block';this.querySelector('span').textContent=o?'展开 ▾':'收起 ▴'" style="box-sizing:border-box;display:flex;justify-content:space-between;align-items:center;width:100%;margin:0;padding:6px 10px;border:0;background:none;color:inherit;font:inherit;cursor:pointer;text-align:left">记记证据<span style="color:var(--hatch-widget-muted)">展开 ▾</span></button>
-  <div style="display:none;margin:0;padding:0 10px 8px">
-    <div>~/memory/topics/example.md:40 — 「关键原句」</div>
-    <!-- 每条证据一行：完整路径:行号 — 关键原句；删除给复查结果 -->
-  </div>
-</div>
-```
+**证据流水与导航卡片（强制，脚本化）**：证据不靠 LLM 手拼格式。汇报前运行 `python3 ~/workspace/memory-tools/evidence_log.py append --chat-id <本对话 id> --request "<用户请求原句>" --evidence "<完整路径:行号 — 关键原句>"`（多条重复 `--evidence`，删除给复查结果），脚本把证据追加进本对话流水 `~/memory/evidence-<chat-id 前 8 位>.md`：最新节置顶，节标题「## YYYY-MM-DD HH:MM <请求第一句前 20 字>」，输出 JSON `{file, title, count}`。汇报正文只留结论，附一张原生导航卡片（`ui.create_navigation_widget`，target `memory.item`，path 为证据文件去掉 `~/`）：标题「记忆证据（N 条）」，副标题为节标题，点开直达本机证据文件（非空间快照、无同步落后；一对话一文件、历史逐节保留，不逐次生成新文件）。锚点/行号跳转客户端不支持（路径带 `#锚点` 甚至不渲染），故最新置顶、旧节往下翻。禁止旧方案：HTML iframe 折叠卡片（展开后高度不恢复、绝对定位被裁）、Markdown `<details>`/剧透（网页端不收起）。空间「关于」区证据开关控制是否附卡片：汇报前读 `~/workspace/memory-tools/evidence-card.json`，`enabled=true` 或文件缺失=附导航卡片，`enabled=false`=一行简版证据（仍经脚本 append）。清理：每日清理钩子纯脚本跑 `evidence_log.py cleanup --days 7` 删过期流水（零 AI）；会话已删的流水靠唤醒时 Muse 传 `--keep-chat-ids <现存会话 id 列表>` 对照删除。证据流水纳入盘点范围只读展示（`memory/evidence-*.md`「记忆证据流水」），单文件超 200KB 截断最旧节。
 
 ```
 
@@ -404,11 +395,11 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 - [ ] 弹窗对话：新建聊天、历史 2 行摘要、恢复对话、回复路径点击跳转、返回栈逐级返回；会话口径实测——同一对话框连发 3 次历史只 +1、统计按会话数、详情与恢复含全部 3 轮，新建聊天再发才再 +1；指代追问实测——先确立指代对象再发只含指代词的追问（含恢复旧会话后发送），回复应正确承接上文，证明派发带上下文而非只恢复 UI。
 - [ ] 滚动都在容器内；左侧卡片层级清楚；无方形激活外框；详情默认只有编辑按钮，脏退出有确认。
 - [ ] 每小时快照钩子与自动刷新存在且启用；手动同步后快照时间更新；模拟导入失败时总览显示 refreshError 且有兜底采集任务（auto/manual 都不静默）。
-- [ ] 六脚本已部署到 `~/workspace/memory-tools/` 且逐个可运行：`memory_audit.py`、`collect_memory_snapshot.py`、`backup_retention.py`、`apply_write_queue.py`、`find_duplicates.py`、`check_update.py`（ts-spaces 旧副本已删或同版，审计无漂移告警）。
+- [ ] 七脚本已部署到 `~/workspace/memory-tools/` 且逐个可运行：`memory_audit.py`、`collect_memory_snapshot.py`、`backup_retention.py`、`apply_write_queue.py`、`find_duplicates.py`、`check_update.py`、`evidence_log.py`（ts-spaces 旧副本已删或同版，审计无漂移告警）。
 - [ ] 落盘链实测：保存一文件后离开空间，派发走 getWriteQueueBatch 取 ops→临时文件→`apply_write_queue.py --ops`→saveWriteQueueResult 回执，note 含 `backups/<name>.bak`；新建/恢复已删除文件 note 含「新建」；no-op 明说 no-op；滞留超 2 分钟的操作被轮询落盘、每日 auto 刷新强制落盘；超时口径 12 分钟；另测一笔 L0 受保护文件（如 TOOLS.md）保存落盘：脚本 permission 回执后文件工具兜底成功、真实文件已改、备份在 backups/、队列归零。
 - [ ] 5 个钩子全部注册启用并 dry-run 通过（清理 00:30/审计 01:10/待推送每分钟/快照每小时/更新检查每天首次轮询，Asia/Shanghai）；「关于」卡片 getAbout 显示本地/远端版本，checkUpdate 只检查回写，pullUpdate 两步确认且只报告变更清单、永不自动拉取；check_update 的 inconclusive/needs_clone/diverged 如实呈现、不误报更新。
 - [ ] 路由指向静态清单外路径不收录已验证；白名单 cyrb53 完整行 hash 与清理钩子一致（加白名单后钩子排除计数正确）；重复行删行只删指定处数、回读计数正确；备份保留默认关已验证（无 opt-in 时只报告不删；`--enable`/配置文件启用后每源最近 5 份/超 30 天清理/最新永不删，dry-run 核对）。
-- [ ] 记忆写入汇报遵守证据规矩（文件路径+行号+关键原句，删除给复查结果；证据放默认收起的折叠卡片，正文只留结论）。证据卡片可在空间「关于」区开关（默认开=折叠卡片，关=一行简版证据），状态经写队列同步到 `~/workspace/memory-tools/evidence-card.json`，汇报前读该文件，缺失默认开。
+- [ ] 记忆写入汇报遵守证据规矩（文件路径+行号+关键原句，删除给复查结果；证据经 `evidence_log.py append` 入本对话流水，汇报附一张原生导航卡片直达证据文件，正文只留结论）。证据卡片可在空间「关于」区开关（默认开=附导航卡片，关=一行简版证据），状态经写队列同步到 `~/workspace/memory-tools/evidence-card.json`，汇报前读该文件，缺失默认开。每日清理钩子纯脚本删超 7 天证据流水，会话已删的靠 keep 列表对照删。
 - [ ] 盘点范围可在空间内增删改（自定义路径经写队列同步 `~/workspace/memory-tools/inventory-scope.json`，collector 下次采集生效；路径须 home 内 .md/目录，脚本/守卫只读区拒绝，删默认范围需确认）。改范围只影响采集收录与空间展示，不影响审计路由检查与记忆文件本身。
 - [ ] 更新模型：普通用户无本地克隆为默认——部署时写版本戳 `~/workspace/memory-tools/scheme-version.json`（远端 commit SHA+部署时间），检查更新读版本戳与远端 main SHA 比对（公开仓库只读、无需 GitHub 账号/克隆），拉取=下载远端归档解压增量部署（备份被覆盖文件、本地改动先报告备份、不动记忆数据、更新版本戳、重建空间），普通用户永不出现分叉；有本地克隆的维护者模式保留 git 流程，分叉处理入口仅维护者模式显示。无网络查不到远端如实显示。
 - [ ] GitHub 更新是可选功能：没关联 GitHub/无本地克隆/无 git 也能完整使用记忆方案（分层、钩子、空间、落盘都不依赖 GitHub，空间由本地源码构建），只是没有自动更新检查——关于卡片相关按钮禁用并说明原因，更新检查钩子不反复唤醒报错，升级靠手动下载新版按 §8 增量部署。
@@ -439,18 +430,18 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 适用：更新检查报告有新版本（或分叉/无克隆）后，用户决定拉取时。空间「关于」卡片的拉取按钮只唤醒报告变更清单（§3.4），以下步骤由有真实文件权限的 Muse 在用户确认后执行，永不自动拉取。
 
 1. **确认**：先报告变更清单（新提交、变更文件、本地未提交改动、部署影响：动了空间/脚本/钩子/skill/指南哪几处），等用户看完明确确认才继续；分叉（diverged）或无克隆（needs_clone）先单独说明处理方式（合并/克隆），不许用 reset/checkout 硬盖。无法判定（inconclusive）先解决网络/凭据问题重查，不带病拉取。
-2. **备份本地改动**：记录当前本地 commit；本地未提交改动先 `git stash` 或另存补丁/副本并列明文件，绝不直接丢弃；同时备份将被增量部署覆盖的已部署文件（`~/workspace/memory-tools/` 六脚本、钩子脚本、skill），注明备份位置以便回滚。
+2. **备份本地改动**：记录当前本地 commit；本地未提交改动先 `git stash` 或另存补丁/副本并列明文件，绝不直接丢弃；同时备份将被增量部署覆盖的已部署文件（`~/workspace/memory-tools/` 七脚本、钩子脚本、skill），注明备份位置以便回滚。
 3. **fetch 看清单**：`git fetch origin main` 后看 `git log HEAD..origin/main` 与 `git diff --stat HEAD...origin/main`，与第 1 步清单对账；清单外出现意外文件（尤其记忆数据路径）先停下报告。
 4. **merge/pull**：本地无分叉用快进合并；有本地提交/分叉用 merge 并逐个解冲突，冲突涉及脚本契约（回执 note、白名单 hash、静态清单三边）时以两边契约一致为准、解完跑测试；禁止 `reset --hard` 覆盖本地改动。合并后复跑 `check_update.py` 确认不再误报更新（本地已含远端时祖先判定应为无更新）。
 5. **增量部署（只部署变更部分）**：按变更清单逐项同步——工具脚本复制到 `~/workspace/memory-tools/`（ts-spaces 旧副本同批更新或删除，防遮蔽）；钩子脚本复制到 `~/hooks/scripts/` 并确认注册/启用状态不变（新钩子要注册启用 + dry-run）；skill 复制到 `~/workspace/custom-skills/memory-management/SKILL.md` 并替换空间 slug 占位；空间源码变更则重建/更新空间；`AGENTS.md` 规则变更只合并规则段、不整文件覆盖用户自己的规则。未变更的部分不重装、不重启。
 6. **不覆盖记忆数据**：部署只动代码/脚本/钩子/skill/指南，绝不覆盖 `~/MEMORY.md`、`~/memory/**`、L0 文件、备份目录、白名单/授权哈希/基线等用户数据与状态；指南模板与用户实际文件冲突时以用户文件为准、只报告差异。
-7. **测试**：跑审计 `memory_audit.py`（退出码 0）；六脚本逐个可运行（`apply_write_queue.py --dry-run`、`backup_retention.py --dry-run`、`check_update.py` 输出 JSON、`find_duplicates.py` 快扫）；5 个钩子逐个 dry-run；空间 `getOverview`/`getAbout` 实测真实数据；落盘链实测一笔（保存→离开→回执 note 含 backups/<name>.bak）；快照手动同步一次看时间更新。任一失败先回滚或修复，不带病宣称部署完成。
+7. **测试**：跑审计 `memory_audit.py`（退出码 0）；七脚本逐个可运行（`apply_write_queue.py --dry-run`、`backup_retention.py --dry-run`、`check_update.py` 输出 JSON、`find_duplicates.py` 快扫）；5 个钩子逐个 dry-run；空间 `getOverview`/`getAbout` 实测真实数据；落盘链实测一笔（保存→离开→回执 note 含 backups/<name>.bak）；快照手动同步一次看时间更新。任一失败先回滚或修复，不带病宣称部署完成。
 8. **回滚**：部署前记录的本地 commit 即回滚点——代码回滚用 `git revert` 合并提交或切回旧 commit 后按第 5 步反向增量部署旧版脚本/钩子/skill（用第 2 步备份恢复已部署文件）；钩子异常先停用对应钩子再回滚，不要让坏脚本每天唤醒；记忆数据从未被部署触碰，无需回滚，若误触用备份目录恢复并报告。回滚后重跑第 7 步测试并报告回滚到哪个版本、哪些文件恢复。
 9. **推送注意**：若本地有改动要推回远端，`.github/workflows/ci.yml` 等 workflow 文件可能因 token 无 workflow 权限被拒——被拒时保留本地文件、改用有权限凭据或网页提交，并到远端 Actions 确认 run 后才宣称 CI 生效；`*.tsbuildinfo` 不跟踪、不要提交。
 
 ### 空间源码与 skill 复用
 
-仓库 `space/` 为记忆管理空间脱敏源码（个人示例、称呼、日期已替换为通用占位；时区口径固定 Asia/Shanghai 展示/UTC 存储），`skills/memory-management/SKILL.md` 为配套 skill。复用步骤：1) 把 skill 复制到 `~/workspace/custom-skills/memory-management/SKILL.md`（空间 slug 在 skill 里是可配置占位，替换为自己空间的 slug）；2) 按本指南建分层文件与守则；3) 用 `space/` 源码建空间（替换为自己的 slug；钩子时刻与时区口径固定：Asia/Shanghai 墙钟、UTC 存储），或按 §4 规格让 Muse 重建；4) 部署 5 个钩子（仓库 `space/hooks/*.sh` 整文件复制、注册启用、逐个 dry-run）；5) 把六脚本部署到 `~/workspace/memory-tools/`：`memory_audit.py`（仓库 `tools/memory_audit.py`）、`collect_memory_snapshot.py`、`backup_retention.py`、`apply_write_queue.py`、`find_duplicates.py`、`check_update.py`，逐个实测可运行；6) 确认空间「方案内置管理」的「关于」卡片（本地/远端版本+检查/拉取按钮）与定时任务列表含每日更新检查；7) 证据规矩生效：记忆写入汇报给文件路径+行号+关键原句。装好后任何聊天说整理/审计/记录/激活记忆都会先加载 skill 按协议执行。新用户先跑只读盘点 `python3 tools/bootstrap.py` 看已就位/待办（它不改任何文件）；空间建好后必须做**首次手动同步快照**（空间隔离读不到 home，auto 导入会唤醒采集推送，确认空间显示真实文件数才算通）；验收落盘链时专测一笔 L0 文件（如 TOOLS.md）走文件工具兜底。
+仓库 `space/` 为记忆管理空间脱敏源码（个人示例、称呼、日期已替换为通用占位；时区口径固定 Asia/Shanghai 展示/UTC 存储），`skills/memory-management/SKILL.md` 为配套 skill。复用步骤：1) 把 skill 复制到 `~/workspace/custom-skills/memory-management/SKILL.md`（空间 slug 在 skill 里是可配置占位，替换为自己空间的 slug）；2) 按本指南建分层文件与守则；3) 用 `space/` 源码建空间（替换为自己的 slug；钩子时刻与时区口径固定：Asia/Shanghai 墙钟、UTC 存储），或按 §4 规格让 Muse 重建；4) 部署 5 个钩子（仓库 `space/hooks/*.sh` 整文件复制、注册启用、逐个 dry-run）；5) 把七脚本部署到 `~/workspace/memory-tools/`：`memory_audit.py`（仓库 `tools/memory_audit.py`）、`collect_memory_snapshot.py`、`backup_retention.py`、`apply_write_queue.py`、`find_duplicates.py`、`check_update.py`、`evidence_log.py`，逐个实测可运行；6) 确认空间「方案内置管理」的「关于」卡片（本地/远端版本+检查/拉取按钮）与定时任务列表含每日更新检查；7) 证据规矩生效：记忆写入汇报给文件路径+行号+关键原句。装好后任何聊天说整理/审计/记录/激活记忆都会先加载 skill 按协议执行。新用户先跑只读盘点 `python3 tools/bootstrap.py` 看已就位/待办（它不改任何文件）；空间建好后必须做**首次手动同步快照**（空间隔离读不到 home，auto 导入会唤醒采集推送，确认空间显示真实文件数才算通）；验收落盘链时专测一笔 L0 文件（如 TOOLS.md）走文件工具兜底。
 
 
 ## 构建可复现与工程化

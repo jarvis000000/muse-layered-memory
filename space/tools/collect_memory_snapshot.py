@@ -140,6 +140,7 @@ SCRIPT_RELS = {
     "workspace/memory-tools/apply_write_queue.py",
     "workspace/memory-tools/check_update.py",
     "workspace/memory-tools/find_duplicates.py",
+    "workspace/memory-tools/evidence_log.py",
     "workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py",
     "workspace/ts-spaces/memory-manager/tools/backup_retention.py",
     "workspace/ts-spaces/memory-manager/tools/apply_write_queue.py",
@@ -148,6 +149,9 @@ SCRIPT_RELS = {
 
 def is_script_rel(rel):
     if rel in SCRIPT_RELS:
+        return True
+    # Per-chat evidence logs are script-written流水: readonly display.
+    if re.match(r"^memory/evidence-[\w-]+\.md$", rel):
         return True
     if rel.startswith("hooks/scripts/") and rel.endswith(".sh"):
         return True
@@ -185,6 +189,7 @@ POLICY_SCRIPT_EXTRA = {
     "workspace/memory-tools/collect_memory_snapshot.py",
     "workspace/memory-tools/backup_retention.py",
     "workspace/memory-tools/find_duplicates.py",
+    "workspace/memory-tools/evidence_log.py",
     "workspace/side-chat-memory-guard/README.md",
     "workspace/side-chat-memory-guard/authorized-hashes.txt",
 }
@@ -229,6 +234,7 @@ POLICY_EXTRA_PATTERNS = [
         rf"^\.hermes/pending/memory/{_SEG}+\.json$",
         r"^memory/(topics|people|groups|materials)/[\w.-]+\.md$",
         r"^memory/\d{4}-\d{2}-\d{2}\.md$",
+        r"^memory/evidence-[\w-]+\.md$",
     )
 ] + [
     re.compile(p, re.ASCII) for p in (
@@ -319,6 +325,7 @@ _DEFAULT_SCOPE_PATHS = (
     "memory/groups/*.md",
     "memory/materials/*.md",
     "memory/????-??-??.md",
+    "memory/evidence-*.md",
     "docs/**/*.md",
     "assets/onboarding_tour/memory_import.md",
     "dreams/**/*.md",
@@ -364,6 +371,7 @@ _DEFAULT_SCOPE_PATHS = (
     "workspace/memory-tools/collect_memory_snapshot.py",
     "workspace/memory-tools/backup_retention.py",
     "workspace/memory-tools/find_duplicates.py",
+    "workspace/memory-tools/evidence_log.py",
     "workspace/side-chat-memory-guard/README.md",
     "workspace/side-chat-memory-guard/authorized-hashes.txt",
     "workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py",
@@ -855,6 +863,18 @@ def collect_files(memory_text):
     for name in daily:
         add("memory/" + name, "每日流水", "当天事件与来源")
 
+    # Per-chat evidence logs (evidence_log.py appends; readonly
+    # display, cleaned by the daily cleanup hook when expired or
+    # their chat is gone).
+    evidence = sorted(
+        [n for n in list_dir("memory")
+         if re.match(r"^evidence-[\w-]+\.md$", n)],
+        reverse=True,
+    )
+    for name in evidence:
+        add("memory/" + name, "记忆证据流水",
+            "本对话记忆证据流水（脚本写入，只读展示，最新节置顶）")
+
     import glob as glob_mod
     for group, scene, patterns in EXTRA_CATEGORIES:
         rels = []
@@ -897,7 +917,7 @@ def collect_files(memory_text):
             "记忆清理/审计脚本与守卫（执行类脚本只读展示，不可编辑）")
 
     order = ["路由索引"] + group_order + [
-        "人物页", "素材详情", "每日流水", "未路由主题（审计会告警）",
+        "人物页", "素材详情", "每日流水", "记忆证据流水", "未路由主题（审计会告警）",
     ] + [group for group, _scene, _patterns in EXTRA_CATEGORIES] \
         + ["自定义盘点范围", "脚本与守卫"]
     present = [g for g in order if any(f["group"] == g for f in files)]

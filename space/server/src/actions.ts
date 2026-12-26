@@ -563,7 +563,7 @@ function snapshotPushInstruction(token: string): string {
 type WriteOpKind =
   | "whitelist-sync"
   | "pending-mirror"
-  // 记忆证据折叠卡片开关同步：payload {version:1, enabled:boolean,
+  // 记忆证据卡片开关同步：payload {version:1, enabled:boolean,
   // settingId, setAt} -> ~/workspace/memory-tools/evidence-card.json
   // (apply_write_queue.py handler: op_evidence_card_setting; receipt
   // note must contain evidence-card.json + enabled=true|false).
@@ -2286,9 +2286,11 @@ async function enqueuePendingMirror(ctx: Ctx): Promise<WriteQueueSummary> {
   });
 }
 
-/* ---------------- 记忆证据折叠卡片开关 ----------------
-   Owner setting: memory evidence renders as folded cards (default
-   ON) or expanded. The space-side source of truth is app_state
+/* ---------------- 记忆证据卡片开关 ----------------
+   Owner setting: memory evidence reports attach a native navigation
+   card to the per-chat evidence log (default
+   ON) or one-line brief evidence. The space-side source of truth
+   is app_state
    (evidence_card_enabled, "1"/"0", absent = ON); every change is
    ALSO synced to the real home file
    ~/workspace/memory-tools/evidence-card.json through the write
@@ -2315,7 +2317,7 @@ const EVIDENCE_CARD_FILE = "~/workspace/memory-tools/evidence-card.json";
 
 async function loadEvidenceCardEnabled(ctx: Ctx): Promise<boolean> {
   const raw = await appStateGet(ctx, EVIDENCE_CARD_STATE_KEY);
-  if (raw === "") return true; // default ON = folded cards
+  if (raw === "") return true; // default ON = navigation card
   return raw === "1" || raw === "true";
 }
 
@@ -2332,7 +2334,7 @@ async function enqueueEvidenceCardSetting(
       settingId: crypto.randomUUID(),
       setAt: new Date().toISOString(),
     },
-    summary: `同步记忆证据折叠卡片开关到 ${EVIDENCE_CARD_FILE}（${enabled ? "开：折叠卡片" : "关：展开显示"}）`,
+    summary: `同步记忆证据卡片开关到 ${EVIDENCE_CARD_FILE}（${enabled ? "开：附导航卡片" : "关：一行简版证据"}）`,
   });
 }
 
@@ -3184,7 +3186,7 @@ export const Actions = {
   }),
 
   flushWriteQueue: defineAction({
-    description: "统一落盘写队列：把攒下的全部写真实 home 的操作（白名单同步、待推送镜像、记忆证据折叠卡片开关同步、文件保存/删除、删限制文案行、钩子启停、删备份）一次性批量唤醒 Muse，按三步机械落盘——先调用 getWriteQueueBatch(batchId, token) 取 ops 并把 ops JSON 落到临时文件，再运行 python3 ~/workspace/memory-tools/apply_write_queue.py --batch <id> --token <token> --ops <临时文件>（脚本不自己取数，--batch/--token 仅为回执标识，归属校验在服务端），最后把脚本输出 JSON 原样传给 saveWriteQueueResult 逐项回执并 saveTaskResult。页面在用户离开空间/页面隐藏时自动调用（reason=leave），也可手动点「立即落盘」（reason=manual）；滞留超过 2 分钟的操作由 getRuns/getOverview 轮询后台落盘，每日刷新强制检查落盘；落盘失败项保留在队列重试。队列为空或已在落盘时不重复唤醒（并发抢占原子化）。仅用户可触发。",
+    description: "统一落盘写队列：把攒下的全部写真实 home 的操作（白名单同步、待推送镜像、记忆证据卡片开关同步、文件保存/删除、删限制文案行、钩子启停、删备份）一次性批量唤醒 Muse，按三步机械落盘——先调用 getWriteQueueBatch(batchId, token) 取 ops 并把 ops JSON 落到临时文件，再运行 python3 ~/workspace/memory-tools/apply_write_queue.py --batch <id> --token <token> --ops <临时文件>（脚本不自己取数，--batch/--token 仅为回执标识，归属校验在服务端），最后把脚本输出 JSON 原样传给 saveWriteQueueResult 逐项回执并 saveTaskResult。页面在用户离开空间/页面隐藏时自动调用（reason=leave），也可手动点「立即落盘」（reason=manual）；滞留超过 2 分钟的操作由 getRuns/getOverview 轮询后台落盘，每日刷新强制检查落盘；落盘失败项保留在队列重试。队列为空或已在落盘时不重复唤醒（并发抢占原子化）。仅用户可触发。",
     request: z.object({
       reason: z.enum(["leave", "manual"]).default("manual"),
     }),
@@ -5157,7 +5159,7 @@ export const Actions = {
   }),
 
   getEvidenceCardSetting: defineAction({
-    description: "读取「记忆证据折叠卡片开关」当前状态：enabled=true（默认）=记忆证据以折叠卡片显示，false=展开显示。状态持久化在空间 app_state；开关变更另经写队列同步到本机 ~/workspace/memory-tools/evidence-card.json，返回的 writeQueue 显示同步是否待落盘/落盘失败（失败保留重试、界面可见）。仅用户可见。",
+    description: "读取「记忆证据卡片开关」当前状态：enabled=true（默认）=记忆写改删汇报附原生导航卡片直达本对话证据流水文件，false=一行简版证据。状态持久化在空间 app_state；开关变更另经写队列同步到本机 ~/workspace/memory-tools/evidence-card.json，返回的 writeQueue 显示同步是否待落盘/落盘失败（失败保留重试、界面可见）。仅用户可见。",
     request: z.object({}),
     response: z.object({
       ok: z.boolean(),
@@ -5179,7 +5181,7 @@ export const Actions = {
   }),
 
   setEvidenceCardSetting: defineAction({
-    description: "设置「记忆证据折叠卡片开关」：enabled=true=折叠卡片（默认），false=展开显示。先持久化到空间 app_state 立即生效，再把同步到本机 ~/workspace/memory-tools/evidence-card.json 入写队列（evidence-card-setting op，最新状态合并、离开空间/滞留超时/页面不在时统一批量落盘，与待推送镜像同一确定性通道）；返回 writeQueue 供界面显示待落盘/失败，落盘失败保留在队列重试、不静默。仅用户可触发。",
+    description: "设置「记忆证据卡片开关」：enabled=true=汇报附导航卡片（默认），false=一行简版证据。先持久化到空间 app_state 立即生效，再把同步到本机 ~/workspace/memory-tools/evidence-card.json 入写队列（evidence-card-setting op，最新状态合并、离开空间/滞留超时/页面不在时统一批量落盘，与待推送镜像同一确定性通道）；返回 writeQueue 供界面显示待落盘/失败，落盘失败保留在队列重试、不静默。仅用户可触发。",
     request: z.object({
       enabled: z.boolean(),
     }),

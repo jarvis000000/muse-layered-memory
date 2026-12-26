@@ -93,6 +93,7 @@ export const SCRIPT_EXTRA = [
   "workspace/memory-tools/collect_memory_snapshot.py",
   "workspace/memory-tools/backup_retention.py",
   "workspace/memory-tools/find_duplicates.py",
+  "workspace/memory-tools/evidence_log.py",
   "workspace/side-chat-memory-guard/README.md",
   "workspace/side-chat-memory-guard/authorized-hashes.txt",
 ];
@@ -152,6 +153,7 @@ function isManagedMd(rel: string): boolean {
   if (/^memory\/groups\/[\p{L}\p{N}_.-]+\.md$/u.test(rel)) return true;
   if (/^memory\/materials\/[\p{L}\p{N}_.-]+\.md$/u.test(rel)) return true;
   if (/^memory\/\d{4}-\d{2}-\d{2}\.md$/.test(rel)) return true;
+  if (/^memory\/evidence-[\p{L}\p{N}_-]+\.md$/u.test(rel)) return true;
   return false;
 }
 
@@ -261,6 +263,8 @@ export function isInventoried(
 export function isReadonlyScriptPath(input: string): boolean {
   const rel = input.startsWith("~/") ? input.slice(2) : input;
   if (SCRIPT_EXTRA.includes(rel)) return true;
+  // Per-chat evidence logs are script-written流水: display-only.
+  if (/^memory\/evidence-[\p{L}\p{N}_-]+\.md$/u.test(rel)) return true;
   return /\.(sh|py)$/.test(rel) && isInventoried(rel);
 }
 
@@ -450,6 +454,7 @@ export const DEFAULT_INVENTORY_SCOPE: readonly DefaultScopeEntry[] = [
   scopeEntry("memory/groups/*.md", "pattern", "群组页"),
   scopeEntry("memory/materials/*.md", "pattern", "素材详情"),
   scopeEntry("memory/????-??-??.md", "pattern", "每日流水"),
+  scopeEntry("memory/evidence-*.md", "pattern", "记忆证据流水", true),
   // 系统文档 / 对齐综合（EXTRA_PATTERNS docs + dreams, EXTRA_EXACT onboarding）
   scopeEntry("docs/**/*.md", "pattern", "系统文档"),
   scopeEntry("assets/onboarding_tour/memory_import.md", "file", "系统文档"),
