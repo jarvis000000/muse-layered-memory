@@ -81,6 +81,8 @@ Full-stack web artifact, owner-only. Categories auto-generate from the routing i
 
 ## 5. Build instructions (paste to your Muse)
 
+> **A pitfall verified in practice: creating the space alone is not a deployment.** The skill, hook scripts and audit program in this repo are files and instructions — nothing self-installs. Building a space from `space/` does not install the `memory-management` skill, register or enable any hooks (side-chat cleanup, architecture audit, pending-push watch, daily snapshot collection), deploy the audit script, or write the rules into `AGENTS.md`. A user who only asks for "a memory space" gets a shell: wake-Muse actions reference a skill path that does not exist, the scheduled-task cards have no hooks behind them, and snapshot collection never runs — yet it looks finished. Deployment means all four steps below, gated by the §6 checklist: if the skill is not installed, hooks are not registered/enabled and dry-run verified, the audit does not pass, or the rules are not in `AGENTS.md`, do not report deployment complete — report "space built, scheme not fully installed" and list what is missing.
+
 ```text
 Deploy the attached Muse Layered Memory scheme for me in four steps, verifying each with real tests before reporting. The scheme is generic — do not preset my business; themes follow my actual life and work, and optional layers (people pages, other agents like Hermes) are built only if I need/have them.
 
@@ -94,7 +96,8 @@ Deploy the attached Muse Layered Memory scheme for me in four steps, verifying e
 
 - [ ] `MEMORY.md` pure index < 4000 chars; audit exits 0; all topics routed.
 - [ ] `AGENTS.md` carries layered core rules + `side-chat-no-memory:v1`.
-- [ ] Both hooks enabled, dry-run OK, logs show polls + formal scans, payloads contain no memory text.
+- [ ] The `memory-management` skill is installed at `~/workspace/custom-skills/memory-management/SKILL.md` and loadable (space wake dispatch references this path; without it the organize/audit protocol does not exist). Space built but skill missing = deployment not complete.
+- [ ] All hooks registered and enabled (side-chat cleanup, architecture audit, plus the pending-push watch and daily snapshot collection the space depends on), dry-run OK, logs show polls + formal scans, payloads contain no memory text. Hook script files existing in the repo does not mean registered — verify in the platform hook list.
 - [ ] `getOverview` returns real data matching logs; categories match the user's actual layers; no empty/business-preset categories; inventory-scope panel lists exclusions.
 - [ ] Open/edit/save-with-backup works; system prompt and scripts editable with restore-risk labels; credential paths blocked for read and write.
 - [ ] Backups card lists real backups; preview/restore/delete/clear act on the real directory after confirmation.
@@ -118,6 +121,7 @@ Deploy the attached Muse Layered Memory scheme for me in four steps, verifying e
 10. Restore that only restores UI bubbles → attach prior turns as dispatch context on every send, with caps and truncation declared.
 11. Backups accumulating with no management entry → backup card with preview/restore/delete/clear; never auto-delete without a user-chosen retention policy.
 12. Inventory stopping at routed files → full VM scan with grouped categories and an explicit exclusion list; everything editable with risk labels, only credentials excluded.
+13. Treating "space created" as "scheme deployed" → repo files do not self-install: skill, hooks, audit script and AGENTS rules are separate deployment steps, and the space is only one of four; gate completion on the §6 checklist and report missing pieces as "space built, scheme not fully installed".
 
 ---
 

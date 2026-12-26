@@ -50,6 +50,8 @@ A panel-style file manager space mirrors the whole structure:
 
 Hand [GUIDE.zh-CN.md](GUIDE.zh-CN.md) (or [GUIDE.en.md](GUIDE.en.md)) to your Muse — it contains the architecture spec, templates, the exact guard scripts and hook definitions, the space specification, copy-paste build instructions, an acceptance checklist, and the pitfalls we actually hit (snapshot data layer, UI-only restore, line-clamp traps, page-level scrolling, …).
 
+> **Warning: creating the space alone is not a deployment.** Nothing in this repo self-installs. Building a space from `space/` does not install the `memory-management` skill, register or enable any hooks (side-chat cleanup, architecture audit, pending-push watch, daily snapshot collection), deploy the audit script, or write the layered-memory rules into `AGENTS.md` — those are separate steps your Muse must perform from the guide. A space-only install looks complete but is not: wake-Muse actions reference a skill that does not exist yet, the scheduled-task cards have no hooks behind them, and snapshot collection never runs on its own. Deployment is complete only when the skill is installed, every hook is registered, enabled and dry-run verified, the audit script passes, and the rules are in `AGENTS.md` (see the acceptance checklist in the guide).
+
 ## License
 
 MIT — reuse, adapt, and share improvements.
@@ -95,6 +97,8 @@ MIT — reuse, adapt, and share improvements.
 ### 部署
 
 把 [GUIDE.zh-CN.md](GUIDE.zh-CN.md) 交给你的 Muse 即可：含架构规范、模板、守卫脚本与钩子定义原文、空间规格、可直接粘贴的建造指令、验收清单，以及我们实测踩过的坑（快照数据层、只恢复 UI 的假恢复、line-clamp 失效、整页滚动等）。
+
+> **注意：只建空间不算部署完成。** 本仓库没有任何自安装机制。用 `space/` 建出空间，不会自动安装 `memory-management` skill，不会自动注册/启用任何钩子（旁聊清理、架构审计、待推送检查、每日快照采集），不会部署审计脚本，也不会把分层记忆规则写进 `AGENTS.md`——这些都要你的 Muse 按指南逐步执行。只装空间看起来像装完了，其实没有：唤醒整理引用的 skill 不存在、定时任务卡后面没有钩子、快照采集不会自己跑。skill 装好、全部钩子注册启用并 dry-run 验证、审计脚本通过、规则写进 `AGENTS.md`，才算部署完成（见指南验收清单）。
 
 ### 许可证
 
