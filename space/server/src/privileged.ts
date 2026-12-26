@@ -560,7 +560,7 @@ const HOOKS = [
     id: "memory-snapshot-daily",
     kind: "daily",
     name: "每日快照采集与维护（纯脚本）",
-    triggerDesc: "每小时纯脚本轮询 · 每天 02:20（Asia/Shanghai，UTC+8）后采集一次快照到 ~/workspace/memory-tools/memory-snapshot.json（零 AI，打开空间/手动同步时增量导入，只传变化文件），同时执行备份保留检查（opt-in、默认关闭只报告将删除数、不真删；用户在 retention-config.json 启用后才真删：每源文件留最近 5 份、超 30 天清理、最新一份永不删）与记忆钩子日志轮转（保留最近 500 行）；成功静默，失败才唤醒 Muse",
+    triggerDesc: "每小时纯脚本正式采集一次快照（Asia/Shanghai）到 ~/workspace/memory-tools/memory-snapshot.json（零 AI；打开空间时快照超过 30 分钟自动同步），备份保留检查与日志轮转仍每天 02:20 后跑一次：备份保留检查（opt-in、默认关闭只报告将删除数、不真删；用户在 retention-config.json 启用后才真删：每源文件留最近 5 份、超 30 天清理、最新一份永不删）与记忆钩子日志轮转（保留最近 500 行）；成功静默，失败才唤醒 Muse",
     scriptPath: "~/hooks/scripts/memory-snapshot-daily.sh",
     extraPaths: [
       "~/workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py",
@@ -593,7 +593,7 @@ function classifyRecord(hookId: string, row: LogRow): { label: string; result: s
   const payload = row.payload ?? {};
   const messages = (row.script_logs ?? []).map((l) => String(l.message ?? ""));
   const isFormalLog = messages.some((m) =>
-    /daily scan|daily audit|baseline established|daily snapshot|repo update|check inconclusive/.test(m),
+    /daily scan|daily audit|baseline established|daily snapshot|snapshot collected|snapshot collect|repo update|check inconclusive/.test(m),
   );
   const isUpdateCheckFormal =
     hookId === "memory-repo-update-check" &&
@@ -719,9 +719,11 @@ function classifyRecord(hookId: string, row: LogRow): { label: string; result: s
       "no pending pushes": "无待推送，静默零 AI",
       "pending-push mirror missing": "待推送镜像不存在，已唤醒主代理自愈同步（每天至多一次）",
       "memory pending pushes waiting": "有待推送，已唤醒主代理推送到主聊天",
-      "daily snapshot collected": "每日快照已采集（纯脚本零 AI）",
+      "daily snapshot collected": "快照已采集（纯脚本零 AI）",
+      "snapshot collected": "快照已采集（纯脚本零 AI）",
       "pending-push mirror self-heal": "待推送镜像缺失/损坏/过期，已唤醒主代理自愈同步",
-      "daily snapshot failed": "每日快照采集失败，已唤醒 Muse",
+      "daily snapshot failed": "快照采集失败，已唤醒 Muse",
+      "snapshot collect failed": "快照采集失败，已唤醒 Muse",
       "already collected today": "今天已采集过，本轮跳过",
       "before daily snapshot window": "未到每日采集时间，本轮跳过",
       "pending pushes already woken within 10 minutes": "同一批待推送 10 分钟内已唤醒过，本轮静默不重复唤醒",

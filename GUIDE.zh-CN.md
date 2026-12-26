@@ -22,13 +22,13 @@ L3 每日流水（搜索召回）     ~/memory/YYYY-MM-DD.md
   钩子 side-chat-memory-daily-cleanup   每小时轮询，每天 00:30 后正式扫一次
   钩子 memory-architecture-audit        每小时轮询，每天 01:10 后正式扫一次
   钩子 memory-pending-push-watch        每分钟只读待推送镜像（条数/id），有待推送才唤醒
-  钩子 memory-snapshot-daily            每小时轮询，每天 02:20 后采集快照 + 备份保留（opt-in 默认关，只报告）+ 日志轮转
+  钩子 memory-snapshot-daily            每小时轮询，每小时采集快照（维护每日 02:20 后） + 备份保留（opt-in 默认关，只报告）+ 日志轮转
   钩子 memory-repo-update-check         每小时轮询，每天首次轮询正式查一次更新（见 §3.4）
   工具 ~/workspace/memory-tools/ 下六脚本（见 §3.5）
 
 管理层：
   「记忆管理」空间（全栈 web artifact）  面板型文件管理 + 弹窗唤醒 Muse + 定时任务管理 + 「关于」更新卡片
-  每日自动刷新 refreshMemory(mode=auto)：空间隔离读不到 home，零 AI 导入当前不可行，预期路径是每日唤醒 Muse 推送 02:20 脚本快照兜底（成本见 §4.1）；失败不静默
+  进空间即最新：每小时脚本采集 + 变更预推送（>5 分钟节流）+ 打开时快照 >30 分钟自动同步（隔离下唤醒推送兜底）；无变化零 AI
 ```
 
 三条核心原则：
@@ -172,7 +172,7 @@ Full design: `~/memory/topics/memory-architecture.md` — open it before changin
 
 ## 3. 定时任务与脚本（原文）
 
-共 5 个钩子，全部纯脚本、干净时静默零 AI、有异常才唤醒 Muse，时刻全部 Asia/Shanghai：旁聊清理（每小时轮询、00:30 后正式扫）、架构审计（每小时轮询、01:10 后正式扫）、待推送检查（每分钟只读镜像）、每日快照采集与维护（每小时轮询、02:20 后正式跑）、仓库更新检查（每小时轮询、每天首次轮询正式查，§3.4）。钩子脚本以仓库 `space/hooks/*.sh` 为唯一原文，部署时整文件复制到 `~/hooks/scripts/` 并注册启用，不要从本指南的节选/旧版片段拼脚本；本节只写契约与要点，脚本与本文冲突时以仓库脚本为准并同批修本文。钩子运行时由平台注入 `$HATCH_HOOK_RUNTIME`，脚本必须以 `silent "原因" '{json}'` 或 `wake "原因" '{json}'` 结尾；状态存 `$HATCH_HOOK_STATE_DIR`；`HATCH_HOOK_DRY_RUN=1` 为手动测试（dry-run 只验证、不写状态/不唤醒的口径以各脚本为准）。依赖缺失（date/jq/python3，更新检查另加 git）不静默：记录并唤醒报告缺哪个工具。
+共 5 个钩子，全部纯脚本、干净时静默零 AI、有异常才唤醒 Muse，时刻全部 Asia/Shanghai：旁聊清理（每小时轮询、00:30 后正式扫）、架构审计（每小时轮询、01:10 后正式扫）、待推送检查（每分钟只读镜像）、每日快照采集与维护（每小时轮询、每小时正式采集、维护 02:20 后）、仓库更新检查（每小时轮询、每天首次轮询正式查，§3.4）。钩子脚本以仓库 `space/hooks/*.sh` 为唯一原文，部署时整文件复制到 `~/hooks/scripts/` 并注册启用，不要从本指南的节选/旧版片段拼脚本；本节只写契约与要点，脚本与本文冲突时以仓库脚本为准并同批修本文。钩子运行时由平台注入 `$HATCH_HOOK_RUNTIME`，脚本必须以 `silent "原因" '{json}'` 或 `wake "原因" '{json}'` 结尾；状态存 `$HATCH_HOOK_STATE_DIR`；`HATCH_HOOK_DRY_RUN=1` 为手动测试（dry-run 只验证、不写状态/不唤醒的口径以各脚本为准）。依赖缺失（date/jq/python3，更新检查另加 git）不静默：记录并唤醒报告缺哪个工具。
 
 ### 3.1 审计程序 ~/workspace/memory-tools/memory_audit.py
 
@@ -222,7 +222,7 @@ Full design: `~/memory/topics/memory-architecture.md` — open it before changin
 | 脚本 | 仓库来源 | 用途 |
 |---|---|---|
 | `memory_audit.py` | `tools/memory_audit.py` | 架构审计 + 部署健康：索引体量/泄漏/引用/路由，钩子定义存在、部署与仓库哈希一致、快照新鲜度、白名单/待推送镜像可解析 |
-| `collect_memory_snapshot.py` | `space/tools/collect_memory_snapshot.py` | 采集真实记忆状态为快照 JSON（02:20 钩子与兜底采集共用） |
+| `collect_memory_snapshot.py` | `space/tools/collect_memory_snapshot.py` | 采集真实记忆状态为快照 JSON（每小时钩子与兜底采集共用） |
 | `backup_retention.py` | `space/tools/backup_retention.py` | 备份保留（**opt-in，默认关**：只报告不删；`retention-config.json` 显式启用后每源留最近 5 份、超 30 天清理、最新一份永不删） |
 | `apply_write_queue.py` | `space/tools/apply_write_queue.py` | 写队列落盘执行器（`--ops` 临时文件喂入，逐项回执） |
 | `find_duplicates.py` | `tools/find_duplicates.py` | 重复候选快扫（归一化完全重复 + 4-gram 高相似，纯脚本） |
@@ -240,7 +240,7 @@ Full design: `~/memory/topics/memory-architecture.md` — open it before changin
 
 - **空间运行时通常读不到 home 目录文件**。不要假设页面能直接读 `~/MEMORY.md`；实测第一版因此返回 0 个文件且误报刷新成功。
 - 正确模式：**Muse 推送快照**。Muse 采集真实数据（文件清单/内容/大小/修改时间、审计输出、钩子触发记录）经 `saveSnapshot` action 写入空间存储；页面读快照并显示快照时间。空数据快照必须被拒绝。
-- 刷新机制：钩子 `memory-snapshot-daily` 每天 02:20（Asia/Shanghai）后纯脚本采集快照到 `~/workspace/memory-tools/memory-snapshot.json`（原子写；采集器不盘点该文件本身，避免递归）；空间 `refreshMemory`（每日 `mode=auto` / 页面「同步快照」`mode=manual`，不要再设一个只重读快照的「刷新」按钮）优先零 AI 增量导入该文件（只传 contentHash 变化文件，打开着的页面原地热合并）。**导入失败不静默（P0-2）**：失败原因持久化为总览 `refreshError` 明示，且 `mode=auto` 与 `mode=manual` 都唤醒 Muse 采集推送兜底（已有采集任务在跑不重复唤醒），任务记录可见；旧口径「每日自动刷新失败静默、快照悄悄变旧」已废止。兜底采集优先用 26 小时内且非空的脚本快照文件，缺失/过期/为空才重跑采集器；`saveSnapshot` 返回失败不得声称刷新成功。**成本如实说明**：空间运行时是隔离沙箱、读不到真实 home 文件，服务端也没有可用的「读 home 文件」通道（特权读只覆盖钩子状态等白名单路径，快照文件路径会被拒绝），所以零 AI 导入在当前平台不可行——不是没做，是做不到；`refreshMemory(mode=auto)` 的预期路径就是每日唤醒一次 Muse 读脚本快照并 `saveSnapshot` 推送兜底。成本为每天一次短任务（读一个 JSON + 一次动作调用 + 汇总，量级约数万 token、数分钟内，随快照大小浮动，这是估算不是实测计费）。采集本身仍是纯脚本零 AI；能省的是兜底任务只复用现成快照、不重跑采集与盘点。哪天平台开放服务端读 home，再把 auto 切回零 AI 导入，失败唤醒兜底保留。
+- 刷新机制：钩子 `memory-snapshot-daily` 每小时纯脚本正式采集快照（维护每日 02:20 后）到 `~/workspace/memory-tools/memory-snapshot.json`（原子写；采集器不盘点该文件本身，避免递归）；空间 `refreshMemory`（每日 `mode=auto` / 页面「同步快照」`mode=manual`，不要再设一个只重读快照的「刷新」按钮）优先零 AI 增量导入该文件（只传 contentHash 变化文件，打开着的页面原地热合并）。**导入失败不静默（P0-2）**：失败原因持久化为总览 `refreshError` 明示，且 `mode=auto` 与 `mode=manual` 都唤醒 Muse 采集推送兜底（已有采集任务在跑不重复唤醒），任务记录可见；旧口径「每日自动刷新失败静默、快照悄悄变旧」已废止。兜底采集优先用 26 小时内且非空的脚本快照文件，缺失/过期/为空才重跑采集器；`saveSnapshot` 返回失败不得声称刷新成功。**成本如实说明**：空间运行时是隔离沙箱、读不到真实 home 文件，服务端也没有可用的「读 home 文件」通道（特权读只覆盖钩子状态等白名单路径，快照文件路径会被拒绝），所以零 AI 导入在当前平台不可行——不是没做，是做不到；打开空间且快照 >30 分钟、或记忆文件有变化且距上次预推送 >5 分钟时，才唤醒 Muse 读脚本快照并 `saveSnapshot` 推送。成本为每次变化一轮短任务（读一个 JSON + 一次动作调用 + 汇总，量级约数万 token、数分钟内，随快照大小浮动，这是估算不是实测计费）。采集本身仍是纯脚本零 AI；能省的是兜底任务只复用现成快照、不重跑采集与盘点。哪天平台开放服务端读 home，再把 auto 切回零 AI 导入，失败唤醒兜底保留。
 - 读取失败明确报错，**不得把空数据报告为刷新成功或审计无告警**。
 - 编辑保存与只读口径（统一口径，全文以此为准）：**记忆文本可编辑；执行类脚本只读展示、不可保存，修改走宿主机/运维通道**（脚本包括 .py/.sh/.js/.ts 等会被钩子、审计、采集或落盘实际执行的文件；system_prompt.md 等文本快照仍可编辑并标注可能被运行时恢复）。`saveFile` 先把内容存入空间快照并入**写队列**（见下），真实落盘前自动备份到 `~/workspace/memory-tools/backups/`（备份名保留 Unicode 原名 + 微秒后缀防同秒覆盖）；快照中标记 `readonly`（脚本）或 `truncated`（超大截断）的文件，`saveFile` 直接拒绝保存。
 - **路径白名单三层 + 静态盘点清单三边一致**（任一层拒绝即不落盘）：①服务端 `pathPolicy.ts`——只接受静态盘点清单内的路径，拒绝 `..`、绝对路径与密钥类路径（`~/.ssh`、`.env`、`*secret*`、`*.pem`/`*.key` 等读写都拦截）；②快照采集器 `collect_memory_snapshot.py`——镜像同一静态清单，只发出清单内路径（清单外路径会使整份快照被服务端拒绝，所以采集器先过滤），密钥凭据永不进快照；③落盘执行脚本 `apply_write_queue.py`——同一清单 + 落盘前 realpath 校验（解析后仍须落在 home 管理范围内且与词法路径一致，防符号链接越界）。**路由盘点口径**：`MEMORY.md` 路由指向静态清单外的路径时，该文件不收录、不进快照、空间内不可见也不可写（不是报错、更不是自动扩清单）；要收录新类别必须同批改三边清单（pathPolicy / 采集器 / 落盘脚本）并补测试，三边不一致即视为 bug。因此「唯一不纳入的是密钥」是旧口径，现口径是：密钥凭据 + 静态清单外路径都不纳入，盘点范围面板逐条列明。
@@ -288,7 +288,7 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 | `checkUpdate` | 唤醒 Muse 运行 `check_update.py` 检查更新并回写；只检查，绝不拉取/合并/部署 |
 | `pullUpdate` | 两步确认：`confirmed=false` 只返回待确认说明不唤醒；`confirmed=true` 也只唤醒报告变更清单等再次确认，永不自动拉取 |
 | `saveUpdateCheckResult` | 更新检查回写（runId+sessionId+token 校验，12 分钟过期；inconclusive/needsClone 时 updateAvailable 传 null 并写明原因） |
-| `refreshMemory` | 同步记忆快照：零 AI 增量导入 02:20 脚本采集；导入失败持久化 refreshError 并唤醒兜底（auto/manual 都不静默）；auto 强制检查写队列落盘、manual 只落滞留超 2 分钟的 |
+| `refreshMemory` | 同步记忆快照：零 AI 增量导入每小时脚本采集；导入失败持久化 refreshError 并唤醒兜底（auto/manual 都不静默）；auto 强制检查写队列落盘、manual 只落滞留超 2 分钟的 |
 
 ### 4.2 管理范围（自动发现）
 
@@ -367,8 +367,8 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 请按附件《Muse 通用分层记忆方案》为我部署整套记忆系统，分四步，每步实测验证再汇报。方案是通用的，不要预设我的业务：主题划分按我实际的生活与工作来，可选层（人物页等）我没需求就不要建。
 
 1. 整理记忆：盘点 MEMORY.md、memory/topics、每日流水、L0 文件与现有记忆相关任务；备份原 MEMORY.md；把正文按主题合并迁入主题文件（无归属的按我的实际主题新建），MEMORY.md 改成纯路由索引（只写什么场景打开哪个文件）；同步 AGENTS.md 核心规则、memory/topics/memory-architecture.md 规范；部署审计程序 memory_audit.py 并实跑通过；同时把六脚本部署到 ~/workspace/memory-tools/ 并逐个实测可运行：memory_audit.py（仓库 tools/memory_audit.py 整文件部署）、space/tools/collect_memory_snapshot.py、space/tools/backup_retention.py、space/tools/apply_write_queue.py（落盘三步链：getWriteQueueBatch 取 ops→临时文件→--ops 喂脚本→回执）、tools/find_duplicates.py、tools/check_update.py。
-2. 部署守卫：创建旁聊默认不记忆规则（AGENTS.md 含 side-chat-no-memory:v1 标记与分层核心规则）、守卫 README 与授权哈希文件、5 个钩子（脚本整文件复制仓库 space/hooks/*.sh 到 ~/hooks/scripts/ 后注册启用：side-chat-memory-daily-cleanup 00:30 后正式扫、memory-architecture-audit 01:10 后正式扫、memory-pending-push-watch 每分钟、memory-snapshot-daily 02:20 后采集、memory-repo-update-check 每天首次轮询查更新且永不自动拉取）；逐个 dry-run 测试后启用，报告上次/下次触发。时刻均为 Asia/Shanghai。
-3. 创建「记忆管理」全栈空间：严格按方案 §4 规格——面板型文件管理、左侧独立卡导航（分类从我的 MEMORY.md 路由自动生成）、双搜索框同时过滤列表、详情子页与返回栈、编辑/预览互斥单按钮、唤醒弹窗对话（新建聊天/历史记录2行摘要/恢复对话/路径可点击跳转）、定时任务管理区（含每日更新检查）、「方案内置管理」的「关于」卡片（本地/远端版本与检查/拉取按钮）、容器内滚动、小圆角紧凑布局。数据层用 Muse 推送快照模式（空间运行时读不到 home 文件时），空数据拒绝、失败明确报错；每日 02:20 快照钩子 + refreshMemory(mode=auto)（隔离下零 AI 导入不可行，每日唤醒推送兜底是预期路径，失败不静默）。
+2. 部署守卫：创建旁聊默认不记忆规则（AGENTS.md 含 side-chat-no-memory:v1 标记与分层核心规则）、守卫 README 与授权哈希文件、5 个钩子（脚本整文件复制仓库 space/hooks/*.sh 到 ~/hooks/scripts/ 后注册启用：side-chat-memory-daily-cleanup 00:30 后正式扫、memory-architecture-audit 01:10 后正式扫、memory-pending-push-watch 每分钟、memory-snapshot-daily 每小时采集、memory-repo-update-check 每天首次轮询查更新且永不自动拉取）；逐个 dry-run 测试后启用，报告上次/下次触发。时刻均为 Asia/Shanghai。
+3. 创建「记忆管理」全栈空间：严格按方案 §4 规格——面板型文件管理、左侧独立卡导航（分类从我的 MEMORY.md 路由自动生成）、双搜索框同时过滤列表、详情子页与返回栈、编辑/预览互斥单按钮、唤醒弹窗对话（新建聊天/历史记录2行摘要/恢复对话/路径可点击跳转）、定时任务管理区（含每日更新检查）、「方案内置管理」的「关于」卡片（本地/远端版本与检查/拉取按钮）、容器内滚动、小圆角紧凑布局。数据层用 Muse 推送快照模式（空间运行时读不到 home 文件时），空数据拒绝、失败明确报错；每小时快照钩子 + 变更预推送 + 打开自动同步（隔离下唤醒推送兜底，失败不静默）。
 4. 证据规矩：此后一切记忆写入/修改/删除的汇报必须给证据——每个变更文件的完整路径+行号+所写关键原句，删除给复查结果；只说「记好了」不算完成（skill 的 Evidence rule 同口径）。证据展示：正文只留结论，路径+行号+原句放默认收起、可点开/收起的折叠卡片（HTML widget），不以大段 Markdown 铺正文；Markdown `<details>` 在 Muse 网页端实测不收起，不要用。验收：调用空间 getOverview 实测返回真实文件数与钩子记录（不要只听建造者自测）；实测打开文件、全文检索、保存备份；把空间入口发我，并请我亲自点击验证界面手感（探针非用户身份进不了页面）。
 ```
 
@@ -387,10 +387,10 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 - [ ] 双搜索框同时生效且真过滤列表；正文命中标记与详情高亮定位正常。
 - [ ] 弹窗对话：新建聊天、历史 2 行摘要、恢复对话、回复路径点击跳转、返回栈逐级返回；会话口径实测——同一对话框连发 3 次历史只 +1、统计按会话数、详情与恢复含全部 3 轮，新建聊天再发才再 +1；指代追问实测——先确立指代对象再发只含指代词的追问（含恢复旧会话后发送），回复应正确承接上文，证明派发带上下文而非只恢复 UI。
 - [ ] 滚动都在容器内；左侧卡片层级清楚；无方形激活外框；详情默认只有编辑按钮，脏退出有确认。
-- [ ] 每日快照钩子（02:20）与自动刷新存在且启用；手动同步后快照时间更新；模拟导入失败时总览显示 refreshError 且有兜底采集任务（auto/manual 都不静默）。
+- [ ] 每小时快照钩子与自动刷新存在且启用；手动同步后快照时间更新；模拟导入失败时总览显示 refreshError 且有兜底采集任务（auto/manual 都不静默）。
 - [ ] 六脚本已部署到 `~/workspace/memory-tools/` 且逐个可运行：`memory_audit.py`、`collect_memory_snapshot.py`、`backup_retention.py`、`apply_write_queue.py`、`find_duplicates.py`、`check_update.py`（ts-spaces 旧副本已删或同版，审计无漂移告警）。
 - [ ] 落盘链实测：保存一文件后离开空间，派发走 getWriteQueueBatch 取 ops→临时文件→`apply_write_queue.py --ops`→saveWriteQueueResult 回执，note 含 `backups/<name>.bak`；新建/恢复已删除文件 note 含「新建」；no-op 明说 no-op；滞留超 2 分钟的操作被轮询落盘、每日 auto 刷新强制落盘；超时口径 12 分钟；另测一笔 L0 受保护文件（如 TOOLS.md）保存落盘：脚本 permission 回执后文件工具兜底成功、真实文件已改、备份在 backups/、队列归零。
-- [ ] 5 个钩子全部注册启用并 dry-run 通过（清理 00:30/审计 01:10/待推送每分钟/快照 02:20/更新检查每天首次轮询，Asia/Shanghai）；「关于」卡片 getAbout 显示本地/远端版本，checkUpdate 只检查回写，pullUpdate 两步确认且只报告变更清单、永不自动拉取；check_update 的 inconclusive/needs_clone/diverged 如实呈现、不误报更新。
+- [ ] 5 个钩子全部注册启用并 dry-run 通过（清理 00:30/审计 01:10/待推送每分钟/快照每小时/更新检查每天首次轮询，Asia/Shanghai）；「关于」卡片 getAbout 显示本地/远端版本，checkUpdate 只检查回写，pullUpdate 两步确认且只报告变更清单、永不自动拉取；check_update 的 inconclusive/needs_clone/diverged 如实呈现、不误报更新。
 - [ ] 路由指向静态清单外路径不收录已验证；白名单 cyrb53 完整行 hash 与清理钩子一致（加白名单后钩子排除计数正确）；重复行删行只删指定处数、回读计数正确；备份保留默认关已验证（无 opt-in 时只报告不删；`--enable`/配置文件启用后每源最近 5 份/超 30 天清理/最新永不删，dry-run 核对）。
 - [ ] 记忆写入汇报遵守证据规矩（文件路径+行号+关键原句，删除给复查结果；证据放默认收起的折叠卡片，正文只留结论）。证据卡片可在空间「关于」区开关（默认开=折叠卡片，关=一行简版证据），状态经写队列同步到 `~/workspace/memory-tools/evidence-card.json`，汇报前读该文件，缺失默认开。
 - [ ] 盘点范围可在空间内增删改（自定义路径经写队列同步 `~/workspace/memory-tools/inventory-scope.json`，collector 下次采集生效；路径须 home 内 .md/目录，脚本/守卫只读区拒绝，删默认范围需确认）。改范围只影响采集收录与空间展示，不影响审计路由检查与记忆文件本身。
@@ -470,3 +470,5 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 - 落盘冲突三方合并：不重叠自动合并，重叠停为冲突待处理给差异选择，禁止反复重试。
 
 - 系统提示词与安全分类：平台内部文件纳入扫描盘点只读，限制扫描覆盖。
+
+刷新策略（进空间即最新）：快照钩子每小时纯脚本正式采集（零 AI，备份保留/日志轮转仍每日 02:20 后）；待推送钩子每分钟指纹检测记忆文件变化，无变化静默零 AI，有变化且距上次预推送 >5 分钟才唤醒 Muse 采集推送（节流合并）；打开空间时快照超过 30 分钟自动同步（零 AI 导入优先、隔离下唤醒推送兜底，同窗口不重复触发），页面显示「正在同步最新记忆…」并原地热更新。成本：无变化零 AI，有变化才唤醒一次短任务。

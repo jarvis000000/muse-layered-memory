@@ -1786,12 +1786,14 @@ function OverviewPanel({
         </Tip>
       </div>
 
-      {data.refreshError && (
+      {(data.snapshotSyncing || data.refreshError) && (
         <p
-          role="alert"
-          className="mt-2 rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5 text-sm text-[var(--accent)]"
+          role="status"
+          className="mt-2 rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5 text-sm text-[var(--dim)]"
         >
-          快照刷新异常：{data.refreshError}
+          {data.snapshotSyncing
+            ? `正在同步最新记忆…${data.snapshotAt ? `当前快照 ${data.snapshotAt}，` : ""}完成后页面自动更新。`
+            : data.refreshError}
         </p>
       )}
       {data.auditWarnings.length > 0 && (

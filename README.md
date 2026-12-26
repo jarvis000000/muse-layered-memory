@@ -121,3 +121,5 @@ MIT——欢迎复用、改造与分享改进。
 This project acknowledges and thanks the [LINUX DO](https://linux.do/) community; open-source promotion and discussion there are welcome.
 
 > Update model: normal users need no local clone or GitHub account. Deployment records a version stamp (`~/workspace/memory-tools/scheme-version.json`); update checks compare it with the public remote, and pulling downloads the remote archive for incremental deployment (local edits backed up/reported, memory data untouched). Git/divergence handling is maintainer-mode only.
+
+刷新策略（进空间即最新）：快照钩子每小时纯脚本正式采集（零 AI，备份保留/日志轮转仍每日 02:20 后）；待推送钩子每分钟指纹检测记忆文件变化，无变化静默零 AI，有变化且距上次预推送 >5 分钟才唤醒 Muse 采集推送（节流合并）；打开空间时快照超过 30 分钟自动同步（零 AI 导入优先、隔离下唤醒推送兜底，同窗口不重复触发），页面显示「正在同步最新记忆…」并原地热更新。成本：无变化零 AI，有变化才唤醒一次短任务。

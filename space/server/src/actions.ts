@@ -291,6 +291,9 @@ const overviewResponse = z.object({
   /** Last zero-AI snapshot import failure (P0-2): shown in the overview
       instead of failing silently; "" when the last import succeeded. */
   refreshError: z.string(),
+  /** True while an open-triggered snapshot sync is running (stale
+      snapshot >30min on open: zero-AI import or wake fallback). */
+  snapshotSyncing: z.boolean(),
   readAt: z.string(),
   snapshotAt: z.string(),
   source: z.string(),
@@ -317,6 +320,7 @@ const EMPTY_OVERVIEW: z.infer<typeof overviewResponse> = {
   writeQueue: EMPTY_WRITE_QUEUE,
   snapshotVersion: "",
   refreshError: "",
+  snapshotSyncing: false,
   readAt: "",
   snapshotAt: "",
   source: "",
@@ -1434,15 +1438,20 @@ async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>>
       loadWriteQueueSummary(ctx),
       snapshotVersionOf(ctx),
     ]);
-  // Daily snapshot is collected by a pure script hook (zero AI); import
-  // it incrementally on open when the stored snapshot is over an hour
-  // old. Import failure is NOT silent (P0-2): the reason is persisted
-  // and shown in the overview (refreshError) while the stored snapshot
-  // keeps serving; manual 同步快照 / daily auto refresh wake Muse to
-  // collect as fallback. Import success stays zero AI.
+  // Open-triggered freshness: the snapshot hook collects hourly (pure
+  // script, zero AI), but the isolated space cannot read that file, so
+  // on open/overview load a snapshot older than 30 minutes auto-syncs:
+  // zero-AI import first, wake-Muse push fallback on failure.
+  // Throttle: at most one open-triggered attempt per 30-minute window
+  // (app_state), and startSnapshotRefresh dedupes a running refresh,
+  // so reopening/reloading never wakes repeatedly. The page shows
+  // 正在同步最新记忆… and hot-merges when the push lands.
   let snapshotFresh = snapshot;
   let snapshotVersion = initialSnapshotVersion;
-  if (!snapshot || snapshotAgeMs(snapshot.capturedAt) > 3600_000) {
+  let snapshotSyncing = runs.some(
+    (r) => r.kind === "refresh" && r.status === "running",
+  );
+  if (!snapshot || snapshotAgeMs(snapshot.capturedAt) > 1800_000) {
     const imported = await importCollectedSnapshot(ctx);
     if (imported.ok) {
       await setRefreshError(ctx, "");
@@ -1450,11 +1459,28 @@ async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>>
         snapshotFresh = await loadSnapshot(ctx);
         snapshotVersion = await snapshotVersionOf(ctx);
       }
-    } else {
-      await setRefreshError(
-        ctx,
-        `零 AI 导入脚本采集快照失败：${imported.error} 当前显示的是上次快照；点「同步快照」会唤醒 Muse 采集兜底。`,
+    } else if (!snapshotSyncing) {
+      const lastAttempt = Number(
+        await appStateGet(ctx, "last_open_refresh_attempt_ms"),
       );
+      if (!Number.isFinite(lastAttempt) || Date.now() - lastAttempt > 1800_000) {
+        await appStateSet(
+          ctx,
+          "last_open_refresh_attempt_ms",
+          String(Date.now()),
+        );
+        const started = await startSnapshotRefresh(
+          ctx,
+          "打开空间自动同步（快照超过 30 分钟，唤醒 Muse 推送最新快照）",
+        );
+        snapshotSyncing = started.ok;
+        await setRefreshError(
+          ctx,
+          started.ok
+            ? "正在同步最新记忆…空间与本机文件隔离，最新记忆由 Muse 推送进来，完成后页面自动更新；当前先显示上次快照。"
+            : "自动同步没能启动，当前显示上次快照；点「同步快照」可重试。",
+        );
+      }
     }
   }
   const refreshError = await loadRefreshError(ctx);
@@ -1530,6 +1556,7 @@ async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>>
       writeQueue,
       snapshotVersion,
       refreshError,
+      snapshotSyncing,
       readAt: fmtCapturedAt(snapshot.capturedAt),
       snapshotAt: fmtCapturedAt(snapshot.capturedAt),
       source: "snapshot",
@@ -1564,6 +1591,7 @@ async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>>
         writeQueue,
         snapshotVersion,
         refreshError,
+        snapshotSyncing,
         readAt: live.readAt,
         snapshotAt: fmtCapturedAt(metaRows[0]?.refreshedAt ?? ""),
         source: "live",
@@ -1583,6 +1611,7 @@ async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>>
     writeQueue,
     snapshotVersion,
     refreshError,
+    snapshotSyncing,
     snapshotAt: fmtCapturedAt(metaRows[0]?.refreshedAt ?? ""),
     error: `${liveError} 空间里还没有快照：每日纯脚本钩子采集后打开页面会自动导入，或点「同步快照」立即同步。`,
   };
@@ -5547,7 +5576,7 @@ export const Actions = {
       // auto path failed silently and the snapshot went stale.
       await setRefreshError(
         ctx,
-        `零 AI 导入脚本采集快照失败：${imported.error} 已唤醒 Muse 采集兜底，见任务记录。`,
+        "正在同步最新记忆…空间与本机文件隔离，最新记忆由 Muse 推送进来，完成后页面自动更新；当前先显示上次快照。",
       );
       const snapshot = await loadSnapshot(ctx);
       const started = await startSnapshotRefresh(
@@ -5558,8 +5587,8 @@ export const Actions = {
         ok: started.ok,
         snapshotAt: snapshot?.capturedAt ?? "",
         summary: started.ok
-          ? `零 AI 导入不可用（${imported.error}），${started.deduped ? "已有 Muse 采集任务在跑（任务记录可见），不重复唤醒" : "已唤醒 Muse 采集并推送最新快照"}${snapshot ? `（当前快照采集于 ${fmtCapturedAt(snapshot.capturedAt)} Asia/Shanghai）` : "（当前尚无快照）"}，完成后页面原地热更新、不刷新；失败原因已显示在总览。`
-          : `零 AI 导入不可用（${imported.error}），唤醒 Muse 采集兜底也失败，快照未刷新；失败原因已显示在总览与任务记录。`,
+          ? `${started.deduped ? "正在同步最新记忆…已有同步任务在跑，不重复唤醒" : "正在同步最新记忆…已唤醒 Muse 推送最新快照"}${snapshot ? `（当前快照采集于 ${fmtCapturedAt(snapshot.capturedAt)} Asia/Shanghai）` : "（当前尚无快照）"}，完成后页面原地热更新、不刷新。`
+          : "同步没能启动，快照未刷新；稍后再点「同步快照」重试，详情见任务记录。",
       };
     },
   }),

@@ -207,3 +207,5 @@ are read-only display in the space and cannot be saved there — script
 changes go through the host/ops channel. Times are stored in UTC and
 displayed in Asia/Shanghai; hook formal times (00:30 / 01:10 / 02:20 /
 first daily poll) are Asia/Shanghai wall clock.
+
+Freshness (latest on open): snapshot hook collects hourly (pure script, zero AI; retention/log rotation still daily after 02:20); pending-push watch fingerprints memory files every minute — no change stays silent zero-AI, a change >5 minutes after the last pre-push wakes Muse once to collect+push (throttled/coalesced); opening the space auto-syncs a snapshot older than 30 minutes (zero-AI import first, wake-push fallback under isolation, no repeat within the window) with an in-page syncing notice and hot update. Cost: zero AI when nothing changed; one short wake per change burst.

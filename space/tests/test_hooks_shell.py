@@ -34,6 +34,8 @@ FAKE_DATE = """\
 case "$1" in
   +%F) echo "${FAKE_DAY:-2026-12-26}" ;;
   +%H%M) echo "${FAKE_HM:-0300}" ;;
+  +%s) echo "${FAKE_EPOCH:-1798260000}" ;;
+  -d) echo "${FAKE_EPOCH:-1798260000}" ;;
   *) echo "fake date: unsupported $*" >&2; exit 1 ;;
 esac
 """
@@ -130,7 +132,7 @@ class SnapshotHookTest(HookShellTest):
             "memory-snapshot-daily",
             RETENTION_JSON='{"kept":1,"deleted":3,"deletedNames":[],'
                            '"dryRun":true,"enabled":false}')
-        payload = self.last_payload("silent", "daily snapshot collected")
+        payload = self.last_payload("silent", "snapshot collected")
         self.assertEqual(payload["backupsDeleted"], 0)
         self.assertEqual(payload["backupsWouldDelete"], 3)
         self.assertIs(payload["retentionEnabled"], False)
@@ -141,7 +143,7 @@ class SnapshotHookTest(HookShellTest):
             "memory-snapshot-daily",
             RETENTION_JSON='{"kept":1,"deleted":2,"deletedNames":[],'
                            '"dryRun":false,"enabled":true}')
-        payload = self.last_payload("silent", "daily snapshot collected")
+        payload = self.last_payload("silent", "snapshot collected")
         self.assertEqual(payload["backupsDeleted"], 2)
         self.assertEqual(payload["backupsWouldDelete"], 0)
         self.assertIs(payload["retentionEnabled"], True)
@@ -155,15 +157,15 @@ class SnapshotHookTest(HookShellTest):
         # Both present: memory-tools collector (1 file) wins over
         # the ts-spaces copy (9 files).
         self.run_hook("memory-snapshot-daily", COLLECT_FILES="1")
-        payload = self.last_payload("silent", "daily snapshot collected")
+        payload = self.last_payload("silent", "snapshot collected")
         self.assertEqual(payload["files"], 1)
         # memory-tools copies gone: ts-spaces fallback runs.
         tools = self.home / "workspace/memory-tools"
         (tools / "collect_memory_snapshot.py").unlink()
         (tools / "backup_retention.py").unlink()
-        (self.state / "memory-snapshot-daily/last-run-date").unlink()
+        (self.state / "memory-snapshot-daily/last-maintenance-date").unlink()
         self.run_hook("memory-snapshot-daily")
-        payload = self.last_payload("silent", "daily snapshot collected")
+        payload = self.last_payload("silent", "snapshot collected")
         self.assertEqual(payload["files"], 9)
 
     def test_failed_wake_does_not_record_last_wake(self):
@@ -312,3 +314,31 @@ class UpdateHookTest(HookShellTest):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PendingPushChangeTest(HookShellTest):
+    def setUp(self):
+        super().setUp()
+        tools = self.home / "workspace/memory-tools"
+        (tools / "pending-push.json").write_text(
+            '{"count":0,"ids":[],"updatedAt":"2026-12-26T00:00:00Z"}')
+        (self.home / "MEMORY.md").write_text("v1")
+
+    def test_baseline_then_change_wakes_then_throttles(self):
+        self.run_hook("memory-pending-push-watch")
+        self.assertEqual(self.events("wake"), [])
+        (self.home / "MEMORY.md").write_text("v2 longer")
+        self.run_hook("memory-pending-push-watch")
+        wakes = self.events("wake")
+        self.assertEqual(len(wakes), 1)
+        self.assertIn("pre-push", wakes[0][1])
+        # Same fingerprint again: silent. New change within 5 min of
+        # last pre-push wake: throttled silent.
+        (self.home / "MEMORY.md").write_text("v3 even longer")
+        self.run_hook("memory-pending-push-watch",
+                      FAKE_EPOCH="1798260060")
+        self.assertEqual(len(self.events("wake")), 1)
+        # After 5 minutes the pending change wakes again.
+        self.run_hook("memory-pending-push-watch",
+                      FAKE_EPOCH="1798260400")
+        self.assertEqual(len(self.events("wake")), 2)

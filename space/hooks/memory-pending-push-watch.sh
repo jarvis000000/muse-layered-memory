@@ -26,12 +26,20 @@ done
 # missing/corrupt or >24h stale, wake the main agent at most once per
 # day to re-sync it from listPendingPushes (pushing anything queued).
 # A fresh empty mirror stays silent zero-AI as before.
+# Change-triggered snapshot pre-push: every minute also fingerprint
+# memory files (path+mtime+size, counts only in payload). No change =
+# silent zero AI. Changed and >5 minutes since the last pre-push wake
+# = wake Muse to collect+push the snapshot so the space is already
+# fresh when the owner opens it (open-time 30-minute check remains
+# the backstop). First run only baselines.
 
 MIRROR="$HOME/workspace/memory-tools/pending-push.json"
 STATE_DIR="${HATCH_HOOK_STATE_DIR:-$HOME/hooks/state/memory-pending-push-watch}"
 mkdir -p "$STATE_DIR"
 LAST_WAKE_FILE="$STATE_DIR/last-wake.json"
 LAST_SELFHEAL_FILE="$STATE_DIR/last-selfheal-wake"
+FINGERPRINT_FILE="$STATE_DIR/memory-fingerprint"
+LAST_PREPUSH_FILE="$STATE_DIR/last-prepush-wake"
 DRY="${HATCH_HOOK_DRY_RUN:-0}"
 NOW_EPOCH="$(date +%s)"
 case "$NOW_EPOCH" in ''|*[!0-9]*) NOW_EPOCH=0 ;; esac
@@ -55,6 +63,65 @@ self_heal() {
   fi
   log "pending-push mirror self-heal" "$payload"
   wake "pending-push mirror self-heal" "$payload"
+  exit 0
+}
+
+memory_fingerprint() {
+  python3 - "$HOME" <<'PYEOF'
+import hashlib, os, sys
+home = sys.argv[1]
+roots = ["MEMORY.md", "IDENTITY.md", "USER.md", "SOUL.md", "AGENTS.md",
+         "TOOLS.md", "HEARTBEAT.md", "PROACTIVE_PREFERENCES.md"]
+h = hashlib.sha256(); n = 0
+def add(rel):
+    global n
+    p = os.path.join(home, rel)
+    try:
+        st = os.stat(p)
+    except OSError:
+        return
+    h.update(f"{rel}\0{st.st_mtime_ns}\0{st.st_size}\n".encode()); n += 1
+for rel in roots:
+    add(rel)
+mem = os.path.join(home, "memory")
+for dirpath, _dirs, files in os.walk(mem):
+    for name in sorted(files):
+        if name.endswith(".md"):
+            add(os.path.relpath(os.path.join(dirpath, name), home))
+print(f"{h.hexdigest()} {n}")
+PYEOF
+}
+
+# Returns via wake/silent exit when a pre-push is due; otherwise returns.
+check_memory_changes() {
+  local fp count prev last
+  read -r fp count <<EOF
+$(memory_fingerprint)
+EOF
+  [ -n "$fp" ] || return 0
+  if [ ! -f "$FINGERPRINT_FILE" ]; then
+    [ "$DRY" != "1" ] && printf '%s' "$fp" > "$FINGERPRINT_FILE"
+    return 0
+  fi
+  prev="$(cat "$FINGERPRINT_FILE" 2>/dev/null || echo "")"
+  [ "$prev" = "$fp" ] && return 0
+  last=0
+  [ -f "$LAST_PREPUSH_FILE" ] && last="$(cat "$LAST_PREPUSH_FILE" 2>/dev/null || echo 0)"
+  case "$last" in ''|*[!0-9]*) last=0 ;; esac
+  if [ $((NOW_EPOCH - last)) -lt 300 ]; then
+    return 0
+  fi
+  local payload
+  payload="$(jq -cn --argjson files "${count:-0}" '{memoryChanged:true,files:$files,prePush:true}')"
+  log "memory files changed" "$payload"
+  if wake "memory files changed, pre-push snapshot" "$payload"; then
+    if [ "$DRY" != "1" ]; then
+      printf '%s' "$fp" > "$FINGERPRINT_FILE"
+      printf '%s' "$NOW_EPOCH" > "$LAST_PREPUSH_FILE"
+    fi
+  else
+    log "memory change wake failed (will retry next poll)" "$payload" || true
+  fi
   exit 0
 }
 
@@ -105,6 +172,7 @@ if [ "$COUNT" -le 0 ]; then
   if [ "$MIRROR_EPOCH" -gt 0 ] && [ $((NOW_EPOCH - MIRROR_EPOCH)) -gt 86400 ]; then
     self_heal "stale"
   fi
+  check_memory_changes
   silent "no pending pushes" "$PARSED"
   exit 0
 fi

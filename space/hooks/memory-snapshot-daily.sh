@@ -14,10 +14,11 @@ for tool in date jq python3; do
   fi
 done
 
-# Memory daily snapshot collect + maintenance (, owner approved
-# "全部优化都执行"). Pure script, zero AI on success: hourly poll, formal
-# run once per Asia/Shanghai day after 02:20 (replaces the old AI daily
-# refresh cron memory-manager-daily-refresh).
+# Memory snapshot collect + daily maintenance. Pure script, zero AI on
+# success: hourly poll, formal collect EVERY hour so the on-disk
+# snapshot file stays fresh for the space's open-triggered sync;
+# maintenance (backup retention + log rotation) still runs once per
+# Asia/Shanghai day, first poll after 02:20.
 #   1. Collect snapshot -> ~/workspace/memory-tools/memory-snapshot.json
 #      (atomic tmp+rename). The space imports it incrementally (only
 #      contentHash-changed files) on open / manual sync, zero AI.
@@ -37,20 +38,17 @@ TODAY="$(TZ=Asia/Shanghai date +%F)"
 NOW_HM="$(TZ=Asia/Shanghai date +%H%M)"
 STATE_DIR="${HATCH_HOOK_STATE_DIR:-$HOME/hooks/state/memory-snapshot-daily}"
 mkdir -p "$STATE_DIR"
-LAST_RUN_FILE="$STATE_DIR/last-run-date"
+LAST_RUN_FILE="$STATE_DIR/last-maintenance-date"
 LAST_WAKE_FILE="$STATE_DIR/last-wake-date"
 DRY="${HATCH_HOOK_DRY_RUN:-0}"
 
-if [ "$DRY" != "1" ]; then
-  if [ -f "$LAST_RUN_FILE" ] && [ "$(cat "$LAST_RUN_FILE")" = "$TODAY" ]; then
-    silent "already collected today" "{\"date\":\"$TODAY\"}"
-    exit 0
-  fi
-  if [ "$NOW_HM" -lt 0220 ]; then
-    silent "before daily snapshot window" "{\"date\":\"$TODAY\"}"
-    exit 0
-  fi
+# Maintenance gate: retention + log rotation once per Shanghai day,
+# first poll after 02:20. Collection itself runs every poll (hourly).
+MAINTENANCE=0
+if [ "$NOW_HM" -ge 0220 ] && { [ ! -f "$LAST_RUN_FILE" ] || [ "$(cat "$LAST_RUN_FILE")" != "$TODAY" ]; }; then
+  MAINTENANCE=1
 fi
+[ "$DRY" = "1" ] && MAINTENANCE=1
 
 # Deployed tools: ~/workspace/memory-tools is primary (that is where
 # deployment puts them and where the snapshot/backups live); the
@@ -69,9 +67,9 @@ fail() {
   local msg="$1"
   local payload
   payload="$(jq -cn --arg date "$TODAY" --arg error "$msg" '{date:$date,error:$error}')"
-  log "daily snapshot failed" "$payload"
+  log "snapshot collect failed" "$payload"
   if [ "$DRY" = "1" ]; then
-    wake "daily snapshot failed" "$payload" || log "daily snapshot wake failed" "$payload" || true
+    wake "snapshot collect failed" "$payload" || log "daily snapshot wake failed" "$payload" || true
     exit 0
   fi
   # Wake at most once per day; hourly retries continue silently.
@@ -82,7 +80,7 @@ fail() {
     silent "daily snapshot failed (already woken today, retrying hourly)" "$payload"
     exit 0
   fi
-  if wake "daily snapshot failed" "$payload"; then
+  if wake "snapshot collect failed" "$payload"; then
     printf '%s' "$TODAY" > "$LAST_WAKE_FILE"
   else
     log "daily snapshot wake failed (will retry next poll)" "$payload" || true
@@ -114,6 +112,12 @@ if [ "$DRY" != "1" ]; then
 fi
 rm -f "$TMP_SNAP" "$TMP_ERR"
 
+BACKUPS_DELETED=0
+BACKUPS_WOULD_DELETE=0
+RETENTION_ENABLED=false
+RETENTION_DRY=true
+LOGS_ROTATED=0
+if [ "$MAINTENANCE" = "1" ]; then
 # 2. Backup retention (opt-in; default report-only. When enabled:
 #    keep newest 5 per source, >30 days deleted,
 #    newest copy never deleted).
@@ -145,7 +149,6 @@ else
 fi
 
 # 3. Rotate memory hook logs: keep last 500 lines each.
-LOGS_ROTATED=0
 for log_id in side-chat-memory-daily-cleanup memory-architecture-audit memory-pending-push-watch memory-snapshot-daily memory-repo-update-check; do
   LOG_FILE="$HOME/hooks/logs/$log_id.jsonl"
   [ -f "$LOG_FILE" ] || continue
@@ -163,18 +166,20 @@ for log_id in side-chat-memory-daily-cleanup memory-architecture-audit memory-pe
   fi
 done
 
+fi
 PAYLOAD="$(jq -cn --arg date "$TODAY" --argjson files "$FILES_COUNT" \
+  --argjson maintenance "$([ "$MAINTENANCE" = "1" ] && echo true || echo false)" \
   --argjson backupsDeleted "$BACKUPS_DELETED" \
   --argjson backupsWouldDelete "$BACKUPS_WOULD_DELETE" \
   --argjson retentionEnabled "$RETENTION_ENABLED" \
   --argjson retentionDryRun "$RETENTION_DRY" \
   --argjson logsRotated "$LOGS_ROTATED" \
-  '{date:$date,files:$files,backupsDeleted:$backupsDeleted,
+  '{date:$date,files:$files,maintenance:$maintenance,backupsDeleted:$backupsDeleted,
     backupsWouldDelete:$backupsWouldDelete,
     retentionEnabled:$retentionEnabled,retentionDryRun:$retentionDryRun,
     logsRotated:$logsRotated}')"
-log "daily snapshot collected" "$PAYLOAD"
-if [ "$DRY" != "1" ]; then
+log "snapshot collected" "$PAYLOAD"
+if [ "$DRY" != "1" ] && [ "$MAINTENANCE" = "1" ]; then
   printf '%s' "$TODAY" > "$LAST_RUN_FILE"
 fi
-silent "daily snapshot collected" "$PAYLOAD"
+silent "snapshot collected" "$PAYLOAD"
