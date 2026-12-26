@@ -1,5 +1,3 @@
-import { posix } from "node:path";
-
 /**
  * Single source of truth for which home-relative paths the memory space
  * may name, which of them are read-only executable scripts, and what a
@@ -144,9 +142,10 @@ export function isReadonlyScriptPath(input: string): boolean {
  * an inventoried path in already-normalized form:
  * - a leading "~/" is stripped; absolute paths ("/…") are rejected;
  * - NUL / control characters and backslashes are rejected;
- * - any ".." (or "." / empty) segment is rejected — posix.normalize
- *   must reproduce the input exactly, so "a//b", "a/./b", "a/../b"
- *   and trailing slashes never pass;
+ * - any ".." (or "." / empty) segment is rejected, so "a//b",
+ *   "a/./b", "a/../b" and trailing slashes never pass (segment checks
+ *   imply normalized form; no node:path import — action code must not
+ *   import host modules);
  * - the result must be inside the inventory above. Being present in a
  *   stored snapshot is NOT sufficient on its own.
  */
@@ -162,7 +161,6 @@ export function normalizeManagedPath(input: string): string | null {
   if (!rel || rel.startsWith("/") || rel.startsWith("~")) return null;
   const segments = rel.split("/");
   if (segments.some((s) => s === "" || s === "." || s === "..")) return null;
-  if (posix.normalize(rel) !== rel) return null;
   if (!isInventoried(rel)) return null;
   return `~/${rel}`;
 }
