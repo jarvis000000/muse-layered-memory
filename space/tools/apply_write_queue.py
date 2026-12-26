@@ -8,6 +8,15 @@ Ops come from --ops file or stdin: a JSON list
     [{"opId": ..., "kind": ..., "summary": ..., "payloadJson": ...}]
 (payloadJson may be a JSON string or an inline object; a top-level
 {"ops": [...]} wrapper is also accepted.)
+
+--batch/--token semantics: this script does NOT verify that the batch
+or token belongs to a real flush, and it never contacts the server.
+Ownership is validated server-side: getWriteQueueBatch checks
+batchId+token (12-minute expiry) before handing out the ops, and the
+receipt action re-checks them before marking ops done. Here --batch
+is only echoed into the receipt summary and --token only has to be
+non-empty, so the dispatch shape stays explicit and a missing token
+fails fast instead of silently applying an unauthenticated batch.
 Prints exactly one JSON receipt line:
     {"ok": bool, "summary": str,
      "results": [{"opId": ..., "ok": bool, "error": str, "note": str}],
@@ -30,6 +39,15 @@ Safety contract (shared with the space server):
   - All writes are tmp-in-same-dir (random suffix) -> fsync -> rename
     -> readback verification. Ops are idempotent where possible
     (already-saved content, already-deleted file/lines succeed).
+  - Receipt note contract (server backupNoteOk): an ok save-file /
+    delete-file / delete-lines note names its backup as
+    ~/workspace/memory-tools/backups/<legal backup name> (parenthesized
+    so the name is captured cleanly), delete-backups names at least
+    one deleted .bak file, and a genuine no-op says so explicitly
+    (已是目标内容 / 文件已不存在 / 原文已不存在 / no-op). A newly
+    created file has no original to back up: its note carries the
+    新建 marker and states the file did not exist before
+    (原文件已不存在), which is the truthful no-backup evidence.
   - After memory files actually change, memory_audit.py runs and its
     result lands in the receipt (missing script -> audit.ran=false).
   - --dry-run validates only, writes nothing.
@@ -83,7 +101,6 @@ EXTRA_EXACT = [
     "workspace/side-chat-memory-guard/README.md",
     "workspace/side-chat-memory-guard/authorized-hashes.txt",
     "workspace/memory-tools/pending-push.json",
-    "workspace/memory-tools/restriction-whitelist.json",
     "hooks/state/baseline-hashes.txt",
     "hooks/state/candidates.json",
     "hooks/state/last-scan-date",
@@ -187,28 +204,15 @@ def safe_rel(raw):
     return rel
 
 
-def routed_rels(home: Path):
-    """Paths routed from MEMORY.md (owner-declared inventory)."""
-    try:
-        text = (home / "MEMORY.md").read_text(encoding="utf8", errors="replace")
-    except OSError:
-        return set()
-    out = set()
-    for m in re.finditer(r"~/([^\s`|]+\.md)", text):
-        rel = safe_rel(m.group(1))
-        if rel:
-            out.add(rel)
-    return out
-
-
 def is_writable_rel(rel: str, home: Path) -> bool:
+    # Static inventory only (pathPolicy.ts contract): a path routed
+    # from MEMORY.md but outside this inventory is NOT writable
+    # through the queue; routing alone never expands the set.
     if is_secret_rel(rel) or is_script_rel(rel):
         return False
     if rel in MANAGED_ROOT or rel in EXTRA_EXACT:
         return True
-    if any(p.match(rel) for p in MANAGED_PATTERNS + EXTRA_PATTERNS):
-        return True
-    return rel in routed_rels(home)
+    return any(p.match(rel) for p in MANAGED_PATTERNS + EXTRA_PATTERNS)
 
 
 class OpError(Exception):
@@ -356,37 +360,61 @@ class Applier:
         base_hash = p.get("baseHash") or ""
         current = abs_path.read_bytes() if abs_path.is_file() else None
         if current is not None and sha256_hex(current) == new_hash:
-            return "内容已是目标版本，无需保存"
+            return f"~/{rel} 已是目标内容，无需保存（no-op）"
         if current is not None and base_hash and sha256_hex(current) != base_hash:
             raise OpError("冲突：文件已被其他修改（当前 hash 既非 baseHash 也非 newHash），未覆盖")
-        if current is None and base_hash:
-            raise OpError("冲突：文件已不存在但 baseHash 非空，未重建")
+        # Restore-after-delete: the file is gone on disk but the payload
+        # says recreating it is intended — explicit createIfMissing, an
+        # absent/empty base, or a base that was the empty recreated
+        # snapshot entry (baseHash == sha256(""), which is what the
+        # server enqueues today when restoring from a backup after the
+        # source was deleted). A non-empty base with no marker still
+        # conflicts: something deleted real content after enqueue.
+        base_absent = (
+            not base_hash
+            or base_hash == sha256_hex(b"")
+            or (p.get("baseContent") in (None, "") and "baseContent" in p)
+            or p.get("baseMissing") is True
+            or p.get("baseExists") is False
+        )
+        recreate = current is None and (
+            p.get("createIfMissing") is True or base_absent
+        )
+        if current is None and not recreate:
+            raise OpError("冲突：文件已不存在但 baseHash 非空且未标记 createIfMissing，未重建")
         if self.dry_run:
-            return f"dry-run：将保存 ~/{rel}"
-        note = ""
+            verb = "新建" if current is None else "保存"
+            return f"dry-run：将{verb} ~/{rel}（no-op，未写入）"
+        backup_name = ""
         if current is not None:
-            note = f"备份 {self.backup(rel, current, 'pre-edit')}"
+            backup_name = self.backup(rel, current, "pre-edit")
         self.atomic_write(abs_path, new_bytes)
         if sha256_hex(abs_path.read_bytes()) != new_hash:
             raise OpError("保存后回读 hash 不一致")
         self.memory_changed = True
-        return note or f"已新建 ~/{rel}"
+        if backup_name:
+            return (f"已保存 ~/{rel}"
+                    f"（备份 ~/{BACKUP_DIR_REL}/{backup_name}）")
+        # Newly created / restored: no original existed, so there is
+        # honestly no backup to name. The 新建 marker plus the
+        # 文件已不存在 statement is the receipt evidence.
+        return f"已新建 ~/{rel}（新建文件，原文件已不存在，无原文件可备份）"
 
     def op_delete_file(self, p):
         rel, abs_path = self.resolve(p.get("path", ""))
         if not abs_path.exists() and not abs_path.is_symlink():
-            return "文件已不存在，无需删除"
+            return f"~/{rel} 文件已不存在，无需删除（no-op）"
         if not abs_path.is_file():
             raise OpError("目标不是文件，未删除")
         original = abs_path.read_bytes()
         if self.dry_run:
-            return f"dry-run：将删除 ~/{rel}"
+            return f"dry-run：将删除 ~/{rel}（no-op，未写入）"
         name = self.backup(rel, original, "pre-delete")
         abs_path.unlink()
         if abs_path.exists():
             raise OpError("删除后回读发现文件仍在")
         self.memory_changed = True
-        return f"已删除 ~/{rel}，备份 {name}"
+        return f"已删除 ~/{rel}（备份 ~/{BACKUP_DIR_REL}/{name}）"
 
     def op_delete_lines(self, p):
         items = p.get("items")
@@ -440,23 +468,47 @@ class Applier:
             total_deleted += deleted
             total_not_found += not_found
             if deleted == 0:
-                notes.append(f"~/{rel} 无匹配行（可能已删）")
+                notes.append(f"~/{rel} 无匹配行，原文已不存在")
                 continue
             if self.dry_run:
-                notes.append(f"dry-run：~/{rel} 将删 {deleted} 条")
+                notes.append(f"dry-run：~/{rel} 将删 {deleted} 条（no-op，未写入）")
                 continue
             name = self.backup(rel, original, "pre-delete-lines")
             kept = [l for i, l in enumerate(lines) if i not in remove]
             self.atomic_write(abs_path, "\n".join(kept).encode("utf8"))
             back_lines = abs_path.read_text(encoding="utf8", errors="replace").split("\n")
-            def count_of(ls, t):
-                return sum(1 for l in ls if l.strip() == t.strip())
-            for it in file_items:
-                gone = count_of(lines, it["text"]) - count_of(back_lines, it["text"])
-                if gone < 0 or gone > 1:
-                    raise OpError(f"~/{rel} 删行回读计数异常（备份 {name}）")
+
+            def matches(line, target):
+                # Same predicate as the deletion match above, so the
+                # readback really verifies long-line (>=2000 chars)
+                # prefix deletions instead of counting exact lines.
+                stripped = line.strip()
+                return stripped == target or (
+                    len(target) >= 2000 and stripped[:len(target)] == target)
+
+            # Per distinct target text: the number of matching lines
+            # that disappeared must equal the number of matching lines
+            # actually removed (duplicate identical items may remove
+            # several occurrences, so gone can equal the request count;
+            # subordinate quote/claim lines removed with an entry are
+            # counted in `remove` and therefore in the expectation).
+            for target in {it["text"].strip() for it in file_items}:
+                before = sum(1 for l in lines if matches(l, target))
+                after = sum(1 for l in back_lines if matches(l, target))
+                expected_gone = sum(
+                    1 for i in remove if matches(lines[i], target))
+                if before - after != expected_gone:
+                    raise OpError(
+                        f"~/{rel} 删行回读计数异常：目标行应减少 "
+                        f"{expected_gone} 条，实际减少 {before - after} 条"
+                        f"（备份 ~/{BACKUP_DIR_REL}/{name}）")
             self.memory_changed = True
-            notes.append(f"~/{rel} 已删 {deleted} 条，备份 {name}")
+            notes.append(
+                f"~/{rel} 已删 {deleted} 条"
+                f"（备份 ~/{BACKUP_DIR_REL}/{name}）")
+        if total_deleted == 0 and not self.dry_run:
+            return (f"删行 0 条，未找到 {total_not_found} 条，"
+                    f"原文已不存在（no-op）；" + "；".join(notes))
         return f"删行 {total_deleted} 条，未找到 {total_not_found} 条；" + "；".join(notes)
 
     def op_hook_toggle(self, p):
@@ -515,11 +567,23 @@ class Applier:
                 if target.exists():
                     raise OpError(f"删除备份后回读仍在：{name}")
             deleted.append(name)
-        note = f"{'dry-run：将删' if self.dry_run else '已删'}备份 {len(deleted)} 个"
+        # Receipt evidence for delete-backups is naming the deleted
+        # .bak files themselves (no new backup is created).
+        def name_list(ns):
+            shown = "、".join(ns[:10])
+            return shown + (f" 等 {len(ns)} 个" if len(ns) > 10 else "")
+
+        if deleted:
+            note = (f"{'dry-run：将删' if self.dry_run else '已删'}"
+                    f"备份 {len(deleted)} 个： {name_list(deleted)}")
+            if self.dry_run:
+                note += "（no-op，未写入）"
+        else:
+            note = "已删备份 0 个（no-op，无备份可删）"
         if skipped_new:
-            note += f"；保留本批新备份 {len(skipped_new)} 个"
+            note += f"；保留本批新备份 {len(skipped_new)} 个： {name_list(skipped_new)}"
         if absent:
-            note += f"；已不存在 {len(absent)} 个"
+            note += f"；目标备份文件已不存在 {len(absent)} 个： {name_list(absent)}"
         return note
 
     def run_audit(self):
@@ -567,12 +631,24 @@ class Applier:
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--batch", required=True)
-    ap.add_argument("--token", required=True)
-    ap.add_argument("--ops", default="")
-    ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--home", default=os.environ.get("MEMORY_TOOLS_HOME", ""))
+    ap = argparse.ArgumentParser(
+        description="Apply one queued write batch and print a JSON receipt. "
+                    "--batch/--token ownership is validated server-side "
+                    "(getWriteQueueBatch / receipt action, 12-minute expiry); "
+                    "this script does not verify the token against the "
+                    "server, it only requires both to be present.")
+    ap.add_argument("--batch", required=True,
+                    help="batch id from the dispatch (echoed in the receipt "
+                         "summary; validated by the server, not here)")
+    ap.add_argument("--token", required=True,
+                    help="flush token from the dispatch (must be non-empty; "
+                         "validated by the server, not here)")
+    ap.add_argument("--ops", default="",
+                    help="ops JSON file (default: read ops JSON from stdin)")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="validate only, write nothing")
+    ap.add_argument("--home", default=os.environ.get("MEMORY_TOOLS_HOME", ""),
+                    help="home override for tests (default: real home)")
     args = ap.parse_args(argv)
     if not args.batch or not args.token:
         print(json.dumps({"ok": False, "summary": "缺少 --batch/--token",
@@ -581,6 +657,11 @@ def main(argv=None):
         return 2
     try:
         raw = Path(args.ops).read_text(encoding="utf8") if args.ops else sys.stdin.read()
+        if not raw.strip():
+            source = f"--ops 文件 {args.ops}" if args.ops else "stdin"
+            raise ValueError(
+                f"{source} 为空，未收到 ops JSON；请通过 stdin 传入 ops "
+                f"数组（或 {{\"ops\": [...]}}），或用 --ops 指定 ops 文件")
         data = json.loads(raw)
         ops = data.get("ops") if isinstance(data, dict) else data
         if not isinstance(ops, list):

@@ -31,12 +31,18 @@ MAX_FILES = 2000
 TOTAL_CONTENT_CAP = 8_000_000
 DAILY_FULL_DAYS = 90
 
+# All hook formal windows and displayed times are Asia/Shanghai
+# (UTC+8, no DST), matching privileged.ts. Stored capturedAt stays
+# UTC ISO8601 with Z (the snapshot storage contract); fmt() below is
+# display formatting only, in Shanghai wall time.
+SHANGHAI = timezone(timedelta(hours=8))
+
 HOOKS = [
     {
         "id": "side-chat-memory-daily-cleanup",
         "kind": "daily",
         "name": "旁聊默认不记忆 + 每日清理",
-        "triggerDesc": "每小时纯脚本轮询 · 每天 00:30（UTC）后正式扫一次 · 无异常静默零 AI，有候选才唤醒 Muse 核实清理",
+        "triggerDesc": "每小时纯脚本轮询 · 每天 00:30（Asia/Shanghai，UTC+8）后正式扫一次 · 无异常静默零 AI，有候选才唤醒 Muse 核实清理",
         "scriptPath": "~/hooks/scripts/side-chat-memory-daily-cleanup.sh",
         "extraPaths": [
             "~/workspace/side-chat-memory-guard/README.md",
@@ -50,7 +56,7 @@ HOOKS = [
         "id": "memory-architecture-audit",
         "kind": "daily",
         "name": "记忆架构审计",
-        "triggerDesc": "每小时纯脚本轮询 · 每天 01:10（UTC）后正式扫一次 · 跑 memory_audit.py，干净静默，有新告警才唤醒 Muse",
+        "triggerDesc": "每小时纯脚本轮询 · 每天 01:10（Asia/Shanghai，UTC+8）后正式扫一次 · 跑 memory_audit.py，干净静默，有新告警才唤醒 Muse",
         "scriptPath": "~/hooks/scripts/memory-architecture-audit.sh",
         "extraPaths": [
             "~/workspace/memory-tools/memory_audit.py",
@@ -76,7 +82,7 @@ HOOKS = [
         "id": "memory-snapshot-daily",
         "kind": "daily",
         "name": "每日快照采集与维护（纯脚本）",
-        "triggerDesc": "每小时纯脚本轮询 · 每天 02:20（UTC）后采集一次快照到 ~/workspace/memory-tools/memory-snapshot.json（零 AI，打开空间/手动同步时增量导入，只传变化文件），同时执行备份保留（每源文件留最近 5 份、超 30 天清理、最新一份永不删）与记忆钩子日志轮转（保留最近 500 行）；成功静默，失败才唤醒 Muse",
+        "triggerDesc": "每小时纯脚本轮询 · 每天 02:20（Asia/Shanghai，UTC+8）后采集一次快照到 ~/workspace/memory-tools/memory-snapshot.json（零 AI，打开空间/手动同步时增量导入，只传变化文件），同时执行备份保留（每源文件留最近 5 份、超 30 天清理、最新一份永不删）与记忆钩子日志轮转（保留最近 500 行）；成功静默，失败才唤醒 Muse",
         "scriptPath": "~/hooks/scripts/memory-snapshot-daily.sh",
         "extraPaths": [
             "~/workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py",
@@ -85,6 +91,19 @@ HOOKS = [
         ],
         "formalHour": 2,
         "formalMinute": 20,
+    },
+    {
+        "id": "memory-repo-update-check",
+        "kind": "daily",
+        "name": "每日仓库更新检查",
+        "triggerDesc": "每小时纯脚本轮询 · 每天（Asia/Shanghai，UTC+8）首次轮询正式检查一次 · 跑 check_update.py 比对本地/远端版本，有新版本才唤醒 Muse 询问、永不自动拉取，无更新或无法判定静默零 AI",
+        "scriptPath": "~/hooks/scripts/memory-repo-update-check.sh",
+        "extraPaths": [
+            "~/workspace/memory-tools/check_update.py",
+            "~/hooks/logs/memory-repo-update-check.jsonl",
+        ],
+        "formalHour": 0,
+        "formalMinute": 0,
     },
 ]
 
@@ -131,6 +150,95 @@ def is_script_rel(rel):
         rel.startswith("workspace/memory-tools/") or "/tools/" in rel
         or rel.startswith("hooks/")
     )
+
+
+# --- Server path policy mirror (space/server/src/pathPolicy.ts) ---
+# The snapshot schema rejects the WHOLE snapshot if any file path is
+# outside this static inventory, so the collector must only emit
+# inventoried paths: routed paths, directory listings and backup
+# sourcePaths are all filtered through is_inventoried(). Keep these
+# lists in sync with pathPolicy.ts. Filename segments are
+# Unicode-aware on both sides (TS [\p{L}\p{N}_@.:-], Python \w), so
+# a CJK topic filename is inventoried; only the cron.d patterns keep
+# ASCII \w, exactly as in pathPolicy.ts.
+POLICY_MANAGED_ROOT = {
+    "MEMORY.md", "IDENTITY.md", "USER.md", "SOUL.md", "AGENTS.md",
+    "HEARTBEAT.md", "TOOLS.md", "PROACTIVE_PREFERENCES.md",
+}
+POLICY_SCRIPT_EXTRA = {
+    "hooks/scripts/side-chat-memory-daily-cleanup.sh",
+    "hooks/scripts/memory-architecture-audit.sh",
+    "hooks/scripts/memory-pending-push-watch.sh",
+    "hooks/scripts/memory-snapshot-daily.sh",
+    "hooks/scripts/memory-repo-update-check.sh",
+    "workspace/memory-tools/memory_audit.py",
+    "workspace/memory-tools/apply_write_queue.py",
+    "workspace/memory-tools/check_update.py",
+    "workspace/memory-tools/collect_memory_snapshot.py",
+    "workspace/memory-tools/backup_retention.py",
+    "workspace/memory-tools/find_duplicates.py",
+    "workspace/side-chat-memory-guard/README.md",
+    "workspace/side-chat-memory-guard/authorized-hashes.txt",
+}
+POLICY_EXTRA_EXACT = {
+    "workspace/system/system_prompt.md",
+    "assets/onboarding_tour/memory_import.md",
+    "hooks/definitions/side-chat-memory-daily-cleanup.json",
+    "hooks/definitions/memory-architecture-audit.json",
+    "hooks/definitions/memory-pending-push-watch.json",
+    "hooks/definitions/memory-snapshot-daily.json",
+    "hooks/definitions/memory-repo-update-check.json",
+    "hooks/logs/side-chat-memory-daily-cleanup.jsonl",
+    "hooks/logs/memory-architecture-audit.jsonl",
+    "hooks/logs/memory-pending-push-watch.jsonl",
+    "hooks/logs/memory-snapshot-daily.jsonl",
+    "hooks/logs/memory-repo-update-check.jsonl",
+    "workspace/memory-tools/pending-push.json",
+    "hooks/state/baseline-hashes.txt",
+    "hooks/state/candidates.json",
+    "hooks/state/last-scan-date",
+    ".hermes/memories/MEMORY.md",
+    ".hermes/memories/USER.md",
+    ".hermes/SOUL.md",
+    "config/skills.yaml",
+    "config/home.yaml",
+    "config/workspace-state.json",
+    "user/voice_lifecycle.json",
+    ".MEMORY.md.new",
+    "workspace/your_files/memory-system-reuse-guide.md",
+    "workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py",
+    "workspace/ts-spaces/memory-manager/tools/backup_retention.py",
+    "workspace/ts-spaces/memory-manager/tools/apply_write_queue.py",
+}
+_SEG = r"[\w@.:-]"
+POLICY_EXTRA_PATTERNS = [
+    re.compile(p) for p in (
+        rf"^docs/(?:{_SEG}+/)*{_SEG}+\.md$",
+        rf"^dreams/(?:{_SEG}+/)*{_SEG}+\.md$",
+        rf"^workspace/self_improvement/{_SEG}+/NOTES\.md$",
+        rf"^workspace/custom-skills/{_SEG}+/(SKILL\.md|skill\.yaml)$",
+        rf"^workspace/goals/{_SEG}+/GOAL\.md$",
+        rf"^\.hermes/pending/memory/{_SEG}+\.json$",
+        r"^memory/(topics|people|groups)/[\w.-]+\.md$",
+        r"^memory/\d{4}-\d{2}-\d{2}\.md$",
+    )
+] + [
+    re.compile(p, re.ASCII) for p in (
+        r"^workspace/cron\.d/minutely/heartbeat[\w@.:-]*\.md$",
+        r"^workspace/cron\.d/minutely/memory-pending-push-check[\w@.:-]*\.md$",
+        r"^workspace/cron\.d/daily/memory-manager-[\w@.:-]*\.md$",
+    )
+]
+
+
+def is_inventoried(rel):
+    """Mirror of pathPolicy.isInventoried for a home-relative path."""
+    if not rel or ".." in rel:
+        return False
+    if rel in POLICY_MANAGED_ROOT or rel in POLICY_SCRIPT_EXTRA \
+            or rel in POLICY_EXTRA_EXACT:
+        return True
+    return any(p.match(rel) for p in POLICY_EXTRA_PATTERNS)
 
 # Full VM inventory of readable memory-related files ( owner asked
 # why ~/workspace/system/system_prompt.md was not in L0 and whether every
@@ -194,12 +302,13 @@ CONTENT_CAP = 950_000
 
 
 def fmt(epoch_ms):
-    """Stored/transferred times are UTC ISO8601 with Z; the frontend
-    converts to Asia/Shanghai for display."""
+    """Display time in Asia/Shanghai wall time, "YYYY/MM/DD HH:mm:ss"
+    — same rendering as privileged.ts fmtShanghai. (capturedAt alone
+    stays UTC ISO8601 with Z; see utc_now_iso.)"""
     if not epoch_ms:
         return ""
-    return datetime.fromtimestamp(epoch_ms / 1000, timezone.utc) \
-        .isoformat().replace("+00:00", "Z")
+    return datetime.fromtimestamp(epoch_ms / 1000, SHANGHAI) \
+        .strftime("%Y/%m/%d %H:%M:%S")
 
 
 def utc_now_iso():
@@ -269,7 +378,7 @@ def _daily_is_old(rel):
         d = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
     except ValueError:
         return False
-    return (datetime.now(timezone.utc).date() - d).days > DAILY_FULL_DAYS
+    return (datetime.now(SHANGHAI).date() - d).days > DAILY_FULL_DAYS
 
 
 def file_info(rel, group, scene, readonly=False, with_content=True):
@@ -329,11 +438,13 @@ def parse_routing(memory_text):
         row = re.match(r"^\|\s*([^|]+?)\s*\|\s*(.+?)\s*\|$", line)
         if not row or row.group(1) == "场景" or re.match(r"^-+$", row.group(1)):
             continue
-        # Filter ../, absolute and otherwise illegal routed paths;
-        # Unicode file names are allowed.
+        # Only routes the server pathPolicy inventory recognizes may
+        # enter the snapshot; anything else (../, absolute, secret, or
+        # simply out-of-inventory) is skipped here so one stray route
+        # cannot get the whole snapshot rejected.
         for p in re.findall(r"~/([^\s`|]+\.md)", row.group(2)):
             rel = safe_rel(p)
-            if rel is not None and rel not in routes:
+            if rel is not None and rel not in routes and is_inventoried(rel):
                 routes[rel] = {"group": group, "scene": row.group(1).strip()}
     return routes, group_order
 
@@ -355,7 +466,9 @@ def collect_files(memory_text):
 
     def add(rel, group, scene):
         rel = safe_rel(rel)
-        if rel is None or rel in seen:
+        # Out-of-inventory paths are skipped, never emitted:
+        # the server rejects the whole snapshot over one such path.
+        if rel is None or rel in seen or not is_inventoried(rel):
             return
         seen.add(rel)
         info = file_info(rel, group, scene, readonly=is_script_rel(rel))
@@ -511,6 +624,9 @@ def collect_backups(managed_paths, content_budget=None):
         guessed = guess_source_name(name)
         matches = ([by_rel[guessed]] if guessed in by_rel
                    else by_basename.get(guessed, []))
+        # A sourcePath outside the server inventory rejects the whole
+        # snapshot; unknown origin ("") is the honest fallback.
+        matches = [m for m in matches if is_inventoried(m.removeprefix("~/"))]
         entries.append({
             "name": name,
             "sizeBytes": st.st_size,
@@ -569,10 +685,13 @@ def run_audit():
 def classify(hook_id, row):
     payload = row.get("payload") or {}
     messages = [str(l.get("message", "")) for l in (row.get("script_logs") or [])]
-    is_formal_log = any(re.search(r"daily scan|daily audit|baseline established|daily snapshot", m) for m in messages)
+    is_formal_log = any(re.search(r"daily scan|daily audit|baseline established|daily snapshot|daily repo update check", m) for m in messages)
     has_candidates = isinstance(payload.get("candidates"), (int, list))
     has_warnings = isinstance(payload.get("warnings"), int)
-    formal = is_formal_log or has_candidates or has_warnings or row.get("outcome") == "wake"
+    has_update_check = isinstance(payload.get("update_available"), bool) \
+        or isinstance(payload.get("clone_exists"), bool)
+    formal = is_formal_log or has_candidates or has_warnings \
+        or has_update_check or row.get("outcome") == "wake"
 
     result = ""
     if hook_id == "side-chat-memory-daily-cleanup":
@@ -598,6 +717,19 @@ def classify(hook_id, row):
         if isinstance(payload.get("count"), int):
             result = ("无待推送，静默零 AI" if payload["count"] == 0
                       else f"待推送 {payload['count']} 条" + ("，已唤醒主代理推送到主聊天" if row.get("outcome") == "wake" else ""))
+    elif hook_id == "memory-repo-update-check":
+        if payload.get("clone_exists") is False or payload.get("needs_clone"):
+            result = "本地无仓库克隆，已唤醒 Muse 提示克隆（只提醒一次）"
+        elif payload.get("diverged"):
+            result = "本地与远端已分叉，已唤醒 Muse 确认处理（不自动拉取）"
+        elif payload.get("update_available"):
+            result = "远端有新版本，已唤醒 Muse 确认后再拉取"
+        elif payload.get("inconclusive"):
+            result = "远端检查无结论（网络/远端不可达），当天不再重试"
+        elif payload.get("error"):
+            result = f"更新检查失败：{payload['error']}"
+        elif isinstance(payload.get("update_available"), bool):
+            result = "已是最新版本，无更新"
     else:
         if isinstance(payload.get("warnings"), int):
             result = ("审计干净，告警 0" if payload["warnings"] == 0
@@ -635,6 +767,14 @@ def classify(hook_id, row):
             "already collected today": "今天已采集过，本轮跳过",
             "before daily snapshot window": "未到每日采集时间，本轮跳过",
             "pending pushes already woken within 10 minutes": "同一批待推送 10 分钟内已唤醒过，本轮静默不重复唤醒",
+            "already checked today": "今天已正式查过，本轮跳过",
+            "no update": "已是最新版本，无更新",
+            "remote check inconclusive": "远端检查无结论（网络/远端不可达），当天不再重试",
+            "memory repo update available": "远端有新版本，已唤醒 Muse 确认后再拉取",
+            "memory repo diverged from remote": "本地与远端已分叉，已唤醒 Muse 确认处理（不自动拉取）",
+            "memory repo clone missing": "本地无仓库克隆，已唤醒 Muse 提示克隆（只提醒一次）",
+            "memory repo update check failed": "更新检查脚本缺失，已唤醒 Muse（只提醒一次）",
+            "repo update already notified": "该新版本已提醒过，本轮静默",
         }
         result = reason_map.get(row.get("reason", ""), row.get("reason") or row.get("outcome") or "")
         if row.get("outcome") == "admission_refused" and row.get("reason"):
@@ -642,17 +782,20 @@ def classify(hook_id, row):
     return label, result, formal
 
 
-def next_formal(hour, minute, last_formal_ms):
-    # Formal windows in HOOKS are UTC; output UTC ISO8601 with Z.
-    now = datetime.now(timezone.utc)
+def next_formal(hour, minute, last_formal_ms, now_ms=None):
+    # Formal windows in HOOKS are Asia/Shanghai wall time; the day
+    # boundary and the rendered result are Shanghai too (privileged.ts
+    # nextFormalAt does the same with a fixed +8 offset).
+    now = (datetime.fromtimestamp(now_ms / 1000, SHANGHAI)
+           if now_ms else datetime.now(SHANGHAI))
     candidate = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
     formal_today = (
         last_formal_ms
-        and datetime.fromtimestamp(last_formal_ms / 1000, timezone.utc).date() == now.date()
+        and datetime.fromtimestamp(last_formal_ms / 1000, SHANGHAI).date() == now.date()
     )
     if candidate <= now or formal_today:
         candidate += timedelta(days=1)
-    return candidate.isoformat().replace("+00:00", "Z")
+    return candidate.strftime("%Y/%m/%d %H:%M:%S")
 
 
 def collect_hook(defn):
@@ -700,8 +843,8 @@ def collect_hook(defn):
         "lastFormalAt": fmt(last_formal["row"].get("started_at_ms")) if last_formal else "",
         "lastFormalResult": last_formal["result"] if last_formal else "",
         "nextFormalAt": "" if enabled is False else (
-            (datetime.now(timezone.utc) + timedelta(seconds=poll))
-            .isoformat().replace("+00:00", "Z")
+            (datetime.now(SHANGHAI) + timedelta(seconds=poll))
+            .strftime("%Y/%m/%d %H:%M:%S")
             if defn.get("kind") == "push" else next_formal(
                 defn["formalHour"], defn["formalMinute"],
                 last_formal["row"].get("started_at_ms", 0) if last_formal else 0,

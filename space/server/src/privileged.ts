@@ -526,14 +526,31 @@ const HOOKS = [
     formalHour: 2,
     formalMinute: 20,
   },
+  {
+    id: "memory-repo-update-check",
+    kind: "daily",
+    name: "每日仓库更新检查",
+    triggerDesc: "每小时纯脚本轮询 · 每天（Asia/Shanghai，UTC+8）首次轮询正式检查一次 · 跑 check_update.py 比对本地/远端版本，有新版本才唤醒 Muse 询问、永不自动拉取，无更新或无法判定静默零 AI",
+    scriptPath: "~/hooks/scripts/memory-repo-update-check.sh",
+    extraPaths: [
+      "~/workspace/memory-tools/check_update.py",
+      "~/hooks/logs/memory-repo-update-check.jsonl",
+    ],
+    formalHour: 0,
+    formalMinute: 0,
+  },
 ] as const;
 
 function classifyRecord(hookId: string, row: LogRow): { label: string; result: string; formal: boolean } {
   const payload = row.payload ?? {};
   const messages = (row.script_logs ?? []).map((l) => String(l.message ?? ""));
   const isFormalLog = messages.some((m) =>
-    /daily scan|daily audit|baseline established|daily snapshot/.test(m),
+    /daily scan|daily audit|baseline established|daily snapshot|repo update|check inconclusive/.test(m),
   );
+  const isUpdateCheckFormal =
+    hookId === "memory-repo-update-check" &&
+    (typeof payload.update_available === "boolean" ||
+      typeof payload.clone_exists === "boolean");
   const hasCandidates = typeof payload.candidates === "number" || Array.isArray(payload.candidates);
   const hasWarnings = typeof payload.warnings === "number";
   const auditFailed =
@@ -545,7 +562,12 @@ function classifyRecord(hookId: string, row: LogRow): { label: string; result: s
       /audit[^.]*\b(fail|failed|failure|error)\b|审计(执行)?失败/i.test(row.reason ?? "") ||
       messages.some((m) => /audit[^.]*\b(fail|failed|failure|error)\b|审计(执行)?失败/i.test(m)));
   const formal =
-    isFormalLog || hasCandidates || hasWarnings || auditFailed || row.outcome === "wake";
+    isFormalLog ||
+    hasCandidates ||
+    hasWarnings ||
+    auditFailed ||
+    isUpdateCheckFormal ||
+    row.outcome === "wake";
 
   let result = "";
   if (hookId === "side-chat-memory-daily-cleanup") {
@@ -569,6 +591,21 @@ function classifyRecord(hookId: string, row: LogRow): { label: string; result: s
       result = `已采集快照 ${payload.files} 个文件 · 备份保留删除 ${typeof payload.backupsDeleted === "number" ? payload.backupsDeleted : 0} 个 · 日志轮转 ${typeof payload.logsRotated === "number" ? payload.logsRotated : 0} 个（纯脚本零 AI）`;
     } else if (typeof payload.error === "string" && payload.error) {
       result = `每日采集/维护失败，已唤醒 Muse：${payload.error}`;
+    }
+  } else if (hookId === "memory-repo-update-check") {
+    // Same classification as collect_memory_snapshot.py classify().
+    if (payload.clone_exists === false || payload.needs_clone === true) {
+      result = "本地无仓库克隆，已唤醒 Muse 提示克隆（只提醒一次）";
+    } else if (payload.diverged === true) {
+      result = "本地与远端已分叉，已唤醒 Muse 确认处理（不自动拉取）";
+    } else if (payload.update_available === true) {
+      result = "远端有新版本，已唤醒 Muse 确认后再拉取";
+    } else if (payload.inconclusive === true) {
+      result = "远端检查无结论（网络/远端不可达），当天不再重试";
+    } else if (typeof payload.error === "string" && payload.error) {
+      result = `更新检查失败：${payload.error}`;
+    } else if (typeof payload.update_available === "boolean") {
+      result = "已是最新版本，无更新";
     }
   } else if (hookId === "memory-pending-push-watch") {
     if (typeof payload.count === "number") {
@@ -620,6 +657,14 @@ function classifyRecord(hookId: string, row: LogRow): { label: string; result: s
       "already collected today": "今天已采集过，本轮跳过",
       "before daily snapshot window": "未到每日采集时间，本轮跳过",
       "pending pushes already woken within 10 minutes": "同一批待推送 10 分钟内已唤醒过，本轮静默不重复唤醒",
+      "already checked today": "今天已正式查过，本轮跳过",
+      "no update": "已是最新版本，无更新",
+      "remote check inconclusive": "远端检查无结论（网络/远端不可达），当天不再重试",
+      "memory repo update available": "远端有新版本，已唤醒 Muse 确认后再拉取",
+      "memory repo diverged from remote": "本地与远端已分叉，已唤醒 Muse 确认处理（不自动拉取）",
+      "memory repo clone missing": "本地无仓库克隆，已唤醒 Muse 提示克隆（只提醒一次）",
+      "memory repo update check failed": "更新检查脚本缺失，已唤醒 Muse（只提醒一次）",
+      "repo update already notified": "该新版本已提醒过，本轮静默",
     };
     result = reasonMap[row.reason ?? ""] ?? row.reason ?? row.outcome ?? "";
     if (row.outcome === "admission_refused" && row.reason) result = row.reason;
@@ -728,6 +773,13 @@ async function listManagedFiles(home: string) {
 
   async function add(rel: string, group: string, scene: string) {
     if (seen.has(rel)) return;
+    // Inventory contract (shared with collector + apply script):
+    // STATIC inventory only — a path routed from MEMORY.md but
+    // outside pathPolicy.isInventoried is NOT collected, displayed
+    // or writable. Routing alone never expands the inventory;
+    // adding a managed location means adding it to the static
+    // lists on all three sides.
+    if (!isInventoried(rel)) return;
     seen.add(rel);
     const info = await fileInfo(home, rel, group, scene);
     if (info) files.push(info);
@@ -758,6 +810,8 @@ async function listManagedFiles(home: string) {
   }
 
   // Routed files outside topics/L0 (people INDEX, groups INDEX, ...).
+  // Static-inventory contract: routed paths outside isInventoried are
+  // skipped by add() above, exactly like the collector/apply script.
   for (const [rel, route] of routes) {
     await add(rel, route.group, route.scene);
   }
@@ -879,10 +933,12 @@ async function listManagedFiles(home: string) {
         "hooks/definitions/memory-architecture-audit.json",
         "hooks/definitions/memory-pending-push-watch.json",
         "hooks/definitions/memory-snapshot-daily.json",
+        "hooks/definitions/memory-repo-update-check.json",
         "hooks/logs/side-chat-memory-daily-cleanup.jsonl",
         "hooks/logs/memory-architecture-audit.jsonl",
         "hooks/logs/memory-pending-push-watch.jsonl",
         "hooks/logs/memory-snapshot-daily.jsonl",
+        "hooks/logs/memory-repo-update-check.jsonl",
         "hooks/state/baseline-hashes.txt",
         "hooks/state/candidates.json",
         "hooks/state/last-scan-date",
@@ -938,6 +994,7 @@ async function listManagedFiles(home: string) {
         "workspace/your_files/memory-system-reuse-guide.md",
         "workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py",
         "workspace/ts-spaces/memory-manager/tools/backup_retention.py",
+        "workspace/ts-spaces/memory-manager/tools/apply_write_queue.py",
       ],
     },
     {

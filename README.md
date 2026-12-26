@@ -23,19 +23,20 @@ Optional extensions only when actually needed (people/group pages, project works
 
 ## Guardrails (script-only, zero AI when clean)
 
-- **Side chats are no-memory by default.** Nothing from a personal side chat enters any memory layer without the user's explicit, named authorization. A daily script-only hook scans for violations and wakes the agent only when it finds candidates.
-- **Daily architecture audit.** A pure-Python audit checks index size, content leakage into the index, broken references, and unrouted topic files. Silent when clean.
+- **Side chats are no-memory by default.** Nothing from a personal side chat enters any memory layer without the user's explicit, named authorization. A daily script-only hook scans for violations and wakes the agent only when it finds candidates; inline authorization wording never passes — retention counts only via the shared whitelist (cyrb53 full-line hash, identical algorithm in space and hook), authorized hashes, or baseline.
+- **Five script-only hooks, all Asia/Shanghai** (stored UTC, displayed Asia/Shanghai): side-chat cleanup (hourly poll, formal scan after 00:30), architecture audit (hourly, after 01:10; execution failure reported distinctly from warnings), pending-push watch (every minute, mirror count/ids only), daily snapshot + maintenance (hourly, after 02:20: collect, backup retention, log rotation), repo update check (hourly, first poll each day; ancestor-based verdict, inconclusive/needs-clone/diverged reported truthfully, never auto-pulls).
+- **Six tools** in `~/workspace/memory-tools/`: `memory_audit.py`, `collect_memory_snapshot.py`, `backup_retention.py`, `apply_write_queue.py`, `find_duplicates.py`, `check_update.py`.
 - **Secrets never enter memory** — only where they are stored.
 
 ## Memory management space
 
 A panel-style file manager space mirrors the whole structure:
 
-- Left navigation cards per category (auto-generated from the routing index plus a full VM inventory: system docs, alignment synthesis, self-improvement notes, skills, goals, hooks, config — 150+ files in the reference deployment), with an explicit inventory-scope panel listing what is excluded and why (only credentials are excluded).
-- **Memory text is editable** (including the system prompt snapshot); **executable scripts are read-only display in the space and cannot be saved there** — script changes go through the host/ops channel. Files that may be restored/overwritten by the runtime are labeled as such, and every edit auto-backs-up first. Writes go through a scripted write queue (`apply_write_queue.py`) flushed on leave; times are stored in UTC, displayed in Asia/Shanghai. Backups have their own management card (preview / restore / delete / clear; never auto-deleted).
+- Left navigation cards per category (auto-generated from the routing index plus a full VM inventory: system docs, alignment synthesis, self-improvement notes, skills, goals, hooks, config), with an explicit inventory-scope panel listing what is excluded and why. Inventory is a static list kept identical on three sides (server pathPolicy / snapshot collector / write-queue apply script): a route pointing outside the list is not collected, and credentials are never collected.
+- **Memory text is editable** (including the system prompt snapshot); **executable scripts are read-only display in the space and cannot be saved there** — script changes go through the host/ops channel. Files that may be restored/overwritten by the runtime are labeled as such, and every edit auto-backs-up first. Writes go through a scripted write queue flushed on leave via a fixed dispatch chain (`getWriteQueueBatch` fetches ops → temp file → `apply_write_queue.py --ops` → per-item receipt with a server-validated note contract: `backups/<name>.bak` for real changes, 新建 marker for new/restored-deleted files whose base is "does not exist", explicit no-op wording); ops stranded over 2 minutes flush from polling and the daily auto refresh force-flushes; all timeouts are uniformly 12 minutes. Duplicate-line deletion removes exactly the requested occurrences with per-text readback counts. Backups have their own management card (preview / restore / delete / clear) plus daily retention (newest 5 per source, over 30 days deleted, newest never deleted). Daily snapshot import failure is never silent: the reason shows in the overview and a fallback collect wakes in both auto and manual modes.
 - Dual search (filename + full-text) filtering the list together, hit highlighting with jump-to-line.
 - Wake-Muse dialog: organize / modify / search / audit / cleanup in a chat popup. **Sessions are modeled by `session_id`** — history and stats count sessions, not sends; restoring a conversation restores all its turns **and** the dispatch context (prior turns are attached as context on every send, capped at 20 turns / ~30k chars with truncation declared).
-- Scheduled-task cards for the guard hooks (side-chat cleanup, architecture audit, daily repo update check): status, last automatic poll, last formal scan, next run, trigger history, enable/disable. The daily update check (`tools/check_update.py`, `git ls-remote`) is silent when up to date, wakes to report and ask when an update exists, and never auto-pulls; the space's About card shows local/remote versions with check/pull buttons.
+- Scheduled-task cards for all five hooks: status, last automatic poll, last formal scan, next run, trigger history, enable/disable. The daily update check (`check_update.py`, ancestor-based, `GIT_TERMINAL_PROMPT=0`, always one JSON line — inconclusive/needs-clone/diverged never misreported as update or up-to-date) is silent when up to date, wakes to report and ask when an update exists, and never auto-pulls. The About card (`getAbout` read-only / `checkUpdate` check-only wake / `pullUpdate` two-step) shows local/remote versions; even a confirmed pull click only wakes a change-list report for further owner confirmation — the sandbox holds no repo credentials, so pulling is a deployment step run after confirmation per the guide's pull/merge/rollback/incremental-deploy runbook, never overwriting memory data.
 - Memory write reports carry evidence: full file path + line number + the key sentence written (deletions show the re-check result) — "saved" alone is not completion.
 - Mobile-adapted layout, container-internal scrolling, back-stack navigation that never breaks the memory chain.
 
@@ -51,7 +52,7 @@ A panel-style file manager space mirrors the whole structure:
 
 Hand [GUIDE.zh-CN.md](GUIDE.zh-CN.md) (or [GUIDE.en.md](GUIDE.en.md)) to your Muse — it contains the architecture spec, templates, the exact guard scripts and hook definitions, the space specification, copy-paste build instructions, an acceptance checklist, and the pitfalls we actually hit (snapshot data layer, UI-only restore, line-clamp traps, page-level scrolling, …).
 
-> **Warning: creating the space alone is not a deployment.** Nothing in this repo self-installs. Building a space from `space/` does not install the `memory-management` skill, register or enable any hooks (side-chat cleanup, architecture audit, daily update check, pending-push watch, daily snapshot collection), deploy the audit script or copy the three tools (`find_duplicates.py`, `apply_write_queue.py`, `check_update.py`) into `~/workspace/memory-tools/`, or write the layered-memory rules into `AGENTS.md` — those are separate steps your Muse must perform from the guide. A space-only install looks complete but is not: wake-Muse actions reference a skill that does not exist yet, the scheduled-task cards have no hooks behind them, and snapshot collection never runs on its own. Deployment is complete only when the skill is installed, every hook is registered, enabled and dry-run verified, the audit script passes, and the rules are in `AGENTS.md` (see the acceptance checklist in the guide).
+> **Warning: creating the space alone is not a deployment.** Nothing in this repo self-installs. Building a space from `space/` does not install the `memory-management` skill, register or enable any hooks (side-chat cleanup, architecture audit, daily update check, pending-push watch, daily snapshot collection), deploy the six tools (`memory_audit.py`, `collect_memory_snapshot.py`, `backup_retention.py`, `apply_write_queue.py`, `find_duplicates.py`, `check_update.py`) into `~/workspace/memory-tools/`, or write the layered-memory rules into `AGENTS.md` — those are separate steps your Muse must perform from the guide. A space-only install looks complete but is not: wake-Muse actions reference a skill that does not exist yet, the scheduled-task cards have no hooks behind them, and snapshot collection never runs on its own. Deployment is complete only when the skill is installed, all five hooks are registered, enabled and dry-run verified, the six tools run, the audit passes, the write-queue chain lands a real edit with a valid receipt, the About card matches the local clone, and the rules are in `AGENTS.md` (see the acceptance checklist in the guide). CI (`.github/workflows/ci.yml`) exists locally; pushing workflow files may need workflow-scoped permission, and CI counts as live only once a real Actions run is seen. `*.tsbuildinfo` is untracked build output.
 
 ## License
 
@@ -80,19 +81,20 @@ MIT — reuse, adapt, and share improvements.
 
 ### 守卫（纯脚本，干净时零 AI 消耗）
 
-- **旁聊默认不记忆**：个人旁聊内容未经用户明确授权命名，绝不写入任何记忆层；每日纯脚本钩子扫描疑似违规，有候选才唤醒核实。
-- **每日架构审计**：纯 Python 检查索引体量、正文泄漏、引用断裂、主题未被路由；干净静默。
+- **旁聊默认不记忆**：个人旁聊内容未经用户明确授权命名，绝不写入任何记忆层；每日纯脚本钩子扫描疑似违规，有候选才唤醒核实；行内授权字样不放行，保留只认共用白名单（cyrb53 完整行 hash，空间与钩子同一算法）、授权哈希与基线登记。
+- **5 个纯脚本钩子，全部 Asia/Shanghai**（UTC 存储、Asia/Shanghai 展示）：旁聊清理（每小时轮询、00:30 后正式扫）、架构审计（每小时、01:10 后正式扫，执行失败与告警分开报告）、待推送检查（每分钟只读镜像条数/id）、每日快照与维护（每小时、02:20 后采集+备份保留+日志轮转）、仓库更新检查（每小时、每天首次轮询正式查；祖先判定，inconclusive/needs-clone/diverged 如实呈现，永不自动拉取）。
+- **六个工具脚本**部署在 `~/workspace/memory-tools/`：`memory_audit.py`、`collect_memory_snapshot.py`、`backup_retention.py`、`apply_write_queue.py`、`find_duplicates.py`、`check_update.py`。
 - **秘密永不入记忆**，只记存放位置。
 
 ### 记忆管理空间
 
 面板型文件管理空间镜像整个结构：
 
-- 左侧分类导航卡（按路由索引自动生成 + VM 全量盘点：系统文档、对齐综合、自我改进、技能、目标、钩子、配置，参考部署 150+ 文件），附「盘点范围」面板逐条列明未收录项与原因（唯一不纳入的是密钥凭据）。
-- **记忆文本可编辑**（包括系统提示词快照）；**执行类脚本在空间里只读展示、不可保存**，修改走宿主机/运维通道。可能被运行时恢复/覆盖的文件明确标注，修改前自动备份；写操作走脚本化写队列（`apply_write_queue.py`）离开时统一落盘；时间 UTC 存储、Asia/Shanghai 展示。备份有独立管理卡（预览/恢复/删除/清空，永不自动清空）。
+- 左侧分类导航卡（按路由索引自动生成 + VM 全量盘点：系统文档、对齐综合、自我改进、技能、目标、钩子、配置），附「盘点范围」面板逐条列明未收录项与原因。盘点是静态清单且三边一致（服务端 pathPolicy / 快照采集器 / 落盘脚本）：路由指向清单外不收录，密钥凭据永不收录。
+- **记忆文本可编辑**（包括系统提示词快照）；**执行类脚本在空间里只读展示、不可保存**，修改走宿主机/运维通道。可能被运行时恢复/覆盖的文件明确标注，修改前自动备份；写操作走脚本化写队列、离开时按固定派发链落盘（`getWriteQueueBatch` 取 ops→临时文件→`apply_write_queue.py --ops`→逐项回执，回执 note 契约服务端校验：实际改动含 `backups/<name>.bak`、新建/恢复已删除文件含「新建」标记且 base=不存在、no-op 明说）；滞留超 2 分钟轮询落盘、每日自动刷新强制落盘；超时统一 12 分钟。重复行删行只删指定处数并按文本回读计数。备份有独立管理卡（预览/恢复/删除/清空）加每日保留策略（每源最近 5 份、超 30 天清理、最新永不删）。每日快照导入失败不静默：总览明示原因，auto/manual 都唤醒兜底采集。
 - 双搜索框（文件名 + 正文）同时过滤列表，命中高亮并定位行号。
 - 唤醒 Muse 弹窗对话：整理/修改/检索/审计/清理。**以 session_id 为会话基准**——历史与统计按会话数而非发送次数；恢复对话恢复全部轮次**并恢复派发上下文**（每次发送自动附带此前轮次，上限 20 轮/约 3 万字，截断声明）。
-- 定时任务卡管理守卫钩子（旁聊清理、架构审计、每日仓库更新检查）：状态、上次自动轮询、上次正式扫描、下次触发、触发记录、启停。每日更新检查（`tools/check_update.py`，`git ls-remote` 比对）无更新静默、有更新唤醒报告询问、永不自动拉取；空间「关于」卡片显示本地/远端版本与检查/拉取按钮。
+- 定时任务卡管理全部 5 个钩子：状态、上次自动轮询、上次正式扫描、下次触发、触发记录、启停。每日更新检查（`check_update.py`，祖先判定、`GIT_TERMINAL_PROMPT=0`、永远输出一行 JSON，inconclusive/needs-clone/diverged 不误报为有更新/已最新）无更新静默、有更新唤醒报告询问、永不自动拉取。空间「关于」卡片（`getAbout` 只读 / `checkUpdate` 只检查唤醒 / `pullUpdate` 两步确认）显示本地/远端版本；确认拉取也只唤醒报告变更清单等用户再次确认——沙箱不持有仓库凭据，拉取是确认后按指南拉取/合并/回滚/增量部署 runbook 执行的部署动作，绝不覆盖记忆数据。
 - 记忆写入汇报必须给证据：文件完整路径+行号+所写关键原句（删除给复查结果），只说「记好了」不算完成。
 - 移动端适配、容器内滚动、返回栈不断链。
 
@@ -100,7 +102,7 @@ MIT — reuse, adapt, and share improvements.
 
 把 [GUIDE.zh-CN.md](GUIDE.zh-CN.md) 交给你的 Muse 即可：含架构规范、模板、守卫脚本与钩子定义原文、空间规格、可直接粘贴的建造指令、验收清单，以及我们实测踩过的坑（快照数据层、只恢复 UI 的假恢复、line-clamp 失效、整页滚动等）。
 
-> **注意：只建空间不算部署完成。** 本仓库没有任何自安装机制。用 `space/` 建出空间，不会自动安装 `memory-management` skill，不会自动注册/启用任何钩子（旁聊清理、架构审计、每日更新检查、待推送检查、每日快照采集），不会部署审计脚本，也不会把三脚本（`find_duplicates.py`、`apply_write_queue.py`、`check_update.py`）拷贝到 `~/workspace/memory-tools/`，也不会把分层记忆规则写进 `AGENTS.md`——这些都要你的 Muse 按指南逐步执行。只装空间看起来像装完了，其实没有：唤醒整理引用的 skill 不存在、定时任务卡后面没有钩子、快照采集不会自己跑。skill 装好、全部钩子注册启用并 dry-run 验证、审计脚本通过、规则写进 `AGENTS.md`，才算部署完成（见指南验收清单）。
+> **注意：只建空间不算部署完成。** 本仓库没有任何自安装机制。用 `space/` 建出空间，不会自动安装 `memory-management` skill，不会自动注册/启用任何钩子（旁聊清理、架构审计、每日更新检查、待推送检查、每日快照采集），不会部署六脚本（`memory_audit.py`、`collect_memory_snapshot.py`、`backup_retention.py`、`apply_write_queue.py`、`find_duplicates.py`、`check_update.py`）到 `~/workspace/memory-tools/`，也不会把分层记忆规则写进 `AGENTS.md`——这些都要你的 Muse 按指南逐步执行。只装空间看起来像装完了，其实没有：唤醒整理引用的 skill 不存在、定时任务卡后面没有钩子、快照采集不会自己跑。skill 装好、5 个钩子注册启用并 dry-run 验证、六脚本可运行、审计通过、落盘链真实落一笔且回执合法、「关于」卡片与本地克隆一致、规则写进 `AGENTS.md`，才算部署完成（见指南验收清单）。CI 文件 `.github/workflows/ci.yml` 本地存在，推送 workflow 文件可能需要 workflow 权限，远端 Actions 有真实 run 才算 CI 生效；`*.tsbuildinfo` 不跟踪。
 
 ### 许可证
 
@@ -108,9 +110,9 @@ MIT——欢迎复用、改造与分享改进。
 
 ## Space source / 空间源码
 
-`space/` contains the desensitized source of the memory management space (personal examples, names, dates and timezone replaced; configure your own). `skills/memory-management/` is the companion skill.
+`space/` contains the desensitized source of the memory management space (personal examples, names and dates replaced with generic placeholders; timezone convention fixed Asia/Shanghai display / UTC storage; configure your slug). `skills/memory-management/` is the companion skill.
 
-`space/` 为记忆管理空间脱敏源码（个人示例、称呼、日期、时区已替换为通用值，请按需配置）；`skills/memory-management/` 为配套 skill。
+`space/` 为记忆管理空间脱敏源码（个人示例、称呼、日期已替换为通用占位，时区口径固定 Asia/Shanghai 展示/UTC 存储，请按需配置 slug）；`skills/memory-management/` 为配套 skill。
 
 ## Acknowledgements / 致谢
 

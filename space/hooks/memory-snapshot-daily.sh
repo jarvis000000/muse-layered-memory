@@ -16,7 +16,7 @@ done
 
 # Memory daily snapshot collect + maintenance (, owner approved
 # "全部优化都执行"). Pure script, zero AI on success: hourly poll, formal
-# run once per UTC day after 02:20 (replaces the old AI daily
+# run once per Asia/Shanghai day after 02:20 (replaces the old AI daily
 # refresh cron memory-manager-daily-refresh).
 #   1. Collect snapshot -> ~/workspace/memory-tools/memory-snapshot.json
 #      (atomic tmp+rename). The space imports it incrementally (only
@@ -31,8 +31,8 @@ done
 # (collect still retries hourly). Payload carries counts/errors only,
 # never memory content. Dry-run validates everything, writes nothing.
 
-TODAY="$(TZ=UTC date +%F)"
-NOW_HM="$(TZ=UTC date +%H%M)"
+TODAY="$(TZ=Asia/Shanghai date +%F)"
+NOW_HM="$(TZ=Asia/Shanghai date +%H%M)"
 STATE_DIR="${HATCH_HOOK_STATE_DIR:-$HOME/hooks/state/memory-snapshot-daily}"
 mkdir -p "$STATE_DIR"
 LAST_RUN_FILE="$STATE_DIR/last-run-date"

@@ -10,6 +10,16 @@ import { posix } from "node:path";
  *
  * Canonical managed paths are "~/<rel>" where <rel> is home-relative,
  * POSIX-separated, already normalized, and inside the inventory below.
+ *
+ * INVENTORY CONTRACT (three sides must agree — this file,
+ * tools/collect_memory_snapshot.py, tools/apply_write_queue.py):
+ * STATIC inventory only. A path routed from MEMORY.md but outside
+ * isInventoried() below is NOT collected into snapshots, NOT
+ * displayed, and NOT writable through the queue; routing alone never
+ * expands the inventory. To manage a new location, add it to the
+ * static lists/patterns on all three sides in the same change.
+ * (Chosen over "routed = inventoried": a routing-table edit must not
+ * silently authorize reading/writing arbitrary home paths.)
  */
 
 export const MANAGED_ROOT = [
@@ -71,34 +81,42 @@ export const EXTRA_EXACT = [
   "workspace/your_files/memory-system-reuse-guide.md",
   "workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py",
   "workspace/ts-spaces/memory-manager/tools/backup_retention.py",
+  "workspace/ts-spaces/memory-manager/tools/apply_write_queue.py",
 ];
 
+// Unicode-aware segment: topic/docs filenames may be CJK etc. (the
+// Python collector's glob + \w are Unicode-aware; ASCII-only \w here
+// would reject a whole snapshot over one Chinese filename).
+const SEG = "[\\p{L}\\p{N}_@.:-]";
 export const EXTRA_PATTERNS: RegExp[] = [
-  /^docs\/[\w./-]+\.md$/,
-  /^dreams\/[\w./-]+\.md$/,
-  /^workspace\/self_improvement\/[\w.-]+\/NOTES\.md$/,
-  /^workspace\/custom-skills\/[\w.-]+\/(SKILL\.md|skill\.yaml)$/,
-  /^workspace\/goals\/[\w.-]+\/GOAL\.md$/,
+  new RegExp(`^docs/(?:${SEG}+/)*${SEG}+\\.md$`, "u"),
+  new RegExp(`^dreams/(?:${SEG}+/)*${SEG}+\\.md$`, "u"),
+  new RegExp(`^workspace/self_improvement/${SEG}+/NOTES\\.md$`, "u"),
+  new RegExp(`^workspace/custom-skills/${SEG}+/(SKILL\\.md|skill\\.yaml)$`, "u"),
+  new RegExp(`^workspace/goals/${SEG}+/GOAL\\.md$`, "u"),
   /^workspace\/cron\.d\/minutely\/heartbeat[\w@.:-]*\.md$/,
   /^workspace\/cron\.d\/minutely\/memory-pending-push-check[\w@.:-]*\.md$/,
   /^workspace\/cron\.d\/daily\/memory-manager-[\w@.:-]*\.md$/,
-  /^\.hermes\/pending\/memory\/[\w.-]+\.json$/,
+  new RegExp(`^\\.hermes/pending/memory/${SEG}+\\.json$`, "u"),
 ];
 
 function isManagedMd(rel: string): boolean {
   if (MANAGED_ROOT.includes(rel)) return true;
-  if (/^memory\/topics\/[\w.-]+\.md$/.test(rel)) return true;
-  if (/^memory\/people\/[\w.-]+\.md$/.test(rel)) return true;
-  if (/^memory\/groups\/[\w.-]+\.md$/.test(rel)) return true;
+  if (/^memory\/topics\/[\p{L}\p{N}_.-]+\.md$/u.test(rel)) return true;
+  if (/^memory\/people\/[\p{L}\p{N}_.-]+\.md$/u.test(rel)) return true;
+  if (/^memory\/groups\/[\p{L}\p{N}_.-]+\.md$/u.test(rel)) return true;
   if (/^memory\/\d{4}-\d{2}-\d{2}\.md$/.test(rel)) return true;
   return false;
 }
 
 /**
- * Is this home-relative path inside the managed inventory? Accepts the
- * path with or without the "~/" prefix. Pure inventory check — callers
- * that accept external input should go through normalizeManagedPath,
- * which also rejects traversal / non-normalized forms.
+ * Is this home-relative path inside the STATIC managed inventory?
+ * Accepts the path with or without the "~/" prefix. Being routed
+ * from MEMORY.md or present in a snapshot does NOT make a path
+ * inventoried (see inventory contract at the top). Pure inventory
+ * check — callers that accept external input should go through
+ * normalizeManagedPath, which also rejects traversal /
+ * non-normalized forms.
  */
 export function isInventoried(input: string): boolean {
   const rel = input.startsWith("~/") ? input.slice(2) : input;

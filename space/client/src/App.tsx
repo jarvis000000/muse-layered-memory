@@ -70,6 +70,7 @@ const BACKUPS = "__backups__";
 const INVENTORY = "__inventory__";
 const RESTRICT = "__restrict__";
 const WHITELIST = "__whitelist__";
+const ABOUT = "__about__";
 
 /* Small-radius button system (6px), used everywhere. */
 /* Phone-first touch targets: >=44px tall below md, compact on desktop. */
@@ -142,6 +143,43 @@ function fmtSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
+}
+
+/**
+ * All page-facing times are Asia/Shanghai. Stored/transferred values
+ * may be UTC ISO8601 with Z (collector snapshot: modifiedAt, hook
+ * lastFormalAt/records, nextFormalAt) or already-Shanghai wall time
+ * "YYYY/MM/DD HH:mm:ss" (privileged live read / server fmt). Convert
+ * the former, pass the latter through — never show raw UTC.
+ */
+function parseTimeMs(value: string): number {
+  if (!value) return Number.NaN;
+  if (value.includes("T")) return Date.parse(value);
+  const m = /^(\d{4})\/(\d{2})\/(\d{2}) (\d{2}):(\d{2})(?::(\d{2}))?$/.exec(value);
+  if (!m) return Number.NaN;
+  return (
+    Date.UTC(
+      Number(m[1]), Number(m[2]) - 1, Number(m[3]),
+      Number(m[4]), Number(m[5]), Number(m[6] ?? 0),
+    ) - 8 * 3600_000
+  );
+}
+
+function fmtShanghaiTime(value: string): string {
+  if (!value) return "";
+  if (!value.includes("T")) return value; // already Shanghai wall time
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) return value;
+  return new Date(ms).toLocaleString("zh-CN", {
+    timeZone: "Asia/Shanghai",
+    hour12: false,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
 }
 
 function fileName(path: string): string {
@@ -228,7 +266,7 @@ function plainSummary(text: string): string {
   return flat.length > 160 ? `${flat.slice(0, 160)}…` : flat;
 }
 
-/** 已运行时长文案（执行中任务）：秒级跳动，超 10 分钟服务端自动超时。 */
+/** 已运行时长文案（执行中任务）：秒级跳动，超 12 分钟服务端自动超时。 */
 function elapsedText(createdAtMs: number, now: number): string {
   const secs = Math.max(0, Math.floor((now - createdAtMs) / 1000));
   if (secs < 60) return `已运行 ${secs} 秒`;
@@ -378,13 +416,13 @@ const TIP_HIDE_DELAY_MS = 500;
 const SCAN_TIP_TEXT =
   "逐行扫描全部记忆文件里的拒绝/限制话术，勾选删除或加入白名单；行内带「授权」字样不算确认。";
 const SYNC_TIP_TEXT =
-  "零 AI 优先：增量导入纯脚本钩子每日 02:20 采集的快照（只传变化文件）；导入不可用时才唤醒 Muse 采集兜底。打开空间时也会自动增量导入，每日刷新不需要 AI 定时任务。AI 编辑文件后推送的新快照会原地热合并进当前页面（不整页刷新、不改路由、保留滚动/搜索/编辑状态；正在编辑的文件被 AI 改动时提示冲突不覆盖）。";
+  "零 AI 优先：增量导入纯脚本钩子每日 02:20（Asia/Shanghai）采集的快照（只传变化文件），导入成功零 AI；导入失败不静默——失败原因显示在总览，每日自动刷新与手动同步都会唤醒 Muse 采集兜底（任务记录可见）。打开空间时也会自动增量导入；每日刷新还会强制检查写队列落盘。AI 编辑文件后推送的新快照会原地热合并进当前页面（不整页刷新、不改路由、保留滚动/搜索/编辑状态；正在编辑的文件被 AI 改动时提示冲突不覆盖）。所有时间均为 Asia/Shanghai。";
 const BUILTIN_TIP_TEXT =
   "记忆方案结构自带、每套部署必有的分类：路由索引、常驻身份与守则（L0）、记忆系统本身、每日流水、常驻偏好与心跳、钩子与定时定义、记忆方案与采集工具等。点根节点收起/展开。";
 const OWN_TIP_TEXT =
   "你自己的记忆内容：MEMORY.md 路由的业务/生活主题、人物页、系统文档、自我改进笔记、自定义技能、目标定义、Hermes 记忆、配置与状态等。未知的新分类默认归到这里。点根节点收起/展开。";
 const SESSION_TIP_TEXT =
-  "按会话（session_id）统计与展示：同一对话框里多次发送是同一会话的多轮，只算一条；点「新建聊天」才开始新会话。详情与恢复展示该会话全部轮次，恢复后继续发送仍追加到同一会话，Muse 能对上此前指代。执行中可点「停止」（空间不再等待回写，迟到回写被拒绝）；执行超 10 分钟未回写自动标记超时失败，不会永久显示执行中。需要判断的整理/修改/检索/审计/清理才立即唤醒 AI；保存/删除文件、删限制文案行、钩子启停、白名单与待推送镜像同步、删备份等写操作先入写队列，离开空间时统一批量唤醒 Muse 一次落盘（任务记录里一条「统一落盘」），操作期间界面原地热更新不刷新。";
+  "按会话（session_id）统计与展示：同一对话框里多次发送是同一会话的多轮，只算一条；点「新建聊天」才开始新会话。详情与恢复展示该会话全部轮次，恢复后继续发送仍追加到同一会话，Muse 能对上此前指代。执行中可点「停止」（空间不再等待回写，迟到回写被拒绝）；执行超 12 分钟未回写自动标记超时失败，不会永久显示执行中。需要判断的整理/修改/检索/审计/清理才立即唤醒 AI；保存/删除文件、删限制文案行、钩子启停、白名单与待推送镜像同步、删备份等写操作先入写队列，离开空间时统一批量唤醒 Muse 一次落盘（任务记录里一条「统一落盘」），操作期间界面原地热更新不刷新。";
 
 function Tip({
   label,
@@ -714,19 +752,19 @@ function WriteQueueStatus({ queue }: { queue: WriteQueue }) {
       : queue.failed > 0 && queue.pending === 0
         ? `落盘失败 ${queue.failed} 项 · 已保留重试`
         : waiting > 0
-          ? `待落盘 ${waiting} 项 · 离开空间时统一落盘${queue.failed > 0 ? `（含失败 ${queue.failed} 项）` : ""}`
+          ? `待落盘 ${waiting} 项${queue.failed > 0 ? `（含失败 ${queue.failed} 项）` : ""}${queue.oldestPendingAt ? ` · 最早入队 ${queue.oldestPendingAt}` : ""}`
           : "已落盘";
   return (
     <span className="inline-flex min-w-0 items-center gap-1.5" role="status">
       <Tip
         label="写队列"
-        text="保存文件、删除文件/限制文案行、钩子启停、白名单与待推送镜像同步、删除备份等写真实文件的操作，先在空间里原地生效并入写队列；你离开空间或页面隐藏时，统一批量唤醒 Muse 一次落盘到真实文件并逐项回执，操作期间不刷新页面。落盘失败会保留在队列里，下次离开或点「立即落盘」重试。AI 编辑文件后推送的新快照会原地热合并进当前页面，不整页刷新。"
+        text={`保存文件、删除文件/限制文案行、钩子启停、白名单与待推送镜像同步、删除备份等写真实文件的操作，先在空间里原地生效并入写队列；你离开空间或页面隐藏时，统一批量唤醒 Muse 一次落盘到真实文件并逐项回执，操作期间不刷新页面。滞留超过 2 分钟的待落盘会由轮询后台落盘，每日刷新强制检查落盘；落盘失败会保留在队列里重试。${queue.oldestPendingAt ? `当前最早入队 ${queue.oldestPendingAt}（Asia/Shanghai）。` : ""}${queue.expectedFlush ? `预计方式：${queue.expectedFlush}。` : ""}AI 编辑文件后推送的新快照会原地热合并进当前页面，不整页刷新。`}
         mobileNote="none"
         bare
       >
         <span
           className={CHIP}
-          title={queue.lastError || undefined}
+          title={[queue.lastError, queue.expectedFlush].filter(Boolean).join(" · ") || undefined}
           style={{
             color:
               queue.failed > 0
@@ -780,7 +818,7 @@ function patchStoppedRuns(
 
 function fmtRunTime(d: Date): string {
   return d.toLocaleString("zh-CN", {
-    timeZone: "UTC",
+    timeZone: "Asia/Shanghai",
     hour12: false,
     month: "2-digit",
     day: "2-digit",
@@ -1404,6 +1442,13 @@ export function App() {
                   panelScroll.current = y;
                 }}
               />
+            ) : category === ABOUT ? (
+              <AboutPanel
+                initialScroll={panelScroll.current}
+                onScrollChange={(y) => {
+                  panelScroll.current = y;
+                }}
+              />
             ) : category === RUNS ? (
               <RunsPanel
                   runs={data.runs}
@@ -1627,7 +1672,7 @@ function OverviewPanel({
           <Tip
             key={h.id}
             label={`${h.name}${h.kind === "push" ? "上次唤醒" : "上次正式扫描"}`}
-            text={h.kind === "push" ? "待推送检查每分钟纯脚本只读镜像文件（只含条数与 id）：空静默零 AI，有待推送才唤醒主代理推送到主聊天。这里是上次唤醒主代理的时间；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底。点开看脚本、触发记录与启停。" : "每日记忆钩子每小时轮询一次，到正式窗口才真正执行（旁聊清理 00:30、架构审计 01:10、每日快照采集与维护 02:20，UTC，全部纯脚本零 AI）。这里是上次真正执行的时间，不是每小时的轮询。点开看脚本、触发记录与启停。"}
+            text={h.kind === "push" ? "待推送检查每分钟纯脚本只读镜像文件（只含条数与 id）：空静默零 AI，有待推送才唤醒主代理推送到主聊天。这里是上次唤醒主代理的时间；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底。点开看脚本、触发记录与启停。" : "每日记忆钩子每小时轮询一次，到正式窗口才真正执行（旁聊清理 00:30、架构审计 01:10、每日快照采集与维护 02:20，均为 Asia/Shanghai；每日仓库更新检查每天首次轮询正式检查，全部纯脚本零 AI）。这里是上次真正执行的时间，不是每小时的轮询。点开看脚本、触发记录与启停。"}
             mobileNote="none"
             bare
           >
@@ -1638,7 +1683,7 @@ function OverviewPanel({
               style={{ minHeight: 0 }}
             >
               {h.name}{h.kind === "push" ? "上次唤醒" : "上次正式扫描"}：
-              <span className="text-[var(--text)]">{h.lastFormalAt || "暂无记录"}</span>
+              <span className="text-[var(--text)]">{fmtShanghaiTime(h.lastFormalAt) || "暂无记录"}</span>
             </button>
           </Tip>
         ))}
@@ -1741,6 +1786,14 @@ function OverviewPanel({
         </Tip>
       </div>
 
+      {data.refreshError && (
+        <p
+          role="alert"
+          className="mt-2 rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5 text-sm text-[var(--accent)]"
+        >
+          快照刷新异常：{data.refreshError}
+        </p>
+      )}
       {data.auditWarnings.length > 0 && (
         <ul className={`scroll-thin mt-2 max-h-20 list-disc md:max-h-16 overflow-y-auto overscroll-contain ${CARD} px-3 py-1.5 pl-8 text-sm text-[var(--accent)]`}>
           {data.auditWarnings.map((w) => (
@@ -1827,14 +1880,14 @@ function CategoryNav({
     {
       id: HOOKS,
       label: "定时任务",
-      tip: "三个记忆钩子的排班与状态：旁聊清理与架构审计每小时轮询、到正式窗口才真正扫描；待推送检查每分钟纯脚本只读镜像、空静默零 AI、有待推送才唤醒主代理（仅脚本钩子检查，无 AI 定时检查兜底）。点开看上次触发、结果、下次预计和最近触发记录，可启停（界面立即原地更新，钩子定义改动入写队列、离开空间时统一落盘）。",
+      tip: "五个记忆钩子的排班与状态：旁聊清理、架构审计、每日快照与每日仓库更新检查每小时轮询、到正式窗口才真正执行（00:30 / 01:10 / 02:20 Asia/Shanghai，更新检查每天首次轮询）；待推送检查每分钟纯脚本只读镜像、空静默零 AI、有待推送才唤醒主代理（仅脚本钩子检查，无 AI 定时检查兜底）。点开看上次触发、结果、下次预计和最近触发记录，可启停（界面立即原地更新，钩子定义改动入写队列、离开空间时统一落盘）。",
       sub: "",
       count: data.hooks.length,
     },
     {
       id: RUNS,
       label: "任务记录",
-      tip: "从空间唤醒 Muse 的全部任务与对话记录，含整理/修改/检索/审计/清理等需要判断的任务，以及离开空间时写队列统一落盘的一条记录（旧版白名单同步/钩子启停/删除限制文案记录也保留在此）。执行中显示已运行时长并可停止，超 10 分钟未回写自动标记超时失败，不会永久执行中。按会话（session_id）统计：同一对话框多次发送只算一条，点开可看全部轮次并恢复对话继续发送。",
+      tip: "从空间唤醒 Muse 的全部任务与对话记录，含整理/修改/检索/审计/清理等需要判断的任务，以及离开空间时写队列统一落盘的一条记录（旧版白名单同步/钩子启停/删除限制文案记录也保留在此）。执行中显示已运行时长并可停止，超 12 分钟未回写自动标记超时失败，不会永久执行中。按会话（session_id）统计：同一对话框多次发送只算一条，点开可看全部轮次并恢复对话继续发送。",
       sub: runningCount > 0 ? `${runningCount} 个会话执行中` : "",
       count: runSessions.length,
     },
@@ -1851,6 +1904,13 @@ function CategoryNav({
       tip: "你主动确认保留的拒绝/限制文案：「扫描限制文案」与旁聊清理钩子共用同一白名单，两边都自动排除。条目里带「授权」字样不算确认，只有在这里主动加入的才算；移除后下次扫描重新出现。",
       sub: "",
       count: data.whitelistCount,
+    },
+    {
+      id: ABOUT,
+      label: "关于",
+      tip: "记忆方案仓库 muse-layered-memory 的版本与更新状态：本地/远端版本、上次检查、每日更新检查钩子。检查更新唤醒 Muse 跑 check_update.py 回写；拉取更新两步确认后也只先报告变更清单等你确认，永不自动拉取或部署。",
+      sub: "仓库版本与更新",
+      count: 1,
     },
     {
       id: INVENTORY,
@@ -1987,7 +2047,7 @@ function CategoryNav({
         <div className="flex w-full min-w-0 max-w-full shrink-0 flex-col gap-2 overflow-x-hidden">
           <Tip
             label="方案内置管理"
-            text="记忆方案自带的管理入口（脚本与守卫、定时任务、任务记录、记忆备份、限制文案白名单、盘点范围），在分类滚动区之外始终完整可见，不会被分类列表挤出。"
+            text="记忆方案自带的管理入口（脚本与守卫、定时任务、任务记录、记忆备份、限制文案白名单、关于、盘点范围），在分类滚动区之外始终完整可见，不会被分类列表挤出。"
             mobileNote="none"
             bare
           >
@@ -2110,6 +2170,13 @@ function MobileBottomNav({
       active: category === WHITELIST || category === RESTRICT,
     },
     {
+      id: ABOUT,
+      label: "关于",
+      aria: "方案内置管理，关于",
+      count: 1,
+      active: category === ABOUT,
+    },
+    {
       id: INVENTORY,
       label: "盘点",
       aria: "方案内置管理，盘点范围",
@@ -2122,7 +2189,7 @@ function MobileBottomNav({
       aria-label="手机导航"
       className="shrink-0 overflow-x-hidden border-t border-[var(--border)] bg-[var(--surface)] md:hidden"
     >
-      <div className="grid min-w-0 grid-cols-7 gap-0.5 px-1 pt-1">
+      <div className="grid min-w-0 grid-cols-8 gap-0.5 px-1 pt-1">
         {tabs.map((t) => (
           <button
             key={t.id}
@@ -2342,7 +2409,7 @@ const EXCLUDED: Array<{ what: string; why: string }> = [
   },
   {
     what: "非记忆钩子与定时任务（其他钩子定义、日志与 cron 定义）",
-    why: "归自动化管理空间；本空间只收三个记忆钩子（旁聊清理/架构审计/待推送检查）与记忆相关定时定义",
+    why: "归自动化管理空间；本空间只收五个记忆钩子（旁聊清理/架构审计/待推送检查/每日快照/每日更新检查）与记忆相关定时定义",
   },
   {
     what: "技能包内部文件（custom-skills 的 workflows/、templates/、assets/、state/）",
@@ -2576,7 +2643,7 @@ function FilePanel({
         list = [...list].sort((a, b) => fileName(a.path).localeCompare(fileName(b.path)));
         break;
       case "modified":
-        list = [...list].sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
+        list = [...list].sort((a, b) => parseTimeMs(b.modifiedAt) - parseTimeMs(a.modifiedAt));
         break;
       case "size":
         list = [...list].sort((a, b) => b.sizeBytes - a.sizeBytes);
@@ -2608,7 +2675,7 @@ function FilePanel({
     for (const f of files) {
       chars += f.chars;
       size += f.sizeBytes;
-      if (f.modifiedAt > latest) latest = f.modifiedAt;
+      if (parseTimeMs(f.modifiedAt) > parseTimeMs(latest)) latest = f.modifiedAt;
     }
     return { chars, size, latest };
   }, [files]);
@@ -2616,7 +2683,7 @@ function FilePanel({
     `${files.length} 个文件`,
     listStats.chars > 0 ? `共 ${listStats.chars} 字` : "",
     fmtSize(listStats.size),
-    listStats.latest ? `最近修改 ${listStats.latest}` : "",
+    listStats.latest ? `最近修改 ${fmtShanghaiTime(listStats.latest)}` : "",
     category === ALL && !searchingName && !activeGrep
       ? `主题 ${data.topicCount} · 每日流水 ${data.dailyCount} · 人物页 ${data.peopleCount}`
       : "",
@@ -2874,7 +2941,7 @@ function FileRow({
           {showGroup && <span className="text-xs text-[var(--dim)]">{file.group}</span>}
           <span className="w-full text-xs text-[var(--dim)] md:ml-auto md:w-auto">
             {fmtSize(file.sizeBytes)}
-            {file.chars > 0 && ` · ${file.chars} 字`} · {file.modifiedAt}
+            {file.chars > 0 && ` · ${file.chars} 字`} · {fmtShanghaiTime(file.modifiedAt)}
           </span>
         </span>
         <span className="mt-0.5 block text-[13px] text-[var(--dim)] md:truncate">
@@ -3545,7 +3612,7 @@ function FileDetail({
             {fmtSize(query.data?.sizeBytes ?? file?.sizeBytes ?? 0)}
             {file && file.chars > 0 && ` · ${file.chars} 字`}
             {(query.data?.modifiedAt || file?.modifiedAt) &&
-              ` · 修改于 ${query.data?.modifiedAt || file?.modifiedAt}`}
+              ` · 修改于 ${fmtShanghaiTime(query.data?.modifiedAt || file?.modifiedAt || "")}`}
             {` · ${readonly ? "只读" : "可编辑"}`}
           </span>
         </div>
@@ -3792,6 +3859,230 @@ function FileDetail({
   );
 }
 
+
+/* ---------------- 关于：方案仓库版本与更新 ----------------
+   收在方案内置管理区。检查更新唤醒 Muse 跑 check_update.py 并
+   回写版本状态；拉取更新两步确认（先取待确认说明、界面再确认），
+   确认后也只让 Muse 报告变更清单等用户再次确认，永不自动拉取。 */
+
+type About = ApiResponse<typeof api, "getAbout">;
+
+function AboutPanel({
+  initialScroll,
+  onScrollChange,
+}: {
+  initialScroll: number;
+  onScrollChange: (y: number) => void;
+}) {
+  const { scrollRef, handleScroll } = useScrollRestore(initialScroll, onScrollChange);
+  const queryClient = useQueryClient();
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  const [confirmPull, setConfirmPull] = useState("");
+  const query = useQuery({
+    queryKey: ["about"],
+    queryFn: () => api.getAbout({}),
+    refetchOnMount: "always",
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    refetchInterval: (q) =>
+      q.state.data?.status === "checking" || q.state.data?.status === "reporting"
+        ? 6000
+        : false,
+  });
+  const about: About | undefined = query.data;
+
+  const applyAbout = (next: About) => {
+    queryClient.setQueryData(["about"], next);
+    // Surface the new wake run in 任务记录 without reloading the page.
+    backgroundRefreshOverview(queryClient, true);
+  };
+  const check = useMutation({
+    mutationFn: () => api.checkUpdate({}),
+    onSuccess: (r) => {
+      applyAbout(r.about);
+      setError(r.ok ? "" : r.error || "检查更新失败。");
+      setNotice(
+        r.ok
+          ? "已唤醒 Muse 运行 check_update.py 检查更新，结果回写后这里自动更新（任务记录同步可见）；只检查，不会拉取。"
+          : "",
+      );
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "检查更新失败，请重试。"),
+  });
+  const pullStep1 = useMutation({
+    mutationFn: () => api.pullUpdate({ confirmed: false }),
+    onSuccess: (r) => {
+      applyAbout(r.about);
+      if (r.needsConfirm) setConfirmPull(r.summary);
+      else setError(r.error || "拉取更新未开始。");
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "拉取更新失败，请重试。"),
+  });
+  const pullStep2 = useMutation({
+    mutationFn: () => api.pullUpdate({ confirmed: true }),
+    onSuccess: (r) => {
+      setConfirmPull("");
+      applyAbout(r.about);
+      setError(r.ok ? "" : r.error || "拉取更新未开始。");
+      setNotice(r.summary);
+    },
+    onError: (e) => {
+      setConfirmPull("");
+      setError(e instanceof Error ? e.message : "拉取更新失败，请重试。");
+    },
+  });
+  const busy =
+    check.isPending ||
+    pullStep1.isPending ||
+    pullStep2.isPending ||
+    about?.status === "checking" ||
+    about?.status === "reporting";
+
+  return (
+    <section aria-label="关于" className="mt-2 flex min-h-0 flex-1 flex-col md:mt-0">
+      <div className="flex shrink-0 flex-wrap items-baseline gap-x-2 gap-y-1">
+        <Tip
+          label="关于说明"
+          text="本空间由记忆方案仓库 muse-layered-memory 部署。每日仓库更新检查钩子纯脚本比对本地/远端版本（Asia/Shanghai，每天首次轮询正式检查），有新版本才唤醒询问、永不自动拉取。这里可手动检查更新；拉取更新需两步确认，确认后也只先让 Muse 报告变更清单（新提交/变更文件/本地改动/部署影响）等你再次确认，未确认不拉取、不部署、不覆盖本地改动与记忆数据。"
+        >
+          <h2 className="font-serif-cn text-base font-semibold">关于</h2>
+        </Tip>
+        <span className="nav-wrap-text text-xs text-[var(--dim)]" role="status">
+          {about ? about.statusText : "正在读取版本状态…"}
+        </span>
+      </div>
+      <div
+        ref={scrollRef}
+        onScroll={handleScroll}
+        aria-label="关于滚动区"
+        className="scroll-thin mt-2 min-h-16 flex-1 overflow-y-auto overscroll-contain pb-1 pr-1"
+      >
+        <div className={`${CARD} px-3 py-3`}>
+          {query.isPending || !about ? (
+            <p className="text-sm text-[var(--dim)]">正在读取关于信息…</p>
+          ) : (
+            <>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-serif-cn text-base font-semibold">{about.repo}</span>
+                <span
+                  className={CHIP}
+                  style={{
+                    background: "var(--surface-alt)",
+                    color:
+                      about.status === "up-to-date"
+                        ? "var(--ok)"
+                        : about.status === "update-available" ||
+                            about.status === "diverged" ||
+                            about.status === "failed"
+                          ? "var(--accent)"
+                          : "var(--warn)",
+                  }}
+                >
+                  {about.statusText}
+                </span>
+              </div>
+              <dl className="mt-2 space-y-1.5 text-sm">
+                <div>
+                  <dt className="inline text-[var(--dim)]">本地克隆：</dt>
+                  <dd className="font-path inline break-all text-[13px]">{about.clonePath}</dd>
+                </div>
+                <div>
+                  <dt className="inline text-[var(--dim)]">本地版本：</dt>
+                  <dd className="font-path inline text-[13px]">
+                    {about.localVersion || "未知（尚未检查或克隆缺失）"}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="inline text-[var(--dim)]">远端版本：</dt>
+                  <dd className="font-path inline text-[13px]">
+                    {about.remoteVersion || "未知（尚未检查或远端不可达）"}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="inline text-[var(--dim)]">上次检查：</dt>
+                  <dd className="inline">{about.lastCheckedAt || "暂无记录"}</dd>
+                </div>
+                <div>
+                  <dt className="inline text-[var(--dim)]">检查脚本：</dt>
+                  <dd className="font-path inline break-all text-[13px]">{about.checkScript}</dd>
+                </div>
+                <div>
+                  <dt className="inline text-[var(--dim)]">每日更新检查钩子：</dt>
+                  <dd className="inline">
+                    {about.hookEnabled === null
+                      ? "状态未知（同步快照后显示）"
+                      : about.hookEnabled
+                        ? "启用中"
+                        : "已停用"}
+                    {about.hookLastFormalAt &&
+                      ` · 上次正式检查 ${fmtShanghaiTime(about.hookLastFormalAt)}`}
+                    {about.hookLastFormalResult && ` · ${about.hookLastFormalResult}`}
+                    {about.hookNextFormalAt &&
+                      ` · 下次预计 ${fmtShanghaiTime(about.hookNextFormalAt)}`}
+                    （启停与触发记录见「定时任务」）
+                  </dd>
+                </div>
+                {about.message && (
+                  <div>
+                    <dt className="inline text-[var(--dim)]">说明：</dt>
+                    <dd className="inline">{about.message}</dd>
+                  </div>
+                )}
+              </dl>
+              <div className="mt-3 flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => check.mutate()}
+                  aria-label="检查更新"
+                  className={`${BTN_PRIMARY} flex-1 sm:flex-none disabled:opacity-50`}
+                >
+                  {about.status === "checking" || check.isPending ? "检查中…" : "检查更新"}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => pullStep1.mutate()}
+                  aria-label="拉取更新（先报告变更清单）"
+                  className={`${BTN_GHOST} flex-1 sm:flex-none disabled:opacity-50`}
+                >
+                  {about.status === "reporting" || pullStep1.isPending || pullStep2.isPending
+                    ? "整理清单中…"
+                    : "拉取更新（先报告清单）"}
+                </button>
+              </div>
+              <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
+                拉取更新需两步确认；确认后也只先报告变更清单等你再次确认，永不自动拉取、合并或部署，不覆盖本地改动与记忆数据。检查与清单结果同步记录在「任务记录」。
+              </p>
+            </>
+          )}
+        </div>
+        {notice && (
+          <p role="status" className="mt-2 rounded-md bg-[var(--surface-alt)] px-3 py-1.5 text-sm">
+            {notice}
+          </p>
+        )}
+        {(error || about?.error) && (
+          <p role="alert" className="mt-2 rounded-md bg-[var(--surface-alt)] px-3 py-1.5 text-sm text-[var(--accent)]">
+            {error || about?.error}
+          </p>
+        )}
+      </div>
+      {confirmPull && (
+        <ConfirmDialog
+          title="确认拉取更新？"
+          body={confirmPull}
+          confirmLabel="确认，先报告变更清单"
+          busy={pullStep2.isPending}
+          onCancel={() => setConfirmPull("")}
+          onConfirm={() => pullStep2.mutate()}
+        />
+      )}
+    </section>
+  );
+}
+
 /* ---------------- 定时任务面板与详情 ---------------- */
 
 function HookStatusChips({ hook }: { hook: Hook }) {
@@ -3829,18 +4120,18 @@ function HookPanel({
   const { scrollRef, handleScroll } = useScrollRestore(initialScroll, onScrollChange);
   const enabledCount = hooks.filter((h) => h.enabled).length;
   const latestFormal = hooks.reduce(
-    (max, h) => (h.lastFormalAt > max ? h.lastFormalAt : max),
+    (max, h) => (parseTimeMs(h.lastFormalAt) > parseTimeMs(max) ? h.lastFormalAt : max),
     "",
   );
   return (
     <section aria-label="定时任务" className="mt-2 flex min-h-0 flex-1 flex-col md:mt-0">
       <div className="flex shrink-0 flex-wrap items-baseline gap-x-2">
-        <Tip label="定时任务说明" text={"旁聊清理、架构审计与每日快照采集每小时轮询一次（上次自动触发），到正式窗口才真正执行：00:30 / 01:10 / 02:20（UTC），下次预计是下一个正式窗口。每日快照采集是纯脚本零 AI：采集快照文件、执行备份保留（每源留最近 5 份、超 30 天清理、最新永不删）与钩子日志轮转（保留最近 500 行），成功静默、失败才唤醒；打开空间或手动同步时增量导入，只传变化文件，每日刷新不需要 AI 定时任务。\n待推送检查每分钟纯脚本只读待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数与 id、不含结论原文）：空静默零 AI、不耗性能，有待推送才唤醒主代理领取推送到主聊天，同一批 10 分钟内不重复唤醒；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底；镜像带时间戳，缺失/损坏/超过 24 小时未更新时钩子每天至多唤醒一次主代理自愈同步。\n启停在界面立即原地更新，钩子定义改动入写队列、离开空间时统一批量落盘并回读验证；顶部显示待落盘项数，落盘失败保留队列重试。\n旁聊清理与限制文案扫描共用同一白名单：白名单条目两边都排除，行内「授权」字样不算确认。"}>
+        <Tip label="定时任务说明" text={"旁聊清理、架构审计与每日快照采集每小时轮询一次（上次自动触发），到正式窗口才真正执行：00:30 / 01:10 / 02:20（Asia/Shanghai），下次预计是下一个正式窗口；每日仓库更新检查每天首次轮询正式检查一次，有新版本才唤醒询问、永不自动拉取。每日快照采集是纯脚本零 AI：采集快照文件、执行备份保留（每源留最近 5 份、超 30 天清理、最新永不删）与钩子日志轮转（保留最近 500 行），成功静默、失败才唤醒；打开空间或手动同步时增量导入，只传变化文件，每日刷新不需要 AI 定时任务。\n待推送检查每分钟纯脚本只读待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数与 id、不含结论原文）：空静默零 AI、不耗性能，有待推送才唤醒主代理领取推送到主聊天，同一批 10 分钟内不重复唤醒；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底；镜像带时间戳，缺失/损坏/超过 24 小时未更新时钩子每天至多唤醒一次主代理自愈同步。\n启停在界面立即原地更新，钩子定义改动入写队列、离开空间时统一批量落盘并回读验证；顶部显示待落盘项数，落盘失败保留队列重试。\n旁聊清理与限制文案扫描共用同一白名单：白名单条目两边都排除，行内「授权」字样不算确认。"}>
           <h2 className="font-serif-cn text-base font-semibold">定时任务</h2>
         </Tip>
         <span className="min-w-0 md:truncate text-xs text-[var(--dim)]" role="status">
           {hooks.length} 个任务 · 启用中 {enabledCount}
-          {latestFormal && ` · 最近正式扫描 ${latestFormal}`}
+          {latestFormal && ` · 最近正式扫描 ${fmtShanghaiTime(latestFormal)}`}
         </span>
       </div>
       <div
@@ -3862,12 +4153,12 @@ function HookPanel({
             </span>
             <span className="mt-1 block text-sm text-[var(--dim)]">{h.triggerDesc}</span>
             <span className="mt-1 block text-sm">
-              {h.kind === "push" ? "上次唤醒主代理" : "上次正式扫描"}：{h.lastFormalAt || (h.kind === "push" ? "暂无（无待推送时静默）" : "暂无记录")}
+              {h.kind === "push" ? "上次唤醒主代理" : "上次正式扫描"}：{fmtShanghaiTime(h.lastFormalAt) || (h.kind === "push" ? "暂无（无待推送时静默）" : "暂无记录")}
               {h.lastFormalResult && <span className="text-[var(--dim)]"> · {h.lastFormalResult}</span>}
             </span>
             <span className="mt-0.5 block text-sm text-[var(--dim)]">
-              {h.kind === "push" ? "下次检查约" : "下次预计"}：{h.nextFormalAt || "—（已停用）"}
-              {h.kind === "push" && h.lastPollAt && ` · 上次检查 ${h.lastPollAt}（静默零 AI）`}
+              {h.kind === "push" ? "下次检查约" : "下次预计"}：{fmtShanghaiTime(h.nextFormalAt) || "—（已停用）"}
+              {h.kind === "push" && h.lastPollAt && ` · 上次检查 ${fmtShanghaiTime(h.lastPollAt)}（静默零 AI）`}
             </span>
           </button>
         ))}
@@ -3923,7 +4214,8 @@ function HookDetail({
           | "side-chat-memory-daily-cleanup"
           | "memory-architecture-audit"
           | "memory-pending-push-watch"
-          | "memory-snapshot-daily",
+          | "memory-snapshot-daily"
+          | "memory-repo-update-check",
         enabled,
       }),
     onSuccess: (r, enabled) => {
@@ -4033,18 +4325,18 @@ function HookDetail({
             ))}
             <div>
               <dt className="inline text-[var(--dim)]">上次自动触发：</dt>
-              <dd className="inline">{hook.lastPollAt || "暂无记录"}</dd>
+              <dd className="inline">{fmtShanghaiTime(hook.lastPollAt) || "暂无记录"}</dd>
             </div>
             <div>
               <dt className="inline text-[var(--dim)]">{hook.kind === "push" ? "上次唤醒主代理：" : "上次正式扫描："}</dt>
               <dd className="inline">
-                {hook.lastFormalAt || (hook.kind === "push" ? "暂无（无待推送时静默）" : "暂无记录")}
+                {fmtShanghaiTime(hook.lastFormalAt) || (hook.kind === "push" ? "暂无（无待推送时静默）" : "暂无记录")}
                 {hook.lastFormalResult && ` · ${hook.lastFormalResult}`}
               </dd>
             </div>
             <div>
               <dt className="inline text-[var(--dim)]">{hook.kind === "push" ? "下次检查约：" : "下次预计正式扫描："}</dt>
-              <dd className="inline">{hook.nextFormalAt || "—（已停用）"}</dd>
+              <dd className="inline">{fmtShanghaiTime(hook.nextFormalAt) || "—（已停用）"}</dd>
             </div>
           </dl>
         </div>
@@ -4078,7 +4370,7 @@ function HookDetail({
             <ul className="mt-2 space-y-1.5 text-sm md:scroll-thin md:max-h-[45vh] md:overflow-y-auto md:overscroll-contain md:pr-1">
               {hook.records.map((r, i) => (
                 <li key={`${r.at}-${i}`} className="flex flex-wrap gap-x-2 gap-y-0.5 py-0.5">
-                  <span className="font-path text-[13px] text-[var(--dim)]">{r.at}</span>
+                  <span className="font-path text-[13px] text-[var(--dim)]">{fmtShanghaiTime(r.at)}</span>
                   <span className={r.dryRun ? "text-[var(--warn)]" : "font-medium"}>{r.label}</span>
                   <span className="min-w-0 break-words text-[var(--dim)]">{r.result}</span>
                 </li>
@@ -4299,7 +4591,7 @@ function BackupsPanel({
         </Tip>
         <span className="min-w-0 md:truncate text-xs text-[var(--dim)]" role="status">
           {backups.length} 个备份 · 共 {fmtSize(data.backupTotalBytes)}
-          {backups[0] && ` · 最近备份 ${backups[0].modifiedAt}`}
+          {backups[0] && ` · 最近备份 ${fmtShanghaiTime(backups[0].modifiedAt)}`}
         </span>
       </div>
       <div className="mt-2 flex shrink-0 flex-wrap items-center gap-1.5">
@@ -4383,7 +4675,7 @@ function BackupsPanel({
                     ) : (
                       "来源未识别（不能一键恢复）"
                     )}
-                    {` · ${fmtSize(b.sizeBytes)} · ${b.modifiedAt}`}
+                    {` · ${fmtSize(b.sizeBytes)} · ${fmtShanghaiTime(b.modifiedAt)}`}
                     {b.truncated && " · 内容较大未随快照推送"}
                   </span>
                 </button>
@@ -4574,7 +4866,7 @@ function BackupDetail({
         <p className="mt-0.5 text-xs text-[var(--dim)]">
           {fmtSize(query.data?.sizeBytes ?? backup?.sizeBytes ?? 0)}
           {(query.data?.modifiedAt || backup?.modifiedAt) &&
-            ` · 备份于 ${query.data?.modifiedAt || backup?.modifiedAt}`}
+            ` · 备份于 ${fmtShanghaiTime(query.data?.modifiedAt || backup?.modifiedAt || "")}`}
           {sourcePath ? (
             <>
               {" · 来源 "}
@@ -4766,9 +5058,13 @@ function RestrictPanel({
   });
 
   const addWhitelist = useMutation({
+    // One whitelist entry per hash+file excludes every duplicate
+    // occurrence; send each hash once (server dedupes too).
     mutationFn: (items: ScanHit[]) =>
       api.addToWhitelist({
-        items: items.map((h) => ({ hash: h.hash, path: h.path, line: h.line, text: h.text })),
+        items: [...new Map(items.map((h) => [h.hash, h])).values()].map((h) => ({
+          hash: h.hash, path: h.path, line: h.line, text: h.text,
+        })),
       }),
     onSuccess: (r, items) => {
       if (!r.ok) {
@@ -4777,20 +5073,27 @@ function RestrictPanel({
       }
       const keepScroll = getScrollTop();
       const gone = new Set(items.map((h) => h.hash));
-      setScanState((prev) => ({
+      setScanState((prev) => {
+        // Duplicate occurrences share one hash: all of them leave the
+        // list, so counts move by occurrences, not by added entries.
+        const removedOccurrences = prev.result
+          ? prev.result.hits.filter((h) => gone.has(h.hash)).length
+          : r.added;
+        return {
         ...prev,
         result: prev.result
           ? {
               ...prev.result,
               hits: prev.result.hits.filter((h) => !gone.has(h.hash)),
-              totalHits: Math.max(0, prev.result.totalHits - r.added),
-              excludedWhitelist: prev.result.excludedWhitelist + r.added,
+              totalHits: Math.max(0, prev.result.totalHits - removedOccurrences),
+              excludedWhitelist: prev.result.excludedWhitelist + removedOccurrences,
             }
           : prev.result,
         selected: prev.selected.filter((h) => !gone.has(h)),
         error: "",
         notice: `已把 ${r.added} 条加入白名单，扫描立即自动排除；白名单同步旁聊钩子已入写队列（待落盘 ${r.writeQueue.total} 项），离开空间时统一落盘。`,
-      }));
+        };
+      });
       patchWhitelistCount(queryClient, r.whitelistCount, r.writeQueue);
       restoreScrollTop(keepScroll);
     },
@@ -5132,7 +5435,7 @@ function RestrictPanel({
                     </div>
                     <ul className="mt-1 divide-y divide-[var(--border)]">
                       {hits.map((h) => (
-                        <li key={h.hash} className="flex items-start gap-2 py-2">
+                        <li key={`${h.hash}-${h.line}`} className="flex items-start gap-2 py-2">
                           <label className="flex min-h-11 shrink-0 items-start py-1 md:min-h-0">
                             <input
                               type="checkbox"
@@ -5558,7 +5861,7 @@ function RunsPanel({
             {f.label} {counts[f.key] ?? 0}
           </button>
         ))}
-        <span className="self-center text-xs text-[var(--dim)]">执行超 10 分钟未回写自动标记超时失败</span>
+        <span className="self-center text-xs text-[var(--dim)]">执行超 12 分钟未回写自动标记超时失败</span>
       </div>
       {notice && (
         <p role="status" className="mt-2 shrink-0 rounded-md bg-[var(--surface-alt)] px-3 py-1.5 text-sm">
@@ -5660,7 +5963,7 @@ function RunsPanel({
                 </p>
               ) : session.status === "running" ? (
                 <p className="mt-0.5 text-[var(--dim)]">
-                  Muse 执行中…{runningTurn && `（${elapsedText(runningTurn.createdAtMs, now)}，超 10 分钟自动超时）`}
+                  Muse 执行中…{runningTurn && `（${elapsedText(runningTurn.createdAtMs, now)}，超 12 分钟自动超时）`}
                 </p>
               ) : null}
               {receiptRun && <PushReceipt run={receiptRun} />}
@@ -5914,7 +6217,7 @@ function WakeDialog({
               aria-hidden="true"
               className="inline-block h-2 w-2 animate-pulse rounded-full bg-[var(--warn)]"
             />
-            Muse 执行中（{elapsedText(run.createdAtMs, nowTick)}，超 10 分钟自动超时），完成后回复会出现在这里…
+            Muse 执行中（{elapsedText(run.createdAtMs, nowTick)}，超 12 分钟自动超时），完成后回复会出现在这里…
           </p>
         ) : run.summary ? (
           <Markdown text={run.summary} resolvePath={resolvePath} onOpenPath={onOpenPath} />

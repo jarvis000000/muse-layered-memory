@@ -22,10 +22,14 @@ done
 # Authorization is NOT judged from inline wording anymore (a line
 # claiming "已授权" proves nothing): a marker line is excluded only
 # when it hits the shared restriction whitelist
-# (~/workspace/memory-tools/restriction-whitelist.json, by hash or by
-# path + normalized line text == snippet), the authorized-hashes
-# file, or the pre-existing baseline. Excluded whitelist hits are
-# counted as excluded_whitelist in every log payload.
+# (~/workspace/memory-tools/restriction-whitelist.json), the
+# authorized-hashes file, or the pre-existing baseline. Whitelist
+# matching mirrors the server exactly (actions.ts restrictionHash:
+# cyrb53 two seeds over "~/<rel>\n<whitespace-collapsed trimmed
+# line>", UTF-16 code units), plus snippet comparison on the full
+# untruncated line with prefix compatibility for truncated snippets.
+# Excluded whitelist hits are counted as excluded_whitelist in every
+# log payload.
 
 TODAY="$(TZ=Asia/Shanghai date +%F)"
 NOW_HM="$(TZ=Asia/Shanghai date +%H%M)"
@@ -53,89 +57,180 @@ BASELINE_EXISTS=0
 [ -f "$BASELINE_FILE" ] && BASELINE_EXISTS=1
 
 python3 - "$BASELINE_FILE" "$AUTH_FILE" "$WHITELIST_FILE" "$CANDIDATES_FILE" <<'PY'
-import hashlib, json, pathlib, re, sys
-baseline_file, auth_file, whitelist_file, out_file = map(pathlib.Path, sys.argv[1:5])
-home = pathlib.Path.home()
-home_real = home.resolve()
-known = set()
-for f in (baseline_file, auth_file):
-    if f.exists():
-        known |= {l.strip() for l in f.read_text(errors="ignore").splitlines() if l.strip()}
+import hashlib, json, pathlib, re, struct, sys
 
-# Shared restriction whitelist: entries {hash,path,line,snippet}.
-wl_hashes, wl_by_path = set(), {}
-try:
-    wl = json.loads(whitelist_file.read_text(encoding="utf8"))
-    for h in wl.get("hashes", []) or []:
-        if isinstance(h, str):
-            wl_hashes.add(h)
-    for e in wl.get("entries", []) or []:
-        if not isinstance(e, dict):
-            continue
-        if isinstance(e.get("hash"), str):
-            wl_hashes.add(e["hash"])
-        path = e.get("path", "")
-        snippet = e.get("snippet", "")
-        if isinstance(path, str) and isinstance(snippet, str) and snippet:
-            rel = path[2:] if path.startswith("~/") else path
-            wl_by_path.setdefault(rel, set()).add(" ".join(snippet.split()))
-except (OSError, ValueError):
-    pass  # missing/corrupt whitelist excludes nothing
+# --- Server restrictionHash mirror (actions.ts) ---
+# normalized = "<path with ~/>\n<text.trim().replace(/\s+/g, ' ')>",
+# hashed with cyrb53 under seeds 0 and 1 over UTF-16 code units
+# (JS charCodeAt / Math.imul semantics). JS \s and trim() use the
+# WhiteSpace + LineTerminator set below, which differs slightly from
+# Python's str.split() whitespace, so it is spelled out explicitly.
+_JS_WS = "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005" \
+         "\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+_JS_WS_RUN = re.compile("[" + re.escape(_JS_WS) + "]+")
 
-marker = re.compile(r"旁聊|旁路聊天|side[ -]?chat", re.I)
-candidates, all_hashes = [], []
-excluded_whitelist = 0
 
-def consider(kind, rel, line_no, text):
-    global excluded_whitelist
-    h = hashlib.sha256(f"{rel}\n{text.strip()}".encode()).hexdigest()
-    if kind == "memory_entry" and (
-        h in wl_hashes
-        or " ".join(text.split()) in wl_by_path.get(rel, set())
-    ):
-        excluded_whitelist += 1
-        return  # not a candidate, and not baselined either
-    all_hashes.append(h)
-    if h not in known:
-        candidates.append({"type": kind, "file": rel, "line": line_no, "hash": h})
+def normalize_text(text):
+    """JS text.trim().replace(/\\s+/g, " ")."""
+    return _JS_WS_RUN.sub(" ", text.strip(_JS_WS))
 
-def contained(f):
-    try:
-        f.resolve().relative_to(home_real)
+
+def _utf16_units(text):
+    raw = text.encode("utf-16-be", "surrogatepass")
+    return struct.unpack(">%dH" % (len(raw) // 2), raw) if raw else ()
+
+
+def _imul(a, b):
+    return ((a & 0xFFFFFFFF) * (b & 0xFFFFFFFF)) & 0xFFFFFFFF
+
+
+def restriction_hash(path, text):
+    """Identical to actions.ts restrictionHash(path, text).
+
+    path must carry the "~/" prefix exactly as the server passes it
+    (snapshot file paths are "~/<rel>"); text is normalized inside.
+    """
+    normalized = path + "\n" + normalize_text(text)
+    units = _utf16_units(normalized)
+
+    def cyrb(seed):
+        h1 = (0xDEADBEEF ^ seed) & 0xFFFFFFFF
+        h2 = (0x41C6CE57 ^ seed) & 0xFFFFFFFF
+        for ch in units:
+            h1 = _imul(h1 ^ ch, 2654435761)
+            h2 = _imul(h2 ^ ch, 1597334677)
+        h1 = _imul(h1 ^ (h1 >> 16), 2246822507) ^ _imul(h2 ^ (h2 >> 13), 3266489909)
+        h2 = _imul(h2 ^ (h2 >> 16), 2246822507) ^ _imul(h1 ^ (h1 >> 13), 3266489909)
+        return "%08x%08x" % (h2 & 0xFFFFFFFF, h1 & 0xFFFFFFFF)
+
+    return cyrb(0) + cyrb(1)
+
+
+def utf16_slice(text, limit):
+    """JS text.slice(0, limit) — by UTF-16 code units, possibly
+    splitting a surrogate pair exactly like the server does."""
+    units = _utf16_units(text)[:limit]
+    raw = struct.pack(">%dH" % len(units), *units) if units else b""
+    return raw.decode("utf-16-be", "surrogatepass")
+
+
+def whitelist_hit(rel, text, wl_hashes, wl_by_path):
+    """True when a memory line is on the shared restriction whitelist.
+
+    Hash path: full untruncated line first; the server scan currently
+    hashes line.trim().slice(0, 2000), so that truncated form is also
+    accepted for long lines until the server stops truncating.
+    Snippet path: normalized full line equals the normalized snippet,
+    or — for a snippet long enough to plausibly be truncated
+    (>=180 chars raw; stored snippets are capped at 500) — the
+    normalized line starts with the normalized snippet.
+    """
+    path = "~/" + rel
+    if restriction_hash(path, text) in wl_hashes:
         return True
-    except (ValueError, OSError):
-        return False
+    trimmed = text.strip(_JS_WS)
+    if len(_utf16_units(trimmed)) > 2000 and \
+            restriction_hash(path, utf16_slice(trimmed, 2000)) in wl_hashes:
+        return True
+    normalized = normalize_text(text)
+    for raw_snippet, snippet in wl_by_path.get(rel, ()):
+        if normalized == snippet:
+            return True
+        if len(raw_snippet) >= 180 and snippet \
+                and normalized.startswith(snippet):
+            return True
+    return False
 
-files = [home / "MEMORY.md"]
-mem = home / "memory"
-if mem.exists():
-    files += sorted(mem.rglob("*.md"))
-for f in files:
-    if not f.exists() or not contained(f):
-        continue
-    rel = str(f.relative_to(home))
-    for i, line in enumerate(f.read_text(errors="ignore").splitlines(), 1):
-        if re.match(r"\s+- (quote|claim|sources|supersedes):", line):
-            continue  # metadata sub-line; the entry line itself is judged
-        if marker.search(line):
-            consider("memory_entry", rel, i, line)
 
-sc = home / "side-chats"
-if sc.exists():
-    for pat in ("*/MEMORY.md", "*/memory/**/*.md"):
-        for f in sorted(sc.glob(pat)):
-            if f.stat().st_size > 0 and contained(f):
-                rel = str(f.relative_to(home))
-                consider("side_chat_memory_file", rel, 0, f"{rel}:{f.stat().st_size}:{int(f.stat().st_mtime)}")
+def main(argv):
+    baseline_file, auth_file, whitelist_file, out_file = \
+        map(pathlib.Path, argv[1:5])
+    home = pathlib.Path.home()
+    home_real = home.resolve()
+    known = set()
+    for f in (baseline_file, auth_file):
+        if f.exists():
+            known |= {l.strip() for l in f.read_text(errors="ignore").splitlines() if l.strip()}
 
-agents = home / "AGENTS.md"
-rule_ok = agents.exists() and "side-chat-no-memory:v1" in agents.read_text(errors="ignore")
-if not rule_ok:
-    candidates.append({"type": "rule_missing", "file": "AGENTS.md", "line": 0, "hash": "rule_missing"})
+    # Shared restriction whitelist: entries {hash,path,line,snippet}.
+    wl_hashes, wl_by_path = set(), {}
+    try:
+        wl = json.loads(whitelist_file.read_text(encoding="utf8"))
+        for h in wl.get("hashes", []) or []:
+            if isinstance(h, str):
+                wl_hashes.add(h)
+        for e in wl.get("entries", []) or []:
+            if not isinstance(e, dict):
+                continue
+            if isinstance(e.get("hash"), str):
+                wl_hashes.add(e["hash"])
+            path = e.get("path", "")
+            snippet = e.get("snippet", "")
+            if isinstance(path, str) and isinstance(snippet, str) and snippet:
+                rel = path[2:] if path.startswith("~/") else path
+                wl_by_path.setdefault(rel, []).append(
+                    (snippet, normalize_text(snippet)))
+    except (OSError, ValueError):
+        pass  # missing/corrupt whitelist excludes nothing
 
-pathlib.Path(out_file).write_text(json.dumps(
-    {"candidates": candidates, "all_hashes": all_hashes, "rule_ok": rule_ok,
-     "excluded_whitelist": excluded_whitelist}, ensure_ascii=False))
+    marker = re.compile(r"旁聊|旁路聊天|side[ -]?chat", re.I)
+    candidates, all_hashes = [], []
+    excluded = [0]  # mutable counter for the closure
+
+    def consider(kind, rel, line_no, text):
+        # Baseline/authorized hash: unchanged legacy sha256 key, so
+        # existing baseline files stay valid. It is NOT the whitelist
+        # hash; whitelist matching uses restriction_hash above.
+        h = hashlib.sha256(f"{rel}\n{text.strip()}".encode()).hexdigest()
+        if kind == "memory_entry" and \
+                whitelist_hit(rel, text, wl_hashes, wl_by_path):
+            excluded[0] += 1
+            return  # not a candidate, and not baselined either
+        all_hashes.append(h)
+        if h not in known:
+            candidates.append({"type": kind, "file": rel, "line": line_no, "hash": h})
+
+    def contained(f):
+        try:
+            f.resolve().relative_to(home_real)
+            return True
+        except (ValueError, OSError):
+            return False
+
+    files = [home / "MEMORY.md"]
+    mem = home / "memory"
+    if mem.exists():
+        files += sorted(mem.rglob("*.md"))
+    for f in files:
+        if not f.exists() or not contained(f):
+            continue
+        rel = str(f.relative_to(home))
+        for i, line in enumerate(f.read_text(errors="ignore").splitlines(), 1):
+            if re.match(r"\s+- (quote|claim|sources|supersedes):", line):
+                continue  # metadata sub-line; the entry line itself is judged
+            if marker.search(line):
+                consider("memory_entry", rel, i, line)
+
+    sc = home / "side-chats"
+    if sc.exists():
+        for pat in ("*/MEMORY.md", "*/memory/**/*.md"):
+            for f in sorted(sc.glob(pat)):
+                if f.stat().st_size > 0 and contained(f):
+                    rel = str(f.relative_to(home))
+                    consider("side_chat_memory_file", rel, 0, f"{rel}:{f.stat().st_size}:{int(f.stat().st_mtime)}")
+
+    agents = home / "AGENTS.md"
+    rule_ok = agents.exists() and "side-chat-no-memory:v1" in agents.read_text(errors="ignore")
+    if not rule_ok:
+        candidates.append({"type": "rule_missing", "file": "AGENTS.md", "line": 0, "hash": "rule_missing"})
+
+    pathlib.Path(out_file).write_text(json.dumps(
+        {"candidates": candidates, "all_hashes": all_hashes, "rule_ok": rule_ok,
+         "excluded_whitelist": excluded[0]}, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main(sys.argv)
 PY
 
 COUNT="$(jq '.candidates | length' "$CANDIDATES_FILE")"

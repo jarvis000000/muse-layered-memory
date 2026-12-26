@@ -21,8 +21,10 @@ point; the scheme itself lives in the files below, always open them first.
 - `~/AGENTS.md` memory section — core rules incl. duplicate/conflict gate.
 - Memory management space `<your-space-slug>` — inventory, edit, wake
   actions, restriction-copy scan + whitelist, backups, scheduled-task
-  records. (Configurable placeholder: substitute your own space slug on
-  deployment; the reference deployment uses `ji-yi-guan-li`.)
+  records, About/update card. (Configurable placeholder: substitute your
+  own space slug everywhere it appears — skill, snapshot hook tool paths,
+  space config — on deployment; never ship a literal slug from another
+  deployment.)
 - Reuse guide / GitHub: `jarvis000000/muse-layered-memory`.
 
 ## Organize memory (整理记忆)
@@ -79,24 +81,111 @@ named authorization. This skill covers the memory scheme only.
 
 重复检查先跑脚本 `~/workspace/memory-tools/find_duplicates.py`（归一化完全重复+4-gram高相似候选，纯脚本零AI），AI只确认候选是否真重复并合并，不靠通读猜重复。
 
-## Deployment checklist (scripts — copy explicitly, nothing self-installs)
+## Deployment checklist (nothing self-installs — copy/register explicitly)
 
-Copy these three repo scripts to `~/workspace/memory-tools/` and verify each
-runs; a missing copy means the corresponding flow does not exist:
+Repo files do not install themselves. Building the space alone is not a
+deployment. All of the following must be done and verified; report any
+missing piece as "space built, scheme not fully installed".
 
-- `tools/find_duplicates.py` → `~/workspace/memory-tools/find_duplicates.py`
-  (fast duplicate-candidate scan, ~1s, script-only).
+### 1. Six tools → `~/workspace/memory-tools/` (verify each runs)
+
+- `memory_audit.py` — created verbatim from GUIDE.zh-CN.md §3.1 (no repo
+  file): index size / content leakage / broken references / unrouted
+  topics / index-directory consistency. Exit 0 clean, 1 warnings.
+- `space/tools/collect_memory_snapshot.py` →
+  `~/workspace/memory-tools/collect_memory_snapshot.py` (snapshot
+  collect; static-inventory mirror — routes outside the inventory are
+  not collected).
+- `space/tools/backup_retention.py` →
+  `~/workspace/memory-tools/backup_retention.py` (per source keep newest
+  5, delete over 30 days, newest never deleted; `--dry-run` first).
 - `space/tools/apply_write_queue.py` →
   `~/workspace/memory-tools/apply_write_queue.py` (write-queue flush
-  executor: flush only dispatches a mechanical instruction to run it and
-  return the per-item receipt; never hand-apply queued writes item by item).
+  executor; dispatch chain is getWriteQueueBatch → ops to temp file →
+  `apply_write_queue.py --ops <temp file>` → saveWriteQueueResult
+  receipt; never hand-apply queued writes item by item).
+- `tools/find_duplicates.py` → `~/workspace/memory-tools/find_duplicates.py`
+  (duplicate-candidate scan, script-only).
 - `tools/check_update.py` → `~/workspace/memory-tools/check_update.py`
-  (daily update check: hook `memory-repo-update-check` polls hourly, checks
-  once a day via `git ls-remote`, silent when up to date, wakes to report
-  and ask when an update exists, never auto-pulls; the space's About card
-  shows local/remote versions with check/pull buttons).
+  (ancestor-based update verdict; always one JSON line;
+  inconclusive/needs_clone/diverged are never reported as update or
+  up-to-date; never auto-pulls).
 
-Editable scope, everywhere: memory text is editable; executable scripts are
-read-only display in the space and cannot be saved there — script changes go
-through the host/ops channel. Times are stored in UTC and displayed in
-Asia/Shanghai.
+The snapshot hook references the collector/retention scripts under the
+deployed space tools directory (slug placeholder in the script): keep
+that copy and the `memory-tools/` copy at the same version and update
+both in incremental deploys.
+
+### 2. Five hooks — copy whole from `space/hooks/*.sh`, register, enable
+
+Copy each script whole to `~/hooks/scripts/` (repo file is the source of
+truth, never assemble from guide excerpts), register it, enable it, and
+dry-run it. All times Asia/Shanghai (stored UTC, displayed
+Asia/Shanghai):
+
+- `side-chat-memory-daily-cleanup` — hourly poll, formal scan after
+  00:30. Inline authorization wording never passes; retention only via
+  shared whitelist `~/workspace/memory-tools/restriction-whitelist.json`
+  (cyrb53 full-line hash, same algorithm as the space), authorized
+  hashes, or baseline.
+- `memory-architecture-audit` — hourly poll, formal scan after 01:10,
+  runs `memory_audit.py`; execution failure reported distinctly from
+  warnings.
+- `memory-pending-push-watch` — every minute, reads only the
+  pending-push mirror (count/ids); empty is silent zero-AI.
+- `memory-snapshot-daily` — hourly poll, formal run after 02:20:
+  collect snapshot, backup retention, hook-log rotation.
+- `memory-repo-update-check` — hourly poll, formal check on the first
+  poll each day; silent when up to date/inconclusive, wakes once per new
+  version to report and ask, never auto-pulls. Space About card:
+  `getAbout` read-only, `checkUpdate` check-only wake, `pullUpdate`
+  two-step confirmed and even then only wakes a change-list report —
+  pulling/merging/deploying happens only after the owner confirms the
+  list, per the guide runbook, never overwriting memory data.
+
+A hook script file existing in the repo is not registration: verify each
+hook in the platform hook list (enabled, last/next trigger).
+
+### 3. Guard files and standing rules
+
+- `~/workspace/side-chat-memory-guard/README.md` and
+  `~/workspace/side-chat-memory-guard/authorized-hashes.txt` created
+  (guard explanation + authorized hashes; cleanup reports carry counts
+  and locations only, never cleaned content).
+- `~/AGENTS.md` carries the layered-memory core rules (index-only
+  `MEMORY.md`, topic-first writes, duplicate/conflict gate, evidence
+  rule) and the side-chat no-memory section with the literal marker
+  `side-chat-no-memory:v1` (the cleanup hook checks for it; missing
+  marker wakes as rule_missing).
+- Space slug placeholder `<your-space-slug>` substituted with the real
+  slug in the skill, hook tool paths, and space config.
+
+### 4. Post-deployment acceptance (all must pass, with evidence)
+
+- Audit: `python3 ~/workspace/memory-tools/memory_audit.py` exits 0;
+  `MEMORY.md` is a pure routing index, every topic routed.
+- Dry-runs: all five hooks dry-run OK (no state written, no wake on
+  clean data); `backup_retention.py --dry-run` and
+  `apply_write_queue.py --dry-run` validate without writing;
+  `check_update.py` prints one JSON line with a truthful verdict.
+- Snapshot: manual sync updates the snapshot time with real file counts
+  (`getOverview` matches logs); simulated import failure shows
+  `refreshError` and a fallback collect task (auto and manual modes are
+  never silent).
+- Write-queue chain: save a file, leave the space, and verify dispatch
+  ran getWriteQueueBatch → temp file → `apply_write_queue.py --ops` →
+  receipt whose note contains `backups/<name>.bak`; new or
+  restored-deleted files carry the 新建 marker (base = does not exist);
+  no-ops say so explicitly; ops stranded over 2 minutes flush from
+  polling and daily auto refresh force-flushes; timeouts are uniformly
+  12 minutes.
+- About card versions match the local clone commit; scheduled-task cards
+  show all five hooks with real trigger records.
+- The owner personally clicks through the space (probes cannot
+  substitute).
+
+Editable scope, everywhere: memory text is editable; executable scripts
+are read-only display in the space and cannot be saved there — script
+changes go through the host/ops channel. Times are stored in UTC and
+displayed in Asia/Shanghai; hook formal times (00:30 / 01:10 / 02:20 /
+first daily poll) are Asia/Shanghai wall clock.

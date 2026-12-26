@@ -68,7 +68,10 @@ class CollectorTest(unittest.TestCase):
         self.assertIn(name, by_name)
         self.assertEqual(by_name[name]["sourcePath"], "~/memory/topics/中文主题.md")
         self.assertEqual(by_name[name]["content"], "备份内容")
-        self.assertTrue(by_name[name]["modifiedAt"].endswith("Z"))
+        # Display times are Asia/Shanghai "YYYY/MM/DD HH:mm:ss" (stored
+        # capturedAt stays UTC ISO; per-file modifiedAt is display format).
+        self.assertRegex(by_name[name]["modifiedAt"],
+                         r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}$")
         self.assertEqual(by_name[old]["sourcePath"], "~/MEMORY.md")
         self.assertEqual(collector.guess_source_name(name),
                          "memory/topics/中文主题.md")
