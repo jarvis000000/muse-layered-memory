@@ -122,7 +122,10 @@ class CollectorTest(unittest.TestCase):
 class RetentionTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.dir = Path(self.tmp.name)
+        self.home = Path(self.tmp.name) / "home"
+        self.home.mkdir()
+        self.dir = Path(self.tmp.name) / "backups"
+        self.dir.mkdir()
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -135,10 +138,12 @@ class RetentionTest(unittest.TestCase):
         return p
 
     def run_retention(self, *extra):
+        env = {k: v for k, v in os.environ.items()
+               if k != "MEMORY_RETENTION_ENABLED"}
         proc = subprocess.run(
             [sys.executable, str(TOOLS / "backup_retention.py"),
-             "--dir", str(self.dir), *extra],
-            capture_output=True, text=True)
+             "--dir", str(self.dir), "--home", str(self.home), *extra],
+            capture_output=True, text=True, env=env)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return json.loads(proc.stdout)
 
@@ -149,7 +154,7 @@ class RetentionTest(unittest.TestCase):
             names.append(self.make(
                 f"memory__topics__a.md.2026122{i}-000000-00000{i}.pre-edit.bak",
                 age_days=i).name)
-        out = self.run_retention("--keep", "5", "--max-age-days", "30")
+        out = self.run_retention("--enable", "--keep", "5", "--max-age-days", "30")
         self.assertEqual(out["deleted"], 2)
         remaining = sorted(p.name for p in self.dir.iterdir())
         self.assertEqual(len(remaining), 5)
@@ -158,7 +163,7 @@ class RetentionTest(unittest.TestCase):
     def test_newest_never_deleted_even_when_old(self):
         only = self.make("MEMORY.md.20200101-000000-000001.pre-edit.bak",
                          age_days=400)
-        out = self.run_retention("--keep", "5", "--max-age-days", "30")
+        out = self.run_retention("--enable", "--keep", "5", "--max-age-days", "30")
         self.assertEqual(out["deleted"], 0)
         self.assertTrue(only.exists())
 
@@ -172,7 +177,7 @@ class RetentionTest(unittest.TestCase):
                          "memory/topics/中文.md")
         self.assertEqual(retention.guess_source_name(old.name),
                          "memory/topics/中文.md")
-        out = self.run_retention("--keep", "5", "--max-age-days", "30")
+        out = self.run_retention("--enable", "--keep", "5", "--max-age-days", "30")
         self.assertEqual(out["deleted"], 1)  # old one, same group
         self.assertTrue(new.exists())
         self.assertFalse(old.exists())
@@ -184,9 +189,29 @@ class RetentionTest(unittest.TestCase):
         out = self.run_retention("--dry-run")
         self.assertTrue(out["dryRun"])
         self.assertTrue(victim.exists())  # dry-run deletes nothing
-        out = self.run_retention()
+        out = self.run_retention("--enable")
         self.assertFalse(victim.exists())
         self.assertTrue(weird.exists())  # illegal name never touched
+
+    def test_default_off_reports_but_deletes_nothing(self):
+        victim = self.make("a.md.20200101-000000.pre-edit.bak", age_days=400)
+        self.make("a.md.20261226-000000-000001.pre-edit.bak", age_days=0)
+        out = self.run_retention()  # no opt-in anywhere
+        self.assertFalse(out["enabled"])
+        self.assertTrue(out["dryRun"])
+        self.assertEqual(out["deleted"], 1)  # would-delete count
+        self.assertTrue(victim.exists())  # but nothing removed
+
+    def test_config_file_opt_in(self):
+        victim = self.make("a.md.20200101-000000.pre-edit.bak", age_days=400)
+        self.make("a.md.20261226-000000-000001.pre-edit.bak", age_days=0)
+        config = self.home / "workspace/memory-tools/retention-config.json"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(json.dumps({"enabled": True, "keep": 5,
+                                      "maxAgeDays": 30}))
+        out = self.run_retention()
+        self.assertTrue(out["enabled"])
+        self.assertFalse(victim.exists())
 
 
 if __name__ == "__main__":

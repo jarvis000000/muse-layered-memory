@@ -24,8 +24,10 @@ done
 #      NOTE: memory-snapshot.json is deliberately NOT inventoried by the
 #      collector itself (it contains the whole snapshot; listing it
 #      would recurse).
-#   2. Backup retention: per source keep newest 5, delete >30 days,
-#      never the newest copy (tools/backup_retention.py).
+#   2. Backup retention (OPT-IN, default off): backup_retention.py
+#      only reports unless retention-config.json / env enables it;
+#      when enabled: per source keep newest 5, delete >30 days,
+#      never the newest copy.
 #   3. Rotate memory hook logs to the last 500 lines.
 # Success = silent. Failure = wake main agent at most once per day
 # (collect still retries hourly). Payload carries counts/errors only,
@@ -100,7 +102,8 @@ if [ "$DRY" != "1" ]; then
 fi
 rm -f "$TMP_SNAP" "$TMP_ERR"
 
-# 2. Backup retention (keep newest 5 per source, >30 days deleted,
+# 2. Backup retention (opt-in; default report-only. When enabled:
+#    keep newest 5 per source, >30 days deleted,
 #    newest copy never deleted).
 set +e
 if [ "$DRY" = "1" ]; then

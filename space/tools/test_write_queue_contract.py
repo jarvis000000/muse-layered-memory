@@ -31,6 +31,7 @@ def load(name, path):
 
 
 collector = load("collect_memory_snapshot", TOOLS / "collect_memory_snapshot.py")
+apply_queue = load("apply_write_queue", APPLY)
 check_update = load("check_update", REPO / "tools" / "check_update.py")
 
 
@@ -462,6 +463,48 @@ class HookSyntaxTest(unittest.TestCase):
             proc = subprocess.run(["bash", "-n", str(hook)],
                                   capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, f"{hook}: {proc.stderr}")
+
+
+
+class PermissionFallbackContractTest(unittest.TestCase):
+    """L0 protected files: script reports errorCode=permission (never
+    fake success), conflicts stay conflict, dispatch prompt carries
+    the file-tool fallback with the same receipt-note contract."""
+
+    def test_permission_failure_carries_error_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "TOOLS.md").write_text("old\n")
+            applier = apply_queue.Applier(home, False)
+            def denied(abs_path, data):
+                raise apply_queue.permission_op_error(
+                    "写入 ~/TOOLS.md",
+                    PermissionError(1, "Operation not permitted"))
+            applier.atomic_write = denied
+            with self.assertRaises(apply_queue.OpError) as ctx:
+                applier.apply({"kind": "save-file", "payloadJson": {
+                    "path": "~/TOOLS.md", "content": "new\n",
+                    "baseHash": sha("old\n")}})
+            self.assertEqual(ctx.exception.code, "permission")
+            self.assertIn("[permission]", str(ctx.exception))
+            self.assertEqual((home / "TOOLS.md").read_text(), "old\n")
+
+    def test_conflict_is_not_permission(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "TOOLS.md").write_text("current\n")
+            applier = apply_queue.Applier(home, False)
+            with self.assertRaises(apply_queue.OpError) as ctx:
+                applier.apply({"kind": "save-file", "payloadJson": {
+                    "path": "~/TOOLS.md", "content": "new\n",
+                    "baseHash": sha("stale\n")}})
+            self.assertEqual(ctx.exception.code, "conflict")
+
+    def test_dispatch_prompt_has_file_tool_fallback(self):
+        actions = (REPO / "space/server/src/actions.ts").read_text()
+        for marker in ["errorCode", "permission", "muse.write",
+                       "backups/<备份名>.bak", "不得强写"]:
+            self.assertIn(marker, actions)
 
 
 if __name__ == "__main__":

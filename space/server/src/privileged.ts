@@ -253,8 +253,9 @@ type HookOut = {
 
 /* ---------------- 记忆备份：~/workspace/memory-tools/backups/ ----------------
    Every page edit / organize / modify backs the original file up here
-   first. Retention (owner-approved , daily script hook):
-   per source keep newest 5, delete >30 days, never the newest copy.
+   first. Retention is opt-in (default off, report-only; owner enables via
+   retention-config.json, daily script hook): when enabled, per
+   source keep newest 5, delete >30 days, never the newest copy.
    Backup names carry the original relative path ("/" encoded as "__",
    so same-named files like NOTES.md/SKILL.md/GOAL.md stay
    distinguishable) + UTC timestamp with a microsecond/random suffix

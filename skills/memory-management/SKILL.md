@@ -83,27 +83,39 @@ named authorization. This skill covers the memory scheme only.
 
 ## Deployment checklist (nothing self-installs — copy/register explicitly)
 
+Start with the read-only inventory `python3 tools/bootstrap.py`
+(prints what is in place and the to-do list; modifies nothing).
 Repo files do not install themselves. Building the space alone is not a
 deployment. All of the following must be done and verified; report any
 missing piece as "space built, scheme not fully installed".
 
 ### 1. Six tools → `~/workspace/memory-tools/` (verify each runs)
 
-- `memory_audit.py` — created verbatim from GUIDE.zh-CN.md §3.1 (no repo
-  file): index size / content leakage / broken references / unrouted
-  topics / index-directory consistency. Exit 0 clean, 1 warnings.
+- `tools/memory_audit.py` → `~/workspace/memory-tools/memory_audit.py`:
+  index size / content leakage / broken references / unrouted topics /
+  index-directory consistency, plus deployment health (five hook
+  definitions exist, deployed-vs-repo sha256 match, snapshot freshness
+  within 26h, whitelist/pending-push JSON parse). Exit 0 clean,
+  1 warnings.
 - `space/tools/collect_memory_snapshot.py` →
   `~/workspace/memory-tools/collect_memory_snapshot.py` (snapshot
   collect; static-inventory mirror — routes outside the inventory are
   not collected).
 - `space/tools/backup_retention.py` →
-  `~/workspace/memory-tools/backup_retention.py` (per source keep newest
-  5, delete over 30 days, newest never deleted; `--dry-run` first).
+  `~/workspace/memory-tools/backup_retention.py` (opt-in, OFF by
+  default: report-only unless `retention-config.json` /
+  `MEMORY_RETENTION_ENABLED=1` / `--enable`; when enabled per source
+  keep newest 5, delete over 30 days, newest never deleted).
 - `space/tools/apply_write_queue.py` →
   `~/workspace/memory-tools/apply_write_queue.py` (write-queue flush
   executor; dispatch chain is getWriteQueueBatch → ops to temp file →
   `apply_write_queue.py --ops <temp file>` → saveWriteQueueResult
-  receipt; never hand-apply queued writes item by item).
+  receipt. Exception: ops failing with `errorCode="permission"`
+  (root-owned L0 standing files the script cannot write) are landed
+  directly with the Muse file tools — verify baseHash, back up to
+  `~/workspace/memory-tools/backups/`, write, read back, receipt note
+  with `backups/<name>.bak`; `errorCode="conflict"` is never
+  force-written).
 - `tools/find_duplicates.py` → `~/workspace/memory-tools/find_duplicates.py`
   (duplicate-candidate scan, script-only).
 - `tools/check_update.py` → `~/workspace/memory-tools/check_update.py`
@@ -168,17 +180,22 @@ hook in the platform hook list (enabled, last/next trigger).
   clean data); `backup_retention.py --dry-run` and
   `apply_write_queue.py --dry-run` validate without writing;
   `check_update.py` prints one JSON line with a truthful verdict.
-- Snapshot: manual sync updates the snapshot time with real file counts
-  (`getOverview` matches logs); simulated import failure shows
-  `refreshError` and a fallback collect task (auto and manual modes are
-  never silent).
+- Snapshot: FIRST manual sync after building the space updates the
+  snapshot time with real file counts (`getOverview` matches logs) —
+  the space sandbox cannot read home, so zero-AI import is currently
+  infeasible and the daily wake-to-push fallback is the expected path
+  (one short task/day); simulated import failure shows `refreshError`
+  and a fallback collect task (auto and manual modes are never
+  silent).
 - Write-queue chain: save a file, leave the space, and verify dispatch
   ran getWriteQueueBatch → temp file → `apply_write_queue.py --ops` →
   receipt whose note contains `backups/<name>.bak`; new or
   restored-deleted files carry the 新建 marker (base = does not exist);
   no-ops say so explicitly; ops stranded over 2 minutes flush from
   polling and daily auto refresh force-flushes; timeouts are uniformly
-  12 minutes.
+  12 minutes. Also land one L0 protected file (e.g. `~/TOOLS.md`)
+  through the file-tool fallback and verify the real file changed,
+  the backup exists, and the queue returned to zero.
 - About card versions match the local clone commit; scheduled-task cards
   show all five hooks with real trigger records.
 - The owner personally clicks through the space (probes cannot

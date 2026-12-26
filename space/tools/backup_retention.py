@@ -1,22 +1,33 @@
 #!/usr/bin/env python3
-"""Backup retention for ~/workspace/memory-tools/backups/ ( owner
-approved "全部优化都执行", including this policy).
+"""Backup retention for ~/workspace/memory-tools/backups/.
 
-Policy (written here, in the space UI and in DATA-PLAN.md; runs
-automatically from the memory-snapshot-daily hook, no per-run confirm):
+OPT-IN: automatic deletion is OFF by default. The daily hook runs this
+script, but it only reports (dry-run semantics, "enabled": false)
+unless the owner explicitly enables it via
+~/workspace/memory-tools/retention-config.json
+({"enabled": true, "keep": 5, "maxAgeDays": 30}) or the environment
+variable MEMORY_RETENTION_ENABLED=1. --enable on the command line is
+the same explicit opt-in for a manual run. Deleting the owner's
+backups is never a silent default.
+
+Policy when enabled:
   - Group backups by guessed source file (same naming rules the space
     uses to recognize a backup's origin).
   - Always keep the newest backup of each source (one recovery point
     never disappears).
-  - Delete a backup when it is beyond the newest 5 of its source, or
-    older than 30 days (and not the newest).
+  - Delete a backup when it is beyond the newest `keep` (default 5)
+    of its source, or older than `maxAgeDays` (default 30, and not
+    the newest).
   - Only files inside the backups directory with backup-shaped names
     are touched; anything else is left alone. Memory files themselves
     are never touched.
 
-Usage: backup_retention.py [--dry-run] [--keep N] [--max-age-days D]
+Usage: backup_retention.py [--dry-run] [--enable] [--keep N]
+       [--max-age-days D]
 Prints one JSON line: {"kept":N,"deleted":M,"deletedNames":[...],
-"dryRun":bool}. Exit non-zero only on unexpected errors.
+"dryRun":bool,"enabled":bool}. When disabled, "deleted" counts what
+WOULD be deleted and nothing is removed. Exit non-zero only on
+unexpected errors.
 """
 import argparse
 import json
@@ -60,21 +71,44 @@ def guess_source_name(name):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--keep", type=int, default=5)
-    ap.add_argument("--max-age-days", type=float, default=30)
+    ap.add_argument("--enable", action="store_true",
+                    help="explicit opt-in to actually delete (manual run)")
+    ap.add_argument("--keep", type=int, default=0)
+    ap.add_argument("--max-age-days", type=float, default=0)
     ap.add_argument("--dir", default="")
     ap.add_argument("--home", default="")
     args = ap.parse_args()
+    home = os.path.expanduser(args.home) if args.home else HOME
     if not args.dir:
-        home = os.path.expanduser(args.home) if args.home else HOME
         args.dir = os.path.join(home, "workspace/memory-tools/backups")
+    # Opt-in resolution: CLI --enable > env > config file > disabled.
+    config = {}
+    config_path = os.path.join(
+        home, "workspace/memory-tools/retention-config.json")
+    try:
+        with open(config_path, encoding="utf8") as f:
+            loaded = json.load(f)
+        if isinstance(loaded, dict):
+            config = loaded
+    except (OSError, ValueError):
+        config = {}
+    enabled = bool(args.enable
+                   or os.environ.get("MEMORY_RETENTION_ENABLED") == "1"
+                   or config.get("enabled") is True)
+    if not args.keep:
+        args.keep = config.get("keep") if isinstance(
+            config.get("keep"), int) else 5
+    if not args.max_age_days:
+        args.max_age_days = config.get("maxAgeDays") if isinstance(
+            config.get("maxAgeDays"), (int, float)) else 30
     args.keep = max(1, args.keep)
+    effective_dry_run = args.dry_run or not enabled
 
     try:
         names = os.listdir(args.dir)
     except OSError:
         print(json.dumps({"kept": 0, "deleted": 0, "deletedNames": [],
-                          "dryRun": args.dry_run}))
+                          "dryRun": effective_dry_run, "enabled": enabled}))
         return 0
 
     groups = {}
@@ -106,7 +140,7 @@ def main():
             too_old = (now - mtime) > max_age
             if rank > 0 and (beyond_keep or too_old):
                 deleted.append(name)
-                if not args.dry_run:
+                if not effective_dry_run:
                     try:
                         os.unlink(os.path.join(args.dir, name))
                     except OSError as e:
@@ -117,7 +151,8 @@ def main():
 
     print(json.dumps({"kept": kept, "deleted": len(deleted),
                       "deletedNames": sorted(deleted),
-                      "dryRun": args.dry_run}, ensure_ascii=False))
+                      "dryRun": effective_dry_run, "enabled": enabled},
+                     ensure_ascii=False))
     return 0
 
 

@@ -48,6 +48,13 @@ Safety contract (shared with the space server):
     created file has no original to back up: its note carries the
     新建 marker and states the file did not exist before
     (原文件已不存在), which is the truthful no-backup evidence.
+  - Protected-file fallback: L0 standing files (AGENTS/MEMORY/TOOLS/
+    IDENTITY/USER/SOUL) may be root-owned; this script then fails that
+    op with errorCode="permission" (never a fake success) and the
+    dispatch prompt has the agent land it with the Muse file tools
+    instead (backup first, readback, receipt note naming
+    backups/<name>.bak). Conflicts carry errorCode="conflict" and must
+    never be force-written by the fallback.
   - After memory files actually change, memory_audit.py runs and its
     result lands in the receipt (missing script -> audit.ran=false).
   - --dry-run validates only, writes nothing.
@@ -216,7 +223,22 @@ def is_writable_rel(rel: str, home: Path) -> bool:
 
 
 class OpError(Exception):
-    pass
+    # code distinguishes failure classes the dispatcher may act on:
+    # "permission" = EPERM/EACCES writing a protected (e.g. L0 root-owned
+    # standing) file; the dispatch prompt then falls back to the Muse
+    # file tools. "conflict" must never be force-written by that fallback.
+    def __init__(self, message, code=""):
+        super().__init__(message)
+        self.code = code
+
+
+def permission_op_error(action, exc):
+    return OpError(
+        f"[permission] {action}被系统拒绝（{exc}）：目标多为 L0 常驻等受保护文件，"
+        "脚本无权写入；派发方改用 Muse 文件工具兜底落盘"
+        "（先备份到 ~/workspace/memory-tools/backups/、回读验证、"
+        "回执 note 含 backups/<备份名>.bak）",
+        code="permission")
 
 
 class Applier:
@@ -266,6 +288,8 @@ class Applier:
                 os.fsync(dir_fd)
             finally:
                 os.close(dir_fd)
+        except PermissionError as e:
+            raise permission_op_error(f"写入 ~/{abs_path.relative_to(self.home)}", e)
         finally:
             try:
                 tmp.unlink()
@@ -362,7 +386,7 @@ class Applier:
         if current is not None and sha256_hex(current) == new_hash:
             return f"~/{rel} 已是目标内容，无需保存（no-op）"
         if current is not None and base_hash and sha256_hex(current) != base_hash:
-            raise OpError("冲突：文件已被其他修改（当前 hash 既非 baseHash 也非 newHash），未覆盖")
+            raise OpError("冲突：文件已被其他修改（当前 hash 既非 baseHash 也非 newHash），未覆盖", code="conflict")
         # Restore-after-delete: the file is gone on disk but the payload
         # says recreating it is intended — explicit createIfMissing, an
         # absent/empty base, or a base that was the empty recreated
@@ -381,7 +405,7 @@ class Applier:
             p.get("createIfMissing") is True or base_absent
         )
         if current is None and not recreate:
-            raise OpError("冲突：文件已不存在但 baseHash 非空且未标记 createIfMissing，未重建")
+            raise OpError("冲突：文件已不存在但 baseHash 非空且未标记 createIfMissing，未重建", code="conflict")
         if self.dry_run:
             verb = "新建" if current is None else "保存"
             return f"dry-run：将{verb} ~/{rel}（no-op，未写入）"
@@ -410,7 +434,10 @@ class Applier:
         if self.dry_run:
             return f"dry-run：将删除 ~/{rel}（no-op，未写入）"
         name = self.backup(rel, original, "pre-delete")
-        abs_path.unlink()
+        try:
+            abs_path.unlink()
+        except PermissionError as e:
+            raise permission_op_error(f"删除 ~/{rel}", e)
         if abs_path.exists():
             raise OpError("删除后回读发现文件仍在")
         self.memory_changed = True
@@ -683,9 +710,15 @@ def main(argv=None):
             note = applier.apply(op)
             results.append({"opId": op_id, "ok": True, "error": "", "note": note})
         except OpError as e:
-            results.append({"opId": op_id, "ok": False, "error": str(e), "note": ""})
+            results.append({"opId": op_id, "ok": False, "error": str(e),
+                            "errorCode": e.code, "note": ""})
+        except PermissionError as e:
+            err = permission_op_error("落盘", e)
+            results.append({"opId": op_id, "ok": False, "error": str(err),
+                            "errorCode": "permission", "note": ""})
         except Exception as e:  # noqa: BLE001 - receipt must still be emitted
-            results.append({"opId": op_id, "ok": False, "error": f"执行失败：{e}", "note": ""})
+            results.append({"opId": op_id, "ok": False, "error": f"执行失败：{e}",
+                            "errorCode": "", "note": ""})
     audit = applier.run_audit()
     ok_count = sum(1 for r in results if r["ok"])
     receipt = {

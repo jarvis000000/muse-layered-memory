@@ -589,9 +589,12 @@ def collect_backups(managed_paths, content_budget=None):
     """List ~/workspace/memory-tools/backups/ newest first.
 
     Backups are created before every page edit / organize / modify.
-    Retention (owner-approved , tools/backup_retention.py run
-    by the memory-snapshot-daily hook): per source file keep the newest
-    5, delete older-than-30-days, never delete the newest copy.
+    Retention is OPT-IN (default off): tools/backup_retention.py, run
+    by the memory-snapshot-daily hook, only reports unless the owner
+    enables it (retention-config.json / MEMORY_RETENTION_ENABLED=1);
+    when enabled: per source file keep the newest 5, delete
+    older-than-30-days, never delete the newest copy. This collector
+    itself never deletes backups.
     """
     backup_dir = os.path.join(HOME, BACKUP_DIR_REL)
     try:

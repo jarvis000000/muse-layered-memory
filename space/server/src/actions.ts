@@ -215,8 +215,9 @@ async function expireStaleRuns(ctx: Ctx): Promise<number> {
 }
 
 /** One file in ~/workspace/memory-tools/backups/. Backups are made before
-    every edit/organize/modify; retention (owner-approved ):
-    per source keep newest 5, delete >30 days, never the newest copy,
+    every edit/organize/modify; retention is opt-in (default off, report-only;
+    owner enables via retention-config.json): when enabled, per
+    source keep newest 5, delete >30 days, never the newest copy,
     run daily by the pure-script hook. sourcePath is the
     guessed original memory file ("" when unrecognized), used for restore. */
 const backupOut = z.object({
@@ -821,19 +822,26 @@ function writeFlushMessage(
   sessionId: string,
   ops: WriteOpRow[],
 ): string {
-  // Mechanical dispatch only (1.1): the agent fetches the ops, feeds
-  // them to the apply script and relays its JSON receipt verbatim.
-  // The script does NOT fetch ops itself (it has no space access);
-  // batch/token ownership is validated server-side by
+  // Mechanical dispatch (1.1) + protected-file fallback: the agent
+  // fetches the ops, feeds them to the apply script and relays its
+  // JSON receipt. The script does NOT fetch ops itself (it has no
+  // space access); batch/token ownership is validated server-side by
   // getWriteQueueBatch / saveWriteQueueResult — the script's
   // --batch/--token arguments are only receipt identifiers echoed
-  // into its summary. All per-op judgment (backup, conflict checks,
-  // atomic writes, audit) lives in the script, never in this prompt.
+  // into its summary. Per-op judgment (backup, conflict checks,
+  // atomic writes, audit) lives in the script. Sole exception: ops
+  // the script fails with errorCode="permission" (EPERM/EACCES on
+  // root-owned L0 standing files such as ~/TOOLS.md, which only the
+  // Muse file tools may write) are landed by the agent directly with
+  // those file tools — same backup + readback + receipt-note contract.
+  // Conflicts (errorCode="conflict", baseHash mismatch) are never
+  // force-written by the fallback.
   return [
     `「记忆管理」空间有 ${ops.length} 项写操作需要落盘到用户真实 home。不要给用户发聊天消息，不要询问用户。严格按三步机械执行，不要逐条判断内容：`,
     `第一步（取数）：调用 getWriteQueueBatch 动作，参数 batchId=${batchId}、token=${token}，取回本批 ops 数组（opId/kind/summary/payloadJson）。归属校验在服务端：batchId+token 必须与本批 flushing 操作匹配且未超 12 分钟，否则服务端拒绝取数。`,
     `第二步（喂脚本落盘）：把第一步返回的 ops JSON 原样写入一个临时文件（如 /tmp/memory-write-queue-${batchId}.json，内容为 {"ops": [...]} 或 ops 数组本身），再运行：python3 ~/workspace/memory-tools/apply_write_queue.py --batch ${batchId} --token ${token} --ops <临时文件路径>。脚本不自己取数，只读 --ops 文件；--batch/--token 只是回执标识（写进脚本 summary），不做归属校验。不要自行解析/增删 ops，不要逐条手动执行。`,
-    "第三步（回执）：把脚本输出的 JSON 原样传给 saveWriteQueueResult 动作（batchId、token 用上面的值，results/summary/audit 用脚本输出的原值）逐项回执；服务端再次校验 batchId+token 归属与 12 分钟时效。脚本失败（非零退出或输出 ok=false）时如实回传：把失败原因原样写进 saveWriteQueueResult 的 summary（results 用脚本输出的原值，没有就传空数组），不要声称成功，不要改走逐条手动执行。",
+    "第二步半（受保护文件兜底，仅限权限失败项）：脚本回执中 ok=false 且 errorCode=\"permission\"（或 error 含 Operation not permitted / EPERM / EACCES）的 save-file/delete-lines/delete-file 项，是 L0 常驻等受保护文件（AGENTS/MEMORY/TOOLS/IDENTITY/USER/SOUL 等 root 所有、脚本写不进去）——这类直接用你的文件工具（muse.write/muse.edit/muse.read 等）落盘，不要绕：①先核对当前文件 hash 与该 op 的 baseHash 一致（或当前内容已是目标内容则按 no-op 回执），不一致即冲突、不得强写、保持失败回执；②把原文件备份到 ~/workspace/memory-tools/backups/，备份名用「<相对路径，/ 换成 __>.<YYYYMMDD-HHMMSS-ffffff>.pre-edit.bak」（delete-file 用 .pre-delete.bak；cp 可读即可，备份失败就不要写）；③用文件工具写目标内容（save-file 写 payload 的 content；delete-lines 只删 items 指定处数；delete-file 删除文件）；④回读验证内容/hash 与目标一致；⑤该项回执改 ok=true，note 必须含 backups/<备份名>.bak（新建文件无原文件可备份时 note 含「新建」并说明原文件已不存在）。errorCode=\"conflict\" 或其他失败一律不兜底、保持失败。兜底改动了记忆文件时补跑 python3 ~/workspace/memory-tools/memory_audit.py 并把结果并入回执 audit。",
+    "第三步（回执）：把脚本输出的 JSON 传给 saveWriteQueueResult 动作（batchId、token 用上面的值，results/summary/audit 用脚本输出值；第二步半兜底成功的项在 results 里改为 ok=true 并填含 backups/<备份名>.bak 的 note，其余原样）逐项回执；服务端再次校验 batchId+token 归属与 12 分钟时效。脚本整体失败（非零退出且无 JSON 输出）时如实回传：把失败原因原样写进 saveWriteQueueResult 的 summary、results 传空数组，不要声称成功。",
     `最后通过 saveTaskResult 写回任务记录（runId=${runId}，sessionId=${sessionId}，token=${token}，summary 一句话写清脚本回执的成功/失败项数与审计结果）。`,
   ].join("\n");
 }
