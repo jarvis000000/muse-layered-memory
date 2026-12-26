@@ -2105,7 +2105,7 @@ function CategoryNav({
     {
       id: ABOUT,
       label: "关于",
-      tip: "记忆方案 muse-layered-memory 的版本与更新状态（普通模式版本戳/维护者模式本地克隆）、当前/远端版本、上次检查、每日更新检查钩子。更新只查本地与远端是否不同（不同即有更新）；有更新点「去主聊天更新」，由 Muse 在主聊天拉取/合并增量部署（保本地改动、不动记忆数据），空间内不拉取、永不自动拉取。",
+      tip: "记忆方案 muse-layered-memory 的版本与更新状态（普通模式版本戳/维护者模式本地克隆）、当前/远端版本、上次检查、每日更新检查钩子。更新只查本地与远端是否不同（不同即有更新）；有更新时点「复制更新提示词」去主聊天粘贴发送，Muse 先展示变更清单等确认、确认后才拉取/合并增量部署（保本地改动、不动记忆数据），空间不自动派发、空间内不拉取、永不自动拉取。",
       sub: "仓库版本与更新",
       count: 1,
     },
@@ -4379,10 +4379,11 @@ function FileDetail({
 
 /* ---------------- 关于：方案仓库版本与更新 ----------------
    收在方案内置管理区。只比对本地与远端是否不同：检查更新唤醒
-   Muse 跑 check_update.py 回写状态；不同即显示有更新，点「去主
-   聊天更新」把预填提示词经待推送队列转交主聊天，由 Muse 在
-   主聊天拉取/合并增量部署（保本地改动、不动记忆数据）。空间内
-   不拉取、不两步确认派发。 */
+   Muse 跑 check_update.py 回写状态；不同即显示有更新，并提供
+   「复制更新提示词」按钮，引导用户去主聊天粘贴发送——空间不
+   自动派发更新到主聊天执行。提示词要求 Muse 先展示变更清单
+   等用户确认，确认后才备份、拉取/合并增量部署（保本地改动、
+   不动记忆数据）、部署后验证汇报。空间内不拉取、不部署。 */
 
 type About = ApiResponse<typeof api, "getAbout">;
 
@@ -4397,7 +4398,6 @@ function AboutPanel({
   const queryClient = useQueryClient();
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
-  const [updatePrompt, setUpdatePrompt] = useState("");
   const query = useQuery({
     queryKey: ["about"],
     queryFn: () => api.getAbout({}),
@@ -4456,36 +4456,54 @@ function AboutPanel({
     },
     onError: (e) => setError(e instanceof Error ? e.message : "检查更新失败，请重试。"),
   });
-  const goMainChat = useMutation({
-    mutationFn: () => api.requestMainChatUpdate({}),
-    onSuccess: (r) => {
-      applyAbout(r.about);
-      if (r.prompt) setUpdatePrompt(r.prompt);
-      setError(r.ok ? "" : r.error || "转交主聊天失败。");
-      setNotice(
-        r.ok
-          ? r.alreadyQueued
-            ? "更新提示词已在待转交队列中（同一远端版本不重复排队）：切到主聊天，Muse 会在主聊天执行更新并汇报；提示词全文在下方，可复制兜底。"
-            : "已把预填更新提示词转交主聊天：切到主聊天，Muse 会在主聊天拉取/合并增量部署（备份并保留本地改动、不动记忆数据）并汇报；提示词全文在下方，可复制兜底。"
-          : "",
-      );
-    },
-    onError: (e) =>
-      setError(e instanceof Error ? e.message : "转交主聊天失败，请重试。"),
-  });
-  const busy =
-    check.isPending || goMainChat.isPending || about?.status === "checking";
   const maintainer = about?.mode === "maintainer";
   const inconclusive = about?.status === "inconclusive";
   const hasUpdate =
     about?.updateAvailable === true || about?.status === "update-available";
+  const busy = check.isPending || about?.status === "checking";
+  // 有更新时预取更新提示词全文，复制按钮点击时同步写剪贴板
+  // （不经待推送队列、不自动派发，用户自己去主聊天粘贴发送）。
+  const promptQuery = useQuery({
+    queryKey: [
+      "update-prompt",
+      about?.localVersion ?? "",
+      about?.remoteVersion ?? "",
+    ],
+    queryFn: () => api.getUpdatePrompt({}),
+    enabled: hasUpdate,
+    refetchOnMount: "always",
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    retry: false,
+  });
+  const updatePrompt = promptQuery.data?.ok ? promptQuery.data.prompt : "";
+  const copyUpdatePrompt = () => {
+    if (!updatePrompt) {
+      setError(
+        promptQuery.data?.error ||
+          "更新提示词还没准备好，稍等片刻再点复制；或先点「检查更新」确认状态。",
+      );
+      return;
+    }
+    void navigator.clipboard
+      ?.writeText(updatePrompt)
+      .then(() => {
+        setError("");
+        setNotice(
+          "更新提示词已复制：去主聊天粘贴发送即可。Muse 会先展示变更清单等你确认，确认后才备份并更新，空间不会自动派发。",
+        );
+      })
+      .catch(() =>
+        setError("复制失败，请展开下方「查看更新提示词全文」长按/选中手动复制，再粘贴到主聊天。"),
+      );
+  };
 
   return (
     <section aria-label="关于" className="mt-2 flex min-h-0 flex-1 flex-col md:mt-0">
       <div className="flex shrink-0 flex-wrap items-baseline gap-x-2 gap-y-1">
         <Tip
           label="关于说明"
-          text="本空间由记忆方案 muse-layered-memory 部署。更新只比对本地与远端是否不同：有本地克隆比 HEAD、无克隆（普通默认）比版本戳 ~/workspace/memory-tools/scheme-version.json 的 commit；不同即有更新。点「去主聊天更新」把预填提示词转交主聊天，由 Muse 在主聊天拉取/合并增量部署（备份并保留本地改动、不动记忆数据、更新版本戳、跑测试汇报）；空间内不拉取。无网络/查不到远端如实显示无法判定。"
+          text="本空间由记忆方案 muse-layered-memory 部署。更新只比对本地与远端是否不同：有本地克隆比 HEAD、无克隆（普通默认）比版本戳 ~/workspace/memory-tools/scheme-version.json 的 commit；不同即有更新。有更新时点「复制更新提示词」，再去主聊天粘贴发送：Muse 会先展示变更清单等你确认，确认后才备份、拉取/合并增量部署（保留本地改动、不动记忆数据）、部署后验证汇报并更新版本戳。空间不自动派发更新、空间内不拉取。无网络/查不到远端如实显示无法判定。"
         >
           <h2 className="font-serif-cn text-base font-semibold">关于</h2>
         </Tip>
@@ -4608,14 +4626,16 @@ function AboutPanel({
                     <span className="font-path text-[13px]">{about.localVersion || "未知"}</span>
                     {" · "}远端版本{" "}
                     <span className="font-path text-[13px]">{about.remoteVersion || "未知"}</span>
-                    。点「去主聊天更新」把预填提示词转交主聊天，Muse
-                    会在主聊天拉取新内容、备份并保留本地改动、增量部署且不动记忆数据。
+                    。点下方「复制更新提示词」，去主聊天粘贴发送即可更新：
+                    Muse 会先展示变更清单等你确认，确认后才备份、拉取新内容、
+                    保留本地改动、增量部署且不动记忆数据，部署后验证汇报。
+                    空间不会自动派发更新。
                   </p>
                 </div>
               )}
               {inconclusive && (
                 <p className="mt-3 rounded-md border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-2 text-sm leading-relaxed">
-                  上次检查无法判定（无网络或远端不可达）：「去主聊天更新」已禁用，不能带病操作；方案本体功能不受影响。联网后点「检查更新」重试判定。
+                  上次检查无法判定（无网络或远端不可达）：「复制更新提示词」已禁用，不能带病操作；方案本体功能不受影响。联网后点「检查更新」重试判定。
                 </p>
               )}
               <div className="mt-3 flex flex-wrap gap-1.5">
@@ -4630,40 +4650,39 @@ function AboutPanel({
                 </button>
                 <button
                   type="button"
-                  disabled={busy || inconclusive || !hasUpdate}
-                  onClick={() => goMainChat.mutate()}
-                  aria-label="去主聊天更新"
+                  disabled={busy || inconclusive || !hasUpdate || promptQuery.isPending}
+                  onClick={copyUpdatePrompt}
+                  aria-label="复制更新提示词"
                   className={`${BTN_GHOST} flex-1 sm:flex-none disabled:opacity-50`}
                 >
-                  {goMainChat.isPending ? "转交中…" : "去主聊天更新"}
+                  {hasUpdate && promptQuery.isPending
+                    ? "提示词准备中…"
+                    : "复制更新提示词"}
                 </button>
               </div>
               <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
-                检查只比对本地与远端是否不同；有更新时点「去主聊天更新」，预填提示词经待推送队列转交主聊天（空间无直接跳转主聊天的 API），Muse
-                在主聊天执行拉取/合并与增量部署：备份本地改动、保证本地修改不变地引入新内容、不覆盖记忆数据、更新版本戳并跑测试汇报。检查结果同步记录在「任务记录」。
+                检查只比对本地与远端是否不同；有更新时点「复制更新提示词」，去主聊天粘贴发送——空间不自动派发更新到主聊天执行。提示词要求 Muse
+                先展示变更清单等你确认，确认后才备份本地改动、拉取/合并与增量部署（保证本地修改不变、不覆盖记忆数据），部署后跑测试验证汇报、验证通过才更新版本戳。检查结果同步记录在「任务记录」。
               </p>
-              {updatePrompt && (
-                <div className="mt-2 rounded-md border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-sm font-medium">已转交主聊天的更新提示词</span>
-                    <button
-                      type="button"
-                      className={`${BTN_GHOST} ml-auto`}
-                      aria-label="复制更新提示词"
-                      onClick={() => {
-                        void navigator.clipboard
-                          ?.writeText(updatePrompt)
-                          .then(() => setNotice("更新提示词已复制，可粘贴到主聊天发送。"))
-                          .catch(() => setError("复制失败，请长按/选中下方提示词手动复制。"));
-                      }}
-                    >
-                      复制提示词
-                    </button>
-                  </div>
+              {hasUpdate && updatePrompt && (
+                <details className="mt-2 rounded-md border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-2">
+                  <summary className="cursor-pointer text-sm font-medium">
+                    查看更新提示词全文（复制失败时手动复制）
+                  </summary>
                   <pre className="mt-2 max-h-48 overflow-y-auto whitespace-pre-wrap break-words text-xs leading-relaxed">
                     {updatePrompt}
                   </pre>
-                </div>
+                </details>
+              )}
+              {hasUpdate && promptQuery.data && !promptQuery.data.ok && (
+                <p role="alert" className="mt-2 text-sm text-[var(--accent)]">
+                  {promptQuery.data.error}
+                </p>
+              )}
+              {hasUpdate && promptQuery.isError && (
+                <p role="alert" className="mt-2 text-sm text-[var(--accent)]">
+                  更新提示词读取失败，请稍后重试或重新打开「关于」。
+                </p>
               )}
             </>
           )}
@@ -4773,7 +4792,7 @@ function HookPanel({
   return (
     <section aria-label="定时任务" className="mt-2 flex min-h-0 flex-1 flex-col md:mt-0">
       <div className="flex shrink-0 flex-wrap items-baseline gap-x-2">
-        <Tip label="定时任务说明" text={"旁聊清理、架构审计每小时轮询一次（上次自动触发），到正式窗口才真正执行：00:30 / 01:10（Asia/Shanghai），下次预计是下一个正式窗口；快照采集每小时轮询即正式采集一次（下次预计为下一轮轮询，备份维护才在 02:20 后每日一次）；每日仓库更新检查每天首次轮询正式检查一次，只比对本地与远端是否不同（不同即有更新），有更新才唤醒提示、到「关于」点「去主聊天更新」，空间内不拉取、永不自动拉取。快照采集（每小时）是纯脚本零 AI：采集快照文件、执行备份保留检查（opt-in、默认关闭只报告不删；用户在 retention-config.json 显式启用后才清理：每源留最近 5 份、超 30 天清理、最新永不删；不启用时备份只靠手动删除/清空）与钩子日志轮转（保留最近 500 行），成功静默、失败才唤醒；打开空间或手动同步时增量导入，只传变化文件，不需要 AI 定时任务（refreshMemory 的 auto 模式预留外部定时调用，默认无调用方）。\n待推送检查每分钟纯脚本只读待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数与 id、不含结论原文）：空静默零 AI、不耗性能，有待推送才唤醒主代理领取推送到主聊天，同一批 10 分钟内不重复唤醒；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底；镜像带时间戳，缺失/损坏/超过 24 小时未更新时钩子每天至多唤醒一次主代理自愈同步。\n启停在界面立即原地更新，钩子定义改动入写队列、离开空间时统一批量落盘并回读验证；顶部显示待落盘项数，落盘失败保留队列重试。\n旁聊清理与限制文案扫描共用同一白名单：白名单条目两边都排除，行内「授权」字样不算确认。"}>
+        <Tip label="定时任务说明" text={"旁聊清理、架构审计每小时轮询一次（上次自动触发），到正式窗口才真正执行：00:30 / 01:10（Asia/Shanghai），下次预计是下一个正式窗口；快照采集每小时轮询即正式采集一次（下次预计为下一轮轮询，备份维护才在 02:20 后每日一次）；每日仓库更新检查每天首次轮询正式检查一次，只比对本地与远端是否不同（不同即有更新），有更新才唤醒提示、到「关于」复制更新提示词粘贴到主聊天更新，空间不自动派发、空间内不拉取、永不自动拉取。快照采集（每小时）是纯脚本零 AI：采集快照文件、执行备份保留检查（opt-in、默认关闭只报告不删；用户在 retention-config.json 显式启用后才清理：每源留最近 5 份、超 30 天清理、最新永不删；不启用时备份只靠手动删除/清空）与钩子日志轮转（保留最近 500 行），成功静默、失败才唤醒；打开空间或手动同步时增量导入，只传变化文件，不需要 AI 定时任务（refreshMemory 的 auto 模式预留外部定时调用，默认无调用方）。\n待推送检查每分钟纯脚本只读待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数与 id、不含结论原文）：空静默零 AI、不耗性能，有待推送才唤醒主代理领取推送到主聊天，同一批 10 分钟内不重复唤醒；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底；镜像带时间戳，缺失/损坏/超过 24 小时未更新时钩子每天至多唤醒一次主代理自愈同步。\n启停在界面立即原地更新，钩子定义改动入写队列、离开空间时统一批量落盘并回读验证；顶部显示待落盘项数，落盘失败保留队列重试。\n旁聊清理与限制文案扫描共用同一白名单：白名单条目两边都排除，行内「授权」字样不算确认。"}>
           <h2 className="font-serif-cn text-base font-semibold">定时任务</h2>
         </Tip>
         <span className="min-w-0 md:truncate text-xs text-[var(--dim)]" role="status">

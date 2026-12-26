@@ -365,6 +365,31 @@ class RetentionFloorTest(unittest.TestCase):
             self.assertIn("error", json.loads(proc.stdout))
             self.assertEqual(len(list(self.dir.iterdir())), 3)
 
+    def test_cli_explicit_zero_refuses_not_fallback(self):
+        # Absent flags fall back to config/defaults and run fine...
+        config = {"enabled": True, "keep": 5, "maxAgeDays": 30}
+        proc = self.run_retention(config=config)
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        # ...but an explicit --keep 0 / --max-age-days 0 is below the
+        # floor: exit 2 per contract, never a silent fallback to the
+        # valid config values, and nothing is deleted.
+        for extra in [("--enable", "--keep", "0"),
+                      ("--enable", "--max-age-days", "0"),
+                      ("--enable", "--max-age-days", "0.0")]:
+            proc = self.run_retention(*extra, config=config)
+            self.assertEqual(proc.returncode, 2, (extra, proc.stdout))
+            self.assertIn("error", json.loads(proc.stdout))
+            self.assertEqual(len(list(self.dir.iterdir())), 3)
+        # Explicit zero also refuses with no config at all (it must
+        # not fall back to the keep=5 / maxAgeDays=30 defaults).
+        (self.home / "workspace/memory-tools/retention-config.json") \
+            .unlink()
+        for extra in [("--enable", "--keep", "0"),
+                      ("--enable", "--max-age-days", "0")]:
+            proc = self.run_retention(*extra)
+            self.assertEqual(proc.returncode, 2, (extra, proc.stdout))
+            self.assertEqual(len(list(self.dir.iterdir())), 3)
+
     def test_config_floors_refuse(self):
         for config in [{"enabled": True, "keep": 0, "maxAgeDays": 30},
                        {"enabled": True, "keep": 5, "maxAgeDays": 0},

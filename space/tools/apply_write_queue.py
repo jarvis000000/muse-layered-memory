@@ -75,8 +75,12 @@ Safety contract (shared with the space server):
     this same batch are still kept, never deleted.
   - delete-lines payloads must carry per-stage baseHash/afterHash
     plus a per-item contextHash (see delete_lines_context_hash).
-    A file whose current hash is neither baseHash nor the
-    already-deleted state (afterHash, or target gone with its
+    A file whose current hash equals afterHash is the exact
+    already-deleted state and succeeds as a no-op without
+    re-framing each item's context (adjacent duplicate lines
+    deleted in one batch leave no per-item prev/next adjacency to
+    re-frame). Otherwise, a file whose current hash is neither
+    baseHash nor the already-deleted state (target gone with its
     prev/next context now adjacent) is a conflict and is refused
     untouched — a retry after a successful delete therefore
     reports already-deleted instead of deleting a second identical
@@ -1001,9 +1005,14 @@ class Applier:
         target = self.home / "workspace/memory-tools/restriction-whitelist.json"
         # Anti-wipe guard: an empty/stale space DB once exported count=0
         # over 78 user-confirmed entries. Refuse a sudden drop (old>0 and
-        # new < old/2) unless the payload explicitly says all=true (the
-        # UI "clear all" action); the old file stays untouched so the
-        # owner can recover instead of silently losing the whitelist.
+        # new < old/2) unless the payload explicitly marks a deliberate
+        # user deletion: all=true (the UI "clear all" action) or
+        # force=true (single/multi-select removal and stale-prune syncs
+        # the user triggered, which can legitimately drop past half).
+        # An unmarked empty export / sudden drop is still refused and
+        # the old file stays untouched so the owner can recover instead
+        # of silently losing the whitelist. Only the JSON boolean true
+        # counts — a truthy string/number is not the marker.
         old_bytes = target.read_bytes() if target.is_file() else None
         old_count = 0
         if old_bytes:
@@ -1018,12 +1027,15 @@ class Applier:
                         old_count = old["count"]
             except (ValueError, UnicodeDecodeError):
                 old_count = 0  # unparseable old file: backup still taken
+        deliberate_delete = p.get("all") is True \
+            or p.get("force") is True
         if old_count > 0 and len(entries) * 2 < old_count \
-                and p.get("all") is not True:
+                and not deliberate_delete:
             raise OpError(
                 f"白名单条数骤降（旧 {old_count} 条 → 新 {len(entries)} 条），"
                 "疑似空间 DB 空导出覆盖，已拒绝落盘、旧文件未动；"
-                "确要清空请在界面用「清空全部」（payload all=true）")
+                "确系主动删除请带 payload force=true"
+                "（清空全部为 all=true）")
         if self.dry_run:
             return (f"dry-run：将同步 restriction-whitelist.json "
                     f"entries={len(entries)}（no-op，未写入）")
@@ -1411,18 +1423,26 @@ class Applier:
         current_hash = sha256_hex(text.encode("utf8"))
         items = stage["items"]
         if current_hash != stage["baseHash"]:
-            # Retry / already-applied check FIRST: exact afterHash,
-            # or every target occurrence with its context is gone
-            # while prev/next context lines sit adjacent as the
-            # deletion left them. Only then is this a success
-            # no-op; a second identical line elsewhere (different
-            # context) is never deleted on retry.
-            exact_after = current_hash == stage["afterHash"]
+            # Retry / already-applied check FIRST. An exact afterHash
+            # match is conclusive on its own: the file is byte-for-byte
+            # the post-delete state, so succeed without re-framing
+            # each item's context — adjacent duplicate lines deleted
+            # in one batch leave no per-item prev/next adjacency to
+            # re-frame (each item's context named the other duplicate),
+            # and requiring it would wedge the retry as a conflict.
+            if current_hash == stage["afterHash"]:
+                return 0, len(items)
+            # Otherwise (e.g. an unrelated later edit moved the file
+            # past afterHash): every target occurrence with its
+            # context must be gone while prev/next context lines sit
+            # adjacent as the deletion left them. Only then is this a
+            # success no-op; a second identical line elsewhere
+            # (different context) is never deleted on retry.
             already = all(
                 _deleted_context_present(
                     lines, it["text"], it["contextHash"])
-                and (exact_after or not _context_occurrence_present(
-                    lines, it["text"], it["contextHash"]))
+                and not _context_occurrence_present(
+                    lines, it["text"], it["contextHash"])
                 for it in items)
             if already:
                 return 0, len(items)

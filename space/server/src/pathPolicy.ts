@@ -28,9 +28,13 @@
  * a just-removed default file imports cleanly (the file simply
  * disappears from the next collection). Deleting a CUSTOM entry
  * likewise never invalidates a whole snapshot: the entry stays in
- * the validation scope for a grace window (retiredCustom in
- * actions.ts) and import filters any remaining out-of-scope
- * entries instead of rejecting the snapshot. To manage a new
+ * the VALIDATION scope for a grace window (retiredCustom in
+ * actions.ts, import/read only) and import filters any remaining
+ * out-of-scope entries instead of rejecting the snapshot — but
+ * writability (save/delete/delete-lines) consults only the current
+ * scope (static unremoved + state.added), never retiredCustom, so
+ * deleting a custom entry revokes write permission immediately.
+ * To manage a new
  * location permanently, add it to the static lists/patterns on all
  * three sides in the same change. (Chosen over "routed =
  * inventoried": a routing-table edit must not silently authorize

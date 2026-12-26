@@ -113,7 +113,25 @@ export const Contracts = definePrivilegedContracts({
     }),
   },
   readBackupFile: {
-    request: z.object({ name: z.string().max(255) }),
+    request: z.object({
+      name: z.string().max(255),
+      // Effective inventory scope from app_state (actions side) so
+      // the backup's sourcePath can resolve against custom-added
+      // files too. Inline literal (contract extraction), keep in
+      // sync with readMemoryFile below.
+      scopeEntries: z
+        .array(
+          z.object({
+            path: z.string().max(300),
+            kind: z.enum(["file", "dir", "pattern"]),
+            source: z.enum(["default", "custom"]),
+            label: z.string().max(100),
+            readonly: z.boolean(),
+          }),
+        )
+        .max(300)
+        .default([]),
+    }),
     response: z.object({
       name: z.string(),
       content: z.string(),
@@ -621,7 +639,7 @@ const HOOKS = [
     id: "memory-repo-update-check",
     kind: "daily",
     name: "每日仓库更新检查",
-    triggerDesc: "每小时纯脚本轮询 · 每天（Asia/Shanghai，UTC+8）首次轮询正式检查一次 · 跑 check_update.py 只比对本地与远端是否不同（不同即有更新），有更新才唤醒 Muse 提示到空间「关于」点「去主聊天更新」、永不自动拉取，无更新或无法判定静默零 AI",
+    triggerDesc: "每小时纯脚本轮询 · 每天（Asia/Shanghai，UTC+8）首次轮询正式检查一次 · 跑 check_update.py 只比对本地与远端是否不同（不同即有更新），有更新才唤醒 Muse 提示到空间「关于」点「复制更新提示词」粘贴到主聊天更新、永不自动拉取；无克隆（archive 模式）是默认常态、不提示克隆，缺版本戳才提醒补戳，无更新或无法判定静默零 AI",
     scriptPath: "~/hooks/scripts/memory-repo-update-check.sh",
     extraPaths: [
       "~/workspace/memory-tools/check_update.py",
@@ -645,7 +663,8 @@ function classifyRecord(hookId: string, row: LogRow): { label: string; result: s
   const isUpdateCheckFormal =
     hookId === "memory-repo-update-check" &&
     (typeof payload.update_available === "boolean" ||
-      typeof payload.clone_exists === "boolean");
+      typeof payload.clone_exists === "boolean" ||
+      typeof payload.needs_deploy_stamp === "boolean");
   const hasCandidates = typeof payload.candidates === "number" || Array.isArray(payload.candidates);
   const hasWarnings = typeof payload.warnings === "number";
   const auditFailed =
@@ -709,12 +728,20 @@ function classifyRecord(hookId: string, row: LogRow): { label: string; result: s
     }
   } else if (hookId === "memory-repo-update-check") {
     // Same classification as collect_memory_snapshot.py classify().
-    if (payload.clone_exists === false || payload.needs_clone === true) {
-      result = "本地无仓库克隆/缺版本戳，已唤醒 Muse 提示补版本戳（只提醒一次）";
+    // Archive mode (no clone) is the ordinary default: clone_exists
+    // === false alone is normal and must fall through to the
+    // update/inconclusive/up-to-date wording — never prompt to
+    // clone. Only a missing deploy stamp (needs_deploy_stamp, or
+    // the legacy needs_clone from a pre-archive check_update.py)
+    // gets the stamp reminder.
+    if (payload.needs_deploy_stamp === true || payload.needs_clone === true) {
+      result = "缺版本戳（无克隆为默认常态，不提示克隆），已唤醒 Muse 提示补版本戳（只提醒一次）";
     } else if (payload.diverged === true) {
-      result = "本地与远端不同（分叉也只按不同计），已唤醒 Muse 提示到空间「关于」点「去主聊天更新」（不自动拉取）";
+      result = "本地与远端不同（分叉也只按不同计），已唤醒 Muse 提示到空间「关于」点「复制更新提示词」粘贴到主聊天更新（不自动拉取）";
     } else if (payload.update_available === true) {
-      result = "本地与远端不同、有更新，已唤醒 Muse 提示到空间「关于」点「去主聊天更新」（不自动拉取）";
+      result = "本地与远端不同、有更新，已唤醒 Muse 提示到空间「关于」点「复制更新提示词」粘贴到主聊天更新（不自动拉取）";
+    } else if (payload.error === "check_update.py missing") {
+      result = "更新检查脚本缺失，已唤醒 Muse 重新部署（只提醒一次）";
     } else if (payload.inconclusive === true) {
       result = "远端检查无结论（网络/远端不可达），当天不再重试";
     } else if (typeof payload.error === "string" && payload.error) {
@@ -777,9 +804,13 @@ function classifyRecord(hookId: string, row: LogRow): { label: string; result: s
       "already checked today": "今天已正式查过，本轮跳过",
       "no update": "已是最新版本，无更新",
       "remote check inconclusive": "远端检查无结论（网络/远端不可达），当天不再重试",
-      "memory repo update available": "本地与远端不同、有更新，已唤醒 Muse 提示到空间「关于」点「去主聊天更新」（不自动拉取）",
-      "memory repo diverged from remote": "本地与远端不同（分叉也只按不同计），已唤醒 Muse 提示到空间「关于」点「去主聊天更新」（不自动拉取）",
-      "memory repo clone missing": "本地无仓库克隆/缺版本戳，已唤醒 Muse 提示补版本戳（只提醒一次）",
+      "memory repo update available": "本地与远端不同、有更新，已唤醒 Muse 提示到空间「关于」点「复制更新提示词」粘贴到主聊天更新（不自动拉取）",
+      "memory repo diverged from remote": "本地与远端不同（分叉也只按不同计），已唤醒 Muse 提示到空间「关于」点「复制更新提示词」粘贴到主聊天更新（不自动拉取）",
+      "memory scheme deploy stamp missing": "缺版本戳（无克隆为默认常态，不提示克隆），已唤醒 Muse 提示补版本戳（只提醒一次）",
+      "memory scheme deploy stamp missing (already notified)": "缺版本戳（无克隆为默认常态，不提示克隆），已提醒过，本轮静默不重复唤醒",
+      "check_update.py missing (already notified)": "更新检查脚本缺失，已提醒过，本轮静默不重复唤醒",
+      // Legacy reason from the pre-archive hook; same stamp reminder.
+      "memory repo clone missing": "缺版本戳（无克隆为默认常态，不提示克隆），已唤醒 Muse 提示补版本戳（只提醒一次）",
       "memory repo update check failed": "更新检查脚本缺失，已唤醒 Muse（只提醒一次）",
       "repo update already notified": "该新版本已提醒过，本轮静默",
     };
@@ -1389,7 +1420,7 @@ export const handlers = definePrivilegedHandlers(Contracts, {
     }
     return fail(`图片文件读不到（${displayPath}）：文件可能已移动，或当前环境无权读取。`);
   },
-  readBackupFile: async ({ name }) => {
+  readBackupFile: async ({ name, scopeEntries }) => {
     const home = await resolveHome();
     const fail = (error: string) => ({
       name, content: "", sizeBytes: 0, modifiedAt: "", sourcePath: "",
@@ -1407,7 +1438,7 @@ export const handlers = definePrivilegedHandlers(Contracts, {
       }
       const [content, listed] = await Promise.all([
         readFile(abs, "utf8"),
-        listManagedFiles(home),
+        listManagedFiles(home, scopeEntries),
       ]);
       return {
         name,

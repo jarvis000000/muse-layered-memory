@@ -247,12 +247,12 @@ Full design: `~/memory/topics/memory-architecture.md` — open it before changin
 
 ### 3.4 每日更新检查 memory-repo-update-check（第 5 个钩子）— 简化模型：只比对不同
 
-更新模型只有一条判定：**本地与远端是否不同**。不做祖先/分叉判定，不分维护者/普通模式，空间内没有两步确认拉取、没有 archive 部署派发。不同即「有更新」，用户在空间点「去主聊天更新」后，由 Muse 在主聊天按 §8 拉取/合并并保证本地修改不变。
+更新模型只有一条判定：**本地与远端是否不同**。不做祖先/分叉判定，不分维护者/普通模式，空间内没有两步确认拉取、没有 archive 部署派发。不同即「有更新」，用户在空间点「复制更新提示词」粘贴到主聊天后，由 Muse 在主聊天按 §8 拉取/合并并保证本地修改不变。
 
 - 程序：仓库 `tools/check_update.py`，部署时拷贝到 `~/workspace/memory-tools/check_update.py`；纯脚本零 AI。有本地克隆时比本地 `HEAD` 与远端 `main`（`git ls-remote` 取新鲜远端 SHA，不 fetch、不读可能过期的 `origin/main`）；无克隆时比版本戳 `~/workspace/memory-tools/scheme-version.json` 的 `commit` 与远端 `main`。相同（或短 SHA 前缀匹配）= 已是最新；不同 = `update_available=true`（本地领先、已合并、历史分叉都只是「不同」，统一显示有更新，由主聊天更新时 merge 保本地改动）；远端不可达/无网络 = `inconclusive=true`（无法判定，不是「有更新」也不是「已是最新」，汇报必须明说原因）；无克隆且无版本戳 = `needs_deploy_stamp=true`（提示按 §5 第 0 步写戳，不误报更新）。输出永远是一行 JSON、绝不 traceback；所有 git 子进程带 `GIT_TERMINAL_PROMPT=0`；`diverged`/`needs_clone` 字段仅为兼容旧消费者保留、恒为 `false`。
 - 版本戳规范格式（脚本与空间派发同字段，跨端契约测试钉住）：`{"version":1,"commit":"<远端 SHA>","deployedAt":"<ISO8601>","source":"archive"|"clone"}`。`version` 必须是严格整数 1（布尔 `true` 不放行）。旧格式兼容读取并归一化：`{"version":"<SHA>","deployedAt":...,"mode":"maintainer"|"normal"}`（maintainer→`source:"clone"`，其余→`"archive"`）与 `{"repo":...,"version":...,"commitSha":"<SHA>",...}`；迁移方式是下次部署/更新时按规范格式原子重写，不需手工改。部署时（§5 第 0 步）就写戳，之后每次主聊天更新成功都重写。
-- 钩子 `memory-repo-update-check`（仓库 `space/hooks/memory-repo-update-check.sh`）：每小时轮询、每天（Asia/Shanghai）首次轮询正式查一次；相同或无法判定静默（无法判定记入状态，当天不每小时重试）；不同按远端 SHA 只唤醒一次报告「有更新」（提示去空间「关于」点「去主聊天更新」或在主聊天确认更新），**永不自动拉取**；`check_update.py` 缺失/缺版本戳只唤醒一次（直到它重新出现），不是每天唤醒。状态文件原子写（tmp+rename），已通知 SHA 在唤醒成功后才记录，唤醒失败下轮重试、不吞提醒。
-- 空间接入：「关于」卡片 + 四个 action——`getAbout` 只读已持久化的检查状态与快照里的钩子记录（本地/远端版本、版本戳规范字段、状态、上次检查、钩子启停与上次正式检查），不唤醒 AI、不联网；`checkUpdate` 唤醒 Muse 运行 `check_update.py` 并经 `saveUpdateCheckResult` 回写规范字段（只检查，绝不拉取/合并/部署，已有检查在跑不重复唤醒）；不同时卡片显示「有更新」与本地/远端版本，并提供「去主聊天更新」按钮（`requestMainChatUpdate`）：空间没有直达主聊天的导航 API，按钮把预填更新指令（仓库 URL、本地/远端版本、复核→备份本地改动→merge/归档增量部署保本地修改→同步部署副本→绝不覆盖记忆数据→原子重写版本戳→测试/审计/复查→回滚与汇报、不自行推送，见 §8）经待推送队列转交主聊天（离开空间/页面隐藏后每分钟钩子唤醒主代理领取），同时在卡片内展示完整提示词可复制粘贴到主聊天兜底；该待推送条目是用户指令、主代理在主聊天直接执行并汇报，不是待转发结论。为什么空间不直接拉取：空间运行时是隔离沙箱、没有也不应持有仓库凭据与真实 home 写权限；拉取会改脚本/钩子/skill 并可能与本地改动冲突，属于部署动作，必须由有真实文件权限的 Muse 在主聊天备份本地改动、确认不覆盖记忆数据后执行——空间只负责检查、显示有更新与转交指令。
+- 钩子 `memory-repo-update-check`（仓库 `space/hooks/memory-repo-update-check.sh`）：每小时轮询、每天（Asia/Shanghai）首次轮询正式查一次；相同或无法判定静默（无法判定记入状态，当天不每小时重试）；不同按远端 SHA 只唤醒一次报告「有更新」（引导去空间「关于」点「复制更新提示词」粘贴到主聊天，或复制卡片上的提示词粘贴到主聊天发送更新），**永不自动拉取**；无克隆（archive 模式）是默认常态、钩子记录不提示克隆，只有缺版本戳（唤醒 reason `memory scheme deploy stamp missing`，已提醒过则静默记录 `...(already notified)`）才唤醒补戳；`check_update.py` 缺失/缺版本戳只唤醒一次（直到它重新出现），不是每天唤醒。状态文件原子写（tmp+rename），已通知 SHA 在唤醒成功后才记录，唤醒失败下轮重试、不吞提醒。
+- 空间接入：「关于」卡片 + 四个 action——`getAbout` 只读已持久化的检查状态与快照里的钩子记录（本地/远端版本、版本戳规范字段、状态、上次检查、钩子启停与上次正式检查），不唤醒 AI、不联网；`checkUpdate` 唤醒 Muse 运行 `check_update.py` 并经 `saveUpdateCheckResult` 回写规范字段（只检查，绝不拉取/合并/部署，已有检查在跑不重复唤醒）；不同时卡片显示「有更新」与本地/远端版本，并提供「复制更新提示词」按钮（`getUpdatePrompt`）：空间没有直达主聊天的导航 API，按钮把预填更新指令（仓库 URL、本地/远端版本、复核→备份本地改动→merge/归档增量部署保本地修改→同步部署副本→绝不覆盖记忆数据→原子重写版本戳→测试/审计/复查→回滚与汇报、不自行推送，见 §8）只返回提示词供用户复制、粘贴到主聊天发送，不建任务、不入队、不自动派发执行；提示词要求主聊天先展示变更清单等用户确认，确认后才备份、保留本地修改部署并验证汇报。为什么空间不直接拉取：空间运行时是隔离沙箱、没有也不应持有仓库凭据与真实 home 写权限；拉取会改脚本/钩子/skill 并可能与本地改动冲突，属于部署动作，必须由有真实文件权限的 Muse 在主聊天备份本地改动、确认不覆盖记忆数据后执行——空间只负责检查、显示有更新与提供可复制提示词。
 - 部署验收：钩子已注册启用、dry-run 能跑通比对（相同静默退出）、「关于」卡片版本与本地克隆 HEAD 或版本戳 commit 一致、定时任务列表含该项。
 
 ### 3.5 七个工具脚本（部署到 ~/workspace/memory-tools/，缺一即对应流程不存在）
@@ -325,7 +325,7 @@ python3 ~/workspace/memory-tools/evidence_log.py list             # 输出 JSON 
 `memory-repo-update-check`：
 
 ```text
-记忆方案仓库 jarvis000000/muse-layered-memory 更新检查钩子唤醒（payload 含 local/remote SHA 或缺失状态）。只比对本地与远端是否不同：不同即有更新，向用户报告本地/远端版本并提示去空间「关于」点「去主聊天更新」或在主聊天确认更新；绝不自动拉取/合并/部署，用户确认后才按 GUIDE §8 在主聊天执行（备份本地改动、保留本地修改、不覆盖记忆数据、重写版本戳）。payload 为 deploy stamp missing 时：按 GUIDE §5 第 0 步补写版本戳，不要误报有更新。payload 为 check_update.py missing 或 dependency missing 时：重新部署缺失脚本/修复依赖并验证，不要每天重复报告。无法判定（无网络）时脚本本应静默记录，若被唤醒如实说明原因，不要报成有更新或已是最新。
+记忆方案仓库 jarvis000000/muse-layered-memory 更新检查钩子唤醒（payload 含 local/remote SHA 或缺失状态）。只比对本地与远端是否不同：不同即有更新，向用户报告本地/远端版本并提示去空间「关于」点「复制更新提示词」粘贴到主聊天或在主聊天确认更新；绝不自动拉取/合并/部署，用户确认后才按 GUIDE §8 在主聊天执行（备份本地改动、保留本地修改、不覆盖记忆数据、重写版本戳）。payload 为 deploy stamp missing 时：按 GUIDE §5 第 0 步补写版本戳，不要误报有更新。payload 为 check_update.py missing 或 dependency missing 时：重新部署缺失脚本/修复依赖并验证，不要每天重复报告。无法判定（无网络）时脚本本应静默记录，若被唤醒如实说明原因，不要报成有更新或已是最新。
 ```
 
 
@@ -382,7 +382,7 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 | `addToWhitelist` | 勾选确认保留的条目入白名单，并同步钩子共用白名单文件（入写队列） |
 | `removeFromWhitelist` | 移除白名单条目或清空，并同步钩子共用白名单文件（入写队列） |
 | `deleteRestrictionLines` | 删除勾选的限制文案行：快照删行 + 入写队列真实删行（先备份） |
-| `listPendingPushes` | 主代理领取待推送队列（结论推送到主聊天，pushText 为可原样推送全文；例外：`update-main-chat` 条目是用户预填更新指令，主代理在主聊天直接执行并汇报、不只转发） |
+| `listPendingPushes` | 主代理领取待推送队列（结论推送到主聊天，pushText 为可原样推送全文；存量 `update-main-chat` 条目不可领取、永不自动执行） |
 | `markPushed` | 主代理推送回执（成功显示已推送与时间，失败保留待重试） |
 | `getEvidenceCardSetting` | 读证据导航卡片开关（关于区） |
 | `setEvidenceCardSetting` | 写证据卡片开关并入写队列同步 `evidence-card.json` |
@@ -390,7 +390,7 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 | `setInventoryScope` | 保存盘点范围全量清单并入写队列同步 `inventory-scope.json`；删默认需确认；删自定义保留 7 天校验窗口 |
 | `getAbout` | 「关于」卡片只读数据：仓库/克隆路径、本地/远端版本、检查状态、更新检查钩子启停与上次正式检查；不唤醒 AI、不联网 |
 | `checkUpdate` | 唤醒 Muse 运行 `check_update.py` 检查更新并回写；只检查，绝不拉取/合并/部署 |
-| `requestMainChatUpdate` | 「去主聊天更新」：把预填更新指令经待推送队列转交主聊天执行（§8），返回提示词供复制兜底；无更新/无法判定时拒绝 |
+| `getUpdatePrompt` | 「复制更新提示词」：只读返回更新提示词供复制粘贴到主聊天（§8），不自动派发；无更新/无法判定时拒绝 |
 | `saveUpdateCheckResult` | 更新检查回写（runId+sessionId+token 校验，12 分钟过期；规范字段 version/commit/deployedAt/source；无法判定时 updateAvailable 传 null 并写明原因） |
 | `refreshMemory` | 同步快照（点击=主动采集真实数据）：唤醒 Muse 核对指纹快照新鲜度，跟得上直接映射导入、跟不上或超 5 分钟当场重采再导入；提示条随任务结束自动消失，失败持久化 refreshError 可手动关闭；auto 预留外部定时调用方（默认无调用方），被调用时强制检查写队列落盘，manual 只落滞留超 2 分钟的 |
 
@@ -459,7 +459,7 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 ### 4.8 定时任务管理区
 
 - 5 个钩子各一张卡（旁聊清理、架构审计、待推送检查、快照采集、每日更新检查 memory-repo-update-check，见 §3.4）：启用状态、触发方式（每小时轮询+每天正式扫时间）、脚本路径、相关文件、上次自动触发时间、上次正式扫描时间与结果、下次预计正式扫描、最近约 30 条触发记录（区分自动轮询/正式扫描/手动 dry-run，实时读日志生成不写死，Asia/Shanghai 显示）。
-- 启停开关记录意愿并入写队列落盘到钩子定义（`setHookDesired`），生效前显示待生效，不假装已生效；「关于」卡片（本地/远端版本、「检查更新」与有更新时的「去主聊天更新」按钮）与定时任务同区呈现，空间只检查与转交指令、永不直接拉取（理由见 §3.4）。
+- 启停开关记录意愿并入写队列落盘到钩子定义（`setHookDesired`），生效前显示待生效，不假装已生效；「关于」卡片（本地/远端版本、「检查更新」与有更新时的「复制更新提示词」按钮）与定时任务同区呈现，空间只检查并提供提示词、永不直接拉取（理由见 §3.4）。
 
 
 ### 4.9 空间 slug、构建路径与 SDK（复刻必读）
@@ -525,13 +525,13 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 - [ ] 每小时快照钩子与自动刷新存在且启用；手动同步后快照时间更新、提示条自动消失；模拟同步失败时总览显示 refreshError 且可手动关闭（auto/manual 都不静默）。
 - [ ] 七脚本已部署到 `~/workspace/memory-tools/` 且逐个可运行：`memory_audit.py`、`collect_memory_snapshot.py`、`backup_retention.py`、`apply_write_queue.py`、`find_duplicates.py`、`check_update.py`、`evidence_log.py`（ts-spaces 旧副本已删或同版，审计无漂移告警）。
 - [ ] 落盘链实测：保存一文件后离开空间，派发走 getWriteQueueBatch 取 ops→临时文件→`apply_write_queue.py --ops`→saveWriteQueueResult 回执，note 含 `backups/<name>.bak`；新建/恢复已删除文件 note 含「新建」；no-op 明说 no-op；滞留超 2 分钟的操作被轮询落盘、外部定时调用 refreshMemory(mode=auto) 时强制落盘（默认无此调用方）；超时口径 12 分钟；另测一笔 L0 受保护文件（如 TOOLS.md）保存落盘：脚本 permission 回执后文件工具兜底成功、真实文件已改、备份在 backups/、队列归零。
-- [ ] 5 个钩子全部注册启用并 dry-run 通过（清理 00:30/审计 01:10/待推送每分钟/快照每小时/更新检查每天首次轮询，Asia/Shanghai）；「关于」卡片 getAbout 显示本地/远端版本，checkUpdate 只比对不同并回写规范字段，有更新时显示「有更新」+「去主聊天更新」（转交预填指令、空间永不自动拉取）；check_update 的 inconclusive/needs_deploy_stamp 如实呈现、不误报更新。
+- [ ] 5 个钩子全部注册启用并 dry-run 通过（清理 00:30/审计 01:10/待推送每分钟/快照每小时/更新检查每天首次轮询，Asia/Shanghai）；「关于」卡片 getAbout 显示本地/远端版本，checkUpdate 只比对不同并回写规范字段，有更新时显示「有更新」+「复制更新提示词」（复制提示词粘贴主聊天、空间永不自动拉取）；check_update 的 inconclusive/needs_deploy_stamp 如实呈现、不误报更新。
 - [ ] 路由指向静态清单外路径不收录已验证；白名单 cyrb53 完整行 hash 与清理钩子一致（加白名单后钩子排除计数正确）；重复行删行只删指定处数、回读计数正确；备份保留默认关已验证（无 opt-in 时只报告不删；`--enable`/配置文件启用后每源最近 5 份/超 30 天清理/最新永不删，dry-run 核对）。
 - [ ] 记忆写入汇报遵守证据规矩（文件路径+行号+关键原句，删除给复查结果；证据经 `evidence_log.py append` 入本对话流水，汇报附一张原生导航卡片直达证据文件，正文只留结论）。证据卡片可在空间「关于」区开关（默认开=附导航卡片，关=一行简版证据），状态经写队列同步到 `~/workspace/memory-tools/evidence-card.json`，汇报前读该文件，缺失默认开。每日清理钩子纯脚本删超 7 天证据流水，会话已删的靠 keep 列表对照删。
 - [ ] 盘点范围可在空间内增删改（自定义路径经写队列同步 `~/workspace/memory-tools/inventory-scope.json`，collector 下次采集生效；路径须 home 内 .md/目录，脚本/守卫只读区拒绝，删默认范围需确认）。改范围只影响采集收录与空间展示，不影响审计路由检查与记忆文件本身。
-- [ ] 更新模型（简化版）：只比对本地与远端是否不同——有克隆比 HEAD、无克隆比版本戳 commit（部署时按 §5 第 0 步写规范版本戳 `{"version":1,"commit":...,"deployedAt":...,"source":...}`，公开仓库只读、无需 GitHub 账号）；不同则关于卡片显示「有更新」+本地/远端版本+「去主聊天更新」，点击携带预填提示词转交主聊天，由 Muse 按 §8 拉取合并/归档增量部署、备份并保留本地修改、不动记忆数据、重写版本戳。无网络查不到远端如实显示无法判定。
+- [ ] 更新模型（简化版）：只比对本地与远端是否不同——有克隆比 HEAD、无克隆比版本戳 commit（部署时按 §5 第 0 步写规范版本戳 `{"version":1,"commit":...,"deployedAt":...,"source":...}`，公开仓库只读、无需 GitHub 账号）；不同则关于卡片显示「有更新」+本地/远端版本+「复制更新提示词」，复制提示词粘贴到主聊天，由 Muse 按 §8 拉取合并/归档增量部署、备份并保留本地修改、不动记忆数据、重写版本戳。无网络查不到远端如实显示无法判定。
 - [ ] GitHub 更新是可选功能：没关联 GitHub/无本地克隆/无 git 也能完整使用记忆方案（分层、钩子、空间、落盘都不依赖 GitHub，空间由本地源码构建），只是没有自动更新检查——关于卡片相关按钮禁用并说明原因，更新检查钩子不反复唤醒报错，升级靠手动下载新版按 §8 增量部署。
-- [ ] 关于卡片在页面最下面；有更新时卡片显示双 SHA 与「去主聊天更新」入口，提示词可复制兜底；空间内无两步确认拉取、无分叉处理入口。
+- [ ] 关于卡片在页面最下面；有更新时卡片显示双 SHA 与「复制更新提示词」入口，提示词可复制；空间内无两步确认拉取、无分叉处理入口。
 - [ ] 用户亲自打开空间逐项点击确认手感（探针/沙箱非用户身份无法代替）。
 
 ## 7. 已知坑（实测）
@@ -546,7 +546,7 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 8. 把某个用户的业务结构当通用方案照抄（人物管理、运营层、固定主题清单）→ 核心只保留逐层记忆，其余按新用户实际需求增减。
 9. 授权正则否定词优先：`用户[^，。；]*授权` 会匹配「用户未授权」，否定词（未授权/没有授权/未经授权）必须最先检查并直接判未授权；状态文件字段进 Python 一律走 sys.argv 传参，禁止字符串拼接进 `python3 -c` 代码。
 10. 历史/统计按每次发送计数、恢复只恢复单条 → 以 session_id 为基准建模：发送是会话下的轮次，历史与统计按会话，恢复恢复整段会话。
-11. 落盘只靠离开事件 → 页面被杀/keepalive 丢失时队列永远滞留；滞留超 2 分钟轮询落盘兜底（refreshMemory mode=auto 预留外部定时调用、默认无调用方，被调用时强制落盘）。自动刷新导入失败静默 → 快照悄悄变旧；失败必须持久化显示并唤醒兜底。回执 note 不校验 → 假成功；note 契约（backups/<name>.bak / 新建标记 / no-op 文案）服务端校验，缺失按失败重试。恢复已删除文件用 sha256("") 当 base → 与空文件混淆被拒重建；base 必须是「不存在」（baseHash="" + 标记）。删重复行用「全文无此行」校验 → 副本语义下假失败/假成功；按出现次数回读计数。路由指向静态清单外还以为会收录 → 三边清单（pathPolicy/采集器/落盘脚本）不一致或清单外一律不收，扩清单三边同批改。check_update 读旧 origin/main、做祖先/分叉判定、或把 inconclusive/needs_deploy_stamp 报成有更新/已最新 → 都是误报；只比对不同，无法判定就明说。空间按钮直接 pull → 沙箱无凭据、绕过本地改动备份；按钮只转交预填指令到主聊天，按 §8 执行。L0 常驻文件（root 所有）指望落盘脚本写 → Operation not permitted、队列反复重试；脚本回执 errorCode=permission，派发改走文件工具直接落盘（备份+回读+note 契约不变），冲突 errorCode=conflict 永不强写。备份保留默认自动删 → 删用户备份成静默默认；默认关只报告，opt-in 显式启用才删。`*.tsbuildinfo` 已 gitignore 且本地未跟踪，但远端若已有旧副本，快照式推送不支持删除文件——远端删除需单独操作（有删除权限的凭据/网页端），不要以为本地 untrack 就等于远端没了。
+11. 落盘只靠离开事件 → 页面被杀/keepalive 丢失时队列永远滞留；滞留超 2 分钟轮询落盘兜底（refreshMemory mode=auto 预留外部定时调用、默认无调用方，被调用时强制落盘）。自动刷新导入失败静默 → 快照悄悄变旧；失败必须持久化显示并唤醒兜底。回执 note 不校验 → 假成功；note 契约（backups/<name>.bak / 新建标记 / no-op 文案）服务端校验，缺失按失败重试。恢复已删除文件用 sha256("") 当 base → 与空文件混淆被拒重建；base 必须是「不存在」（baseHash="" + 标记）。删重复行用「全文无此行」校验 → 副本语义下假失败/假成功；按出现次数回读计数。路由指向静态清单外还以为会收录 → 三边清单（pathPolicy/采集器/落盘脚本）不一致或清单外一律不收，扩清单三边同批改。check_update 读旧 origin/main、做祖先/分叉判定、或把 inconclusive/needs_deploy_stamp 报成有更新/已最新 → 都是误报；只比对不同，无法判定就明说。空间按钮直接 pull → 沙箱无凭据、绕过本地改动备份；按钮只转交预填指令到主聊天，按 §8 执行。L0 常驻文件（root 所有）指望落盘脚本写 → Operation not permitted、队列反复重试；脚本回执 errorCode=permission，派发改走文件工具直接落盘（备份+回读+note 契约不变），冲突 errorCode=conflict 永不强写。备份保留默认自动删 → 删用户备份成静默默认；默认关只报告，opt-in 显式启用才删。`*.tsbuildinfo` / `.tsbuildinfo.*` 已 gitignore（新生成的构建产物不入仓），但存量被跟踪的副本（如 `space/server/.tsbuildinfo.server`）与远端旧副本不会自动消失，快照式推送不支持删除文件——取消跟踪/远端删除需单独操作（`git rm --cached`、有删除权限的凭据/网页端），不要以为加了 gitignore 就等于没了。
 12. 只建空间就以为部署完成 → 仓库文件不会自安装：skill、钩子、审计脚本、AGENTS 规则都是独立部署步骤，空间建好只是第 0 步加五步之一；以 §6 清单为完成门，缺项只许报告「空间已建、方案未装完」。
 
 ---
@@ -555,7 +555,7 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 
 ## 8. 主聊天更新 runbook（拉取 / 合并 / 回滚 / 增量部署）
 
-适用：空间「关于」显示「有更新」、用户点「去主聊天更新」携带预填提示词到主聊天时（或用户直接在主聊天要求更新）。空间只检查与转交指令，以下步骤由有真实文件权限的 Muse 在主聊天执行；用户点击即授权执行，不再先报告清单等二次确认。目标：引入远端新内容，同时保证本地修改不变、绝不覆盖记忆数据。
+适用：空间「关于」显示「有更新」、用户点「复制更新提示词」粘贴到主聊天携带预填提示词到主聊天时，或复制卡片提示词粘贴到主聊天发送时（或用户直接在主聊天要求更新）。空间只检查并提供提示词，以下步骤由有真实文件权限的 Muse 在主聊天执行；粘贴提示词后主聊天先只读核查并展示变更清单（文件变更、本地改动保留方案、冲突、备份计划、不动数据清单），停下等用户确认；确认后才备份并部署、验证后汇报。目标：引入远端新内容，同时保证本地修改不变、绝不覆盖记忆数据。
 
 1. **复核**：运行 `python3 ~/workspace/memory-tools/check_update.py` 确认本地与远端仍不同并记下本地/远端 SHA；已相同只报告已是最新并结束；无法判定（无网络/远端不可达）如实报告停手。缺版本戳先按 §5 第 0 步补写再比对。
 2. **备份本地改动**：动手前完整备份——克隆的未提交改动另存 patch/拷贝、本地独有提交记 SHA 并建备份分支或 bundle；将被覆盖的已部署文件（`~/workspace/memory-tools/` 七脚本、钩子脚本、skill、空间源码）先备份到备份目录并列明位置。备份失败停手报告，绝不直接丢弃本地改动。
@@ -565,7 +565,7 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 6. **更新版本戳**：部署成功后原子写 `~/workspace/memory-tools/scheme-version.json`，格式固定 `{"version":1,"commit":"<远端SHA>","deployedAt":"<当前 ISO8601 时间>","source":"clone 或 archive（按实际来源）"}`；旧格式版本戳就此迁移为规范格式。
 7. **验证**：跑仓库测试（`space` 下 `bun run typecheck` 与 `bun test tests/`、`python3 -m unittest discover -s space/tests`）、审计 `memory_audit.py`（退出码 0）、七脚本逐个可运行、5 个钩子逐个 dry-run、复跑 `check_update.py` 确认本地与远端已相同（或说明本地领先的提交）、空间 `getAbout` 显示已是最新、`getOverview` 实测真实数据。任一失败先用第 2 步备份回滚被覆盖文件并如实报告，不带病宣称完成。
 8. **回滚**：代码回滚用 `git revert` 合并提交或切回更新前 commit 后按第 4 步反向增量部署旧版脚本/钩子/skill（用第 2 步备份恢复已部署文件）；钩子异常先停用对应钩子再回滚；记忆数据从未被部署触碰，无需回滚，若误触用备份目录恢复并报告。回滚后重跑第 7 步并报告回滚到哪个版本、哪些文件恢复。
-9. **汇报与推送**：汇报更新前/后版本、备份位置、merge/部署了什么、冲突与保留本地改动的清单、记忆数据未动、版本戳已更新、测试与审计结果。本地合并提交如需推送等用户另行确认，不自行推送；推 `.github/workflows/ci.yml` 等 workflow 文件可能因 token 无 workflow 权限被拒——被拒时保留本地文件、改用有权限凭据或网页提交，并到远端 Actions 确认真实 run 后才宣称 CI 生效；`*.tsbuildinfo` 不跟踪、不要提交。
+9. **汇报与推送**：汇报更新前/后版本、备份位置、merge/部署了什么、冲突与保留本地改动的清单、记忆数据未动、版本戳已更新、测试与审计结果。本地合并提交如需推送等用户另行确认，不自行推送；`.github/workflows/ci.yml` 已随仓库跟踪；推送 workflow 文件可能因 token 无 workflow 权限被拒——被拒时保留本地文件、改用有权限凭据或网页提交，并到远端 Actions 确认真实 run 后才宣称 CI 生效（文件在仓库里不等于远端 CI 已运行）；`*.tsbuildinfo` / `.tsbuildinfo.*` 已 gitignore、新生成的不提交，存量被跟踪的副本（如 `space/server/.tsbuildinfo.server`）取消跟踪/删除需单独操作。
 
 ### 空间源码与 skill 复用
 
@@ -576,9 +576,9 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 
 - 依赖锁定：`space/bun.lock` 已随仓库提交（在 Muse 宿主机上 `cd space && bun install --lockfile-only` 生成）；换机/更新依赖后重新生成并同批提交。注意 lockfile 里 `@hatch/space-sdk` 一条记录的是宿主机绝对路径（见下），其余依赖版本由 lockfile 锁定。
 - `@hatch/space-sdk` 绝对路径依赖：`space/package.json` 里是 `file:/opt/hatch/skills/spaces/ts-runtime/dist/space-sdk.tgz`（无 semver；tarball 内实际版本 0.21.1，lockfile 记其 sha512，见 §4.9），只在 Muse 宿主机上存在，公开 CI 与他人机器上装不上。替换办法（二选一，不要把大文件擅自 vendor 进仓库前先确认体积与授权）：①vendored——把 tarball 放到仓库内如 `space/vendor/space-sdk.tgz`，依赖改相对路径 `file:./vendor/space-sdk.tgz`，并在 CI 恢复真实 install/typecheck/build；②相对路径指向本机 SDK 拷贝——把 tarball 拷到克隆旁固定位置，依赖改 `file:../space-sdk.tgz` 之类相对路径。改完重跑 `bun install --lockfile-only` 更新 lockfile。
-- 常用脚本（`space/package.json`）：`bun run typecheck` = 对 client 与 server 两套 tsconfig 跑 `tsc --noEmit`（只查类型不产出）；`bun run test` = `bun test tests/`（pathPolicy 行为单测 import 服务端模块，actions/client/privileged 以源码钉子覆盖）。`build`/`build:client`/`build:server` 脚本定义虽在 package.json 里，但**不是部署命令**：client 只能由平台空间流水线构建发布（§4.9），本机跑 build 不上线、缺 SDK 还会失败，不要写进部署/更新步骤。
-- CI：`.github/workflows/ci.yml` 已在本地仓库存在，跑 Python unittest（`space/tests`，无 py 测试时跳过并明示）、shipped Python 工具语法检查、TS 单测；install/typecheck/build 在 SDK tarball 不可用的环境里容错跳过并打 warning（不是假绿），宿主机或 vendored 后自动真跑。注意：推送 `.github/workflows/` 下文件可能受 workflow 权限限制（token 无 workflow scope 时远端拒绝该文件），文件在本地存在不等于 CI 已在远端运行——推送后必须到远端 Actions 确认有真实 run 才能宣称 CI 生效；被拒时保留本地文件，改用有 workflow 权限的凭据或网页端提交，不要删文件假装没这回事。
-- 已提交的构建产物已取消跟踪：`.tsbuildinfo.*` 用 `git rm --cached` 只取消跟踪不删本地文件，根 `.gitignore` 覆盖 `node_modules/`、`.bun-cache/`、`dist/`、`*.tsbuildinfo`，tsbuildinfo 不跟踪（本地生成文件，勿提交）；`space/server/.generated/` 是构建生成物（可重建）已入 `.gitignore`，但存量文件仍被 git 跟踪，待构建流水线能在 CI 重建后再 `git rm --cached` 取消跟踪。
+- 常用脚本（`space/package.json`，以其实际脚本为准）：类型检查统一用 `bun run typecheck`（在 `space/` 下跑；脚本内部是对 client 与 server 两套 tsconfig 跑 `bun x tsc --noEmit`，只查类型不产出）——不要裸跑 `tsc`/`bunx tsc` 或只查一套 tsconfig，口径与 CI 的 typecheck 步骤一致；`bun run test` = `bun test tests/`（pathPolicy 行为单测 import 服务端模块，actions/client/privileged 以源码钉子覆盖）。`build`/`build:client`/`build:server` 脚本定义虽在 package.json 里，但**不是部署命令**：client 只能由平台空间流水线构建发布（§4.9），本机跑 build 不上线、缺 SDK 还会失败，不要写进部署/更新步骤。
+- CI：`.github/workflows/ci.yml` 已随仓库跟踪（不是只有本地一份），跑 Python unittest（`space/tests`，无 py 测试时跳过并明示）、shipped Python 工具语法检查、TS 单测；install/typecheck/build 在 SDK tarball 不可用的环境里容错跳过并打 warning（不是假绿），宿主机或 vendored 后自动真跑。注意：推送 `.github/workflows/` 下文件可能受 workflow 权限限制（token 无 workflow scope 时远端拒绝该文件），文件在仓库里不等于 CI 已在远端运行——推送后必须到远端 Actions 确认有真实 run 才能宣称 CI 生效；被拒时保留本地文件，改用有 workflow 权限的凭据或网页端提交，不要删文件假装没这回事。
+- 构建产物不入仓：根 `.gitignore` 覆盖 `node_modules/`、`.bun-cache/`、`dist/`、`*.tsbuildinfo`、`.tsbuildinfo.*`，新生成的 tsbuildinfo 不会被跟踪（本地生成文件，勿提交）；存量仍被 git 跟踪的 `space/server/.tsbuildinfo.server` 需单独 `git rm --cached` 取消跟踪（只取消跟踪不删本地文件），在此之前不要宣称 tsbuildinfo 已全部 untrack；`space/server/.generated/` 是构建生成物（可重建）已入 `.gitignore`，但存量文件仍被 git 跟踪，待构建流水线能在 CI 重建后再 `git rm --cached` 取消跟踪。
 - `space/client/src/App.tsx` 体量拆分评估（后置，不强拆）：单文件数千行，含面板/详情/备份/白名单/弹窗等全部视图与大量共享状态（导航栈、热合并、写队列补丁）。强拆需先抽共享 hooks 与类型、逐视图迁移并逐项回归移动端与热更新行为，风险与收益不成比例；结论是后置——待下一次大改 UI 时按视图分文件（panel/detail/backup/whitelist/dialog）顺带拆，本轮只做小改（flush 去重、只读口径文案）。
 
 ## 性能与 token 优化

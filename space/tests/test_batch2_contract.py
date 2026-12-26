@@ -234,8 +234,8 @@ class SpaceSourcePinTest(unittest.TestCase):
     def test_no_two_step_pull_or_divergence_actions(self):
         self.assertNotIn("pullUpdate", self.actions)
         self.assertNotIn("resolveDivergence", self.actions)
-        self.assertIn("requestMainChatUpdate", self.actions)
-        self.assertIn("去主聊天更新", self.client)
+        self.assertIn("getUpdatePrompt", self.actions)
+        self.assertIn("复制更新提示词", self.client)
         self.assertIn("有更新", self.client)
 
     def test_main_chat_prompt_preserves_local_and_memory(self):

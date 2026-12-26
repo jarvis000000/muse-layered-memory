@@ -158,6 +158,32 @@ class ApplyWriteQueueTest(unittest.TestCase):
         self.assertEqual(code, 0, r)
         self.assertEqual(target.read_text(), after + "later\n")
 
+    def test_delete_lines_adjacent_duplicates_same_batch_retry(self):
+        target = self.home / "memory/topics/a.md"
+        before = "keep1\n- dup line\n- dup line\nkeep2\n"
+        after = "keep1\nkeep2\n"
+        target.write_text(before, encoding="utf8")
+        # Both adjacent duplicates go in ONE stage. Each item's
+        # context names the other duplicate (prev/next), so after
+        # the delete neither item's prev/next pair sits adjacent in
+        # `after` — per-item context re-framing can never prove the
+        # deleted state. The retry must succeed on the exact
+        # afterHash match alone.
+        op = delete_lines_op([delete_stage(
+            "~/memory/topics/a.md", before, after,
+            [(2, "- dup line"), (3, "- dup line")])])
+        code, r = self.run_ops([op])
+        self.assertEqual(code, 0, r)
+        self.assertEqual(target.read_text(), after)
+        self.assertEqual(len(self.backups()), 1)
+        # Retry (e.g. receipt lost): current == afterHash -> already
+        # deleted success, file untouched, no second backup.
+        code, r = self.run_ops([op])
+        self.assertEqual(code, 0, r)
+        self.assertIn("已删除过 2 条", r["results"][0]["note"])
+        self.assertEqual(target.read_text(), after)
+        self.assertEqual(len(self.backups()), 1)
+
     def test_delete_lines_changed_file_conflict_untouched(self):
         target = self.home / "memory/topics/a.md"
         before = "keep1\n- dup line\nkeep2\n- dup line\nkeep3\n"
@@ -306,6 +332,14 @@ class ApplyWriteQueueTest(unittest.TestCase):
                                  "payloadJson": {"entries": few}}])
         self.assertEqual(code, 1, r)
         self.assertEqual(target.read_text(), before)
+        # force=false / a truthy non-boolean is not the deliberate-
+        # deletion marker: still refused, old file intact
+        for marker in (False, "true", 1):
+            code, r = self.run_ops([{"opId": 3, "kind": "whitelist-sync",
+                                     "payloadJson": {"entries": few,
+                                                     "force": marker}}])
+            self.assertEqual(code, 1, (marker, r))
+            self.assertEqual(target.read_text(), before)
 
     def test_whitelist_explicit_clear_and_backup(self):
         target = self._seed_whitelist(78)
@@ -322,6 +356,31 @@ class ApplyWriteQueueTest(unittest.TestCase):
                           / wl_backups[0]).read_text())
         self.assertEqual(bak["count"], 78)
         self.assertIn("backups/", r["results"][0]["note"])
+
+    def test_whitelist_force_drop_allowed_and_backup(self):
+        # Deliberate user deletion (single/multi-select removal or
+        # stale prune) carries force=true: a drop past half — even
+        # to empty — lands, with the old file backed up first.
+        target = self._seed_whitelist(78)
+        few = [{"hash": f"h{i}"} for i in range(10)]
+        code, r = self.run_ops([{"opId": 1, "kind": "whitelist-sync",
+                                 "payloadJson": {"entries": few,
+                                                 "force": True}}])
+        self.assertEqual(code, 0, r)
+        self.assertEqual(json.loads(target.read_text())["count"], 10)
+        wl_backups = [b for b in self.backups()
+                      if "restriction-whitelist" in b]
+        self.assertEqual(len(wl_backups), 1)
+        bak = json.loads((self.home / "workspace/memory-tools/backups"
+                          / wl_backups[0]).read_text())
+        self.assertEqual(bak["count"], 78)
+        # force=true down to zero (prune removed every stale entry)
+        self._seed_whitelist(78)
+        code, r = self.run_ops([{"opId": 2, "kind": "whitelist-sync",
+                                 "payloadJson": {"entries": [],
+                                                 "force": True}}])
+        self.assertEqual(code, 0, r)
+        self.assertEqual(json.loads(target.read_text())["count"], 0)
 
     def test_whitelist_normal_sync_backs_up_old(self):
         self._seed_whitelist(4)

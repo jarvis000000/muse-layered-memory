@@ -166,7 +166,9 @@ async function loadRuns(ctx: Ctx) {
   return rows.map((r) => {
     const queued = pushByRun.get(r.repushOfRunId ?? r.id);
     const pushState =
-      r.pushToMain !== 1
+      // Legacy update-main-chat handoffs are retired (copy-prompt
+      // flow now): never show them as still awaiting push.
+      r.kind === "update-main-chat" || r.pushToMain !== 1
         ? ("none" as const)
         : r.pushedToMain === 1 || queued?.status === "pushed"
           ? ("pushed" as const)
@@ -350,14 +352,16 @@ const EMPTY_OVERVIEW: z.infer<typeof overviewResponse> = {
     after the window import simply filters the entries out. */
 const RETIRED_CUSTOM_WINDOW_MS = 7 * 24 * 3600_000;
 
-/** Effective inventory scope from app_state (inventory_scope):
-    defaults minus removedDefaults plus the owner's custom additions
-    (plus retired customs inside the grace window, validation only).
-    Every path validation below (snapshot import, incremental import,
-    backup sourcePath, readFile/saveFile/…) passes this list to
-    pathPolicy so custom-added .md paths the collector now emits are
-    accepted instead of rejecting the whole snapshot; removedDefaults
-    never shrink import validation (a just-removed default file still
+/** Validation scope from app_state (inventory_scope): defaults
+    minus removedDefaults plus the owner's custom additions, PLUS
+    retired customs inside the grace window. Import/read validation
+    only (snapshot import, incremental import, backup sourcePath,
+    readFile/search/whitelist-add): retiredCustom exists solely so a
+    just-deleted custom entry's files keep importing/displaying for
+    the grace window — it never grants write permission. Write entry
+    points (saveFile/deleteFile/deleteRestrictionLines) must use
+    loadWritableScopeEntries below instead. removedDefaults never
+    shrink import validation (a just-removed default file still
     imports, then disappears from the next collection) but DO shrink
     writability (removedDefaultWriteError, matching apply script). */
 async function loadEffectiveScopeEntries(
@@ -379,6 +383,21 @@ async function loadEffectiveScopeEntries(
     });
   }
   return entries;
+}
+
+/** Current writable scope: static defaults not removed plus
+    state.added — NO retiredCustom grace entries. This (together
+    with removedDefaultWriteError, which shrinks the static side)
+    is the only scope save/delete/delete-lines may authorize
+    against: deleting a custom盘点 entry immediately revokes
+    writability for its files, even while they still import and
+    display under the validation scope above. Re-adding the entry
+    in 「盘点范围」 restores writability. */
+async function loadWritableScopeEntries(
+  ctx: Ctx,
+): Promise<EffectiveScopeEntry[]> {
+  const state = await loadInventoryScopeState(ctx);
+  return effectiveInventoryScope(state.added, state.removedDefaults);
 }
 
 /** Writability gate for removed defaults: collection (collector)
@@ -1061,10 +1080,22 @@ async function cancelPendingWriteOps(ctx: Ctx, dedupeKey: string): Promise<void>
 /**
  * Enqueue one real-home write. Same dedupeKey pending/failed op is
  * replaced in place (latest state wins; callers pre-merge accumulative
- * payloads like delete-lines). An identical payload applied within the
- * last 30 minutes is skipped, so snapshot stores that re-enqueue the
- * same whitelist/mirror state never wake AI in a loop. A change made
- * while the same op is flushing becomes a new pending op.
+ * payloads like delete-lines); an identical pending payload is left
+ * untouched (no new op, no updatedAt churn). An identical payload
+ * applied within the last 30 minutes is skipped, so snapshot stores
+ * that re-enqueue the same mirror/setting state never wake AI in a
+ * loop — EXCEPT save-file/delete-file, which are explicit owner
+ * actions on a file whose on-disk state may have changed since the
+ * identical payload landed (re-save after an external revert,
+ * re-delete after a recreate): those always enqueue and let the
+ * apply script's baseHash check arbitrate. whitelist-sync goes
+ * further: its payload is content-addressed (deterministic
+ * settingId/setAt), so when the LATEST done op already carries the
+ * identical payload the state on disk is already this state and no
+ * new pending op is added, however long ago it landed (a rollback
+ * still lands, because the intervening different state is then the
+ * latest done op). A change made while the same op is flushing
+ * becomes a new pending op.
  */
 async function enqueueWriteOp(
   ctx: Ctx,
@@ -1081,12 +1112,59 @@ async function enqueueWriteOp(
     .limit(20);
   const now = new Date();
   const kind = op.kind;
+  // whitelist-sync identity is its content-addressed settingId, not
+  // the full payload hash: the force/all anti-wipe markers are
+  // authorization for one intentional deletion, not part of the
+  // state, so the same entries with and without a marker are the
+  // same state for dedupe (and a queued marker must never be lost
+  // by a later unmarked re-enqueue of the identical entries).
+  const whitelistField = (json: string, field: string): unknown => {
+    try {
+      const parsed = JSON.parse(json) as Record<string, unknown>;
+      return parsed?.[field];
+    } catch {
+      return undefined;
+    }
+  };
+  const newSettingId =
+    kind === "whitelist-sync"
+      ? whitelistField(payloadJson, "settingId")
+      : undefined;
+  const sameWhitelistState = (r: WriteOpRow): boolean =>
+    kind === "whitelist-sync" &&
+    typeof newSettingId === "string" &&
+    newSettingId !== "" &&
+    whitelistField(r.payloadJson, "settingId") === newSettingId;
+  const newHasMarker =
+    whitelistField(payloadJson, "force") === true ||
+    whitelistField(payloadJson, "all") === true;
   const flushingSame = rows.find(
-    (r) => r.status === "flushing" && r.payloadHash === payloadHash,
+    (r) =>
+      r.status === "flushing" &&
+      (r.payloadHash === payloadHash ||
+        (sameWhitelistState(r) &&
+          // A marker upgrade while flushing still queues behind it.
+          (!newHasMarker ||
+            whitelistField(r.payloadJson, "force") === true ||
+            whitelistField(r.payloadJson, "all") === true))),
   );
   if (!flushingSame) {
     const existing = rows.find((r) => r.status === "pending" || r.status === "failed");
-    if (existing) {
+    if (
+      existing &&
+      ((existing.status === "pending" &&
+        existing.payloadHash === payloadHash) ||
+        (sameWhitelistState(existing) &&
+          // Same entries already queued/failed: keep that op (and
+          // its marker) unless this enqueue upgrades it with a
+          // force/all marker the queued op lacks.
+          !(newHasMarker &&
+            whitelistField(existing.payloadJson, "force") !== true &&
+            whitelistField(existing.payloadJson, "all") !== true)))
+    ) {
+      // Identical state already queued: keep the original op (and
+      // its enqueue time) instead of replacing it in place.
+    } else if (existing) {
       await db
         .update(schema.writeQueue)
         .set({
@@ -1104,19 +1182,32 @@ async function enqueueWriteOp(
     } else {
       // Identical state landed within the last 30 minutes = real file
       // already holds it; skip (otherwise every snapshot store /
-      // whitelist page open would wake AI on leave for a no-op
-      // rewrite). Older done rows must NOT dedupe: a rollback
+      // page open would wake AI on leave for a no-op rewrite).
+      // Older done rows must NOT dedupe in general: a rollback
       // (add -> remove -> re-add, toggle off -> on) reproduces an old
       // payload exactly, and swallowing it leaves UI and disk split.
-      // State-type payloads additionally carry a unique
-      // settingId/setAt, so their rollbacks never hash-collide at all.
+      // Setting-type payloads (evidence-card / inventory-scope /
+      // hook-toggle) additionally carry a unique settingId/setAt, so
+      // their rollbacks never hash-collide at all. Two exceptions:
+      // save-file/delete-file never recentDone-dedupe (explicit owner
+      // action; on-disk state may differ from when the identical
+      // payload landed), and whitelist-sync dedupes against the
+      // latest done op regardless of age (content-addressed payload;
+      // identical to the last landed state = already on disk).
       const DEDUPE_WINDOW_MS = 30 * 60 * 1000;
-      const recentDone = rows.find((r) => {
-        if (r.status !== "done" || r.payloadHash !== payloadHash) return false;
-        const doneAt = (r.appliedAt ?? r.updatedAt)?.getTime() ?? 0;
-        return now.getTime() - doneAt < DEDUPE_WINDOW_MS;
-      });
-      if (!recentDone) {
+      const recentDone =
+        kind === "save-file" || kind === "delete-file"
+          ? undefined
+          : rows.find((r) => {
+              if (r.status !== "done" || r.payloadHash !== payloadHash)
+                return false;
+              const doneAt = (r.appliedAt ?? r.updatedAt)?.getTime() ?? 0;
+              return now.getTime() - doneAt < DEDUPE_WINDOW_MS;
+            });
+      const latestDone = rows.find((r) => r.status === "done");
+      const whitelistAlreadyLanded =
+        !!latestDone && sameWhitelistState(latestDone);
+      if (!recentDone && !whitelistAlreadyLanded) {
         await db.insert(schema.writeQueue).values({
           kind,
           dedupeKey: op.dedupeKey,
@@ -1839,7 +1930,7 @@ async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>>
           : null,
         pollIntervalSecs: 3600,
         triggerDesc:
-          "每小时纯脚本轮询 · 每天（Asia/Shanghai）首次轮询正式检查一次 · 跑 check_update.py 只比对本地与远端是否不同（不同即有更新），有更新才唤醒 Muse 提示到空间「关于」点「去主聊天更新」、永不自动拉取，无更新或无法判定静默零 AI",
+          "每小时纯脚本轮询 · 每天（Asia/Shanghai）首次轮询正式检查一次 · 跑 check_update.py 只比对本地与远端是否不同（不同即有更新），有更新才唤醒 Muse 提示到空间「关于」复制更新提示词、粘贴到主聊天更新，永不自动拉取、永不自动派发，无更新或无法判定静默零 AI",
         scriptPath: "~/hooks/scripts/memory-repo-update-check.sh",
         extraPaths: [
           "~/workspace/memory-tools/check_update.py",
@@ -2328,10 +2419,32 @@ const whitelistItemOut = z.object({
  * the UI patches in place — no reload, no per-operation wake.
  * syncOk now means "queued for landing"; the header queue status
  * shows 待落盘 N 项 until the flush receipts.
+ *
+ * The payload is CONTENT-ADDRESSED: entries are sorted
+ * deterministically and settingId/setAt are derived from the
+ * entries' content hash, never from a random UUID / wall clock.
+ * Re-enqueueing the identical state (opening the whitelist page,
+ * a snapshot store, a no-op prune) therefore produces the identical
+ * settingId, and enqueueWriteOp adds no new pending op when that
+ * state is already queued or was the last state landed. A rollback
+ * (add -> remove -> re-add) still lands: the intervening state is
+ * then the queued/latest-landed one, so the restored state differs
+ * from it.
+ *
+ * Anti-wipe markers: apply_write_queue.py refuses a sudden count
+ * drop (old > 0, new < old/2 — the empty-DB export guard) unless
+ * the payload carries a marker. Callers pass force=true only for a
+ * server-verified intentional deletion in the same request (owner
+ * removed selected entries, or stale-prune actually pruned
+ * records: removed/pruned > 0), and all=true only for the explicit
+ * UI "clear all" that actually removed entries. An unmarked
+ * empty/shrunken export (page open, snapshot store, add, migration)
+ * stays blocked by the guard; markers are never inferred from the
+ * resulting count alone.
  */
 async function enqueueWhitelistSync(
   ctx: Ctx,
-  opts?: { all?: boolean },
+  opts?: { force?: boolean; all?: boolean },
 ): Promise<{
   syncOk: boolean;
   syncError: string;
@@ -2344,26 +2457,41 @@ async function enqueueWhitelistSync(
     .from(schema.restrictionWhitelist)
     .orderBy(desc(schema.restrictionWhitelist.addedAt))
     .limit(2000);
+  // Full line text, never truncated: the hook matches by hash
+  // (primary) or by path + whitespace-normalized snippet, and a
+  // 500-char slice silently broke long lines on the hook side.
+  // Sorted by hash/path/line so the content hash below is stable
+  // regardless of DB row order (addedAt ties included).
+  const entries = rows
+    .map((r) => ({
+      hash: r.hash,
+      path: r.path,
+      line: r.lineNo,
+      snippet: r.snippet,
+    }))
+    .sort(
+      (a, b) =>
+        a.hash.localeCompare(b.hash) ||
+        a.path.localeCompare(b.path) ||
+        a.line - b.line,
+    );
+  const contentHash = await sha256Hex(JSON.stringify(entries));
+  // Deterministic setAt from the same content hash (a stable stamp
+  // in 2015–2025, not a wall-clock claim; the apply script writes
+  // the file's real updatedAt itself).
+  const setAt = new Date(
+    Date.UTC(2015, 0, 1) +
+      (parseInt(contentHash.slice(0, 12), 16) %
+        (10 * 365.25 * 24 * 3600_000)),
+  ).toISOString();
   const writeQueue = await enqueueWriteOp(ctx, {
     kind: "whitelist-sync",
     dedupeKey: "whitelist-sync",
     payload: {
-      // Full line text, never truncated: the hook matches by hash
-      // (primary) or by path + whitespace-normalized snippet, and a
-      // 500-char slice silently broke long lines on the hook side.
-      entries: rows.map((r) => ({
-        hash: r.hash,
-        path: r.path,
-        line: r.lineNo,
-        snippet: r.snippet,
-      })),
-      // Unique per enqueue (same rollback reason as
-      // evidence-card-setting): add -> remove -> re-add must land.
-      settingId: crypto.randomUUID(),
-      setAt: new Date().toISOString(),
-      // Only the explicit UI "clear all" may wipe a large whitelist;
-      // apply_write_queue.py refuses a sudden count drop otherwise
-      // (empty-DB export guard).
+      entries,
+      settingId: `whitelist-${contentHash}`,
+      setAt,
+      ...(opts?.force ? { force: true } : {}),
       ...(opts?.all ? { all: true } : {}),
     },
     summary: `同步限制文案白名单到旁聊钩子文件（共 ${rows.length} 条）`,
@@ -2517,8 +2645,11 @@ async function pruneStaleWhitelist(
   // Enqueue the hook-JSON write (batched on leave); the client patches
   // its count in place, page never reloads. Migration also syncs: the
   // hook file must carry the full-line hash/snippet, not the legacy
-  // truncated pair.
-  const sync = await enqueueWhitelistSync(ctx);
+  // truncated pair. An actual prune is a verified intentional
+  // deletion, so it carries force=true past the anti-wipe guard
+  // (a mass stale-prune may legitimately drop the count by more
+  // than half); migration alone never does.
+  const sync = await enqueueWhitelistSync(ctx, { force: pruned > 0 });
   return { pruned, migrated, syncOk: sync.syncOk, syncError: sync.syncError };
 }
 
@@ -2567,6 +2698,10 @@ async function enqueuePendingPush(
   run: TaskRunRow,
   summary: string,
 ): Promise<PendingPushRow | null> {
+  // update-main-chat was the old auto-dispatch handoff; updates now
+  // go through the copy-prompt flow in About and must never be
+  // queued for automatic execution in the main chat again.
+  if (run.kind === "update-main-chat") return null;
   if (run.pushToMain !== 1 || run.pushedToMain === 1 || !summary.trim()) return null;
   const db = ctx.db<typeof schema>();
   const kindLabel = KIND_LABELS[run.kind] ?? run.kind;
@@ -2846,7 +2981,13 @@ async function claimablePushes(ctx: Ctx): Promise<PendingPushRow[]> {
     .from(schema.pendingPushes)
     .orderBy(schema.pendingPushes.id)
     .limit(100);
-  return rows.filter((r) => r.status !== "pushed");
+  // Legacy update-main-chat rows (queued by the removed auto-
+  // dispatch handoff) are never claimable: the mirror excludes
+  // them, the hook stays silent for them, and the owner updates by
+  // copying the prompt from About instead.
+  return rows.filter(
+    (r) => r.status !== "pushed" && r.kind !== "update-main-chat",
+  );
 }
 
 /* Mirror channel: queue changes enqueue a pending-mirror write op;
@@ -2875,6 +3016,7 @@ async function sweepPendingPushes(ctx: Ctx) {
       .filter(
         (r) =>
           r.kind !== "repush" &&
+          r.kind !== "update-main-chat" &&
           r.pushToMain === 1 &&
           r.pushedToMain !== 1 &&
           r.status !== "running" &&
@@ -3037,15 +3179,16 @@ async function loadImagePreviewRow(ctx: Ctx, path: string) {
    - no clone (ordinary default): deploy-stamp commit vs remote main.
    Different = 有更新 (local ahead / diverged included — no ancestry
    verdict, no divergence state machine). The space never pulls,
-   merges or deploys: when an update exists the About card shows
-   「去主聊天更新」, which hands a prefilled update prompt to the
-   main chat through the existing pending-push channel (the space
-   SDK has no navigate-to-chat API; pending-push + the per-minute
-   mirror hook is the existing wake mechanism). Muse in the main
-   chat then pulls/merges and incrementally deploys, backing up
-   local changes and preserving them, never overwriting memory
-   data. checkUpdate only checks (wakes Muse to run
-   check_update.py and write the verdict back).
+   merges or deploys, and never auto-dispatches an update to the
+   main chat (the old pending-push handoff is removed): when an
+   update exists the About card offers 「复制更新提示词」 and
+   guides the owner to paste it into the main chat themselves.
+   The prompt makes Muse first show the change list and wait for
+   the owner's confirmation there; only then back up, pull/merge
+   and incrementally deploy, preserving local changes and never
+   overwriting memory data, then verify and report. checkUpdate
+   only checks (wakes Muse to run check_update.py and write the
+   verdict back).
    Deploy stamp canonical schema (script / dispatch / guide agree):
    ~/workspace/memory-tools/scheme-version.json
      {"version":1,"commit":"<SHA>","deployedAt":"<ISO8601>",
@@ -3348,7 +3491,7 @@ async function startUpdateCheckWake(ctx: Ctx): Promise<{
       "用户在「记忆管理」空间的「关于」卡片点了「检查更新」。不要给用户发聊天消息，不要拉取/合并/部署任何更新，只做检查并回写。判定口径只有一个：本地与远端是否不同（有克隆比 HEAD、无克隆比版本戳 commit），不同 = 有更新，不做祖先/分叉判定。",
       `运行 python3 ${UPDATE_CHECK_SCRIPT}（无参数即可：脚本自己判定有无克隆，输出一行 JSON：local/remote/update_available/clone_exists/needs_deploy_stamp/inconclusive/mode/status/stamp/error，其中 stamp 是归一化版本戳 {version,commit,deployedAt,source} 或 null）。脚本缺失或运行失败时如实回写 inconclusive=true、updateAvailable=null 与原因，不要编造版本。`,
       `然后调用 saveUpdateCheckResult 动作回写（runId=${run.id}，sessionId=${sessionId}，token=${token}）：localVersion=脚本 local（无则空）、remoteVersion=脚本 remote（无则空）、updateAvailable=脚本 update_available（inconclusive 时传 null）、cloneExists=脚本 clone_exists、needsDeployStamp=脚本 needs_deploy_stamp、inconclusive=脚本 inconclusive、error=脚本 error、schemeVersion/schemeCommit/schemeDeployedAt/schemeSource 用脚本 stamp 原值（stamp 为 null 时 schemeVersion 传 0、其余传空）；message 一句话说明结论（已是最新/有更新/缺版本戳/无法判定及原因）。`,
-      `最后通过 saveTaskResult 写回任务记录（runId=${run.id}，sessionId=${sessionId}，token=${token}，summary 写清本地/远端版本与是否有更新；有更新也只报告，不要拉取——更新由用户点「去主聊天更新」后在主聊天执行）。`,
+      `最后通过 saveTaskResult 写回任务记录（runId=${run.id}，sessionId=${sessionId}，token=${token}，summary 写清本地/远端版本与是否有更新；有更新也只报告，不要拉取、不要自动派发更新——更新由用户在空间「关于」复制更新提示词、粘贴到主聊天后，先展示变更清单等用户确认再执行）。`,
     ].join("\n");
     const result = await ctx.agent.spawnTask(message, {
       expectsAction: "saveTaskResult",
@@ -3394,10 +3537,14 @@ async function startUpdateCheckWake(ctx: Ctx): Promise<{
   };
 }
 
-/** The prefilled main-chat update prompt. This text is the whole
-    update contract: pull/merge in the main chat, preserve local
-    changes, back up first, never overwrite memory data, rewrite
-    the stamp canonically, sync deployed copies, test, report. */
+/** The copy-paste main-chat update prompt. This text is the whole
+    update contract, in two phases the owner controls from the main
+    chat: (1) show the change list and WAIT for confirmation — no
+    pull/merge/deploy before that; (2) after confirmation, back up,
+    preserve local changes, never overwrite memory data, deploy
+    incrementally, verify, rewrite the stamp canonically, report.
+    The space only hands this text to the owner to copy; it never
+    dispatches it anywhere. */
 function buildMainChatUpdatePrompt(state: RepoUpdateState): string {
   const local =
     state.cloneExists === true
@@ -3405,108 +3552,49 @@ function buildMainChatUpdatePrompt(state: RepoUpdateState): string {
       : state.schemeCommit || state.localVersion || "未知（无版本戳）";
   const remote = state.remoteVersion || "未知";
   return [
-    `请更新记忆方案 muse-layered-memory（仓库 ${ABOUT_REPO_URL}）：空间「关于」检查显示本地与远端不同（本地 ${local}，远端 ${remote}），我点了「去主聊天更新」，请直接在主聊天执行更新，不要只报告清单等我再确认。`,
-    `1. 先复核：运行 python3 ${UPDATE_CHECK_SCRIPT} 确认仍不同并记下本地/远端 SHA；已相同则只报告已是最新并结束；无法判定（无网络/远端不可达）如实报告停手。`,
-    `2. 备份本地改动：动手前完整备份本地未提交改动与将被覆盖的已部署文件（克隆 ${ABOUT_CLONE_PATH} 的未提交改动另存 patch/拷贝、本地独有提交记 SHA 并建备份分支或 bundle；已部署的 ~/workspace/memory-tools/ 七脚本、钩子、skill、空间源码先备份到备份目录并列明位置），备份失败就停手报告。`,
-    `3. 拉取并引入新内容、保证本地修改不变：有本地克隆就 fetch 后 merge 远端 main（不用 rebase 改写本地历史，绝不 reset --hard/checkout 硬盖、绝不 force push）；冲突逐个解，本地部署相关改动（部署配置、本地适配、slug 替换、三边契约一致性）保留本地版并逐项报告保留了什么、远端改动如何兼容。无本地克隆就下载远端归档（${ABOUT_REPO_URL}/archive/<远端SHA>.tar.gz）到临时目录校验完整后增量部署：被覆盖文件先备份、检测到的本地改动默认保留不覆盖并逐项报告。`,
-    `4. 增量部署变更部分：工具脚本同步到 ~/workspace/memory-tools/、钩子脚本同步到 ~/hooks/scripts/（注册/启用状态不变）、skill 同步到 ~/workspace/custom-skills/memory-management/SKILL.md（保留本地 slug 替换）、空间源码同步到已部署空间副本（保留本地 slug/名称替换）并按平台方式重建/更新空间；AGENTS.md 规则只合并规则段、不整文件覆盖。`,
-    `5. 绝不覆盖记忆数据：~/MEMORY.md、~/memory/**、L0 文件、备份目录、白名单/授权哈希/基线、盘点范围与证据开关等用户数据与状态一律不动；模板与用户实际文件冲突时以用户文件为准、只报告差异。`,
-    `6. 更新版本戳：部署成功后原子写 ${SCHEME_VERSION_FILE}，格式固定 {"version":1,"commit":"<远端SHA>","deployedAt":"<当前 ISO8601 时间>","source":"clone 或 archive（按实际来源）"}；旧格式版本戳就此迁移为新格式。`,
-    `7. 验证：跑仓库测试（space 下 bun typecheck 与 bun test、python3 -m unittest discover -s space/tests）、python3 ~/workspace/memory-tools/memory_audit.py、复跑 check_update.py 确认本地与远端已相同（或说明本地领先的提交），空间 getAbout 显示已是最新；任一失败先用备份回滚被覆盖文件并如实报告，不要带病宣称完成。`,
-    `8. 汇报：更新前/后版本、备份位置、merge/部署了什么、冲突与保留本地改动的清单、记忆数据未动、版本戳已更新、测试与审计结果；本地合并提交如需推送等我另行确认，不要自行推送。`,
+    `请帮我更新记忆方案 muse-layered-memory（仓库 ${ABOUT_REPO_URL}）。我刚在记忆管理空间「关于」看到有更新（本地 ${local}，远端 ${remote}），把空间给的更新提示词复制到主聊天发给你。分两阶段做：先展示变更清单等我确认，我确认之前不要拉取合并、不要部署、不要覆盖任何文件。`,
+    ``,
+    `【第一阶段：只核查 + 展示变更清单，然后停下来等我确认】`,
+    `1. 复核现状：运行 python3 ${UPDATE_CHECK_SCRIPT} 确认本地与远端仍不同，记下本地/远端 SHA 与模式（有本地克隆比 HEAD、无克隆比版本戳）。已相同就只报告已是最新并结束；无法判定（无网络/远端不可达）如实报告原因并停手，不要猜版本。`,
+    `2. 摸清变更（只读获取远端信息，不动工作区与已部署文件）：有本地克隆 ${ABOUT_CLONE_PATH} 就只 fetch 远端 main（不 merge、不 checkout），列出本地..远端的提交清单与文件级变更（git log / diff --stat，并标出本地独有提交与未提交改动）；无本地克隆就把远端归档（${ABOUT_REPO_URL}/archive/<远端SHA>.tar.gz）下载到临时目录校验完整，与已部署副本逐文件比对，列出将新增/覆盖/删除的文件。`,
+    `3. 展示变更清单给我确认，至少包含：本地→远端版本；提交与文件变更概览（按工具脚本/钩子/skill/空间源码/文档分组）；将被覆盖的已部署文件清单；检测到的本地改动（未提交改动、本地独有提交、部署配置/slug 替换/本地适配）及逐项保留方案；预计冲突或拿不准的项；备份计划（备份什么、放哪里）；明确不动的记忆数据清单（见第 6 条）；部署后验证计划。清单展示完就停，等我在主聊天回复确认；我没确认或提出调整时不要进入第二阶段。`,
+    ``,
+    `【第二阶段：我确认后才执行】`,
+    `4. 先备份、验证备份再动手：完整备份本地未提交改动（patch + 未跟踪文件拷贝/清单）、本地独有提交（记 SHA 并建备份分支或 bundle），以及全部将被覆盖的已部署文件（~/workspace/memory-tools/ 脚本、~/hooks/scripts/ 钩子、skill、空间源码副本）到带时间戳的备份目录；回读校验备份完整并报告备份位置。任一备份失败就停手报告，不要带病更新。`,
+    `5. 引入新内容、保留本地修改：有本地克隆就 merge 远端 main（不用 rebase 改写本地历史，绝不 reset --hard / checkout 硬盖、绝不 force push）；冲突逐个解，本地部署相关改动（部署配置、本地适配、slug/名称替换、三边契约一致性）默认保留本地版并逐项报告保留了什么、远端改动如何兼容，拿不准的停下来问我、不要自行覆盖。无本地克隆就用第一阶段已校验的归档增量部署：被覆盖文件先备份，检测到的本地改动默认保留不覆盖并逐项报告。增量部署范围：工具脚本同步到 ~/workspace/memory-tools/、钩子脚本同步到 ~/hooks/scripts/（注册/启用状态不变）、skill 同步到 ~/workspace/custom-skills/memory-management/SKILL.md（保留本地 slug 替换）、空间源码同步到已部署空间副本（保留本地 slug/名称替换）并按平台方式重建/更新空间；AGENTS.md 只合并规则段、不整文件覆盖。`,
+    `6. 绝不覆盖记忆数据：~/MEMORY.md、~/memory/**、L0 常驻文件、备份目录、白名单/授权哈希/基线、盘点范围与证据开关等用户数据与状态一律不动；模板与我的实际文件冲突时以我的文件为准、只报告差异。`,
+    `7. 部署后验证，验证通过才写版本戳：跑仓库测试（space 下 bun run typecheck 与 bun test、python3 -m unittest discover -s space/tests）、python3 ~/workspace/memory-tools/memory_audit.py，并确认钩子注册/启用状态未被改动。任一验证失败：先用第 4 条备份回滚被覆盖文件、如实报告失败与回滚结果，不要写新版本戳、不要带病宣称完成。验证全部通过后，原子写版本戳 ${SCHEME_VERSION_FILE}，格式固定 {"version":1,"commit":"<远端SHA>","deployedAt":"<当前 ISO8601 时间>","source":"clone 或 archive（按实际来源）"}（旧格式版本戳就此迁移）；再复跑 check_update.py 确认本地与远端已相同（或说明本地领先的提交），并确认空间「关于」显示已是最新。`,
+    `8. 汇报：更新前/后版本、备份位置、实际 merge/部署了什么、冲突与保留本地改动的清单、记忆数据未动的确认、版本戳已更新、测试/审计/check_update 结果。本地合并提交如需推送等我另行确认，不要自行推送。`,
   ].join("\n");
 }
 
-/** Hand the update prompt to the main chat via the pending-push
-    queue (existing wake mechanism). Deduped per remote SHA while
-    a previous handoff is still unclaimed. Returns the prompt so
-    the client can also show/copy it immediately. */
-async function enqueueMainChatUpdate(ctx: Ctx): Promise<{
+/** Return the copy-paste update prompt when (and only when) the
+    last check shows an update. Pure read: creates no run, no
+    pending-push row, no mirror write, no wake — the owner copies
+    the text into the main chat themselves. */
+async function loadMainChatUpdatePrompt(ctx: Ctx): Promise<{
   ok: boolean;
   prompt: string;
-  pushId: number;
-  alreadyQueued: boolean;
   error: string;
 }> {
   const state = await loadRepoUpdateState(ctx);
-  const prompt = buildMainChatUpdatePrompt(state);
   if (state.status === "inconclusive" || state.updateAvailable === null) {
     return {
-      ok: false, prompt, pushId: 0, alreadyQueued: false,
-      error: "上次检查无法判定（无网络/远端不可达），不能转交更新；请先点「检查更新」重试判定。方案本体功能不受影响。",
+      ok: false,
+      prompt: "",
+      error:
+        "上次检查无法判定（无网络/远端不可达），暂不提供更新提示词；请先点「检查更新」重试判定。方案本体功能不受影响。",
     };
   }
   if (state.updateAvailable !== true && state.status !== "update-available") {
     return {
-      ok: false, prompt, pushId: 0, alreadyQueued: false,
-      error: "当前未显示有更新（本地与远端相同或尚未检查）；先点「检查更新」，显示有更新后再去主聊天更新。",
+      ok: false,
+      prompt: "",
+      error:
+        "当前未显示有更新（本地与远端相同或尚未检查）；先点「检查更新」，显示有更新后再复制更新提示词。",
     };
   }
-  const db = ctx.db<typeof schema>();
-  const pending = (await claimablePushes(ctx)).filter(
-    (p) => p.kind === "update-main-chat",
-  );
-  const dup = pending.find(
-    (p) => state.remoteVersion && p.summary.includes(state.remoteVersion),
-  );
-  if (dup) {
-    await enqueuePendingMirror(ctx);
-    await maybeAutoFlushWriteQueue(ctx);
-    return { ok: true, prompt, pushId: dup.id, alreadyQueued: true, error: "" };
-  }
-  const sessionId = crypto.randomUUID();
-  const now = new Date();
-  const [run] = await db
-    .insert(schema.taskRuns)
-    .values({
-      kind: "update-main-chat",
-      sessionId,
-      input: "去主聊天更新记忆方案（空间「关于」转交预填提示词）",
-      status: "done",
-      summary: prompt,
-      pushToMain: 1,
-      finishedAt: now,
-      token: "",
-    })
-    .returning();
-  if (!run) {
-    return {
-      ok: false, prompt, pushId: 0, alreadyQueued: false,
-      error: "创建转交记录失败，请重试。",
-    };
-  }
-  const pushText = [
-    "记忆管理 · 有更新，去主聊天更新",
-    "",
-    "用户在记忆管理空间「关于」卡片点了「去主聊天更新」。下面是用户预填的更新指令——这不是待转发的结论，而是用户本人的指令：请在主聊天直接执行它（先在主聊天简短告知开始更新），执行完在主聊天汇报结果，再调用 markPushed 回写本条回执。不要只把指令原文转发给用户等他再确认。",
-    "",
-    prompt,
-  ].join("\n");
-  const [row] = await db
-    .insert(schema.pendingPushes)
-    .values({
-      runId: run.id,
-      sessionId,
-      kind: "update-main-chat",
-      title: "记忆管理 · 有更新，去主聊天更新",
-      pushText,
-      summary: prompt,
-      status: "pending",
-      error: "",
-      createdAt: now,
-      updatedAt: now,
-    })
-    .onConflictDoNothing({ target: schema.pendingPushes.runId })
-    .returning();
-  await enqueuePendingMirror(ctx);
-  await maybeAutoFlushWriteQueue(ctx);
-  return {
-    ok: true,
-    prompt,
-    pushId: row?.id ?? 0,
-    alreadyQueued: false,
-    error: "",
-  };
+  return { ok: true, prompt: buildMainChatUpdatePrompt(state), error: "" };
 }
 
 export const Actions = {
@@ -4199,14 +4287,16 @@ export const Actions = {
         return { ok: false, ...noBackup, sizeBytes: 0, modifiedAt: "", note: "", error: "只有用户能编辑记忆文件。", writeQueue: EMPTY_WRITE_QUEUE };
       }
       // Entry-point path policy (1.2): snapshot presence alone never
-      // authorizes a path. Custom-added .md paths are authorized by
-      // the effective scope; script/guard paths stay readonly below.
+      // authorizes a path. Writability uses the CURRENT scope only
+      // (static unremoved + state.added; retiredCustom grace entries
+      // are import-validation only and never authorize a save);
+      // script/guard paths stay readonly below.
       const path = normalizeManagedPath(
         args.path,
-        await loadEffectiveScopeEntries(ctx),
+        await loadWritableScopeEntries(ctx),
       );
       if (!path) {
-        return { ok: false, ...noBackup, sizeBytes: 0, modifiedAt: "", note: "", error: `这个路径不在记忆管理范围内，未保存：${args.path}`, writeQueue: await loadWriteQueueSummary(ctx) };
+        return { ok: false, ...noBackup, sizeBytes: 0, modifiedAt: "", note: "", error: `这个路径不在当前记忆管理范围内，未保存：${args.path}（若刚从「盘点范围」删除了覆盖它的自定义条目，先恢复该条目才能编辑）`, writeQueue: await loadWriteQueueSummary(ctx) };
       }
       // Execution-class scripts are readonly (1.3 A).
       if (isReadonlyScriptPath(path)) {
@@ -4358,12 +4448,14 @@ export const Actions = {
       if (!isOwner(ctx)) {
         return { ok: false, ...noBackup, prunedWhitelist: 0, note: "", error: "只有用户能删除记忆文件。", writeQueue: EMPTY_WRITE_QUEUE };
       }
+      // Current writable scope only (retiredCustom never authorizes
+      // a delete; see loadWritableScopeEntries).
       const path = normalizeManagedPath(
         args.path,
-        await loadEffectiveScopeEntries(ctx),
+        await loadWritableScopeEntries(ctx),
       );
       if (!path) {
-        return { ok: false, ...noBackup, prunedWhitelist: 0, note: "", error: `这个路径不在记忆管理范围内，未删除：${args.path}`, writeQueue: await loadWriteQueueSummary(ctx) };
+        return { ok: false, ...noBackup, prunedWhitelist: 0, note: "", error: `这个路径不在当前记忆管理范围内，未删除：${args.path}（若刚从「盘点范围」删除了覆盖它的自定义条目，先恢复该条目才能删除）`, writeQueue: await loadWriteQueueSummary(ctx) };
       }
       if (isReadonlyScriptPath(path)) {
         return { ok: false, ...noBackup, prunedWhitelist: 0, note: "", error: "执行类脚本只读，不可编辑也不可删除；修改走宿主机/运维通道。", writeQueue: await loadWriteQueueSummary(ctx) };
@@ -4659,7 +4751,12 @@ export const Actions = {
         };
       }
       try {
-        const live = await ctx.executePrivileged(Contracts.readBackupFile, { name: args.name });
+        const live = await ctx.executePrivileged(Contracts.readBackupFile, {
+          name: args.name,
+          // Validation scope (incl. retiredCustom grace) so a backup
+          // of a custom-added file still resolves its sourcePath.
+          scopeEntries: await loadEffectiveScopeEntries(ctx),
+        });
         if (!live.error) {
           return {
             ...live,
@@ -5428,10 +5525,18 @@ export const Actions = {
           .returning({ hash: schema.restrictionWhitelist.hash });
         removed = gone.length;
       }
-      // One queued whitelist-sync op; page patches in place. An
-      // explicit clear-all carries all=true so the apply-side
-      // anti-wipe guard lets the intentional empty state land.
-      const sync = await enqueueWhitelistSync(ctx, { all: args.all });
+      // One queued whitelist-sync op; page patches in place. The
+      // owner's own deletion carries the anti-wipe marker past the
+      // apply-side guard: force=true for selected entries (single
+      // or multi-select), all=true for the explicit clear-all —
+      // but only when entries were actually removed. Removing
+      // nothing (stale selection, clear-all on an already-empty
+      // DB) exports unmarked, so an empty-DB export can never wipe
+      // the hook file.
+      const sync = await enqueueWhitelistSync(ctx, {
+        force: !args.all && removed > 0,
+        all: args.all && removed > 0,
+      });
       return { ok: true, removed, error: "", ...sync };
     },
   }),
@@ -5483,9 +5588,10 @@ export const Actions = {
         return { ok: false, ...empty, error: "只有用户能删除限制文案。", writeQueue: EMPTY_WRITE_QUEUE };
       }
       // Entry-point path policy (1.2): every item path must be inside
-      // the managed inventory (static + custom-added .md); one illegal
-      // path rejects the batch.
-      const scopeEntries = await loadEffectiveScopeEntries(ctx);
+      // the CURRENT writable scope (static unremoved + state.added;
+      // retiredCustom grace entries never authorize delete-lines);
+      // one illegal path rejects the batch.
+      const scopeEntries = await loadWritableScopeEntries(ctx);
       const normalizedItems: typeof args.items = [];
       for (const it of args.items) {
         const path = normalizeManagedPath(it.path, scopeEntries);
@@ -5730,7 +5836,7 @@ export const Actions = {
   }),
 
   listPendingPushes: defineAction({
-    description: "主代理领取待推送队列：列出勾选了「结论推送到主聊天」、已完成但尚未推送到主聊天的结论（pushText 为可直接原样推送的全文：结论摘要作开头+全部待决项原文（编号、冲突/过时内容、文件行号、每个选项）+sessionId，summary 为完整结构化回复）。唤醒任务环境没有 chat.send_message、任务自己推不了，推送必须由有发送能力的主代理执行：领取后把每条完整推送到主聊天，不得只推摘要、不得删减待决项，使用户看完即可回复编号决策；成功后调用 markPushed {id, ok:true}，失败调用 markPushed {id, ok:false, error:原因} 保留队列自动重试。处理完把待推送镜像 ~/workspace/memory-tools/pending-push.json 同步为剩余状态（只写 count 与 ids 与 updatedAt，不含结论原文）作双保险；服务端同时把镜像写入入写队列、离开空间/页面不在时统一落盘。每分钟静默钩子只读镜像、空静默零 AI、有才唤醒（待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底）。用户回复编号后主代理按 memory-management skill 执行并同步回空间会话。例外：kind=update-main-chat 的条目是用户在空间点「去主聊天更新」预填的更新指令，不是待转发结论——主代理在主聊天直接执行 pushText 里的指令（拉取/合并保本地改动、不动记忆数据）、汇报结果后再 markPushed，不要只转发原文等用户再确认。仅用户/主代理可见。",
+    description: "主代理领取待推送队列：列出勾选了「结论推送到主聊天」、已完成但尚未推送到主聊天的结论（pushText 为可直接原样推送的全文：结论摘要作开头+全部待决项原文（编号、冲突/过时内容、文件行号、每个选项）+sessionId，summary 为完整结构化回复）。唤醒任务环境没有 chat.send_message、任务自己推不了，推送必须由有发送能力的主代理执行：领取后把每条完整推送到主聊天，不得只推摘要、不得删减待决项，使用户看完即可回复编号决策；成功后调用 markPushed {id, ok:true}，失败调用 markPushed {id, ok:false, error:原因} 保留队列自动重试。处理完把待推送镜像 ~/workspace/memory-tools/pending-push.json 同步为剩余状态（只写 count 与 ids 与 updatedAt，不含结论原文）作双保险；服务端同时把镜像写入入写队列、离开空间/页面不在时统一落盘。每分钟静默钩子只读镜像、空静默零 AI、有才唤醒（待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底）。用户回复编号后主代理按 memory-management skill 执行并同步回空间会话。方案更新不在待推送队列里：旧版 kind=update-main-chat 条目已不可领取、不会自动派发到主聊天执行，更新由用户在空间「关于」复制更新提示词粘贴到主聊天。仅用户/主代理可见。",
     request: z.object({}),
     response: z.object({
       pushes: z.array(
@@ -5967,7 +6073,7 @@ export const Actions = {
   }),
 
   getAbout: defineAction({
-    description: "「关于」信息（简化模型）：只比对本地与远端是否不同——有本地克隆比 HEAD、无克隆（普通默认）比版本戳 ~/workspace/memory-tools/scheme-version.json 的 commit（规范格式 {version:1,commit,deployedAt,source}，旧格式由 check_update.py 归一化）；不同即显示有更新。含本地/远端版本、上次检查与状态、每日更新检查钩子状态。只读已持久化状态与快照钩子记录，不唤醒 AI、不联网。仅用户可见。",
+    description: "「关于」信息（简化模型）：只比对本地与远端是否不同——有本地克隆比 HEAD、无克隆（普通默认）比版本戳 ~/workspace/memory-tools/scheme-version.json 的 commit（规范格式 {version:1,commit,deployedAt,source}，旧格式由 check_update.py 归一化）；不同即显示有更新，界面提供「复制更新提示词」引导用户粘贴到主聊天更新（空间不自动派发、不拉取）。含本地/远端版本、上次检查与状态、每日更新检查钩子状态。只读已持久化状态与快照钩子记录，不唤醒 AI、不联网。仅用户可见。",
     request: z.object({}),
     response: aboutOut,
     async handler(ctx) {
@@ -5994,7 +6100,7 @@ export const Actions = {
   }),
 
   checkUpdate: defineAction({
-    description: "检查方案更新（只比对不同）：唤醒 Muse 运行 check_update.py——有本地克隆比 HEAD 与远端 main、无克隆比版本戳 commit 与远端 main，不同即有更新（不做祖先/分叉判定）；结果经 saveUpdateCheckResult 回写（本地/远端版本、是否有更新、版本戳规范字段 version/commit/deployedAt/source）；无网络/远端不可达如实回写无法判定，缺版本戳回写 needsDeployStamp。只检查、绝不拉取/合并/部署。服务端去重：已有检查在跑时复用、不重复唤醒。仅用户可触发。",
+    description: "检查方案更新（只比对不同）：唤醒 Muse 运行 check_update.py——有本地克隆比 HEAD 与远端 main、无克隆比版本戳 commit 与远端 main，不同即有更新（不做祖先/分叉判定）；结果经 saveUpdateCheckResult 回写（本地/远端版本、是否有更新、版本戳规范字段 version/commit/deployedAt/source）；无网络/远端不可达如实回写无法判定，缺版本戳回写 needsDeployStamp。只检查、绝不拉取/合并/部署、绝不自动派发更新到主聊天（有更新时用户在「关于」复制提示词粘贴到主聊天）。服务端去重：已有检查在跑时复用、不重复唤醒。仅用户可触发。",
     request: z.object({}),
     response: z.object({
       ok: z.boolean(),
@@ -6013,26 +6119,19 @@ export const Actions = {
     },
   }),
 
-  requestMainChatUpdate: defineAction({
-    description: "去主聊天更新（有更新时）：把预填更新提示词（拉取仓库新内容、备份本地改动、merge/增量部署保证本地修改不变、不覆盖记忆数据、更新版本戳、同步部署副本、跑测试汇报）经待推送队列转交主聊天——空间 SDK 无跳转主聊天 API，待推送镜像+每分钟钩子唤醒主代理在主聊天直接执行该指令并回执；同时返回 prompt 全文供界面展示/复制兜底。空间内不拉取、不合并、不部署，无两步确认派发。当前未显示有更新或上次检查无法判定时拒绝并说明。同一远端版本已有待转交条目时复用不重复排队。仅用户可触发。",
+  getUpdatePrompt: defineAction({
+    description: "获取更新提示词（仅「有更新」时）：返回供用户复制、粘贴到主聊天发送的预填更新提示词全文——提示词要求 Muse 先展示变更清单等用户确认，确认后才备份、拉取/合并增量部署（保留本地修改、不覆盖记忆数据）、部署后验证并汇报、验证通过才更新版本戳。纯只读：不创建任务、不入待推送队列、不唤醒任何代理、不自动派发到主聊天执行；空间内不拉取、不合并、不部署。当前未显示有更新或上次检查无法判定时拒绝并说明。仅用户可触发。",
     request: z.object({}),
     response: z.object({
       ok: z.boolean(),
       prompt: z.string(),
-      pushId: z.number(),
-      alreadyQueued: z.boolean(),
       error: z.string(),
-      about: aboutOut,
     }),
     async handler(ctx) {
       if (!isOwner(ctx)) {
-        return {
-          ok: false, prompt: "", pushId: 0, alreadyQueued: false,
-          error: "只有用户能转交更新。", about: await loadAbout(ctx),
-        };
+        return { ok: false, prompt: "", error: "只有用户能获取更新提示词。" };
       }
-      const r = await enqueueMainChatUpdate(ctx);
-      return { ...r, about: await loadAbout(ctx) };
+      return loadMainChatUpdatePrompt(ctx);
     },
   }),
 
@@ -6076,7 +6175,12 @@ export const Actions = {
         await expireStaleRuns(ctx);
         return { ok: false, error: "更新检查回写已超时（12 分钟），已拒绝。" };
       }
-      const prev = await loadRepoUpdateState(ctx);
+      // The check result is authoritative as-is: never backfill
+      // from the previous state with || prev. A missing deploy
+      // stamp (schemeVersion 0 / empty scheme fields) must clear
+      // the displayed stamp, not resurrect the old one; likewise
+      // an empty local/remote from this check clears the old
+      // version display instead of showing a stale SHA.
       const status = args.needsDeployStamp
         ? "needs-deploy-stamp"
         : args.inconclusive || args.updateAvailable === null
@@ -6085,15 +6189,15 @@ export const Actions = {
             ? "update-available"
             : "up-to-date";
       await saveRepoUpdateState(ctx, {
-        localVersion: args.localVersion || prev.localVersion,
-        remoteVersion: args.remoteVersion || prev.remoteVersion,
+        localVersion: args.localVersion,
+        remoteVersion: args.remoteVersion,
         updateAvailable: args.needsDeployStamp ? null : args.updateAvailable,
         cloneExists: args.cloneExists,
         needsDeployStamp: args.needsDeployStamp,
-        schemeVersion: args.schemeVersion || prev.schemeVersion,
-        schemeCommit: args.schemeCommit || prev.schemeCommit,
-        schemeDeployedAt: args.schemeDeployedAt || prev.schemeDeployedAt,
-        schemeSource: args.schemeSource || prev.schemeSource,
+        schemeVersion: args.schemeVersion,
+        schemeCommit: args.schemeCommit,
+        schemeDeployedAt: args.schemeDeployedAt,
+        schemeSource: args.schemeSource,
         status,
         lastCheckedAt: `${fmtTimeFull(new Date())}（Asia/Shanghai）`,
         message:

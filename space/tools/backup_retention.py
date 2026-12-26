@@ -81,8 +81,12 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--enable", action="store_true",
                     help="explicit opt-in to actually delete (manual run)")
-    ap.add_argument("--keep", type=int, default=0)
-    ap.add_argument("--max-age-days", type=float, default=0)
+    # default=None distinguishes "flag absent" (fall back to config /
+    # documented defaults) from an explicit --keep 0 /
+    # --max-age-days 0, which is below the floor and must refuse
+    # with exit 2 instead of silently falling back.
+    ap.add_argument("--keep", type=int, default=None)
+    ap.add_argument("--max-age-days", type=float, default=None)
     ap.add_argument("--dir", default="")
     ap.add_argument("--home", default="")
     args = ap.parse_args()
@@ -129,7 +133,7 @@ def main():
              "dryRun": True, "enabled": False, "error": msg},
             ensure_ascii=False))
         return 2
-    if args.keep:
+    if args.keep is not None:
         keep = args.keep
     elif "keep" in config:
         keep = config.get("keep")
@@ -142,7 +146,7 @@ def main():
         return refuse(f"keep 须 ≥1，收到 {keep}，拒绝运行"
                       "（未删除任何备份）")
     args.keep = keep
-    if args.max_age_days:
+    if args.max_age_days is not None:
         max_age_days = args.max_age_days
     elif "maxAgeDays" in config:
         max_age_days = config.get("maxAgeDays")

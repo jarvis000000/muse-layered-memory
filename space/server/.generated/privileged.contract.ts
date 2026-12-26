@@ -76,7 +76,25 @@ export const Contracts = definePrivilegedContracts({
     }),
   },
   readBackupFile: {
-    request: z.object({ name: z.string().max(255) }),
+    request: z.object({
+      name: z.string().max(255),
+      // Effective inventory scope from app_state (actions side) so
+      // the backup's sourcePath can resolve against custom-added
+      // files too. Inline literal (contract extraction), keep in
+      // sync with readMemoryFile below.
+      scopeEntries: z
+        .array(
+          z.object({
+            path: z.string().max(300),
+            kind: z.enum(["file", "dir", "pattern"]),
+            source: z.enum(["default", "custom"]),
+            label: z.string().max(100),
+            readonly: z.boolean(),
+          }),
+        )
+        .max(300)
+        .default([]),
+    }),
     response: z.object({
       name: z.string(),
       content: z.string(),

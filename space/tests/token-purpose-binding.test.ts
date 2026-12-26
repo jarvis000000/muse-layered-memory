@@ -12,22 +12,28 @@ const actions = read("space/server/src/actions.ts");
 const client = read("space/client/src/App.tsx");
 const privileged = read("space/server/src/privileged.ts");
 
-describe("关于/更新文案: 只查不同 + 去主聊天更新", () => {
+describe("关于/更新文案: 只查不同 + 复制提示词去主聊天粘贴", () => {
   test("about card tip no longer describes a two-step pull", () => {
     expect(client).not.toContain("拉取两步确认");
     expect(client).not.toContain("维护者模式先报告变更清单");
     expect(client).toContain(
-      "更新只查本地与远端是否不同（不同即有更新）；有更新点「去主聊天更新」",
+      "更新只查本地与远端是否不同（不同即有更新）；有更新时点「复制更新提示词」去主聊天粘贴发送",
     );
+    expect(client).not.toContain("经待推送队列转交主聊天");
   });
 
-  test("update-check hook copy matches the simplified model everywhere", () => {
-    for (const src of [client, actions, privileged]) {
+  test("update-check copy matches the copy-prompt model", () => {
+    for (const src of [client, actions]) {
       expect(src).not.toContain("唤醒 Muse 询问");
       expect(src).not.toContain("确认后再拉取");
       expect(src).toContain("只比对本地与远端是否不同");
-      expect(src).toContain("去主聊天更新");
+      expect(src).toContain("复制更新提示词");
+      expect(src).toMatch(/主聊天粘贴|粘贴到主聊天/);
+      expect(src).not.toContain("点「复制更新提示词」粘贴到主聊天");
     }
+    // privileged.ts hook copy is owned by the hook/privileged change
+    // set; only the simplified-model phrase is pinned here.
+    expect(privileged).toContain("只比对本地与远端是否不同");
   });
 });
 

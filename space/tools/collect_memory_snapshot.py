@@ -100,7 +100,7 @@ HOOKS = [
         "id": "memory-repo-update-check",
         "kind": "daily",
         "name": "每日仓库更新检查",
-        "triggerDesc": "每小时纯脚本轮询 · 每天（Asia/Shanghai，UTC+8）首次轮询正式检查一次 · 跑 check_update.py 比对本地/远端版本，有新版本才唤醒 Muse 询问、永不自动拉取，无更新或无法判定静默零 AI",
+        "triggerDesc": "每小时纯脚本轮询 · 每天（Asia/Shanghai，UTC+8）首次轮询正式检查一次 · 跑 check_update.py 只比对本地与远端是否不同（不同即有更新），有更新才唤醒 Muse 提示到空间「关于」点「复制更新提示词」粘贴到主聊天更新、永不自动拉取；无克隆（archive 模式）是默认常态、不提示克隆，缺版本戳才提醒补戳，无更新或无法判定静默零 AI",
         "scriptPath": "~/hooks/scripts/memory-repo-update-check.sh",
         "extraPaths": [
             "~/workspace/memory-tools/check_update.py",
@@ -1231,7 +1231,8 @@ def classify(hook_id, row):
     has_candidates = isinstance(payload.get("candidates"), (int, list))
     has_warnings = isinstance(payload.get("warnings"), int)
     has_update_check = isinstance(payload.get("update_available"), bool) \
-        or isinstance(payload.get("clone_exists"), bool)
+        or isinstance(payload.get("clone_exists"), bool) \
+        or isinstance(payload.get("needs_deploy_stamp"), bool)
     formal = is_formal_log or has_candidates or has_warnings \
         or has_update_check or row.get("outcome") == "wake"
 
@@ -1274,12 +1275,20 @@ def classify(hook_id, row):
             result = ("无待推送，静默零 AI" if payload["count"] == 0
                       else f"待推送 {payload['count']} 条" + ("，已唤醒主代理推送到主聊天" if row.get("outcome") == "wake" else ""))
     elif hook_id == "memory-repo-update-check":
-        if payload.get("clone_exists") is False or payload.get("needs_clone"):
-            result = "本地无仓库克隆，已唤醒 Muse 提示克隆（只提醒一次）"
+        # Archive mode (no clone) is the ordinary default:
+        # clone_exists False alone is normal and falls through to
+        # the update/inconclusive/up-to-date wording — never prompt
+        # to clone. Only a missing deploy stamp (needs_deploy_stamp,
+        # or legacy needs_clone) gets the stamp reminder. Mirrors
+        # privileged.ts classifyRecord.
+        if payload.get("needs_deploy_stamp") or payload.get("needs_clone"):
+            result = "缺版本戳（无克隆为默认常态，不提示克隆），已唤醒 Muse 提示补版本戳（只提醒一次）"
         elif payload.get("diverged"):
-            result = "本地与远端已分叉，已唤醒 Muse 确认处理（不自动拉取）"
+            result = "本地与远端不同（分叉也只按不同计），已唤醒 Muse 提示到空间「关于」点「复制更新提示词」粘贴到主聊天更新（不自动拉取）"
         elif payload.get("update_available"):
-            result = "远端有新版本，已唤醒 Muse 确认后再拉取"
+            result = "本地与远端不同、有更新，已唤醒 Muse 提示到空间「关于」点「复制更新提示词」粘贴到主聊天更新（不自动拉取）"
+        elif payload.get("error") == "check_update.py missing":
+            result = "更新检查脚本缺失，已唤醒 Muse 重新部署（只提醒一次）"
         elif payload.get("inconclusive"):
             result = "远端检查无结论（网络/远端不可达），当天不再重试"
         elif payload.get("error"):
@@ -1328,9 +1337,13 @@ def classify(hook_id, row):
             "already checked today": "今天已正式查过，本轮跳过",
             "no update": "已是最新版本，无更新",
             "remote check inconclusive": "远端检查无结论（网络/远端不可达），当天不再重试",
-            "memory repo update available": "远端有新版本，已唤醒 Muse 确认后再拉取",
-            "memory repo diverged from remote": "本地与远端已分叉，已唤醒 Muse 确认处理（不自动拉取）",
-            "memory repo clone missing": "本地无仓库克隆，已唤醒 Muse 提示克隆（只提醒一次）",
+            "memory repo update available": "本地与远端不同、有更新，已唤醒 Muse 提示到空间「关于」点「复制更新提示词」粘贴到主聊天更新（不自动拉取）",
+            "memory repo diverged from remote": "本地与远端不同（分叉也只按不同计），已唤醒 Muse 提示到空间「关于」点「复制更新提示词」粘贴到主聊天更新（不自动拉取）",
+            "memory scheme deploy stamp missing": "缺版本戳（无克隆为默认常态，不提示克隆），已唤醒 Muse 提示补版本戳（只提醒一次）",
+            "memory scheme deploy stamp missing (already notified)": "缺版本戳（无克隆为默认常态，不提示克隆），已提醒过，本轮静默不重复唤醒",
+            "check_update.py missing (already notified)": "更新检查脚本缺失，已提醒过，本轮静默不重复唤醒",
+            # Legacy reason from the pre-archive hook; same stamp reminder.
+            "memory repo clone missing": "缺版本戳（无克隆为默认常态，不提示克隆），已唤醒 Muse 提示补版本戳（只提醒一次）",
             "memory repo update check failed": "更新检查脚本缺失，已唤醒 Muse（只提醒一次）",
             "repo update already notified": "该新版本已提醒过，本轮静默",
         }

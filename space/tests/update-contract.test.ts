@@ -89,13 +89,75 @@ describe("simplified update model (source pins)", () => {
   const client = read("space/client/src/App.tsx");
   const privileged = read("space/server/src/privileged.ts");
 
-  test("no two-step pull / divergence actions; main-chat handoff exists", () => {
+  test("no two-step pull / divergence; copy-prompt update, no auto-dispatch", () => {
     expect(actions).not.toContain("pullUpdate");
     expect(actions).not.toContain("resolveDivergence");
-    expect(actions).toContain("requestMainChatUpdate");
-    expect(actions).toContain("update-main-chat");
-    expect(client).toContain("去主聊天更新");
+    // The pending-push auto-dispatch handoff is gone: the owner
+    // copies the prompt from About and pastes it into the main chat.
+    expect(actions).not.toContain("requestMainChatUpdate");
+    expect(actions).not.toContain("enqueueMainChatUpdate");
+    expect(actions).toContain("getUpdatePrompt");
+    expect(actions).toContain("loadMainChatUpdatePrompt");
+    expect(client).toContain("复制更新提示词");
+    expect(client).toContain("去主聊天粘贴");
     expect(client).toContain("有更新");
+    expect(client).not.toContain("requestMainChatUpdate");
+    // Legacy queued update-main-chat rows are never claimable and
+    // never re-queued by the sweep / pending-push enqueue.
+    expect(actions).toContain('r.kind !== "update-main-chat"');
+    expect(actions).toContain('if (run.kind === "update-main-chat") return null;');
+  });
+
+  test("update prompt: change list first, confirm, backup, preserve, verify", () => {
+    const start = actions.indexOf("function buildMainChatUpdatePrompt");
+    const body = actions.slice(
+      start,
+      actions.indexOf("async function loadMainChatUpdatePrompt", start),
+    );
+    expect(body).toContain("先展示变更清单等我确认");
+    expect(body).toContain("等我在主聊天回复确认");
+    expect(body).toContain("先备份、验证备份再动手");
+    expect(body).toContain("保留本地修改");
+    expect(body).toContain("绝不覆盖记忆数据");
+    expect(body).toContain("部署后验证，验证通过才写版本戳");
+    expect(body).toContain("不要自行推送");
+    // The old direct-execute instruction must not come back.
+    expect(body).not.toContain("不要只报告清单等我再确认");
+  });
+
+  test("saveUpdateCheckResult never backfills the old stamp (|| prev)", () => {
+    const start = actions.indexOf("saveUpdateCheckResult: defineAction({");
+    const body = actions.slice(start, actions.indexOf("refreshMemory: defineAction({", start));
+    expect(body).not.toMatch(/args\.\w+ \|\| prev\./);
+    expect(body).toContain("schemeCommit: args.schemeCommit,");
+    expect(body).toContain("schemeVersion: args.schemeVersion,");
+  });
+
+  test("retiredCustom is import-validation only; writes use current scope", () => {
+    expect(actions).toContain("async function loadWritableScopeEntries");
+    // save / delete / delete-lines authorize against the writable
+    // scope (static unremoved + state.added), never the validation
+    // scope that carries retiredCustom grace entries.
+    const writableUses =
+      actions.split("await loadWritableScopeEntries(ctx)").length - 1;
+    expect(writableUses).toBe(3);
+    for (const fn of ["saveFile: defineAction({", "deleteFile: defineAction({", "deleteRestrictionLines: defineAction({"]) {
+      const start = actions.indexOf(fn);
+      expect(start).toBeGreaterThan(-1);
+      const block = actions.slice(start, start + 6000);
+      expect(block).toContain("loadWritableScopeEntries");
+      expect(block).not.toContain("loadEffectiveScopeEntries");
+    }
+  });
+
+  test("readBackupFile receives scopeEntries (custom sourcePath resolves)", () => {
+    expect(actions).toContain("Contracts.readBackupFile, {");
+    const start = actions.indexOf("Contracts.readBackupFile, {");
+    expect(actions.slice(start, start + 400)).toContain(
+      "scopeEntries: await loadEffectiveScopeEntries(ctx)",
+    );
+    expect(privileged).toContain("readBackupFile: async ({ name, scopeEntries })");
+    expect(privileged).toContain("listManagedFiles(home, scopeEntries)");
   });
 
   test("canonical stamp fields, no commitSha dispatch", () => {
