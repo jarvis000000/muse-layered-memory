@@ -52,10 +52,16 @@ if [ "$DRY" != "1" ]; then
   fi
 fi
 
-SPACE_TOOLS="$HOME/workspace/ts-spaces/memory-manager/tools"
-[ -f "$SPACE_TOOLS/collect_memory_snapshot.py" ] || SPACE_TOOLS="$HOME/workspace/memory-tools"
-COLLECTOR="$SPACE_TOOLS/collect_memory_snapshot.py"
-RETENTION="$SPACE_TOOLS/backup_retention.py"
+# Deployed tools: ~/workspace/memory-tools is primary (that is where
+# deployment puts them and where the snapshot/backups live); the
+# ts-spaces checkout copies are fallback only, resolved per script so
+# a stale checkout copy never shadows the deployed one.
+MEMORY_TOOLS="$HOME/workspace/memory-tools"
+TS_TOOLS="$HOME/workspace/ts-spaces/memory-manager/tools"
+COLLECTOR="$MEMORY_TOOLS/collect_memory_snapshot.py"
+[ -f "$COLLECTOR" ] || COLLECTOR="$TS_TOOLS/collect_memory_snapshot.py"
+RETENTION="$MEMORY_TOOLS/backup_retention.py"
+[ -f "$RETENTION" ] || RETENTION="$TS_TOOLS/backup_retention.py"
 SNAPSHOT="$HOME/workspace/memory-tools/memory-snapshot.json"
 mkdir -p "$HOME/workspace/memory-tools"
 
@@ -65,16 +71,22 @@ fail() {
   payload="$(jq -cn --arg date "$TODAY" --arg error "$msg" '{date:$date,error:$error}')"
   log "daily snapshot failed" "$payload"
   if [ "$DRY" = "1" ]; then
-    wake "daily snapshot failed" "$payload"
+    wake "daily snapshot failed" "$payload" || log "daily snapshot wake failed" "$payload" || true
     exit 0
   fi
   # Wake at most once per day; hourly retries continue silently.
+  # Record last-wake only AFTER a successful wake (same pattern as
+  # memory-repo-update-check.sh): a failed wake must not swallow
+  # the reminder — the next hourly retry wakes again.
   if [ -f "$LAST_WAKE_FILE" ] && [ "$(cat "$LAST_WAKE_FILE")" = "$TODAY" ]; then
     silent "daily snapshot failed (already woken today, retrying hourly)" "$payload"
     exit 0
   fi
-  printf '%s' "$TODAY" > "$LAST_WAKE_FILE"
-  wake "daily snapshot failed" "$payload"
+  if wake "daily snapshot failed" "$payload"; then
+    printf '%s' "$TODAY" > "$LAST_WAKE_FILE"
+  else
+    log "daily snapshot wake failed (will retry next poll)" "$payload" || true
+  fi
   exit 0
 }
 
@@ -116,8 +128,21 @@ set -e
 if [ "$RETENTION_STATUS" -ne 0 ]; then
   fail "backup retention exit $RETENTION_STATUS: $(printf '%s' "$RETENTION_OUT" | head -c 300)"
 fi
-BACKUPS_DELETED="$(printf '%s' "$RETENTION_OUT" | jq -r '.deleted // 0' 2>/dev/null || echo 0)"
-case "$BACKUPS_DELETED" in ''|*[!0-9]*) BACKUPS_DELETED=0 ;; esac
+# Retention output contract: {"deleted":N,"enabled":bool,"dryRun":bool}.
+# When disabled (opt-in default) or dry-running, "deleted" is the
+# WOULD-delete count and nothing was removed — report it as
+# backupsWouldDelete with backupsDeleted=0, never as deletions.
+RETENTION_COUNT="$(printf '%s' "$RETENTION_OUT" | jq -r '.deleted // 0' 2>/dev/null || echo 0)"
+case "$RETENTION_COUNT" in ''|*[!0-9]*) RETENTION_COUNT=0 ;; esac
+RETENTION_ENABLED="$(printf '%s' "$RETENTION_OUT" | jq -r 'if .enabled == true then "true" else "false" end' 2>/dev/null || echo false)"
+RETENTION_DRY="$(printf '%s' "$RETENTION_OUT" | jq -r 'if .dryRun == true then "true" else "false" end' 2>/dev/null || echo true)"
+if [ "$RETENTION_ENABLED" = "true" ] && [ "$RETENTION_DRY" != "true" ]; then
+  BACKUPS_DELETED="$RETENTION_COUNT"
+  BACKUPS_WOULD_DELETE=0
+else
+  BACKUPS_DELETED=0
+  BACKUPS_WOULD_DELETE="$RETENTION_COUNT"
+fi
 
 # 3. Rotate memory hook logs: keep last 500 lines each.
 LOGS_ROTATED=0
@@ -139,8 +164,15 @@ for log_id in side-chat-memory-daily-cleanup memory-architecture-audit memory-pe
 done
 
 PAYLOAD="$(jq -cn --arg date "$TODAY" --argjson files "$FILES_COUNT" \
-  --argjson backupsDeleted "$BACKUPS_DELETED" --argjson logsRotated "$LOGS_ROTATED" \
-  '{date:$date,files:$files,backupsDeleted:$backupsDeleted,logsRotated:$logsRotated}')"
+  --argjson backupsDeleted "$BACKUPS_DELETED" \
+  --argjson backupsWouldDelete "$BACKUPS_WOULD_DELETE" \
+  --argjson retentionEnabled "$RETENTION_ENABLED" \
+  --argjson retentionDryRun "$RETENTION_DRY" \
+  --argjson logsRotated "$LOGS_ROTATED" \
+  '{date:$date,files:$files,backupsDeleted:$backupsDeleted,
+    backupsWouldDelete:$backupsWouldDelete,
+    retentionEnabled:$retentionEnabled,retentionDryRun:$retentionDryRun,
+    logsRotated:$logsRotated}')"
 log "daily snapshot collected" "$PAYLOAD"
 if [ "$DRY" != "1" ]; then
   printf '%s' "$TODAY" > "$LAST_RUN_FILE"

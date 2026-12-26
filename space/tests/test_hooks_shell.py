@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""Shell hook tests — fake runtime/date, temp home only.
+
+Covers memory-snapshot-daily (retention opt-in payload honesty,
+memory-tools-over-ts-spaces tool resolution, wake-first last-wake),
+memory-architecture-audit (wake-first last-wake/last-scan), and
+memory-repo-update-check (archive-mode once-per-SHA update wake,
+missing deploy stamp wakes once ever, no-network silent record).
+The hooks' `date` calls are faked via PATH so the Shanghai
+time-of-day gates are deterministic; wake failure is injected via
+WAKE_FAIL=1 in the fake hook runtime.
+"""
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+HOOKS = REPO / "space" / "hooks"
+
+RUNTIME = """\
+log() { printf 'log\\t%s\\t%s\\n' "$1" "$2" >> "$HOOK_EVENTS"; }
+silent() { printf 'silent\\t%s\\t%s\\n' "$1" "$2" >> "$HOOK_EVENTS"; }
+wake() {
+  printf 'wake\\t%s\\t%s\\n' "$1" "$2" >> "$HOOK_EVENTS"
+  [ "${WAKE_FAIL:-0}" != "1" ]
+}
+"""
+
+FAKE_DATE = """\
+#!/bin/sh
+case "$1" in
+  +%F) echo "${FAKE_DAY:-2026-12-26}" ;;
+  +%H%M) echo "${FAKE_HM:-0300}" ;;
+  *) echo "fake date: unsupported $*" >&2; exit 1 ;;
+esac
+"""
+
+COLLECTOR = """\
+import json, os, sys
+if os.environ.get("COLLECT_FAIL") == "1":
+    print("collector boom", file=sys.stderr)
+    sys.exit(1)
+n = int(os.environ.get("COLLECT_FILES", "1"))
+print(json.dumps({"files": [{}] * n, "memoryChars": 10}))
+"""
+
+RETENTION = """\
+import os
+print(os.environ.get(
+    "RETENTION_JSON",
+    '{"kept":0,"deleted":0,"deletedNames":[],"dryRun":true,"enabled":false}'))
+"""
+
+TS_COLLECTOR = """\
+import json
+print(json.dumps({"files": [{}] * 9, "memoryChars": 10}))
+"""
+
+TS_RETENTION = """\
+print('{"kept":0,"deleted":0,"deletedNames":[],"dryRun":true,"enabled":false}')
+"""
+
+
+class HookShellTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.home = root / "home"
+        self.state = root / "state"
+        self.events_file = root / "events.tsv"
+        self.events_file.write_text("", encoding="utf8")
+        fakebin = root / "fakebin"
+        fakebin.mkdir(parents=True)
+        date = fakebin / "date"
+        date.write_text(FAKE_DATE, encoding="utf8")
+        date.chmod(0o755)
+        self.runtime = root / "runtime.sh"
+        self.runtime.write_text(RUNTIME, encoding="utf8")
+        self.fakebin = fakebin
+        tools = self.home / "workspace/memory-tools"
+        tools.mkdir(parents=True)
+        (tools / "collect_memory_snapshot.py").write_text(COLLECTOR)
+        (tools / "backup_retention.py").write_text(RETENTION)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_hook(self, name, **env_extra):
+        env = dict(os.environ)
+        env.pop("HATCH_HOOK_DRY_RUN", None)
+        env.update({
+            "HOME": str(self.home),
+            "PATH": f"{self.fakebin}:{env['PATH']}",
+            "HATCH_HOOK_RUNTIME": str(self.runtime),
+            "HATCH_HOOK_STATE_DIR": str(self.state / name),
+            "HOOK_EVENTS": str(self.events_file),
+            "FAKE_HM": "0300",
+            "WAKE_FAIL": "0",
+        })
+        env.update(env_extra)
+        proc = subprocess.run(
+            ["bash", str(HOOKS / f"{name}.sh")],
+            capture_output=True, text=True, env=env)
+        self.assertEqual(proc.returncode, 0,
+                         f"{name}: stdout={proc.stdout} stderr={proc.stderr}")
+        return proc
+
+    def events(self, kind=None):
+        rows = []
+        for line in self.events_file.read_text(encoding="utf8").splitlines():
+            parts = line.split("\t", 2)
+            if len(parts) == 3 and (kind is None or parts[0] == kind):
+                rows.append((parts[0], parts[1], parts[2]))
+        return rows
+
+    def last_payload(self, kind, reason_part):
+        for _kind, reason, payload in reversed(self.events(kind)):
+            if reason_part in reason:
+                return json.loads(payload)
+        self.fail(f"no {kind} event matching {reason_part!r}: "
+                  f"{self.events()}")
+
+
+class SnapshotHookTest(HookShellTest):
+    def test_retention_disabled_reports_would_delete_not_deleted(self):
+        self.run_hook(
+            "memory-snapshot-daily",
+            RETENTION_JSON='{"kept":1,"deleted":3,"deletedNames":[],'
+                           '"dryRun":true,"enabled":false}')
+        payload = self.last_payload("silent", "daily snapshot collected")
+        self.assertEqual(payload["backupsDeleted"], 0)
+        self.assertEqual(payload["backupsWouldDelete"], 3)
+        self.assertIs(payload["retentionEnabled"], False)
+        self.assertIs(payload["retentionDryRun"], True)
+
+    def test_retention_enabled_reports_actual_deleted(self):
+        self.run_hook(
+            "memory-snapshot-daily",
+            RETENTION_JSON='{"kept":1,"deleted":2,"deletedNames":[],'
+                           '"dryRun":false,"enabled":true}')
+        payload = self.last_payload("silent", "daily snapshot collected")
+        self.assertEqual(payload["backupsDeleted"], 2)
+        self.assertEqual(payload["backupsWouldDelete"], 0)
+        self.assertIs(payload["retentionEnabled"], True)
+        self.assertIs(payload["retentionDryRun"], False)
+
+    def test_memory_tools_preferred_ts_spaces_fallback(self):
+        ts = self.home / "workspace/ts-spaces/memory-manager/tools"
+        ts.mkdir(parents=True)
+        (ts / "collect_memory_snapshot.py").write_text(TS_COLLECTOR)
+        (ts / "backup_retention.py").write_text(TS_RETENTION)
+        # Both present: memory-tools collector (1 file) wins over
+        # the ts-spaces copy (9 files).
+        self.run_hook("memory-snapshot-daily", COLLECT_FILES="1")
+        payload = self.last_payload("silent", "daily snapshot collected")
+        self.assertEqual(payload["files"], 1)
+        # memory-tools copies gone: ts-spaces fallback runs.
+        tools = self.home / "workspace/memory-tools"
+        (tools / "collect_memory_snapshot.py").unlink()
+        (tools / "backup_retention.py").unlink()
+        (self.state / "memory-snapshot-daily/last-run-date").unlink()
+        self.run_hook("memory-snapshot-daily")
+        payload = self.last_payload("silent", "daily snapshot collected")
+        self.assertEqual(payload["files"], 9)
+
+    def test_failed_wake_does_not_record_last_wake(self):
+        last_wake = self.state / "memory-snapshot-daily/last-wake-date"
+        self.run_hook("memory-snapshot-daily",
+                      COLLECT_FAIL="1", WAKE_FAIL="1")
+        self.assertFalse(last_wake.exists(),
+                         "failed wake must not swallow the reminder")
+        self.run_hook("memory-snapshot-daily",
+                      COLLECT_FAIL="1", WAKE_FAIL="0")
+        self.assertEqual(last_wake.read_text(), "2026-12-26")
+        self.assertEqual(len(self.events("wake")), 2)
+
+
+class AuditHookTest(HookShellTest):
+    def write_audit(self, body):
+        (self.home / "workspace/memory-tools/memory_audit.py") \
+            .write_text(body)
+
+    def test_warnings_failed_wake_retries_next_poll(self):
+        self.write_audit(
+            "import sys\nprint('- some warning')\nsys.exit(1)\n")
+        state = self.state / "memory-architecture-audit"
+        self.run_hook("memory-architecture-audit", WAKE_FAIL="1")
+        self.assertFalse((state / "last-wake.json").exists())
+        self.assertFalse((state / "last-scan-date").exists(),
+                         "scan must not be marked done when the "
+                         "warning wake failed")
+        self.run_hook("memory-architecture-audit", WAKE_FAIL="0")
+        self.assertTrue((state / "last-wake.json").exists())
+        self.assertEqual((state / "last-scan-date").read_text(),
+                         "2026-12-26")
+        self.assertEqual(len(self.events("wake")), 2)
+
+    def test_execution_failure_failed_wake_not_recorded(self):
+        self.write_audit(
+            "import sys\nprint('错误: boom')\nsys.exit(2)\n")
+        state = self.state / "memory-architecture-audit"
+        self.run_hook("memory-architecture-audit", WAKE_FAIL="1")
+        self.assertFalse((state / "last-wake.json").exists())
+        self.run_hook("memory-architecture-audit", WAKE_FAIL="0")
+        recorded = json.loads((state / "last-wake.json").read_text())
+        self.assertEqual(recorded,
+                         {"date": "2026-12-26", "execution_failed": True})
+
+    def test_clean_marks_scanned_without_wake(self):
+        self.write_audit("print('OK')\n")
+        state = self.state / "memory-architecture-audit"
+        self.run_hook("memory-architecture-audit")
+        self.assertEqual((state / "last-scan-date").read_text(),
+                         "2026-12-26")
+        self.assertEqual(self.events("wake"), [])
+
+
+CHECK_UPDATE = """\
+import os
+print(os.environ["CHECK_JSON"])
+"""
+
+
+class UpdateHookTest(HookShellTest):
+    """memory-repo-update-check against a fake check_update.py whose
+    JSON verdict is injected via CHECK_JSON; FAKE_DAY advances the
+    Shanghai date between polls."""
+
+    def setUp(self):
+        super().setUp()
+        (self.home / "workspace/memory-tools/check_update.py") \
+            .write_text(CHECK_UPDATE)
+        self.state_file = (self.state / "memory-repo-update-check"
+                           / "state.json")
+
+    def verdict(self, **kw):
+        base = {"local": "a" * 40, "remote": "b" * 40,
+                "update_available": False, "diverged": False,
+                "clone_exists": False, "needs_clone": False,
+                "needs_deploy_stamp": False, "inconclusive": False,
+                "mode": "archive", "status": "up_to_date", "error": ""}
+        base.update(kw)
+        return json.dumps(base)
+
+    def run_day(self, day, verdict):
+        return self.run_hook("memory-repo-update-check",
+                             FAKE_DAY=day, CHECK_JSON=verdict)
+
+    def test_archive_update_wakes_once_per_new_sha(self):
+        update = self.verdict(update_available=True,
+                              status="update_available")
+        self.run_day("2026-12-26", update)
+        self.assertEqual(len(self.events("wake")), 1)
+        payload = self.last_payload("wake", "update available")
+        self.assertEqual(payload["mode"], "archive")
+        self.assertEqual(payload["remote"], "b" * 40)
+        # Next day, same remote SHA: already notified, silent.
+        self.run_day("2026-12-27", update)
+        self.assertEqual(len(self.events("wake")), 1)
+        self.last_payload("silent", "already notified")
+        # A newer remote SHA wakes again.
+        newer = self.verdict(update_available=True,
+                             status="update_available",
+                             remote="c" * 40)
+        self.run_day("2026-12-28", newer)
+        self.assertEqual(len(self.events("wake")), 2)
+        state = json.loads(self.state_file.read_text(encoding="utf8"))
+        self.assertEqual(state["notified_remote"], "c" * 40)
+        self.assertFalse(state["stamp_missing_notified"])
+
+    def test_missing_stamp_wakes_once_ever(self):
+        missing = self.verdict(local=None, needs_deploy_stamp=True,
+                               inconclusive=True,
+                               status="needs_deploy_stamp",
+                               error="deploy stamp missing")
+        self.run_day("2026-12-26", missing)
+        self.assertEqual(len(self.events("wake")), 1)
+        payload = self.last_payload("wake", "deploy stamp missing")
+        self.assertTrue(payload["needs_deploy_stamp"])
+        self.assertEqual(payload["mode"], "archive")
+        # Following days: recorded, silent — no repeated wake.
+        self.run_day("2026-12-27", missing)
+        self.run_day("2026-12-28", missing)
+        self.assertEqual(len(self.events("wake")), 1)
+        self.last_payload("silent", "already notified")
+        state = json.loads(self.state_file.read_text(encoding="utf8"))
+        self.assertTrue(state["stamp_missing_notified"])
+        # Stamp appears and check is clean: flag clears, still silent.
+        self.run_day("2026-12-29", self.verdict())
+        self.assertEqual(len(self.events("wake")), 1)
+        state = json.loads(self.state_file.read_text(encoding="utf8"))
+        self.assertFalse(state["stamp_missing_notified"])
+
+    def test_no_network_inconclusive_silent_record(self):
+        offline = self.verdict(remote=None, inconclusive=True,
+                               status="inconclusive",
+                               error="cannot reach remote main")
+        self.run_day("2026-12-26", offline)
+        self.assertEqual(self.events("wake"), [])
+        self.last_payload("silent", "inconclusive")
+        state = json.loads(self.state_file.read_text(encoding="utf8"))
+        self.assertEqual(state["date"], "2026-12-26")
+        self.assertEqual(state["last_result"], "inconclusive")
+        # Same day again: already checked, no re-log of the verdict.
+        self.run_day("2026-12-26", offline)
+        self.assertEqual(self.events("wake"), [])
+        self.last_payload("silent", "already checked today")
+
+
+if __name__ == "__main__":
+    unittest.main()

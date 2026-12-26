@@ -16,6 +16,7 @@ import {
   isInventoried,
   isReadonlyScriptPath,
   normalizeManagedPath,
+  type EffectiveScopeEntry,
 } from "./pathPolicy";
 
 // Live, zero-AI READ access to the user's memory files and the memory
@@ -28,7 +29,13 @@ import {
 // Execution-class scripts are listed readonly (owner decision 1.3 A:
 // 脚本只读不可编辑); ordinary memory text stays editable via the queue.
 // Secrets/credentials are never listed. Keep the inventory in sync with
-// tools/collect_memory_snapshot.py.
+// tools/collect_memory_snapshot.py. The owner's custom 盘点范围
+// additions live in app_state (actions side); the effective scope
+// travels with readMemoryFile / readCollectedSnapshot requests so
+// custom-added .md paths validate here exactly as in actions —
+// without it the incremental import would reject the whole collected
+// snapshot over a custom path. removedDefaults never shrink
+// validation (pathPolicy only consults custom entries).
 
 export const Contracts = definePrivilegedContracts({
   readMemoryState: {
@@ -102,7 +109,25 @@ export const Contracts = definePrivilegedContracts({
     }),
   },
   readMemoryFile: {
-    request: z.object({ path: z.string().max(300) }),
+    request: z.object({
+      path: z.string().max(300),
+      // Effective inventory scope from app_state (actions side); only
+      // source:"custom" .md entries widen validation. Inline (not a
+      // shared const) because contract extraction carries only this
+      // literal. Keep in sync with readCollectedSnapshot below.
+      scopeEntries: z
+        .array(
+          z.object({
+            path: z.string().max(300),
+            kind: z.enum(["file", "dir", "pattern"]),
+            source: z.enum(["default", "custom"]),
+            label: z.string().max(100),
+            readonly: z.boolean(),
+          }),
+        )
+        .max(300)
+        .default([]),
+    }),
     response: z.object({
       path: z.string(),
       content: z.string(),
@@ -134,6 +159,22 @@ export const Contracts = definePrivilegedContracts({
   // unchanged=true with no file payload at all.
   readCollectedSnapshot: {
     request: z.object({
+      // Effective inventory scope from app_state (actions side); only
+      // source:"custom" .md entries widen validation. Inline (not a
+      // shared const) because contract extraction carries only this
+      // literal. Keep in sync with readMemoryFile above.
+      scopeEntries: z
+        .array(
+          z.object({
+            path: z.string().max(300),
+            kind: z.enum(["file", "dir", "pattern"]),
+            source: z.enum(["default", "custom"]),
+            label: z.string().max(100),
+            readonly: z.boolean(),
+          }),
+        )
+        .max(300)
+        .default([]),
       sinceCapturedAt: z.string().max(40),
       knownHashes: z.array(z.object({
         path: z.string().max(300),
@@ -366,10 +407,12 @@ async function realpathWithin(
 async function readInventoriedText(
   home: string,
   rel: string,
+  scopeEntries?: readonly EffectiveScopeEntry[],
 ): Promise<string | null> {
   const abs = join(home, rel);
   const realRel = await realpathWithin(home, abs);
-  if (!realRel || (realRel !== rel && !isInventoried(realRel))) return null;
+  if (!realRel || (realRel !== rel && !isInventoried(realRel, scopeEntries)))
+    return null;
   try {
     return await readFile(abs, "utf8");
   } catch {
@@ -517,7 +560,7 @@ const HOOKS = [
     id: "memory-snapshot-daily",
     kind: "daily",
     name: "每日快照采集与维护（纯脚本）",
-    triggerDesc: "每小时纯脚本轮询 · 每天 02:20（Asia/Shanghai，UTC+8）后采集一次快照到 ~/workspace/memory-tools/memory-snapshot.json（零 AI，打开空间/手动同步时增量导入，只传变化文件），同时执行备份保留（每源文件留最近 5 份、超 30 天清理、最新一份永不删）与记忆钩子日志轮转（保留最近 500 行）；成功静默，失败才唤醒 Muse",
+    triggerDesc: "每小时纯脚本轮询 · 每天 02:20（Asia/Shanghai，UTC+8）后采集一次快照到 ~/workspace/memory-tools/memory-snapshot.json（零 AI，打开空间/手动同步时增量导入，只传变化文件），同时执行备份保留检查（opt-in、默认关闭只报告将删除数、不真删；用户在 retention-config.json 启用后才真删：每源文件留最近 5 份、超 30 天清理、最新一份永不删）与记忆钩子日志轮转（保留最近 500 行）；成功静默，失败才唤醒 Muse",
     scriptPath: "~/hooks/scripts/memory-snapshot-daily.sh",
     extraPaths: [
       "~/workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py",
@@ -539,6 +582,10 @@ const HOOKS = [
     ],
     formalHour: 0,
     formalMinute: 0,
+    // No time-of-day gate in the hook script: the first poll of the
+    // Shanghai day IS the formal run (mirror of firstPollDaily in
+    // collect_memory_snapshot.py).
+    firstPollDaily: true,
   },
 ] as const;
 
@@ -589,7 +636,27 @@ function classifyRecord(hookId: string, row: LogRow): { label: string; result: s
     else if (payload.rule_ok === true && formal) result += "；规则节在位";
   } else if (hookId === "memory-snapshot-daily") {
     if (typeof payload.files === "number") {
-      result = `已采集快照 ${payload.files} 个文件 · 备份保留删除 ${typeof payload.backupsDeleted === "number" ? payload.backupsDeleted : 0} 个 · 日志轮转 ${typeof payload.logsRotated === "number" ? payload.logsRotated : 0} 个（纯脚本零 AI）`;
+      // Retention is opt-in (default OFF, report-only): backupsDeleted
+      // is then the WOULD-delete count, and rendering it as 已删除
+      // claims deletions that never happened. Only an explicit
+      // enabled=true without dryRun (payload.retentionEnabled /
+      // retentionDryRun, or the legacy enabled/dryRun spellings) may
+      // render as actually deleted; absent fields = default off.
+      const retentionCount =
+        typeof payload.backupsDeleted === "number" ? payload.backupsDeleted : 0;
+      const retentionEnabled =
+        payload.retentionEnabled === true || payload.enabled === true;
+      const retentionDryRun =
+        row.dry_run === true ||
+        payload.retentionDryRun === true ||
+        payload.dryRun === true;
+      const retentionText =
+        retentionEnabled && !retentionDryRun
+          ? `备份保留已删除 ${retentionCount} 个`
+          : retentionDryRun && retentionEnabled
+            ? `备份保留将删除 ${retentionCount} 个（演练，未删除）`
+            : `备份保留将删除 ${retentionCount} 个（保留策略默认关闭，未删除）`;
+      result = `已采集快照 ${payload.files} 个文件 · ${retentionText} · 日志轮转 ${typeof payload.logsRotated === "number" ? payload.logsRotated : 0} 个（纯脚本零 AI）`;
     } else if (typeof payload.error === "string" && payload.error) {
       result = `每日采集/维护失败，已唤醒 Muse：${payload.error}`;
     }
@@ -673,7 +740,12 @@ function classifyRecord(hookId: string, row: LogRow): { label: string; result: s
   return { label, result, formal };
 }
 
-function nextFormalAt(hour: number, minute: number, lastFormalMs: number): string {
+function nextFormalAt(
+  hour: number,
+  minute: number,
+  lastFormalMs: number,
+  opts: { firstPoll?: boolean; pollSecs?: number } = {},
+): string {
   const OFFSET = 8 * 3600_000;
   const now = Date.now();
   const sh = new Date(now + OFFSET);
@@ -685,6 +757,16 @@ function nextFormalAt(hour: number, minute: number, lastFormalMs: number): strin
     lastSh.getUTCFullYear() === sh.getUTCFullYear() &&
     lastSh.getUTCMonth() === sh.getUTCMonth() &&
     lastSh.getUTCDate() === sh.getUTCDate();
+  if (opts.firstPoll) {
+    // memory-repo-update-check has no time-of-day gate: the first
+    // poll of the day is the formal run (collector next_formal
+    // first_poll口径). Not run yet today -> the next poll today
+    // (now + poll interval), never tomorrow 00:00. Already run
+    // today -> tomorrow's first poll, earliest boundary tomorrow
+    // 00:00 Shanghai.
+    if (formalToday) return fmtShanghai(candidate + 86400_000);
+    return fmtShanghai(now + (opts.pollSecs ?? 3600) * 1000);
+  }
   if (candidate <= now || formalToday) candidate += 86400_000;
   return fmtShanghai(candidate);
 }
@@ -753,7 +835,10 @@ async function readHook(home: string, def: (typeof HOOKS)[number]): Promise<Hook
         ? ""
         : def.kind === "push"
           ? fmtShanghai(Date.now() + pollIntervalSecs * 1000)
-          : nextFormalAt(def.formalHour, def.formalMinute, lastFormal?.row.started_at_ms ?? 0),
+          : nextFormalAt(def.formalHour, def.formalMinute, lastFormal?.row.started_at_ms ?? 0, {
+              firstPoll: "firstPollDaily" in def && def.firstPollDaily === true,
+              pollSecs: pollIntervalSecs,
+            }),
     records: [...classified]
       .reverse()
       .slice(0, 30)
@@ -1087,9 +1172,9 @@ export const handlers = definePrivilegedHandlers(Contracts, {
     }
   },
 
-  readMemoryFile: async ({ path }) => {
+  readMemoryFile: async ({ path, scopeEntries }) => {
     const home = await resolveHome();
-    const canonical = normalizeManagedPath(path);
+    const canonical = normalizeManagedPath(path, scopeEntries);
     if (!canonical) {
       return { path, content: "", sizeBytes: 0, modifiedAt: "", readonly: true, error: "这个路径不在记忆管理范围内，不能打开。" };
     }
@@ -1097,7 +1182,7 @@ export const handlers = definePrivilegedHandlers(Contracts, {
     try {
       const abs = join(home, rel);
       const [raw, s] = await Promise.all([
-        readInventoriedText(home, rel),
+        readInventoriedText(home, rel, scopeEntries),
         stat(abs),
       ]);
       if (raw === null) {
@@ -1222,7 +1307,7 @@ export const handlers = definePrivilegedHandlers(Contracts, {
     }
   },
 
-  readCollectedSnapshot: async ({ sinceCapturedAt, knownHashes, knownBackups }) => {
+  readCollectedSnapshot: async ({ scopeEntries, sinceCapturedAt, knownHashes, knownBackups }) => {
     const empty = {
       ok: false, unchanged: false, capturedAt: "", groupOrder: [] as string[],
       memoryChars: 0, topicCount: 0, dailyCount: 0, peopleCount: 0,
@@ -1301,9 +1386,10 @@ export const handlers = definePrivilegedHandlers(Contracts, {
       }
       const r = f as Record<string, unknown>;
       const path = str(r.path);
-      // Any path outside the managed inventory rejects the whole
-      // snapshot, naming the offending path (1.2).
-      if (!path || normalizeManagedPath(path) !== path) {
+      // Any path outside the managed inventory (static + custom-added
+      // .md from the effective scope) rejects the whole snapshot,
+      // naming the offending path (1.2).
+      if (!path || normalizeManagedPath(path, scopeEntries) !== path) {
         return { ...empty, error: `每日脚本采集的快照含管理范围外路径 ${path || "(空)"}，已整份拒绝导入。` };
       }
       const contentHash = str(r.contentHash);
@@ -1333,7 +1419,7 @@ export const handlers = definePrivilegedHandlers(Contracts, {
       const r = b as Record<string, unknown>;
       const name = str(r.name);
       const sourcePath = str(r.sourcePath);
-      if (!isAllowedSnapshotBackup(name, sourcePath)) {
+      if (!isAllowedSnapshotBackup(name, sourcePath, scopeEntries)) {
         return { ...empty, error: `每日脚本采集的快照含非法备份条目 ${name || "(空)"}（源路径 ${sourcePath || "(空)"}），已整份拒绝导入。` };
       }
       const changed = !knownBackupSet.has(name);

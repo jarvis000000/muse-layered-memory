@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""Archive-mode update model tests: deploy stamp vs remote main.
+
+Ordinary users have no local clone; check_update.py compares the
+scheme-version.json deploy stamp against remote main (git
+ls-remote, GitHub API when git is missing), and bootstrap treats
+the stamp as the version record with the clone optional.
+Temp dirs only; subprocess and urlopen are mocked, no network.
+"""
+import importlib.util
+import json
+import tempfile
+import unittest
+import urllib.error
+from pathlib import Path
+from unittest import mock
+
+TESTS = Path(__file__).resolve().parent
+REPO = TESTS.parent.parent
+
+LOCAL_SHA = "a" * 40
+REMOTE_SHA = "b" * 40
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+check_update = load("check_update_archive", REPO / "tools" / "check_update.py")
+bootstrap = load("bootstrap_archive", REPO / "tools" / "bootstrap.py")
+
+
+def write_stamp(path, commit=LOCAL_SHA, **overrides):
+    stamp = {"version": 1, "commit": commit,
+             "deployedAt": "2026-12-26T00:00:00+08:00",
+             "source": "archive"}
+    stamp.update(overrides)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(stamp), encoding="utf-8")
+    return stamp
+
+
+class FakeProc:
+    def __init__(self, returncode=0, stdout="", stderr=""):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+def ls_remote_run(remote=REMOTE_SHA):
+    """subprocess.run stand-in answering only git ls-remote."""
+    def run(cmd, **kwargs):
+        assert cmd[0] == "git" and cmd[1] == "ls-remote", cmd
+        # The hook must never hang on a credential prompt.
+        assert kwargs["env"]["GIT_TERMINAL_PROMPT"] == "0"
+        return FakeProc(0, f"{remote}\trefs/heads/main\n")
+    return run
+
+
+class ArchiveCheckTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.absent_clone = root / "no-clone"
+        self.stamp = root / "memory-tools" / "scheme-version.json"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def check(self, run):
+        with mock.patch.object(check_update.subprocess, "run", run):
+            return check_update.check(self.absent_clone,
+                                      stamp_path=self.stamp)
+
+    def test_stamp_equal_remote_no_update(self):
+        write_stamp(self.stamp, commit=REMOTE_SHA)
+        out = self.check(ls_remote_run())
+        self.assertEqual(out["mode"], "archive")
+        self.assertEqual(out["status"], "up_to_date")
+        self.assertEqual(out["local"], REMOTE_SHA)
+        self.assertEqual(out["remote"], REMOTE_SHA)
+        self.assertFalse(out["update_available"])
+        self.assertFalse(out["diverged"])
+        self.assertFalse(out["clone_exists"])
+        self.assertFalse(out["needs_clone"])
+        self.assertFalse(out["needs_deploy_stamp"])
+        self.assertFalse(out["inconclusive"])
+
+    def test_stamp_differs_remote_update_never_diverged(self):
+        write_stamp(self.stamp, commit=LOCAL_SHA)
+        out = self.check(ls_remote_run())
+        self.assertEqual(out["mode"], "archive")
+        self.assertEqual(out["status"], "update_available")
+        self.assertTrue(out["update_available"])
+        self.assertFalse(out["diverged"])
+        self.assertEqual(out["local"], LOCAL_SHA)
+        self.assertEqual(out["remote"], REMOTE_SHA)
+        self.assertFalse(out["inconclusive"])
+
+    def test_stamp_abbreviated_sha_still_matches(self):
+        write_stamp(self.stamp, commit=REMOTE_SHA[:12])
+        out = self.check(ls_remote_run())
+        self.assertFalse(out["update_available"])
+        self.assertEqual(out["status"], "up_to_date")
+
+    def test_missing_stamp_needs_deploy_stamp_not_update(self):
+        out = self.check(ls_remote_run())
+        self.assertEqual(out["mode"], "archive")
+        self.assertEqual(out["status"], "needs_deploy_stamp")
+        self.assertTrue(out["needs_deploy_stamp"])
+        self.assertTrue(out["inconclusive"])
+        self.assertFalse(out["update_available"])
+        self.assertFalse(out["needs_clone"])
+        self.assertIsNone(out["local"])
+        # Remote still reported for the caller's message.
+        self.assertEqual(out["remote"], REMOTE_SHA)
+
+    def test_invalid_stamp_needs_deploy_stamp(self):
+        self.stamp.parent.mkdir(parents=True)
+        self.stamp.write_text('{"version": 1, "commit": "nope"}',
+                              encoding="utf-8")
+        out = self.check(ls_remote_run())
+        self.assertTrue(out["needs_deploy_stamp"])
+        self.assertFalse(out["update_available"])
+
+    def test_no_network_inconclusive_no_update(self):
+        write_stamp(self.stamp)
+        def run(cmd, **kwargs):
+            return FakeProc(128, "", "fatal: unable to access: "
+                                     "Could not resolve host")
+        # git present but failing: no silent API transport switch.
+        with mock.patch.object(check_update, "github_api_main",
+                               side_effect=AssertionError("API used")):
+            out = self.check(run)
+        self.assertTrue(out["inconclusive"])
+        self.assertEqual(out["status"], "inconclusive")
+        self.assertFalse(out["update_available"])
+        self.assertFalse(out["needs_deploy_stamp"])
+        self.assertEqual(out["local"], LOCAL_SHA)
+        self.assertIsNone(out["remote"])
+
+    def test_missing_stamp_and_no_network_still_needs_stamp(self):
+        def run(cmd, **kwargs):
+            return FakeProc(128, "", "fatal: network unreachable")
+        out = self.check(run)
+        self.assertTrue(out["needs_deploy_stamp"])
+        self.assertTrue(out["inconclusive"])
+        self.assertFalse(out["update_available"])
+        self.assertIsNone(out["remote"])
+
+    def test_no_git_falls_back_to_github_api(self):
+        write_stamp(self.stamp, commit=LOCAL_SHA)
+        def run(cmd, **kwargs):
+            raise FileNotFoundError("git")
+        body = json.dumps(
+            {"object": {"sha": REMOTE_SHA}}).encode("utf-8")
+
+        class Resp:
+            def __enter__(self):
+                return self
+            def __exit__(self, *exc):
+                return False
+            def read(self):
+                return body
+
+        seen = {}
+        def urlopen(req, timeout=None):
+            seen["url"] = req.full_url
+            seen["auth"] = req.get_header("Authorization")
+            return Resp()
+
+        with mock.patch.object(check_update.urllib.request,
+                               "urlopen", urlopen):
+            out = self.check(run)
+        self.assertTrue(out["update_available"])
+        self.assertEqual(out["remote"], REMOTE_SHA)
+        self.assertIn("api.github.com", seen["url"])
+        self.assertIsNone(seen["auth"])  # public repo, no account
+
+    def test_no_git_and_api_down_inconclusive(self):
+        write_stamp(self.stamp)
+        def run(cmd, **kwargs):
+            raise FileNotFoundError("git")
+        def urlopen(req, timeout=None):
+            raise urllib.error.URLError("no network")
+        with mock.patch.object(check_update.urllib.request,
+                               "urlopen", urlopen):
+            out = self.check(run)
+        self.assertTrue(out["inconclusive"])
+        self.assertFalse(out["update_available"])
+        self.assertIn("git executable not found", out["error"])
+
+    def test_clone_present_reports_clone_mode(self):
+        clone = Path(self.tmp.name) / "clone"
+        (clone / ".git").mkdir(parents=True)
+        def run(cmd, **kwargs):
+            if cmd[1:3] == ["rev-parse", "HEAD"]:
+                return FakeProc(0, LOCAL_SHA + "\n")
+            if cmd[1] == "fetch":
+                return FakeProc(0)
+            if cmd[1:3] == ["rev-parse", "origin/main"]:
+                return FakeProc(0, LOCAL_SHA + "\n")
+            raise AssertionError(cmd)
+        with mock.patch.object(check_update.subprocess, "run", run):
+            out = check_update.check(clone, stamp_path=self.stamp)
+        self.assertEqual(out["mode"], "clone")
+        self.assertTrue(out["clone_exists"])
+        self.assertFalse(out["needs_deploy_stamp"])
+        self.assertEqual(out["status"], "up_to_date")
+
+
+class BootstrapStampTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name) / "home"
+        home = self.home
+        (home / "memory" / "topics").mkdir(parents=True)
+        (home / "MEMORY.md").write_text("# index\n", encoding="utf-8")
+        (home / "AGENTS.md").write_text(
+            "layered memory 分层记忆\nside-chat-no-memory:v1\n",
+            encoding="utf-8")
+        skill = home / "workspace/custom-skills/memory-management"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+        tools = home / "workspace/memory-tools"
+        tools.mkdir(parents=True)
+        for tool in bootstrap.TOOLS:
+            (tools / tool).write_text("# tool\n", encoding="utf-8")
+        (tools / "memory-snapshot.json").write_text("{}", encoding="utf-8")
+        definitions = home / "hooks" / "definitions"
+        definitions.mkdir(parents=True)
+        for hook_id in bootstrap.HOOK_IDS:
+            (definitions / f"{hook_id}.json").write_text(
+                json.dumps({"enabled": True}), encoding="utf-8")
+        self.absent_repo = Path(self.tmp.name) / "no-clone"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_no_clone_with_stamp_all_green(self):
+        write_stamp(self.home / bootstrap.STAMP_REL)
+        done, todo = bootstrap.inventory(self.home, self.absent_repo)
+        self.assertEqual(todo, [])
+        self.assertTrue(any("版本戳" in item for item in done), done)
+        self.assertTrue(any("无本地克隆" in item for item in done), done)
+
+    def test_no_stamp_todo_is_stamp_not_clone(self):
+        done, todo = bootstrap.inventory(self.home, self.absent_repo)
+        self.assertEqual(len(todo), 1, todo)
+        self.assertIn("scheme-version.json", todo[0])
+        self.assertIn("needs_deploy_stamp", todo[0])
+        self.assertFalse(any("克隆方案仓库" in item for item in todo))
+
+    def test_clone_present_still_needs_stamp(self):
+        repo = Path(self.tmp.name) / "clone"
+        (repo / ".git").mkdir(parents=True)
+        done, todo = bootstrap.inventory(self.home, repo)
+        self.assertEqual(len(todo), 1, todo)
+        self.assertIn("scheme-version.json", todo[0])
+        self.assertTrue(any("维护者模式" in item for item in done), done)
+
+
+if __name__ == "__main__":
+    unittest.main()

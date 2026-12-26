@@ -9,11 +9,52 @@ performed by the agent with the owner's consent, per GUIDE §5/§6.
 
 Usage: python3 tools/bootstrap.py [--home DIR] [--repo DIR]
 Exit 0 always (inventory only); missing items are listed, not errors.
+
+Update model: ordinary users have NO local clone by default. The
+deployed version is tracked by the deploy stamp
+~/workspace/memory-tools/scheme-version.json
+  {"version": 1, "commit": "<remote main SHA deployed from>",
+   "deployedAt": "<ISO8601 time>", "source": "archive" | "clone"}
+written at deploy time (and refreshed on every update deploy);
+check_update.py compares it against remote main. A clone is
+optional (maintainer mode) and its absence is never a to-do.
 """
 import argparse
 import json
 import os
+import re
 from pathlib import Path
+
+STAMP_REL = Path("workspace/memory-tools/scheme-version.json")
+_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+
+
+def read_stamp(home):
+    """(stamp dict, "") when home's deploy stamp is present and in
+    the documented format, else (None, why-not). Extra fields are
+    tolerated; mirrors tools/check_update.py read_stamp."""
+    path = home / STAMP_REL
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError as exc:
+        return None, f"unreadable: {exc}"
+    try:
+        stamp = json.loads(text)
+    except ValueError:
+        return None, "not valid JSON"
+    if not isinstance(stamp, dict) or stamp.get("version") != 1:
+        return None, "version is not 1"
+    commit = stamp.get("commit")
+    if not isinstance(commit, str) or not _SHA_RE.match(commit):
+        return None, "commit is not a valid SHA"
+    if stamp.get("source") not in ("archive", "clone"):
+        return None, 'source is not "archive"/"clone"'
+    deployed_at = stamp.get("deployedAt")
+    if not isinstance(deployed_at, str) or not deployed_at.strip():
+        return None, "deployedAt is missing"
+    return stamp, ""
 
 HOOK_IDS = [
     "side-chat-memory-daily-cleanup",
@@ -71,10 +112,26 @@ def inventory(home, repo):
           (home / "workspace/memory-tools/memory-snapshot.json").is_file(),
           "空间建好后首次手动同步快照：空间隔离读不到本机文件，"
           "auto 导入会唤醒 Muse 采集推送兜底，确认空间显示真实文件数")
-    check("仓库克隆存在（更新检查可用）",
-          repo is not None and (repo / ".git").exists(),
-          "克隆方案仓库到 ~/workspace/muse-layered-memory"
-          "（或设 MEMORY_REPO_DIR）")
+    # Version tracking is by deploy stamp; a clone is optional
+    # (maintainer mode) and never a to-do when absent.
+    stamp, stamp_err = read_stamp(home)
+    if stamp is not None:
+        done.append(
+            f"版本戳 scheme-version.json 已写入"
+            f"（commit {stamp['commit'][:12]}…, "
+            f"source={stamp['source']}，更新检查以此为准）")
+    else:
+        todo.append(
+            f"版本戳 scheme-version.json 缺失/不合格式（{stamp_err}） — "
+            "部署时写入 ~/workspace/memory-tools/scheme-version.json："
+            '{"version":1,"commit":"<部署来源的远端 main SHA>",'
+            '"deployedAt":"<ISO8601 时间>","source":"archive"}'
+            "（从克隆部署则 source 为 \"clone\"）；"
+            "无版本戳时更新检查只能报 needs_deploy_stamp")
+    if repo is not None and (repo / ".git").exists():
+        done.append("仓库克隆存在（可选，维护者模式：更新检查走 git 祖先判定）")
+    else:
+        done.append("无本地克隆（普通用户默认：更新检查走版本戳比对，不算待办）")
     return done, todo
 
 
@@ -97,7 +154,7 @@ def main(argv=None):
     if not todo:
         print("  （无）部署清单齐全；仍需按 GUIDE §6 验收：审计退出码 0、"
               "落盘链实测一笔（含 L0 文件走文件工具兜底）、"
-              "关于卡片与本地克隆一致、用户亲自点空间验手感。")
+              "关于卡片与版本戳一致、用户亲自点空间验手感。")
     return 0
 
 

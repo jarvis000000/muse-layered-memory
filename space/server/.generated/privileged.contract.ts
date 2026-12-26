@@ -73,7 +73,25 @@ export const Contracts = definePrivilegedContracts({
     }),
   },
   readMemoryFile: {
-    request: z.object({ path: z.string().max(300) }),
+    request: z.object({
+      path: z.string().max(300),
+      // Effective inventory scope from app_state (actions side); only
+      // source:"custom" .md entries widen validation. Inline (not a
+      // shared const) because contract extraction carries only this
+      // literal. Keep in sync with readCollectedSnapshot below.
+      scopeEntries: z
+        .array(
+          z.object({
+            path: z.string().max(300),
+            kind: z.enum(["file", "dir", "pattern"]),
+            source: z.enum(["default", "custom"]),
+            label: z.string().max(100),
+            readonly: z.boolean(),
+          }),
+        )
+        .max(300)
+        .default([]),
+    }),
     response: z.object({
       path: z.string(),
       content: z.string(),
@@ -105,6 +123,22 @@ export const Contracts = definePrivilegedContracts({
   // unchanged=true with no file payload at all.
   readCollectedSnapshot: {
     request: z.object({
+      // Effective inventory scope from app_state (actions side); only
+      // source:"custom" .md entries widen validation. Inline (not a
+      // shared const) because contract extraction carries only this
+      // literal. Keep in sync with readMemoryFile above.
+      scopeEntries: z
+        .array(
+          z.object({
+            path: z.string().max(300),
+            kind: z.enum(["file", "dir", "pattern"]),
+            source: z.enum(["default", "custom"]),
+            label: z.string().max(100),
+            readonly: z.boolean(),
+          }),
+        )
+        .max(300)
+        .default([]),
       sinceCapturedAt: z.string().max(40),
       knownHashes: z.array(z.object({
         path: z.string().max(300),

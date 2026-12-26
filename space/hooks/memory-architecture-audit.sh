@@ -88,18 +88,23 @@ if [ "$IS_FAILURE" = "1" ]; then
     silent "daily audit execution failed (already woken today, retrying hourly)" "$PAYLOAD"
     exit 0
   fi
-  if [ "$DRY" != "1" ]; then
-    printf '{"date":"%s","execution_failed":true}' "$TODAY" > "$LAST_WAKE_FILE"
+  # Record last-wake only AFTER a successful wake (same pattern as
+  # memory-repo-update-check.sh): a failed wake must not swallow
+  # the reminder — the next hourly retry wakes again.
+  if wake "memory architecture audit execution failed" "$PAYLOAD"; then
+    if [ "$DRY" != "1" ]; then
+      printf '{"date":"%s","execution_failed":true}' "$TODAY" > "$LAST_WAKE_FILE"
+    fi
+  else
+    log "daily audit wake failed (will retry next poll)" "$PAYLOAD" || true
   fi
-  wake "memory architecture audit execution failed" "$PAYLOAD"
   exit 0
 fi
 
-if [ "$DRY" != "1" ]; then
-  printf '%s' "$TODAY" > "$LAST_SCAN_FILE"
-fi
-
 if [ "$STATUS" -eq 0 ]; then
+  if [ "$DRY" != "1" ]; then
+    printf '%s' "$TODAY" > "$LAST_SCAN_FILE"
+  fi
   log "daily audit clean" "{\"date\":\"$TODAY\",\"status\":\"ok\"}"
   silent "memory architecture audit clean" "{\"date\":\"$TODAY\",\"warnings\":0}"
   exit 0
@@ -133,11 +138,22 @@ except ValueError:
 fi
 
 if [ "$SHOULD_WAKE" = "1" ]; then
-  if [ "$DRY" != "1" ]; then
-    printf '{"date":"%s","hash":"%s"}' "$TODAY" "$HASH" > "$LAST_WAKE_FILE"
-  fi
   PAYLOAD="$(jq -cn --arg date "$TODAY" --argjson warnings "$WARNINGS_JSON" '{date:$date,warnings:$warnings}')"
-  wake "memory architecture audit warnings" "$PAYLOAD"
+  # Wake first; only a successful wake records last-wake AND marks
+  # today scanned. On wake failure neither is written, so the next
+  # hourly poll rescans and retries the wake instead of swallowing
+  # the reminder until tomorrow (memory-repo-update-check pattern).
+  if wake "memory architecture audit warnings" "$PAYLOAD"; then
+    if [ "$DRY" != "1" ]; then
+      printf '{"date":"%s","hash":"%s"}' "$TODAY" "$HASH" > "$LAST_WAKE_FILE"
+      printf '%s' "$TODAY" > "$LAST_SCAN_FILE"
+    fi
+  else
+    log "daily audit wake failed (will retry next poll)" "$PAYLOAD" || true
+  fi
 else
+  if [ "$DRY" != "1" ]; then
+    printf '%s' "$TODAY" > "$LAST_SCAN_FILE"
+  fi
   silent "same warnings as last wake, within 7-day repeat window" "{\"date\":\"$TODAY\",\"warnings\":$COUNT}"
 fi

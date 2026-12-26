@@ -64,6 +64,53 @@ class AuditHealthTest(unittest.TestCase):
         self.assertTrue(any("whitelist" in w for w in warnings))
         self.assertTrue(any("pending-push" in w for w in warnings))
 
+    def test_missing_whitelist_is_note_not_warning(self):
+        (self.home / "workspace/memory-tools"
+         / "restriction-whitelist.json").unlink()
+        warnings, notes = audit_mod.audit(self.home, self.home / "no-repo")
+        self.assertEqual(warnings, [])
+        self.assertTrue(any("restriction-whitelist.json absent" in n
+                            for n in notes))
+
+    def test_unparseable_whitelist_still_warns(self):
+        (self.home / "workspace/memory-tools"
+         / "restriction-whitelist.json").write_text("{broken")
+        warnings, _ = audit_mod.audit(self.home, self.home / "no-repo")
+        self.assertTrue(any("whitelist" in w and "unparseable" in w
+                            for w in warnings))
+
+    def test_ts_spaces_copy_drift_warns_absent_and_same_ok(self):
+        repo = self.home / "repo"
+        (repo / "space/tools").mkdir(parents=True)
+        (repo / "space/tools/collect_memory_snapshot.py").write_text(
+            "# canonical\n")
+        (self.home / "workspace/memory-tools"
+         / "collect_memory_snapshot.py").write_text("# canonical\n")
+        # Absent fallback copy: note only, no warning about it.
+        warnings, notes = audit_mod.audit(self.home, repo)
+        self.assertFalse(any("ts-spaces" in w for w in warnings), warnings)
+        self.assertTrue(any("ts-spaces fallback copy absent" in n
+                            for n in notes))
+        # Present and identical: clean.
+        ts = (self.home / "workspace/ts-spaces/memory-manager/tools")
+        ts.mkdir(parents=True)
+        (ts / "collect_memory_snapshot.py").write_text("# canonical\n")
+        warnings, _ = audit_mod.audit(self.home, repo)
+        self.assertFalse(any("ts-spaces" in w for w in warnings), warnings)
+        # Present but drifted: warning naming the fallback copy.
+        (ts / "collect_memory_snapshot.py").write_text("# stale\n")
+        warnings, _ = audit_mod.audit(self.home, repo)
+        self.assertTrue(any("ts-spaces fallback copy differs" in w
+                            for w in warnings), warnings)
+        # Repo absent: drift is still caught against the primary
+        # memory-tools deployment.
+        primary = (self.home / "workspace/memory-tools"
+                   / "collect_memory_snapshot.py")
+        primary.write_text("# canonical\n")
+        warnings, _ = audit_mod.audit(self.home, self.home / "no-repo")
+        self.assertTrue(any("ts-spaces fallback copy differs" in w
+                            for w in warnings), warnings)
+
     def test_deployed_differs_from_repo_warns(self):
         repo = self.home / "repo"
         (repo / "tools").mkdir(parents=True)

@@ -5,7 +5,7 @@ if [ -z "${HATCH_HOOK_RUNTIME:-}" ] || [ ! -f "$HATCH_HOOK_RUNTIME" ]; then
   exit 2
 fi
 source "$HATCH_HOOK_RUNTIME"
-for tool in date jq python3 git; do
+for tool in date jq python3; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "fail: required tool missing: $tool" >&2
     log "hook dependency missing" "{\"tool\":\"$tool\",\"hook\":\"memory-repo-update-check\"}" || true
@@ -14,19 +14,27 @@ for tool in date jq python3 git; do
   fi
 done
 
-# Daily check whether the muse-layered-memory repo has a new version
-# (tools/check_update.py, deployed to ~/workspace/memory-tools/).
+# Daily check whether the muse-layered-memory scheme has a new
+# version (tools/check_update.py, deployed to
+# ~/workspace/memory-tools/). Ordinary users have no local clone:
+# check_update.py runs in archive mode, comparing the deploy stamp
+# (scheme-version.json) against remote main via git ls-remote, or
+# the GitHub API when git is absent (so git is NOT a hook
+# dependency). A clone, when present, is maintainer mode (git
+# ancestry verdict, diverged possible).
 # Pure script, zero AI: hourly poll, one formal check per
 # Asia/Shanghai day (first poll after 00:00). Silent when up to date;
-# wakes the main agent once per new remote SHA so it can ask the owner
-# before pulling (never auto-pulls, never overwrites memory data).
-# Diverged and missing-clone states are explicit wakes, not silence.
-# An inconclusive check (network/remote unreachable) is recorded in
-# state so it is not retried every hour — one formal check per day.
-# A missing check_update.py wakes once ever (until it reappears), not
-# once per day. State writes are atomic (tmp+rename), and the
-# notified SHA is recorded only AFTER a successful wake, so a failed
-# wake is retried on the next poll instead of swallowing the reminder.
+# wakes the main agent once per new remote SHA (either mode) so it
+# can ask the owner before deploying (never auto-deploys, never
+# overwrites memory data). Diverged (clone mode) is an explicit
+# wake. A missing deploy stamp (needs_deploy_stamp) wakes once ever
+# until a stamp appears, not daily. An inconclusive check (no
+# network / remote unreachable) is silently recorded in state so it
+# is not retried every hour — one formal check per day. A missing
+# check_update.py wakes once ever (until it reappears), not once per
+# day. State writes are atomic (tmp+rename), and notified markers
+# are recorded only AFTER a successful wake, so a failed wake is
+# retried on the next poll instead of swallowing the reminder.
 
 STATE_DIR="${HATCH_HOOK_STATE_DIR:-$HOME/hooks/state/memory-repo-update-check}"
 mkdir -p "$STATE_DIR"
@@ -36,25 +44,30 @@ DRY="${HATCH_HOOK_DRY_RUN:-0}"
 LAST_DATE=""
 NOTIFIED=""
 MISSING_SCRIPT_NOTIFIED=0
-CLONE_NOTIFIED_REMOTE=""
+STAMP_NOTIFIED=0
 if [ -f "$STATE" ]; then
   LAST_DATE="$(jq -r '.date // ""' "$STATE" 2>/dev/null || echo "")"
   NOTIFIED="$(jq -r '.notified_remote // ""' "$STATE" 2>/dev/null || echo "")"
   MISSING_SCRIPT_NOTIFIED="$(jq -r 'if .missing_script_notified then 1 else 0 end' "$STATE" 2>/dev/null || echo 0)"
-  CLONE_NOTIFIED_REMOTE="$(jq -r '.clone_missing_notified_remote // ""' "$STATE" 2>/dev/null || echo "")"
+  # Legacy state (pre-archive model) recorded a missing-clone wake
+  # in clone_missing_notified_remote; count it as the stamp reminder
+  # already sent so the upgrade does not re-wake for the same thing.
+  STAMP_NOTIFIED="$(jq -r 'if has("stamp_missing_notified") then (if .stamp_missing_notified then 1 else 0 end) elif (.clone_missing_notified_remote // "") != "" then 1 else 0 end' "$STATE" 2>/dev/null || echo 0)"
 fi
 case "$MISSING_SCRIPT_NOTIFIED" in ''|*[!0-9]*) MISSING_SCRIPT_NOTIFIED=0 ;; esac
+case "$STAMP_NOTIFIED" in ''|*[!0-9]*) STAMP_NOTIFIED=0 ;; esac
 
 # write_state <date> <notified_remote> <missing_script_notified 0/1>
-#             <clone_missing_notified_remote> <last_result>
+#             <stamp_missing_notified 0/1> <last_result>
 write_state() {
   [ "$DRY" = "1" ] && return 0
   local tmp="$STATE.tmp.$$"
   if jq -n --arg date "$1" --arg notified "$2" \
-       --argjson missing "$3" --arg clone_notified "$4" --arg result "$5" \
+       --argjson missing "$3" --argjson stamp_notified "$4" \
+       --arg result "$5" \
        '{date:$date, notified_remote:$notified,
          missing_script_notified:($missing == 1),
-         clone_missing_notified_remote:$clone_notified,
+         stamp_missing_notified:($stamp_notified == 1),
          last_result:$result}' > "$tmp"; then
     mv "$tmp" "$STATE"
   else
@@ -71,18 +84,18 @@ fi
 CHECK="$HOME/workspace/memory-tools/check_update.py"
 if [ ! -f "$CHECK" ]; then
   PAYLOAD="$(jq -cn --arg date "$TODAY" \
-    '{date:$date,error:"check_update.py missing",clone_exists:false,needs_clone:false,inconclusive:true}')"
+    '{date:$date,error:"check_update.py missing",mode:"unknown",status:"inconclusive",clone_exists:false,needs_clone:false,needs_deploy_stamp:false,inconclusive:true}')"
   log "daily repo update check" "$PAYLOAD"
   if [ "$MISSING_SCRIPT_NOTIFIED" = "1" ] && [ "$DRY" != "1" ]; then
     # Already reminded once; stay silent (but record today so the
     # hourly poll does not re-log all day).
-    write_state "$TODAY" "$NOTIFIED" 1 "$CLONE_NOTIFIED_REMOTE" "check_update.py missing (already notified)" || true
+    write_state "$TODAY" "$NOTIFIED" 1 "$STAMP_NOTIFIED" "check_update.py missing (already notified)" || true
     silent "check_update.py missing (already notified)" "$PAYLOAD"
     exit 0
   fi
   echo "fail: check_update.py missing: $CHECK" >&2
   if wake "memory repo update check failed" "$PAYLOAD"; then
-    write_state "$TODAY" "$NOTIFIED" 1 "$CLONE_NOTIFIED_REMOTE" "check_update.py missing" || true
+    write_state "$TODAY" "$NOTIFIED" 1 "$STAMP_NOTIFIED" "check_update.py missing" || true
   else
     log "repo update wake failed" "$PAYLOAD" || true
   fi
@@ -99,44 +112,57 @@ AVAIL="$(printf '%s' "$OUT" | jq -r '.update_available // false')"
 DIVERGED="$(printf '%s' "$OUT" | jq -r '.diverged // false')"
 CLONE_EXISTS="$(printf '%s' "$OUT" | jq -r 'if has("clone_exists") then .clone_exists else true end')"
 NEEDS_CLONE="$(printf '%s' "$OUT" | jq -r '.needs_clone // false')"
+MODE="$(printf '%s' "$OUT" | jq -r '.mode // (if .clone_exists then "clone" else "archive" end)')"
+STATUS="$(printf '%s' "$OUT" | jq -r '.status // ""')"
+# Old deployed check_update.py (pre-archive) reports needs_clone
+# instead of needs_deploy_stamp; map it so an upgraded hook with a
+# not-yet-redeployed script still reminds once, about the stamp.
+NEEDS_STAMP="$(printf '%s' "$OUT" | jq -r 'if has("needs_deploy_stamp") then .needs_deploy_stamp else (.needs_clone // false) end')"
 # An empty/garbled result is inconclusive, never "no update".
 INCONCLUSIVE="$(printf '%s' "$OUT" | jq -r 'if has("inconclusive") then .inconclusive elif has("update_available") then false else true end')"
 ERROR="$(printf '%s' "$OUT" | jq -r '.error // ""')"
 PAYLOAD="$(jq -cn --arg date "$TODAY" --arg local "$LOCAL" --arg remote "$REMOTE" \
+  --arg mode "$MODE" --arg status "$STATUS" \
   --argjson update_available "$AVAIL" --argjson diverged "$DIVERGED" \
   --argjson clone_exists "$CLONE_EXISTS" --argjson needs_clone "$NEEDS_CLONE" \
+  --argjson needs_deploy_stamp "$NEEDS_STAMP" \
   --argjson inconclusive "$INCONCLUSIVE" --arg error "$ERROR" \
-  '{date:$date,local:$local,remote:$remote,update_available:$update_available,
+  '{date:$date,local:$local,remote:$remote,mode:$mode,status:$status,
+    update_available:$update_available,
     diverged:$diverged,clone_exists:$clone_exists,needs_clone:$needs_clone,
+    needs_deploy_stamp:$needs_deploy_stamp,
     inconclusive:$inconclusive,error:$error}')"
 log "daily repo update check" "$PAYLOAD"
 
-# Missing clone: explicit wake once per remote SHA (not silence).
-if [ "$CLONE_EXISTS" = "false" ] || [ "$NEEDS_CLONE" = "true" ]; then
-  MARKER="${REMOTE:-unknown}"
-  if [ "$CLONE_NOTIFIED_REMOTE" = "$MARKER" ] && [ "$DRY" != "1" ]; then
-    write_state "$TODAY" "$NOTIFIED" 0 "$CLONE_NOTIFIED_REMOTE" "clone missing (already notified)" || true
-    silent "memory repo clone missing (already notified)" "$PAYLOAD"
+# Missing deploy stamp (archive mode, no clone to fall back on):
+# explicit wake once ever until a stamp appears — not daily, and
+# checked before the inconclusive branch because this state is
+# also inconclusive=true.
+if [ "$NEEDS_STAMP" = "true" ]; then
+  if [ "$STAMP_NOTIFIED" = "1" ] && [ "$DRY" != "1" ]; then
+    write_state "$TODAY" "$NOTIFIED" 0 1 "deploy stamp missing (already notified)" || true
+    silent "memory scheme deploy stamp missing (already notified)" "$PAYLOAD"
     exit 0
   fi
-  if wake "memory repo clone missing" "$PAYLOAD"; then
-    write_state "$TODAY" "$NOTIFIED" 0 "$MARKER" "clone missing" || true
+  if wake "memory scheme deploy stamp missing" "$PAYLOAD"; then
+    write_state "$TODAY" "$NOTIFIED" 0 1 "deploy stamp missing" || true
   else
     log "repo update wake failed" "$PAYLOAD" || true
   fi
   exit 0
 fi
 
-# Inconclusive: record today in state, retry tomorrow — not hourly.
+# Inconclusive (e.g. no network): silently record today in state,
+# retry tomorrow — not hourly, no wake.
 if [ "$INCONCLUSIVE" = "true" ]; then
-  write_state "$TODAY" "$NOTIFIED" 0 "$CLONE_NOTIFIED_REMOTE" "inconclusive" || true
+  write_state "$TODAY" "$NOTIFIED" 0 "$STAMP_NOTIFIED" "inconclusive" || true
   silent "remote check inconclusive" "$PAYLOAD"
   exit 0
 fi
 
 if [ "$AVAIL" = "true" ]; then
   if [ -n "$REMOTE" ] && [ "$REMOTE" = "$NOTIFIED" ] && [ "$DRY" != "1" ]; then
-    write_state "$TODAY" "$NOTIFIED" 0 "" "update already notified" || true
+    write_state "$TODAY" "$NOTIFIED" 0 0 "update already notified" || true
     silent "repo update already notified" "$PAYLOAD"
     exit 0
   fi
@@ -144,12 +170,12 @@ if [ "$AVAIL" = "true" ]; then
   [ "$DIVERGED" = "true" ] && WAKE_REASON="memory repo diverged from remote"
   # Wake first; only a successful wake records the notified SHA.
   if wake "$WAKE_REASON" "$PAYLOAD"; then
-    write_state "$TODAY" "$REMOTE" 0 "" "$WAKE_REASON" || true
+    write_state "$TODAY" "$REMOTE" 0 0 "$WAKE_REASON" || true
   else
     log "repo update wake failed" "$PAYLOAD" || true
   fi
   exit 0
 fi
 
-write_state "$TODAY" "$NOTIFIED" 0 "" "no update" || true
+write_state "$TODAY" "$NOTIFIED" 0 0 "no update" || true
 silent "no update" "$PAYLOAD"

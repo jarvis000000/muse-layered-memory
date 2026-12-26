@@ -201,6 +201,8 @@ export const writeQueue = sqliteTable("write_queue", {
       "delete-lines",
       "hook-toggle",
       "delete-backups",
+      "evidence-card-setting",
+      "inventory-scope-setting",
     ],
   }).notNull(),
   dedupeKey: text("dedupe_key").notNull().default(""),

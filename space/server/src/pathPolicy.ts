@@ -11,13 +11,23 @@
  *
  * INVENTORY CONTRACT (three sides must agree — this file,
  * tools/collect_memory_snapshot.py, tools/apply_write_queue.py):
- * STATIC inventory only. A path routed from MEMORY.md but outside
- * isInventoried() below is NOT collected into snapshots, NOT
+ * STATIC inventory below, plus the owner's custom additions from the
+ * 盘点范围 panel (app_state inventory_scope, synced to
+ * inventory-scope.json for the collector). Callers that validate
+ * externally supplied paths pass the effective scope
+ * (effectiveInventoryScope) in: a custom `added` .md file, or a .md
+ * file under a custom `added` directory, is inventoried; anything
+ * else outside the static lists is not. A path routed from MEMORY.md
+ * but outside that union is NOT collected into snapshots, NOT
  * displayed, and NOT writable through the queue; routing alone never
- * expands the inventory. To manage a new location, add it to the
- * static lists/patterns on all three sides in the same change.
- * (Chosen over "routed = inventoried": a routing-table edit must not
- * silently authorize reading/writing arbitrary home paths.)
+ * expands the inventory. removedDefaults only shrink COLLECTION on
+ * the next run — they never shrink validation here, so a snapshot
+ * still carrying a just-removed default file imports cleanly (the
+ * file simply disappears from the next collection). To manage a new
+ * location permanently, add it to the static lists/patterns on all
+ * three sides in the same change. (Chosen over "routed =
+ * inventoried": a routing-table edit must not silently authorize
+ * reading/writing arbitrary home paths.)
  */
 
 export const MANAGED_ROOT = [
@@ -30,6 +40,43 @@ export const MANAGED_ROOT = [
   "TOOLS.md",
   "PROACTIVE_PREFERENCES.md",
 ];
+
+/** L0 standing files (root-owned in production; only the Muse file
+    tools may write them, so write-queue receipts for these get the
+    strengthened backup-note validation in actions.ts): the managed
+    root files plus the system base-prompt snapshot. */
+export const L0_REL_PATHS: readonly string[] = [
+  ...MANAGED_ROOT,
+  "workspace/system/system_prompt.md",
+];
+
+/** Is this path (with or without "~/") an L0 standing file? */
+export function isL0Path(input: string): boolean {
+  const rel = input.startsWith("~/") ? input.slice(2) : input;
+  return L0_REL_PATHS.includes(rel);
+}
+
+/**
+ * Does a write-queue receipt note name a timestamped backup of `rel`
+ * (home-relative, no "~/")? Required shape, matching both
+ * apply_write_queue.py and the file-tool fallback contract:
+ *   backups/<rel with "/" encoded as "__">.<YYYYMMDD-HHMMSS[-fraction]>
+ *     .(pre-edit|pre-delete|pre-delete-lines).bak
+ * A bare backups/<anything>.bak (no timestamp, wrong source file, or
+ * a non-backup suffix) does NOT satisfy this — that is the point:
+ * an L0 fallback receipt must prove a real, freshly-named backup of
+ * that exact file, not just mention some .bak name.
+ */
+export function hasTimestampedBackupNote(note: string, rel: string): boolean {
+  if (!note || !rel) return false;
+  const encoded = rel.replaceAll("/", "__").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(
+    `backups/${encoded}\\.\\d{8}-\\d{6}(?:-[\\p{L}\\p{N}]+)?\\.` +
+      `(?:pre-edit|pre-delete|pre-delete-lines)\\.bak`,
+    "u",
+  );
+  return re.test(note);
+}
 
 /** Executable scripts + their guard files. Owner decision (1.3,方案 A):
     execution-class scripts are read-only in the space — listed and
@@ -107,28 +154,108 @@ function isManagedMd(rel: string): boolean {
   return false;
 }
 
+/** One entry of the effective inventory scope (see
+    effectiveInventoryScope at the bottom): defaults minus
+    removedDefaults, plus the owner's custom additions. Validation
+    only ever consults the `source: "custom"` entries — a default
+    entry missing from the list (removedDefaults) does NOT make its
+    paths invalid. Treat the list as immutable: validated custom
+    entries are cached per list identity. */
+export interface EffectiveScopeEntry {
+  path: string;
+  kind: InventoryScopeKind;
+  source: "default" | "custom";
+  label: string;
+  readonly: boolean;
+}
+
+const validatedCustomCache = new WeakMap<
+  readonly EffectiveScopeEntry[],
+  CustomScopeEntry[]
+>();
+
+/** Custom entries of an effective-scope list, re-validated as if the
+    owner had just typed them: a tampered/stale app_state entry that
+    points into a script/guard read-only zone, a secret/hidden path,
+    or a default-covered location never widens validation. */
+function validatedCustomEntries(
+  scopeEntries: readonly EffectiveScopeEntry[],
+): CustomScopeEntry[] {
+  const cached = validatedCustomCache.get(scopeEntries);
+  if (cached) return cached;
+  const out: CustomScopeEntry[] = [];
+  for (const e of scopeEntries) {
+    if (e.source !== "custom" || e.readonly) continue;
+    if (e.kind !== "file" && e.kind !== "dir") continue;
+    const v = validateCustomScopeEntry(
+      e.kind === "dir" ? `${e.path}/` : e.path,
+    );
+    if (v.ok && v.entry.path === e.path && v.entry.kind === e.kind) {
+      out.push(v.entry);
+    }
+  }
+  validatedCustomCache.set(scopeEntries, out);
+  return out;
+}
+
+/** Is `rel` a .md file the owner's custom scope additions cover —
+    the added file itself, or any .md under an added directory?
+    Script/guard read-only files and secret segments are never
+    covered, even under a custom directory (the collector prunes
+    those too, so they can never legitimately appear). */
+function isCustomScopeMd(
+  rel: string,
+  scopeEntries?: readonly EffectiveScopeEntry[],
+): boolean {
+  if (!scopeEntries || scopeEntries.length === 0) return false;
+  if (!/\.md$/i.test(rel)) return false;
+  if (SCRIPT_EXTRA.includes(rel)) return false;
+  if (
+    rel
+      .split("/")
+      .some((seg) => SECRET_SEGMENTS.has(seg) || SECRET_NAME_RE.test(seg))
+  ) {
+    return false;
+  }
+  for (const entry of validatedCustomEntries(scopeEntries)) {
+    if (entry.kind === "file" && rel === entry.path) return true;
+    if (entry.kind === "dir" && rel.startsWith(`${entry.path}/`)) return true;
+  }
+  return false;
+}
+
 /**
- * Is this home-relative path inside the STATIC managed inventory?
+ * Is this home-relative path inside the managed inventory — the
+ * STATIC inventory, or a custom-added .md file/dir from the
+ * effective scope when one is passed?
  * Accepts the path with or without the "~/" prefix. Being routed
  * from MEMORY.md or present in a snapshot does NOT make a path
  * inventoried (see inventory contract at the top). Pure inventory
  * check — callers that accept external input should go through
  * normalizeManagedPath, which also rejects traversal /
- * non-normalized forms.
+ * non-normalized forms. removedDefaults never shrink this check:
+ * static paths stay valid even when absent from `scopeEntries`.
  */
-export function isInventoried(input: string): boolean {
+export function isInventoried(
+  input: string,
+  scopeEntries?: readonly EffectiveScopeEntry[],
+): boolean {
   const rel = input.startsWith("~/") ? input.slice(2) : input;
   if (!rel || rel.includes("..")) return false;
   if (isManagedMd(rel)) return true;
   if (SCRIPT_EXTRA.includes(rel) || EXTRA_EXACT.includes(rel)) return true;
-  return EXTRA_PATTERNS.some((re) => re.test(rel));
+  if (EXTRA_PATTERNS.some((re) => re.test(rel))) return true;
+  return isCustomScopeMd(rel, scopeEntries);
 }
 
 /**
  * Execution-class script (read-only in the space): everything in
  * SCRIPT_EXTRA plus script extras elsewhere in the inventory (the
  * collector / backup-retention .py tools), i.e. any inventoried
- * .sh/.py. Ordinary memory text stays editable.
+ * .sh/.py. Ordinary memory text stays editable. Custom scope
+ * additions are .md-only and can never cover a script/guard path
+ * (validateCustomScopeEntry + isCustomScopeMd), so no scope edit
+ * makes a script writable.
  */
 export function isReadonlyScriptPath(input: string): boolean {
   const rel = input.startsWith("~/") ? input.slice(2) : input;
@@ -146,10 +273,15 @@ export function isReadonlyScriptPath(input: string): boolean {
  *   "a/./b", "a/../b" and trailing slashes never pass (segment checks
  *   imply normalized form; no node:path import — action code must not
  *   import host modules);
- * - the result must be inside the inventory above. Being present in a
- *   stored snapshot is NOT sufficient on its own.
+ * - the result must be inside the inventory above (static, plus
+ *   custom-added .md paths when `scopeEntries` — the effective
+ *   inventory scope — is passed). Being present in a stored snapshot
+ *   is NOT sufficient on its own.
  */
-export function normalizeManagedPath(input: string): string | null {
+export function normalizeManagedPath(
+  input: string,
+  scopeEntries?: readonly EffectiveScopeEntry[],
+): string | null {
   if (typeof input !== "string") return null;
   if (input.length === 0 || input.length > 300) return null;
   // NUL / C0+C1 control characters (incl. tab/newline) never belong in
@@ -161,7 +293,7 @@ export function normalizeManagedPath(input: string): string | null {
   if (!rel || rel.startsWith("/") || rel.startsWith("~")) return null;
   const segments = rel.split("/");
   if (segments.some((s) => s === "" || s === "." || s === "..")) return null;
-  if (!isInventoried(rel)) return null;
+  if (!isInventoried(rel, scopeEntries)) return null;
   return `~/${rel}`;
 }
 
@@ -187,15 +319,17 @@ export function isAllowedBackupName(name: string): boolean {
 /**
  * A backup entry as carried in a snapshot: legal backup name, and a
  * sourcePath that is either "" (unrecognized origin) or a canonical
- * inventoried managed path.
+ * inventoried managed path (custom-added .md sources included when
+ * the effective scope is passed).
  */
 export function isAllowedSnapshotBackup(
   name: string,
   sourcePath: string,
+  scopeEntries?: readonly EffectiveScopeEntry[],
 ): boolean {
   if (!isAllowedBackupName(name)) return false;
   if (!sourcePath) return true;
-  return normalizeManagedPath(sourcePath) === sourcePath;
+  return normalizeManagedPath(sourcePath, scopeEntries) === sourcePath;
 }
 
 /**
@@ -257,4 +391,261 @@ export function guessSourceName(name: string): string {
     if (m) return build(m);
   }
   return "";
+}
+
+/* ---------------- 盘点范围（默认清单 + 自定义校验） ----------------
+   The owner may widen/narrow what the collector inventories from the
+   盘点范围 panel. DEFAULT_INVENTORY_SCOPE below is the display form of
+   the STATIC inventory above (MANAGED_ROOT + managed-md patterns +
+   SCRIPT_EXTRA + EXTRA_EXACT + EXTRA_PATTERNS) and must stay aligned
+   with tools/collect_memory_snapshot.py (POLICY_* lists +
+   EXTRA_CATEGORIES + collect_files core): every static entry appears
+   exactly once, grouped by the collector's category labels. Custom
+   entries are validated here (home-relative .md file or directory,
+   never script/guard read-only zones, never secrets, never already
+   covered by the default scope); removing a default entry requires
+   an explicit confirmation flag. The effective scope syncs to
+   ~/workspace/memory-tools/inventory-scope.json via the write queue
+   and applies on the NEXT collection; it changes collection/display
+   only, never audit routing or memory files. */
+
+export type InventoryScopeKind = "file" | "dir" | "pattern";
+
+export interface DefaultScopeEntry {
+  /** Stable id (the path/pattern itself); removedDefaults refers to it. */
+  id: string;
+  /** Home-relative path or glob pattern, no "~/" prefix. */
+  path: string;
+  kind: InventoryScopeKind;
+  /** Collector category label this entry belongs to. */
+  label: string;
+  /** Script/guard read-only zone: displayed, never editable scope. */
+  readonly: boolean;
+}
+
+function scopeEntry(
+  path: string,
+  kind: InventoryScopeKind,
+  label: string,
+  readonly = false,
+): DefaultScopeEntry {
+  return { id: path, path, kind, label, readonly };
+}
+
+export const DEFAULT_INVENTORY_SCOPE: readonly DefaultScopeEntry[] = [
+  // 路由索引 + L0 常驻 + 常驻偏好（MANAGED_ROOT + system_prompt）
+  scopeEntry("MEMORY.md", "file", "路由索引"),
+  scopeEntry("IDENTITY.md", "file", "常驻身份与守则（L0，自动注入）"),
+  scopeEntry("USER.md", "file", "常驻身份与守则（L0，自动注入）"),
+  scopeEntry("SOUL.md", "file", "常驻身份与守则（L0，自动注入）"),
+  scopeEntry("AGENTS.md", "file", "常驻身份与守则（L0，自动注入）"),
+  scopeEntry("TOOLS.md", "file", "常驻身份与守则（L0，自动注入）"),
+  scopeEntry("workspace/system/system_prompt.md", "file", "常驻身份与守则（L0，自动注入）"),
+  scopeEntry("HEARTBEAT.md", "file", "常驻偏好与心跳"),
+  scopeEntry("PROACTIVE_PREFERENCES.md", "file", "常驻偏好与心跳"),
+  // 记忆正文（isManagedMd patterns）
+  scopeEntry("memory/topics/*.md", "pattern", "主题文件"),
+  scopeEntry("memory/people/*.md", "pattern", "人物页"),
+  scopeEntry("memory/groups/*.md", "pattern", "群组页"),
+  scopeEntry("memory/????-??-??.md", "pattern", "每日流水"),
+  // 系统文档 / 对齐综合（EXTRA_PATTERNS docs + dreams, EXTRA_EXACT onboarding）
+  scopeEntry("docs/**/*.md", "pattern", "系统文档"),
+  scopeEntry("assets/onboarding_tour/memory_import.md", "file", "系统文档"),
+  scopeEntry("dreams/**/*.md", "pattern", "对齐综合与证据"),
+  // 自我改进 / 自定义技能 / 目标（EXTRA_PATTERNS）
+  scopeEntry("workspace/self_improvement/*/NOTES.md", "pattern", "自我改进笔记"),
+  scopeEntry("workspace/custom-skills/*/SKILL.md", "pattern", "自定义技能"),
+  scopeEntry("workspace/custom-skills/*/skill.yaml", "pattern", "自定义技能"),
+  scopeEntry("workspace/goals/*/GOAL.md", "pattern", "目标定义"),
+  // 钩子定义与状态（EXTRA_EXACT）
+  scopeEntry("hooks/definitions/side-chat-memory-daily-cleanup.json", "file", "钩子定义与状态"),
+  scopeEntry("hooks/definitions/memory-architecture-audit.json", "file", "钩子定义与状态"),
+  scopeEntry("hooks/definitions/memory-pending-push-watch.json", "file", "钩子定义与状态"),
+  scopeEntry("hooks/definitions/memory-snapshot-daily.json", "file", "钩子定义与状态"),
+  scopeEntry("hooks/definitions/memory-repo-update-check.json", "file", "钩子定义与状态"),
+  scopeEntry("hooks/logs/side-chat-memory-daily-cleanup.jsonl", "file", "钩子定义与状态"),
+  scopeEntry("hooks/logs/memory-architecture-audit.jsonl", "file", "钩子定义与状态"),
+  scopeEntry("hooks/logs/memory-pending-push-watch.jsonl", "file", "钩子定义与状态"),
+  scopeEntry("hooks/logs/memory-snapshot-daily.jsonl", "file", "钩子定义与状态"),
+  scopeEntry("hooks/logs/memory-repo-update-check.jsonl", "file", "钩子定义与状态"),
+  scopeEntry("hooks/state/baseline-hashes.txt", "file", "钩子定义与状态"),
+  scopeEntry("hooks/state/candidates.json", "file", "钩子定义与状态"),
+  scopeEntry("hooks/state/last-scan-date", "file", "钩子定义与状态"),
+  scopeEntry("workspace/memory-tools/pending-push.json", "file", "钩子定义与状态"),
+  // 定时任务定义（EXTRA_PATTERNS cron.d）
+  scopeEntry("workspace/cron.d/minutely/heartbeat*.md", "pattern", "定时任务定义（记忆相关）"),
+  scopeEntry("workspace/cron.d/minutely/memory-pending-push-check*.md", "pattern", "定时任务定义（记忆相关）"),
+  scopeEntry("workspace/cron.d/daily/memory-manager-*.md", "pattern", "定时任务定义（记忆相关）"),
+  // Hermes 记忆（EXTRA_EXACT + EXTRA_PATTERNS pending）
+  scopeEntry(".hermes/memories/MEMORY.md", "file", "Hermes 记忆"),
+  scopeEntry(".hermes/memories/USER.md", "file", "Hermes 记忆"),
+  scopeEntry(".hermes/SOUL.md", "file", "Hermes 记忆"),
+  scopeEntry(".hermes/pending/memory/*.json", "pattern", "Hermes 记忆"),
+  // 配置与状态 / 遗留草稿 / 方案文档（EXTRA_EXACT rest）
+  scopeEntry("config/skills.yaml", "file", "配置与状态"),
+  scopeEntry("config/home.yaml", "file", "配置与状态"),
+  scopeEntry("config/workspace-state.json", "file", "配置与状态"),
+  scopeEntry("user/voice_lifecycle.json", "file", "配置与状态"),
+  scopeEntry(".MEMORY.md.new", "file", "遗留草稿"),
+  scopeEntry("workspace/your_files/memory-system-reuse-guide.md", "file", "记忆方案与采集工具"),
+  // 脚本与守卫（SCRIPT_EXTRA + ts-spaces 工具副本，只读区）
+  ...SCRIPT_EXTRA.map((p) => scopeEntry(p, "file", "脚本与守卫", true)),
+  scopeEntry("workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py", "file", "记忆方案与采集工具", true),
+  scopeEntry("workspace/ts-spaces/memory-manager/tools/backup_retention.py", "file", "记忆方案与采集工具", true),
+  scopeEntry("workspace/ts-spaces/memory-manager/tools/apply_write_queue.py", "file", "记忆方案与采集工具", true),
+];
+
+export interface CustomScopeEntry {
+  /** Home-relative path, no "~/" prefix, no trailing slash. */
+  path: string;
+  kind: "file" | "dir";
+}
+
+const SECRET_SEGMENTS = new Set([".ssh", ".aws", ".gnupg", ".netrc"]);
+const SECRET_NAME_RE =
+  /(^\.env($|\.)|credentials|secret|\.(pem|key)$|^id_(rsa|ed25519|ecdsa|dsa)($|\.))/i;
+
+/** Directories whose .md files the default scope already fully covers. */
+const DEFAULT_COVERED_DIRS = [
+  "docs",
+  "dreams",
+  "memory/topics",
+  "memory/people",
+  "memory/groups",
+];
+
+function isUnderOrEqual(path: string, dir: string): boolean {
+  return path === dir || path.startsWith(`${dir}/`);
+}
+
+/**
+ * Validate one custom inventory-scope entry as typed by the owner:
+ * "~/notes/foo.md" or "notes/foo.md" (file, .md only) or
+ * "~/notes/" / "notes/" (directory; its .md files are collected).
+ * Rejects absolute/traversal/hidden/secret paths, script & guard
+ * read-only zones (the entry itself, anything under one, and any
+ * directory that would swallow one), and paths the default scope
+ * already covers. Returns the canonical entry or an owner-facing
+ * error — never silently rewrites beyond stripping "~/".
+ */
+export function validateCustomScopeEntry(
+  input: string,
+): { ok: true; entry: CustomScopeEntry } | { ok: false; error: string } {
+  const fail = (error: string) => ({ ok: false as const, error });
+  if (typeof input !== "string") return fail("路径必须是文本。");
+  if (input.length === 0 || input.length > 300) return fail("路径为空或过长（上限 300 字）。");
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(input)) return fail("路径含控制字符。");
+  if (input !== input.trim()) return fail("路径首尾不要带空格。");
+  if (input.includes("\\")) return fail("路径请用 / 分隔，不要用反斜杠。");
+  if (input.includes("*") || input.includes("?"))
+    return fail("自定义范围不支持通配符：填具体 .md 文件，或以 / 结尾的目录。");
+  let rel = input.startsWith("~/") ? input.slice(2) : input;
+  if (!rel || rel.startsWith("/") || rel.startsWith("~"))
+    return fail("必须是 home 内的相对路径（可带 ~/ 前缀），不能是绝对路径。");
+  const isDir = rel.endsWith("/");
+  if (isDir) rel = rel.slice(0, -1);
+  if (!rel) return fail("不能把整个 home 加入盘点范围。");
+  const segments = rel.split("/");
+  if (segments.some((s) => s === "" || s === "." || s === ".."))
+    return fail("路径含空段、. 或 ..，请填规范化的相对路径。");
+  if (segments.some((s) => SECRET_SEGMENTS.has(s) || SECRET_NAME_RE.test(s)))
+    return fail("密钥/凭据路径永不纳入盘点范围。");
+  if (segments.some((s) => s.startsWith(".")))
+    return fail("隐藏文件/目录（. 开头）不纳入自定义范围。");
+  const kind: "file" | "dir" = isDir ? "dir" : "file";
+  if (kind === "file" && !/\.md$/i.test(rel))
+    return fail("文件条目只支持 .md；目录请以 / 结尾（如 ~/notes/）。");
+  // Script/guard read-only zones (pathPolicy判定): the entry itself,
+  // anything under a script/guard file's directory tree entry, and
+  // any directory that contains one.
+  if (isReadonlyScriptPath(rel) || SCRIPT_EXTRA.includes(rel))
+    return fail("脚本/守卫只读区不能加入自定义范围（已在默认范围只读展示）。");
+  for (const script of SCRIPT_EXTRA) {
+    if (isUnderOrEqual(rel, script) || (kind === "dir" && isUnderOrEqual(script, rel)))
+      return fail("脚本/守卫只读区不能加入自定义范围（已在默认范围只读展示）。");
+  }
+  if (kind === "file" && isInventoried(rel))
+    return fail("该文件已在默认盘点范围内，无需重复添加。");
+  if (
+    kind === "dir" &&
+    DEFAULT_COVERED_DIRS.some((d) => isUnderOrEqual(rel, d))
+  )
+    return fail("该目录已在默认盘点范围内，无需重复添加。");
+  return { ok: true, entry: { path: rel, kind } };
+}
+
+/**
+ * Validate a whole scope edit: custom additions (each entry, no
+ * duplicates, no dir/file overlap) plus default removals (ids must
+ * exist; any removal needs confirmRemoveDefaults=true, reported as
+ * needsConfirm so the UI can ask instead of failing silently).
+ */
+export function validateInventoryScopeEdit(
+  addedRaw: string[],
+  removedDefaultIds: string[],
+  confirmRemoveDefaults: boolean,
+):
+  | { ok: true; added: CustomScopeEntry[]; removedDefaults: string[] }
+  | { ok: false; error: string; needsConfirm: boolean } {
+  const fail = (error: string, needsConfirm = false) => ({
+    ok: false as const,
+    error,
+    needsConfirm,
+  });
+  if (addedRaw.length > 100) return fail("自定义条目上限 100 条。");
+  const added: CustomScopeEntry[] = [];
+  const seen = new Set<string>();
+  for (const raw of addedRaw) {
+    const v = validateCustomScopeEntry(raw);
+    if (!v.ok) return fail(`「${raw}」：${v.error}`);
+    const key = `${v.entry.kind}:${v.entry.path}`;
+    if (seen.has(key)) return fail(`「${raw}」重复添加。`);
+    seen.add(key);
+    added.push(v.entry);
+  }
+  for (const a of added) {
+    for (const b of added) {
+      if (a === b) continue;
+      if (a.kind === "dir" && isUnderOrEqual(b.path, a.path))
+        return fail(
+          `「${b.path}」已被目录条目「${a.path}/」覆盖，不要重复添加。`,
+        );
+    }
+  }
+  const defaultIds = new Set(DEFAULT_INVENTORY_SCOPE.map((e) => e.id));
+  const removedDefaults = [...new Set(removedDefaultIds)];
+  for (const id of removedDefaults) {
+    if (!defaultIds.has(id)) return fail(`默认范围条目不存在：「${id}」。`);
+  }
+  if (removedDefaults.length > 0 && !confirmRemoveDefaults)
+    return fail(
+      `删除默认范围 ${removedDefaults.length} 条需确认：下次采集起这些文件不再盘点/显示（不删文件、不影响审计路由）。`,
+      true,
+    );
+  return { ok: true, added, removedDefaults };
+}
+
+/** Effective scope entries (defaults minus removals, plus customs),
+    the exact list synced to inventory-scope.json. */
+export function effectiveInventoryScope(
+  added: CustomScopeEntry[],
+  removedDefaults: string[],
+): EffectiveScopeEntry[] {
+  const removed = new Set(removedDefaults);
+  return [
+    ...DEFAULT_INVENTORY_SCOPE.filter((e) => !removed.has(e.id)).map((e) => ({
+      path: e.path,
+      kind: e.kind,
+      source: "default" as const,
+      label: e.label,
+      readonly: e.readonly,
+    })),
+    ...added.map((e) => ({
+      path: e.path,
+      kind: e.kind,
+      source: "custom" as const,
+      label: "自定义",
+      readonly: false,
+    })),
+  ];
 }

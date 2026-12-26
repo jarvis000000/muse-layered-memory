@@ -22,7 +22,7 @@ L3 每日流水（搜索召回）     ~/memory/YYYY-MM-DD.md
   钩子 side-chat-memory-daily-cleanup   每小时轮询，每天 00:30 后正式扫一次
   钩子 memory-architecture-audit        每小时轮询，每天 01:10 后正式扫一次
   钩子 memory-pending-push-watch        每分钟只读待推送镜像（条数/id），有待推送才唤醒
-  钩子 memory-snapshot-daily            每小时轮询，每天 02:20 后采集快照 + 备份保留 + 日志轮转
+  钩子 memory-snapshot-daily            每小时轮询，每天 02:20 后采集快照 + 备份保留（opt-in 默认关，只报告）+ 日志轮转
   钩子 memory-repo-update-check         每小时轮询，每天首次轮询正式查一次更新（见 §3.4）
   工具 ~/workspace/memory-tools/ 下六脚本（见 §3.5）
 
@@ -228,7 +228,7 @@ Full design: `~/memory/topics/memory-architecture.md` — open it before changin
 | `find_duplicates.py` | `tools/find_duplicates.py` | 重复候选快扫（归一化完全重复 + 4-gram 高相似，纯脚本） |
 | `check_update.py` | `tools/check_update.py` | 每日更新检查（祖先判定，见 §3.4） |
 
-注意快照钩子脚本里采集器/保留脚本的路径以部署的空间工具目录为准（脚本内为空间 slug 相关路径占位，部署时替换为自己的 slug/实际路径）；六脚本同时在 `~/workspace/memory-tools/` 留一份并保持同版，增量部署时两处一起更新（见 §8），不要只更新一处造成版本漂移。
+快照钩子优先用 `~/workspace/memory-tools/` 的采集器/保留脚本，旧部署的 `~/workspace/ts-spaces/memory-manager/tools/` 副本仅作 fallback；老部署升级迁移：先把六脚本更新到 memory-tools 并实测，再删或同步 ts-spaces 旧副本——审计会校验 ts-spaces 副本哈希，漂移告警，不要留旧副本遮蔽新脚本。
 
 ---
 
@@ -388,11 +388,15 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 - [ ] 弹窗对话：新建聊天、历史 2 行摘要、恢复对话、回复路径点击跳转、返回栈逐级返回；会话口径实测——同一对话框连发 3 次历史只 +1、统计按会话数、详情与恢复含全部 3 轮，新建聊天再发才再 +1；指代追问实测——先确立指代对象再发只含指代词的追问（含恢复旧会话后发送），回复应正确承接上文，证明派发带上下文而非只恢复 UI。
 - [ ] 滚动都在容器内；左侧卡片层级清楚；无方形激活外框；详情默认只有编辑按钮，脏退出有确认。
 - [ ] 每日快照钩子（02:20）与自动刷新存在且启用；手动同步后快照时间更新；模拟导入失败时总览显示 refreshError 且有兜底采集任务（auto/manual 都不静默）。
-- [ ] 六脚本已部署到 `~/workspace/memory-tools/` 且逐个可运行：`memory_audit.py`、`collect_memory_snapshot.py`、`backup_retention.py`、`apply_write_queue.py`、`find_duplicates.py`、`check_update.py`（快照钩子引用的空间工具目录副本同版）。
+- [ ] 六脚本已部署到 `~/workspace/memory-tools/` 且逐个可运行：`memory_audit.py`、`collect_memory_snapshot.py`、`backup_retention.py`、`apply_write_queue.py`、`find_duplicates.py`、`check_update.py`（ts-spaces 旧副本已删或同版，审计无漂移告警）。
 - [ ] 落盘链实测：保存一文件后离开空间，派发走 getWriteQueueBatch 取 ops→临时文件→`apply_write_queue.py --ops`→saveWriteQueueResult 回执，note 含 `backups/<name>.bak`；新建/恢复已删除文件 note 含「新建」；no-op 明说 no-op；滞留超 2 分钟的操作被轮询落盘、每日 auto 刷新强制落盘；超时口径 12 分钟；另测一笔 L0 受保护文件（如 TOOLS.md）保存落盘：脚本 permission 回执后文件工具兜底成功、真实文件已改、备份在 backups/、队列归零。
 - [ ] 5 个钩子全部注册启用并 dry-run 通过（清理 00:30/审计 01:10/待推送每分钟/快照 02:20/更新检查每天首次轮询，Asia/Shanghai）；「关于」卡片 getAbout 显示本地/远端版本，checkUpdate 只检查回写，pullUpdate 两步确认且只报告变更清单、永不自动拉取；check_update 的 inconclusive/needs_clone/diverged 如实呈现、不误报更新。
 - [ ] 路由指向静态清单外路径不收录已验证；白名单 cyrb53 完整行 hash 与清理钩子一致（加白名单后钩子排除计数正确）；重复行删行只删指定处数、回读计数正确；备份保留默认关已验证（无 opt-in 时只报告不删；`--enable`/配置文件启用后每源最近 5 份/超 30 天清理/最新永不删，dry-run 核对）。
-- [ ] 记忆写入汇报遵守证据规矩（文件路径+行号+关键原句，删除给复查结果；证据放默认收起的折叠卡片，正文只留结论）。
+- [ ] 记忆写入汇报遵守证据规矩（文件路径+行号+关键原句，删除给复查结果；证据放默认收起的折叠卡片，正文只留结论）。证据卡片可在空间「关于」区开关（默认开=折叠卡片，关=一行简版证据），状态经写队列同步到 `~/workspace/memory-tools/evidence-card.json`，汇报前读该文件，缺失默认开。
+- [ ] 盘点范围可在空间内增删改（自定义路径经写队列同步 `~/workspace/memory-tools/inventory-scope.json`，collector 下次采集生效；路径须 home 内 .md/目录，脚本/守卫只读区拒绝，删默认范围需确认）。改范围只影响采集收录与空间展示，不影响审计路由检查与记忆文件本身。
+- [ ] 更新模型：普通用户无本地克隆为默认——部署时写版本戳 `~/workspace/memory-tools/scheme-version.json`（远端 commit SHA+部署时间），检查更新读版本戳与远端 main SHA 比对（公开仓库只读、无需 GitHub 账号/克隆），拉取=下载远端归档解压增量部署（备份被覆盖文件、本地改动先报告备份、不动记忆数据、更新版本戳、重建空间），普通用户永不出现分叉；有本地克隆的维护者模式保留 git 流程，分叉处理入口仅维护者模式显示。无网络查不到远端如实显示。
+- [ ] GitHub 更新是可选功能：没关联 GitHub/无本地克隆/无 git 也能完整使用记忆方案（分层、钩子、空间、落盘都不依赖 GitHub，空间由本地源码构建），只是没有自动更新检查——关于卡片相关按钮禁用并说明原因，更新检查钩子不反复唤醒报错，升级靠手动下载新版按 §8 增量部署。
+- [ ] 关于卡片在页面最下面；本地/远端分叉时卡片显示双 SHA 与「处理分叉」入口（两步确认唤醒 Muse：备份本地改动→merge 远端→冲突保留本地部署改动并报告→复跑 check_update→回写状态；绝不 force push/覆盖远端）。
 - [ ] 用户亲自打开空间逐项点击确认手感（探针/沙箱非用户身份无法代替）。
 
 ## 7. 已知坑（实测）
@@ -422,7 +426,7 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 2. **备份本地改动**：记录当前本地 commit；本地未提交改动先 `git stash` 或另存补丁/副本并列明文件，绝不直接丢弃；同时备份将被增量部署覆盖的已部署文件（`~/workspace/memory-tools/` 六脚本、钩子脚本、skill），注明备份位置以便回滚。
 3. **fetch 看清单**：`git fetch origin main` 后看 `git log HEAD..origin/main` 与 `git diff --stat HEAD...origin/main`，与第 1 步清单对账；清单外出现意外文件（尤其记忆数据路径）先停下报告。
 4. **merge/pull**：本地无分叉用快进合并；有本地提交/分叉用 merge 并逐个解冲突，冲突涉及脚本契约（回执 note、白名单 hash、静态清单三边）时以两边契约一致为准、解完跑测试；禁止 `reset --hard` 覆盖本地改动。合并后复跑 `check_update.py` 确认不再误报更新（本地已含远端时祖先判定应为无更新）。
-5. **增量部署（只部署变更部分）**：按变更清单逐项同步——工具脚本复制到 `~/workspace/memory-tools/`（快照钩子引用的空间工具目录副本同批更新）；钩子脚本复制到 `~/hooks/scripts/` 并确认注册/启用状态不变（新钩子要注册启用 + dry-run）；skill 复制到 `~/workspace/custom-skills/memory-management/SKILL.md` 并替换空间 slug 占位；空间源码变更则重建/更新空间；`AGENTS.md` 规则变更只合并规则段、不整文件覆盖用户自己的规则。未变更的部分不重装、不重启。
+5. **增量部署（只部署变更部分）**：按变更清单逐项同步——工具脚本复制到 `~/workspace/memory-tools/`（ts-spaces 旧副本同批更新或删除，防遮蔽）；钩子脚本复制到 `~/hooks/scripts/` 并确认注册/启用状态不变（新钩子要注册启用 + dry-run）；skill 复制到 `~/workspace/custom-skills/memory-management/SKILL.md` 并替换空间 slug 占位；空间源码变更则重建/更新空间；`AGENTS.md` 规则变更只合并规则段、不整文件覆盖用户自己的规则。未变更的部分不重装、不重启。
 6. **不覆盖记忆数据**：部署只动代码/脚本/钩子/skill/指南，绝不覆盖 `~/MEMORY.md`、`~/memory/**`、L0 文件、备份目录、白名单/授权哈希/基线等用户数据与状态；指南模板与用户实际文件冲突时以用户文件为准、只报告差异。
 7. **测试**：跑审计 `memory_audit.py`（退出码 0）；六脚本逐个可运行（`apply_write_queue.py --dry-run`、`backup_retention.py --dry-run`、`check_update.py` 输出 JSON、`find_duplicates.py` 快扫）；5 个钩子逐个 dry-run；空间 `getOverview`/`getAbout` 实测真实数据；落盘链实测一笔（保存→离开→回执 note 含 backups/<name>.bak）；快照手动同步一次看时间更新。任一失败先回滚或修复，不带病宣称部署完成。
 8. **回滚**：部署前记录的本地 commit 即回滚点——代码回滚用 `git revert` 合并提交或切回旧 commit 后按第 5 步反向增量部署旧版脚本/钩子/skill（用第 2 步备份恢复已部署文件）；钩子异常先停用对应钩子再回滚，不要让坏脚本每天唤醒；记忆数据从未被部署触碰，无需回滚，若误触用备份目录恢复并报告。回滚后重跑第 7 步测试并报告回滚到哪个版本、哪些文件恢复。

@@ -12,10 +12,22 @@ Checks:
   (~/hooks/definitions/<id>.json); deployed scripts match the repo
   copies by sha256 (repo path from $MEMORY_REPO_DIR, default
   ~/workspace/muse-layered-memory; absent repo = skipped with a note,
-  never a false pass/fail); snapshot freshness
-  (~/workspace/memory-tools/memory-snapshot.json capturedAt within
-  26 hours); restriction-whitelist.json exists and parses;
-  pending-push.json parses.
+  never a false pass/fail); the ts-spaces fallback copies
+  (~/workspace/ts-spaces/memory-manager/tools/*.py), when present,
+  are hash-checked against the repo too and drift warns (absent =
+  note only: memory-tools is the primary deployment); snapshot
+  freshness (~/workspace/memory-tools/memory-snapshot.json
+  capturedAt within 26 hours); restriction-whitelist.json parses
+  when present (absent = note only, no whitelist synced yet is not
+  a warning; present but unparseable still warns);
+  pending-push.json parses; inventory-scope.json /
+  evidence-card.json parse with version=1 (and list/bool payloads)
+  when present — absent is note only (static inventory / default
+  evidence cards), present-but-invalid warns because the collector
+  silently falls back to the static inventory over it. The audit's
+  routing checks themselves do not consult the inventory scope:
+  MEMORY.md routing vs memory/topics/ is checked regardless of what
+  the owner added/removed from the盘点范围.
 Exit 0 = clean, 1 = warnings found (one "- ..." line each).
 Home override for tests: --home or $MEMORY_TOOLS_HOME.
 """
@@ -46,6 +58,19 @@ DEPLOYED_PAIRS = [
     ("workspace/custom-skills/memory-management/SKILL.md",
      "skills/memory-management/SKILL.md"),
 ] + [(f"hooks/scripts/{h}.sh", f"space/hooks/{h}.sh") for h in HOOK_IDS]
+# Fallback copies inside the space checkout. The snapshot hook now
+# prefers ~/workspace/memory-tools and only falls back to these, so
+# absence is fine (note only) — but a present copy that has drifted
+# from the repo would silently run stale code on fallback, so drift
+# warns exactly like a drifted primary deployment.
+TS_SPACE_PAIRS = [
+    ("workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py",
+     "space/tools/collect_memory_snapshot.py"),
+    ("workspace/ts-spaces/memory-manager/tools/backup_retention.py",
+     "space/tools/backup_retention.py"),
+    ("workspace/ts-spaces/memory-manager/tools/apply_write_queue.py",
+     "space/tools/apply_write_queue.py"),
+]
 SNAPSHOT_MAX_AGE_HOURS = 26
 
 
@@ -121,6 +146,34 @@ def audit(home, repo_dir, now=None):
                 warnings.append(f"deployed file differs from repo: "
                                 f"~/{deployed_rel} != {repo_rel} "
                                 "(redeploy or commit the change)")
+    # ts-spaces fallback copies: checked whenever present, against
+    # the repo canonical when available, else against the primary
+    # memory-tools deployment of the same tool.
+    for deployed_rel, repo_rel in TS_SPACE_PAIRS:
+        deployed = home / deployed_rel
+        if not deployed.is_file():
+            notes.append(f"ts-spaces fallback copy absent (ok, "
+                         f"memory-tools is primary): ~/{deployed_rel}")
+            continue
+        canonical = None
+        canonical_desc = ""
+        if repo_dir is not None and (repo_dir / repo_rel).is_file():
+            canonical = repo_dir / repo_rel
+            canonical_desc = repo_rel
+        else:
+            primary = (home / "workspace/memory-tools"
+                       / Path(deployed_rel).name)
+            if primary.is_file():
+                canonical = primary
+                canonical_desc = f"~/workspace/memory-tools/{primary.name}"
+        if canonical is None:
+            notes.append(f"ts-spaces hash check skipped, no canonical "
+                         f"to compare: ~/{deployed_rel}")
+        elif sha256_file(deployed) != sha256_file(canonical):
+            warnings.append(f"ts-spaces fallback copy differs from "
+                            f"{canonical_desc}: ~/{deployed_rel} "
+                            "(stale fallback would run old code; "
+                            "redeploy or remove the copy)")
     tools_dir = home / "workspace" / "memory-tools"
     snapshot = tools_dir / "memory-snapshot.json"
     if not snapshot.is_file():
@@ -146,8 +199,12 @@ def audit(home, repo_dir, now=None):
             warnings.append(f"snapshot unparseable: {e}")
     whitelist = tools_dir / "restriction-whitelist.json"
     if not whitelist.is_file():
-        warnings.append("restriction-whitelist.json missing: "
-                        "~/workspace/memory-tools/restriction-whitelist.json")
+        # No whitelist synced yet is a normal state (nothing was ever
+        # confirmed in the UI / the queue has not flushed): note it,
+        # do not warn — a permanent warning here trains the owner to
+        # ignore the audit. Present-but-unparseable still warns below.
+        notes.append("restriction-whitelist.json absent (no whitelist "
+                     "synced yet; not a warning)")
     else:
         try:
             json.loads(whitelist.read_text(encoding="utf8"))
@@ -161,6 +218,43 @@ def audit(home, repo_dir, now=None):
             warnings.append(f"pending-push.json unparseable: {e}")
     else:
         notes.append("pending-push.json absent (no mirror yet)")
+    scope_file = tools_dir / "inventory-scope.json"
+    if not scope_file.is_file():
+        notes.append("inventory-scope.json absent (static inventory "
+                     "scope; not a warning)")
+    else:
+        try:
+            scope = json.loads(scope_file.read_text(encoding="utf8"))
+            if not isinstance(scope, dict) \
+                    or scope.get("version") != 1 \
+                    or isinstance(scope.get("version"), bool) \
+                    or not isinstance(scope.get("added"), list) \
+                    or not isinstance(scope.get("removed"), list):
+                warnings.append(
+                    "inventory-scope.json invalid (need version=1 and "
+                    "added/removed arrays); collector falls back to "
+                    "the static inventory")
+        except (ValueError, OSError) as e:
+            warnings.append(f"inventory-scope.json unparseable: {e} "
+                            "(collector falls back to the static "
+                            "inventory)")
+    evidence_file = tools_dir / "evidence-card.json"
+    if not evidence_file.is_file():
+        notes.append("evidence-card.json absent (default evidence "
+                     "cards on; not a warning)")
+    else:
+        try:
+            evidence = json.loads(
+                evidence_file.read_text(encoding="utf8"))
+            if not isinstance(evidence, dict) \
+                    or evidence.get("version") != 1 \
+                    or isinstance(evidence.get("version"), bool) \
+                    or not isinstance(evidence.get("enabled"), bool):
+                warnings.append(
+                    "evidence-card.json invalid (need version=1 and "
+                    "boolean enabled)")
+        except (ValueError, OSError) as e:
+            warnings.append(f"evidence-card.json unparseable: {e}")
     return warnings, notes
 
 

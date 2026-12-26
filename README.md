@@ -119,3 +119,5 @@ MIT——欢迎复用、改造与分享改进。
 本项目认可并感谢 [LINUX DO](https://linux.do/) 社区，欢迎在 LINUX DO 进行开源推广与交流。
 
 This project acknowledges and thanks the [LINUX DO](https://linux.do/) community; open-source promotion and discussion there are welcome.
+
+> Update model: normal users need no local clone or GitHub account. Deployment records a version stamp (`~/workspace/memory-tools/scheme-version.json`); update checks compare it with the public remote, and pulling downloads the remote archive for incremental deployment (local edits backed up/reported, memory data untouched). Git/divergence handling is maintainer-mode only.

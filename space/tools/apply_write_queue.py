@@ -30,8 +30,11 @@ Safety contract (shared with the space server):
     the real home and outside secret paths (.ssh/.env/...), and must
     equal the lexical path (no symlink redirection).
   - Only inventoried memory files are writable. Executable scripts
-    (hooks/scripts/*.sh, *.py tools) are read-only: collect/display
-    only, never edited through the queue (owner decision, plan A).
+    (hooks/scripts/*.sh, *.py tools) and their guard files
+    (workspace/side-chat-memory-guard/README.md,
+    authorized-hashes.txt) are read-only: collect/display only, never
+    edited through the queue (owner decision, plan A; SCRIPT_EXTRA
+    mirrors pathPolicy.ts).
   - Every overwrite/delete backs the original up first to
     ~/workspace/memory-tools/backups/ as
     <rel path with "/"->"__">.<YYYYMMDD-HHMMSS-ffffff>.<kind>.bak;
@@ -55,6 +58,30 @@ Safety contract (shared with the space server):
     instead (backup first, readback, receipt note naming
     backups/<name>.bak). Conflicts carry errorCode="conflict" and must
     never be force-written by the fallback.
+  - Setting ops (deterministic mirror channel, like pending-mirror):
+    evidence-card-setting {version:1, enabled:bool, settingId, setAt}
+    atomically writes ~/workspace/memory-tools/evidence-card.json as
+    {"version":1,"enabled":bool,"updatedAt":UTC ISO8601} (note names
+    evidence-card.json + enabled=true|false); inventory-scope-setting
+    accepts the server payload {version:1,
+    entries:[{path,kind,source,label,readonly}], added:[{path,kind}],
+    removedDefaults:[defaultId...], settingId, setAt} (legacy
+    {added:[rel...], removed:[rel...]} string format also accepted)
+    and atomically writes ~/workspace/memory-tools/inventory-scope.json
+    as {version, entries, added:[rel...], removed:[rel...],
+    removedDefaults, updatedAt} — added/removed are the string path
+    arrays the collector reads, removed is removedDefaults mapped
+    through the default-scope id->path table (unmappable ids stay in
+    removedDefaults and are named in the receipt note). The note
+    carries inventory-scope.json + entries=<N> (N = payload entries
+    length) + added=/removed= counts, per the server receipt
+    contract. Illegal paths (traversal/absolute/secret, script/guard
+    or wildcard custom entries, malformed entries) are rejected.
+    The scope file also adjusts is_writable_rel: added .md paths
+    become queue-writable, removed paths/patterns stop being
+    writable (MEMORY.md is always excepted). A missing/corrupt scope
+    file falls back to the static inventory, exactly like the
+    collector.
   - After memory files actually change, memory_audit.py runs and its
     result lands in the receipt (missing script -> audit.ran=false).
   - --dry-run validates only, writes nothing.
@@ -85,7 +112,12 @@ MANAGED_ROOT = [
     "MEMORY.md", "IDENTITY.md", "USER.md", "SOUL.md", "AGENTS.md",
     "HEARTBEAT.md", "TOOLS.md", "PROACTIVE_PREFERENCES.md",
 ]
-# Executable scripts: collected/displayed read-only, never queue-edited.
+# Executable scripts + their guard files: collected/displayed
+# read-only, never queue-edited. Mirrors SCRIPT_EXTRA in
+# space/server/src/pathPolicy.ts (the guard README / authorized
+# hashes are read-only there, so they must be read-only here too —
+# otherwise the queue could rewrite the very authorization record
+# the side-chat cleanup hook trusts).
 SCRIPT_EXTRA = [
     "hooks/scripts/side-chat-memory-daily-cleanup.sh",
     "hooks/scripts/memory-architecture-audit.sh",
@@ -101,12 +133,12 @@ SCRIPT_EXTRA = [
     "workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py",
     "workspace/ts-spaces/memory-manager/tools/backup_retention.py",
     "workspace/ts-spaces/memory-manager/tools/apply_write_queue.py",
+    "workspace/side-chat-memory-guard/README.md",
+    "workspace/side-chat-memory-guard/authorized-hashes.txt",
 ]
 EXTRA_EXACT = [
     "workspace/system/system_prompt.md",
     "assets/onboarding_tour/memory_import.md",
-    "workspace/side-chat-memory-guard/README.md",
-    "workspace/side-chat-memory-guard/authorized-hashes.txt",
     "workspace/memory-tools/pending-push.json",
     "hooks/state/baseline-hashes.txt",
     "hooks/state/candidates.json",
@@ -211,15 +243,450 @@ def safe_rel(raw):
     return rel
 
 
+# --- inventory scope (~/workspace/memory-tools/inventory-scope.json) ---
+# Owner-adjustable盘点范围 layered on the static inventory. The file
+# written by the inventory-scope-setting op below is:
+#   {"version":1,
+#    "entries":[{"path","kind","source","label","readonly"}...],
+#    "added":[rel...], "removed":[rel...],
+#    "removedDefaults":[defaultId...], "updatedAt":...}
+# entries is the effective-scope metadata exactly as the server sent
+# it (defaults minus removedDefaults, plus customs); added/removed
+# are plain string path arrays and are what this script
+# (writability) and collect_memory_snapshot.py (collection) apply,
+# with identical validation — keep the two validators in sync.
+# removed is removedDefaults mapped through DEFAULT_INVENTORY_SCOPE
+# below (id -> path; today id == path, the map is explicit so a
+# future id rename still lands), so it may contain default file
+# paths of any type and glob patterns (memory/topics/*.md,
+# docs/**/*.md); scope_matches applies those patterns. Unmappable
+# removedDefaults ids are kept in the file's removedDefaults field
+# and named in the receipt note, but contribute no removed path.
+# Custom added entries stay strict: home-relative .md file or
+# directory, never wildcards/scripts/guard/secret paths.
+SCOPE_REL =SCOPE_REL = "workspace/memory-tools/inventory-scope.json"
+EVIDENCE_CARD_REL = "workspace/memory-tools/evidence-card.json"
+# Directories that may never enter/leave the scope: executable scripts
+# and their guard files stay read-only display, always inventoried.
+SCOPE_FORBIDDEN_DIRS = (
+    "hooks/scripts",
+    "workspace/side-chat-memory-guard",
+    "workspace/memory-tools",
+    "workspace/ts-spaces/memory-manager/tools",
+)
+# A non-.md entry is a directory; reject names that look like files of
+# a known non-markdown type (a directory literally named e.g.
+# "workspace/cron.d" stays legal — ".d" is not a file extension here).
+SCOPE_FILE_EXTS = {
+    ".txt", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".sh", ".py",
+    ".js", ".ts", ".tsx", ".html", ".css", ".bak", ".log", ".env",
+    ".pem", ".key",
+}
+SCOPE_MAX_ENTRIES = 200
+
+# Default inventory scope, mirroring DEFAULT_INVENTORY_SCOPE in
+# space/server/src/pathPolicy.ts entry for entry (id/path/kind/
+# label/readonly, same order; a contract test parses the TS table
+# and compares). removedDefaults ids map to paths through this
+# table; the legacy added/removed payload synthesizes its effective
+# entries from it.
+DEFAULT_INVENTORY_SCOPE = [
+    {"id": "MEMORY.md", "path": "MEMORY.md", "kind": "file", "label": "路由索引", "readonly": False},
+    {"id": "IDENTITY.md", "path": "IDENTITY.md", "kind": "file", "label": "常驻身份与守则（L0，自动注入）", "readonly": False},
+    {"id": "USER.md", "path": "USER.md", "kind": "file", "label": "常驻身份与守则（L0，自动注入）", "readonly": False},
+    {"id": "SOUL.md", "path": "SOUL.md", "kind": "file", "label": "常驻身份与守则（L0，自动注入）", "readonly": False},
+    {"id": "AGENTS.md", "path": "AGENTS.md", "kind": "file", "label": "常驻身份与守则（L0，自动注入）", "readonly": False},
+    {"id": "TOOLS.md", "path": "TOOLS.md", "kind": "file", "label": "常驻身份与守则（L0，自动注入）", "readonly": False},
+    {"id": "workspace/system/system_prompt.md", "path": "workspace/system/system_prompt.md", "kind": "file", "label": "常驻身份与守则（L0，自动注入）", "readonly": False},
+    {"id": "HEARTBEAT.md", "path": "HEARTBEAT.md", "kind": "file", "label": "常驻偏好与心跳", "readonly": False},
+    {"id": "PROACTIVE_PREFERENCES.md", "path": "PROACTIVE_PREFERENCES.md", "kind": "file", "label": "常驻偏好与心跳", "readonly": False},
+    {"id": "memory/topics/*.md", "path": "memory/topics/*.md", "kind": "pattern", "label": "主题文件", "readonly": False},
+    {"id": "memory/people/*.md", "path": "memory/people/*.md", "kind": "pattern", "label": "人物页", "readonly": False},
+    {"id": "memory/groups/*.md", "path": "memory/groups/*.md", "kind": "pattern", "label": "群组页", "readonly": False},
+    {"id": "memory/????-??-??.md", "path": "memory/????-??-??.md", "kind": "pattern", "label": "每日流水", "readonly": False},
+    {"id": "docs/**/*.md", "path": "docs/**/*.md", "kind": "pattern", "label": "系统文档", "readonly": False},
+    {"id": "assets/onboarding_tour/memory_import.md", "path": "assets/onboarding_tour/memory_import.md", "kind": "file", "label": "系统文档", "readonly": False},
+    {"id": "dreams/**/*.md", "path": "dreams/**/*.md", "kind": "pattern", "label": "对齐综合与证据", "readonly": False},
+    {"id": "workspace/self_improvement/*/NOTES.md", "path": "workspace/self_improvement/*/NOTES.md", "kind": "pattern", "label": "自我改进笔记", "readonly": False},
+    {"id": "workspace/custom-skills/*/SKILL.md", "path": "workspace/custom-skills/*/SKILL.md", "kind": "pattern", "label": "自定义技能", "readonly": False},
+    {"id": "workspace/custom-skills/*/skill.yaml", "path": "workspace/custom-skills/*/skill.yaml", "kind": "pattern", "label": "自定义技能", "readonly": False},
+    {"id": "workspace/goals/*/GOAL.md", "path": "workspace/goals/*/GOAL.md", "kind": "pattern", "label": "目标定义", "readonly": False},
+    {"id": "hooks/definitions/side-chat-memory-daily-cleanup.json", "path": "hooks/definitions/side-chat-memory-daily-cleanup.json", "kind": "file", "label": "钩子定义与状态", "readonly": False},
+    {"id": "hooks/definitions/memory-architecture-audit.json", "path": "hooks/definitions/memory-architecture-audit.json", "kind": "file", "label": "钩子定义与状态", "readonly": False},
+    {"id": "hooks/definitions/memory-pending-push-watch.json", "path": "hooks/definitions/memory-pending-push-watch.json", "kind": "file", "label": "钩子定义与状态", "readonly": False},
+    {"id": "hooks/definitions/memory-snapshot-daily.json", "path": "hooks/definitions/memory-snapshot-daily.json", "kind": "file", "label": "钩子定义与状态", "readonly": False},
+    {"id": "hooks/definitions/memory-repo-update-check.json", "path": "hooks/definitions/memory-repo-update-check.json", "kind": "file", "label": "钩子定义与状态", "readonly": False},
+    {"id": "hooks/logs/side-chat-memory-daily-cleanup.jsonl", "path": "hooks/logs/side-chat-memory-daily-cleanup.jsonl", "kind": "file", "label": "钩子定义与状态", "readonly": False},
+    {"id": "hooks/logs/memory-architecture-audit.jsonl", "path": "hooks/logs/memory-architecture-audit.jsonl", "kind": "file", "label": "钩子定义与状态", "readonly": False},
+    {"id": "hooks/logs/memory-pending-push-watch.jsonl", "path": "hooks/logs/memory-pending-push-watch.jsonl", "kind": "file", "label": "钩子定义与状态", "readonly": False},
+    {"id": "hooks/logs/memory-snapshot-daily.jsonl", "path": "hooks/logs/memory-snapshot-daily.jsonl", "kind": "file", "label": "钩子定义与状态", "readonly": False},
+    {"id": "hooks/logs/memory-repo-update-check.jsonl", "path": "hooks/logs/memory-repo-update-check.jsonl", "kind": "file", "label": "钩子定义与状态", "readonly": False},
+    {"id": "hooks/state/baseline-hashes.txt", "path": "hooks/state/baseline-hashes.txt", "kind": "file", "label": "钩子定义与状态", "readonly": False},
+    {"id": "hooks/state/candidates.json", "path": "hooks/state/candidates.json", "kind": "file", "label": "钩子定义与状态", "readonly": False},
+    {"id": "hooks/state/last-scan-date", "path": "hooks/state/last-scan-date", "kind": "file", "label": "钩子定义与状态", "readonly": False},
+    {"id": "workspace/memory-tools/pending-push.json", "path": "workspace/memory-tools/pending-push.json", "kind": "file", "label": "钩子定义与状态", "readonly": False},
+    {"id": "workspace/cron.d/minutely/heartbeat*.md", "path": "workspace/cron.d/minutely/heartbeat*.md", "kind": "pattern", "label": "定时任务定义（记忆相关）", "readonly": False},
+    {"id": "workspace/cron.d/minutely/memory-pending-push-check*.md", "path": "workspace/cron.d/minutely/memory-pending-push-check*.md", "kind": "pattern", "label": "定时任务定义（记忆相关）", "readonly": False},
+    {"id": "workspace/cron.d/daily/memory-manager-*.md", "path": "workspace/cron.d/daily/memory-manager-*.md", "kind": "pattern", "label": "定时任务定义（记忆相关）", "readonly": False},
+    {"id": ".hermes/memories/MEMORY.md", "path": ".hermes/memories/MEMORY.md", "kind": "file", "label": "Hermes 记忆", "readonly": False},
+    {"id": ".hermes/memories/USER.md", "path": ".hermes/memories/USER.md", "kind": "file", "label": "Hermes 记忆", "readonly": False},
+    {"id": ".hermes/SOUL.md", "path": ".hermes/SOUL.md", "kind": "file", "label": "Hermes 记忆", "readonly": False},
+    {"id": ".hermes/pending/memory/*.json", "path": ".hermes/pending/memory/*.json", "kind": "pattern", "label": "Hermes 记忆", "readonly": False},
+    {"id": "config/skills.yaml", "path": "config/skills.yaml", "kind": "file", "label": "配置与状态", "readonly": False},
+    {"id": "config/home.yaml", "path": "config/home.yaml", "kind": "file", "label": "配置与状态", "readonly": False},
+    {"id": "config/workspace-state.json", "path": "config/workspace-state.json", "kind": "file", "label": "配置与状态", "readonly": False},
+    {"id": "user/voice_lifecycle.json", "path": "user/voice_lifecycle.json", "kind": "file", "label": "配置与状态", "readonly": False},
+    {"id": ".MEMORY.md.new", "path": ".MEMORY.md.new", "kind": "file", "label": "遗留草稿", "readonly": False},
+    {"id": "workspace/your_files/memory-system-reuse-guide.md", "path": "workspace/your_files/memory-system-reuse-guide.md", "kind": "file", "label": "记忆方案与采集工具", "readonly": False},
+    {"id": "hooks/scripts/side-chat-memory-daily-cleanup.sh", "path": "hooks/scripts/side-chat-memory-daily-cleanup.sh", "kind": "file", "label": "脚本与守卫", "readonly": True},
+    {"id": "hooks/scripts/memory-architecture-audit.sh", "path": "hooks/scripts/memory-architecture-audit.sh", "kind": "file", "label": "脚本与守卫", "readonly": True},
+    {"id": "hooks/scripts/memory-pending-push-watch.sh", "path": "hooks/scripts/memory-pending-push-watch.sh", "kind": "file", "label": "脚本与守卫", "readonly": True},
+    {"id": "hooks/scripts/memory-snapshot-daily.sh", "path": "hooks/scripts/memory-snapshot-daily.sh", "kind": "file", "label": "脚本与守卫", "readonly": True},
+    {"id": "hooks/scripts/memory-repo-update-check.sh", "path": "hooks/scripts/memory-repo-update-check.sh", "kind": "file", "label": "脚本与守卫", "readonly": True},
+    {"id": "workspace/memory-tools/memory_audit.py", "path": "workspace/memory-tools/memory_audit.py", "kind": "file", "label": "脚本与守卫", "readonly": True},
+    {"id": "workspace/memory-tools/apply_write_queue.py", "path": "workspace/memory-tools/apply_write_queue.py", "kind": "file", "label": "脚本与守卫", "readonly": True},
+    {"id": "workspace/memory-tools/check_update.py", "path": "workspace/memory-tools/check_update.py", "kind": "file", "label": "脚本与守卫", "readonly": True},
+    {"id": "workspace/memory-tools/collect_memory_snapshot.py", "path": "workspace/memory-tools/collect_memory_snapshot.py", "kind": "file", "label": "脚本与守卫", "readonly": True},
+    {"id": "workspace/memory-tools/backup_retention.py", "path": "workspace/memory-tools/backup_retention.py", "kind": "file", "label": "脚本与守卫", "readonly": True},
+    {"id": "workspace/memory-tools/find_duplicates.py", "path": "workspace/memory-tools/find_duplicates.py", "kind": "file", "label": "脚本与守卫", "readonly": True},
+    {"id": "workspace/side-chat-memory-guard/README.md", "path": "workspace/side-chat-memory-guard/README.md", "kind": "file", "label": "脚本与守卫", "readonly": True},
+    {"id": "workspace/side-chat-memory-guard/authorized-hashes.txt", "path": "workspace/side-chat-memory-guard/authorized-hashes.txt", "kind": "file", "label": "脚本与守卫", "readonly": True},
+    {"id": "workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py", "path": "workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py", "kind": "file", "label": "记忆方案与采集工具", "readonly": True},
+    {"id": "workspace/ts-spaces/memory-manager/tools/backup_retention.py", "path": "workspace/ts-spaces/memory-manager/tools/backup_retention.py", "kind": "file", "label": "记忆方案与采集工具", "readonly": True},
+    {"id": "workspace/ts-spaces/memory-manager/tools/apply_write_queue.py", "path": "workspace/ts-spaces/memory-manager/tools/apply_write_queue.py", "kind": "file", "label": "记忆方案与采集工具", "readonly": True},
+]
+DEFAULT_SCOPE_ID_TO_PATH = {e["id"]: e["path"]
+                            for e in DEFAULT_INVENTORY_SCOPE}
+DEFAULT_SCOPE_PATHS = frozenset(DEFAULT_SCOPE_ID_TO_PATH.values())
+# Effective-entries cap for the server payload (63 defaults + up to
+# 100 customs today; headroom for default-list growth).
+SCOPE_MAX_EFFECTIVE_ENTRIES = 500
+
+
+def validate_scope_entry(raw):
+    """Normalize one *added* (custom) scope entry or raise.
+
+    Custom entries are home-relative .md files or directories, never
+    wildcards, scripts/guard files, secret paths, or anything inside
+    (or swallowing) a script/guard read-only zone. Mirrors the
+    server validateCustomScopeEntry rejections that matter here;
+    keep the apply/collector copies in sync."""
+    rel = safe_rel(raw)
+    if rel is None or len(rel) > 300:
+        raise OpError(f"盘点范围路径不合法（须为 home 内相对路径）：{raw!r}")
+    if "*" in rel or "?" in rel:
+        raise OpError(f"自定义盘点范围不支持通配符：~/{rel}")
+    if is_secret_rel(rel):
+        raise OpError(f"盘点范围路径指向密钥/凭据范围，拒绝：~/{rel}")
+    if is_script_rel(rel) or rel.endswith((".sh", ".py")):
+        raise OpError(f"执行类脚本/守卫文件不可增删盘点范围：~/{rel}")
+    for forbidden in SCOPE_FORBIDDEN_DIRS:
+        if rel == forbidden or rel.startswith(forbidden + "/") \
+                or forbidden.startswith(rel + "/"):
+            raise OpError(
+                f"脚本/守卫只读区不可增删盘点范围：~/{rel}")
+    for script in SCRIPT_EXTRA:
+        if rel == script or script.startswith(rel + "/"):
+            raise OpError(
+                f"执行类脚本/守卫文件不可增删盘点范围：~/{rel}")
+    base = rel.rsplit("/", 1)[-1]
+    if base == ".md" or ("." in base and not base.endswith(".md")
+                         and "." + base.rsplit(".", 1)[-1].lower()
+                         in SCOPE_FILE_EXTS):
+        raise OpError(
+            f"盘点范围条目须为 .md 文件或目录：~/{rel}")
+    return rel
+
+
+def validate_removed_entry(raw):
+    """Normalize one *removed* scope entry or raise.
+
+    A removed entry that is exactly a default-scope path (file or
+    glob pattern, incl. script/guard/JSON/YAML defaults and
+    MEMORY.md) is legal: the owner may narrow the default scope.
+    Anything else must pass the same strict rules as an added
+    entry, so an unknown script/guard/non-.md/wildcard/broad-dir
+    removal is still rejected. MEMORY.md may be recorded as
+    removed, but collection/writability always except it (the
+    routing index is never actually dropped)."""
+    rel = safe_rel(raw)
+    if rel is None or len(rel) > 300:
+        raise OpError(f"盘点范围路径不合法（须为 home 内相对路径）：{raw!r}")
+    if is_secret_rel(rel):
+        raise OpError(f"盘点范围路径指向密钥/凭据范围，拒绝：~/{rel}")
+    if rel in DEFAULT_SCOPE_PATHS:
+        return rel
+    return validate_scope_entry(raw)
+
+
+def validate_scope_entries(added_raw, removed_raw):
+    """Validate + normalize the full added/removed string lists.
+
+    Returns (added, removed) deduped and sorted. Raises on any
+    illegal entry or added/removed overlap (exact, directory, or
+    glob-pattern overlap, via scope_matches)."""
+    if not isinstance(added_raw, list) \
+            or not isinstance(removed_raw, list):
+        raise OpError("inventory-scope 需要 added/removed 数组")
+    if len(added_raw) > SCOPE_MAX_ENTRIES \
+            or len(removed_raw) > SCOPE_MAX_ENTRIES:
+        raise OpError(f"盘点范围条目过多（每侧上限 {SCOPE_MAX_ENTRIES}）")
+    added = sorted({validate_scope_entry(e) for e in added_raw})
+    removed = sorted({validate_removed_entry(e) for e in removed_raw})
+    for a in added:
+        for r in removed:
+            if scope_matches(a, [r]) or scope_matches(r, [a]):
+                raise OpError(
+                    f"盘点范围 added/removed 重叠：~/{a} 与 ~/{r}")
+    return added, removed
+
+
+_SCOPE_GLOB_CACHE = {}
+
+
+def _scope_glob_re(pattern):
+    """Glob -> regex for default-scope patterns: ** crosses
+    directories (**/ also matches zero directories), * and ? stay
+    within one path segment."""
+    cached = _SCOPE_GLOB_CACHE.get(pattern)
+    if cached is not None:
+        return cached
+    out = []
+    i = 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif pattern[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(pattern[i]))
+            i += 1
+    compiled = re.compile("^" + "".join(out) + "$")
+    _SCOPE_GLOB_CACHE[pattern] = compiled
+    return compiled
+
+
+def scope_matches(rel, entries):
+    """True when rel is an entry itself, matches a glob-pattern
+    entry (removed default patterns), or is a .md file under a
+    directory entry."""
+    for entry in entries:
+        if rel == entry:
+            return True
+        if "*" in entry or "?" in entry:
+            if _scope_glob_re(entry).match(rel):
+                return True
+            continue
+        if rel.startswith(entry + "/") and rel.endswith(".md"):
+            return True
+    return False
+
+
+def _scope_file_lists(raw):
+    """(added, removed) string lists from an inventory-scope.json
+    dict. The file written by apply carries added/removed as string
+    arrays (authoritative for collection/writability) plus entries
+    and removedDefaults metadata, which readers ignore here. For
+    shape tolerance, added elements may also be {path, kind}
+    objects, and a file without removed but with removedDefaults
+    derives removed through the default id->path map (unmappable
+    ids contribute nothing). Anything else raises."""
+    added_raw = raw.get("added")
+    if not isinstance(added_raw, list):
+        raise OpError("inventory-scope.json 需要 added 数组")
+    added = []
+    for e in added_raw:
+        if isinstance(e, str):
+            added.append(e)
+        elif isinstance(e, dict) and isinstance(e.get("path"), str) \
+                and e.get("kind", "file") in ("file", "dir"):
+            added.append(e["path"])
+        else:
+            raise OpError(
+                "inventory-scope.json added 条目须为路径字符串"
+                "或 {path, kind} 对象")
+    if "removed" in raw:
+        removed_raw = raw.get("removed")
+        if not isinstance(removed_raw, list) or not all(
+                isinstance(e, str) for e in removed_raw):
+            raise OpError("inventory-scope.json removed 须为路径字符串数组")
+        removed = list(removed_raw)
+    elif "removedDefaults" in raw:
+        ids = raw.get("removedDefaults")
+        if not isinstance(ids, list) or not all(
+                isinstance(e, str) for e in ids):
+            raise OpError(
+                "inventory-scope.json removedDefaults 须为 id 字符串数组")
+        removed = [DEFAULT_SCOPE_ID_TO_PATH[i] for i in ids
+                   if i in DEFAULT_SCOPE_ID_TO_PATH]
+    else:
+        raise OpError(
+            "inventory-scope.json 需要 removed 数组"
+            "（或 removedDefaults 数组）")
+    return added, removed
+
+
+def validate_effective_entries(raw):
+    """Validate the server payload's effective entries list.
+
+    Each entry is {path, kind: file|dir|pattern,
+    source: default|custom, label: str, readonly: bool} with a
+    home-relative path (wildcards only for pattern entries, never
+    for customs). Default entries may name script/guard/JSON/YAML
+    files and glob patterns — that is the static inventory — but
+    traversal/absolute/secret/control paths are rejected, as are
+    malformed fields and duplicate (path, kind, source) entries.
+    Returns normalized entries in payload order (the receipt note's
+    entries=<N> is this list's length). Consistency with
+    added/removedDefaults is the server's guarantee and is not
+    re-derived here, so a future default-list addition does not
+    wedge the queue."""
+    if not isinstance(raw, list) \
+            or len(raw) > SCOPE_MAX_EFFECTIVE_ENTRIES:
+        raise OpError(
+            "inventory-scope-setting entries 须为数组"
+            f"（上限 {SCOPE_MAX_EFFECTIVE_ENTRIES}）")
+    entries = []
+    seen = set()
+    for e in raw:
+        if not isinstance(e, dict):
+            raise OpError("inventory-scope-setting entries 条目须为对象")
+        kind, source = e.get("kind"), e.get("source")
+        label, readonly = e.get("label"), e.get("readonly")
+        if kind not in ("file", "dir", "pattern"):
+            raise OpError(
+                f"inventory-scope-setting entries kind 不合法：{kind!r}")
+        if source not in ("default", "custom"):
+            raise OpError(
+                f"inventory-scope-setting entries source 不合法：{source!r}")
+        if not isinstance(label, str) or len(label) > 100 or any(
+                ord(c) < 32 or ord(c) == 127 for c in label):
+            raise OpError("inventory-scope-setting entries label 不合法")
+        if not isinstance(readonly, bool):
+            raise OpError(
+                "inventory-scope-setting entries readonly 须为布尔")
+        rel = safe_rel(e.get("path"))
+        if rel is None or len(rel) > 300 or is_secret_rel(rel):
+            raise OpError(
+                "inventory-scope-setting entries 路径不合法"
+                f"（须为 home 内相对路径）：{e.get('path')!r}")
+        if kind == "pattern":
+            if "*" not in rel and "?" not in rel:
+                raise OpError(
+                    f"inventory-scope-setting pattern 条目须含通配符：~/{rel}")
+            if source == "custom":
+                raise OpError(
+                    f"自定义盘点范围不支持通配符：~/{rel}")
+        elif "*" in rel or "?" in rel:
+            raise OpError(
+                f"inventory-scope-setting {kind} 条目不支持通配符：~/{rel}")
+        key = (rel, kind, source)
+        if key in seen:
+            raise OpError(
+                f"inventory-scope-setting entries 重复条目：~/{rel}")
+        seen.add(key)
+        entries.append({"path": rel, "kind": kind, "source": source,
+                        "label": label, "readonly": readonly})
+    return entries
+
+
+def parse_added_payload(raw):
+    """Added list from either payload shape -> (paths, {path: kind}).
+
+    Server shape: [{path, kind: file|dir}]; legacy shape: [rel...]
+    (kind inferred from the .md suffix). Mixed lists are accepted.
+    Every path passes the strict custom-entry validation; a file
+    entry must be a .md file."""
+    if not isinstance(raw, list):
+        raise OpError("inventory-scope-setting 需要 added 数组")
+    paths, kinds = [], {}
+    for e in raw:
+        if isinstance(e, str):
+            path, kind = e, None
+        elif isinstance(e, dict):
+            path, kind = e.get("path"), e.get("kind")
+            if kind not in ("file", "dir"):
+                raise OpError(
+                    f"inventory-scope-setting added kind 不合法：{kind!r}")
+        else:
+            raise OpError(
+                "inventory-scope-setting added 条目须为路径字符串"
+                "或 {path, kind} 对象")
+        rel = validate_scope_entry(path)
+        if kind == "file" and not rel.endswith(".md"):
+            raise OpError(
+                f"盘点范围文件条目须为 .md 文件：~/{rel}")
+        paths.append(rel)
+        kinds[rel] = kind or ("file" if rel.endswith(".md") else "dir")
+    return paths, kinds
+
+
+def parse_removed_defaults(raw):
+    """removedDefaults id list -> deduped, sorted ids. Ids are
+    opaque here: unknown ids are not an error (the handler keeps
+    them in the file and names them in the note); only malformed
+    ids (non-string/empty/overlong/control chars) are rejected."""
+    if not isinstance(raw, list) or len(raw) > SCOPE_MAX_ENTRIES:
+        raise OpError(
+            "inventory-scope-setting removedDefaults 须为数组"
+            f"（上限 {SCOPE_MAX_ENTRIES}）")
+    for i in raw:
+        if not isinstance(i, str) or not i or len(i) > 300 or any(
+                ord(c) < 32 or ord(c) == 127 for c in i):
+            raise OpError(
+                f"inventory-scope-setting removedDefaults id 不合法：{i!r}")
+    return sorted(set(raw))
+
+
+def load_inventory_scope(home: Path):
+    """Read the scope file; missing/corrupt/invalid -> static default.
+
+    Returns {"source": "default"|"inventory-scope.json"|
+    "fallback-invalid", "added": [...], "removed": [...], "error": str}
+    — same shape the collector stamps into snapshot metadata."""
+    path = home / SCOPE_REL
+    if not path.is_file():
+        return {"source": "default", "added": [], "removed": [],
+                "error": ""}
+    try:
+        raw = json.loads(path.read_text(encoding="utf8"))
+        if not isinstance(raw, dict) or raw.get("version") != 1 \
+                or isinstance(raw.get("version"), bool):
+            raise OpError("inventory-scope.json version 须为 1")
+        added, removed = validate_scope_entries(*_scope_file_lists(raw))
+    except (OSError, ValueError, OpError) as e:
+        return {"source": "fallback-invalid", "added": [], "removed": [],
+                "error": str(e)}
+    return {"source": "inventory-scope.json", "added": added,
+            "removed": removed, "error": ""}
+
+
 def is_writable_rel(rel: str, home: Path) -> bool:
-    # Static inventory only (pathPolicy.ts contract): a path routed
-    # from MEMORY.md but outside this inventory is NOT writable
-    # through the queue; routing alone never expands the set.
+    # Static inventory (pathPolicy.ts contract) adjusted by the owner
+    # inventory scope: a path routed from MEMORY.md but outside both
+    # is NOT writable through the queue; routing alone never expands
+    # the set. Removed scope paths stop being writable even when
+    # statically inventoried (MEMORY.md always excepted, even when
+    # recorded as removed); added .md paths become writable. Scripts/guard/secret
+    # paths are never writable regardless of scope.
     if is_secret_rel(rel) or is_script_rel(rel):
+        return False
+    scope = load_inventory_scope(home)
+    if rel != "MEMORY.md" and scope_matches(rel, scope["removed"]):
         return False
     if rel in MANAGED_ROOT or rel in EXTRA_EXACT:
         return True
-    return any(p.match(rel) for p in MANAGED_PATTERNS + EXTRA_PATTERNS)
+    if any(p.match(rel) for p in MANAGED_PATTERNS + EXTRA_PATTERNS):
+        return True
+    return rel.endswith(".md") and scope_matches(rel, scope["added"])
 
 
 class OpError(Exception):
@@ -257,7 +724,7 @@ class Applier:
         if is_secret_rel(rel):
             raise OpError(f"路径指向密钥/凭据范围，拒绝：~/{rel}")
         if is_script_rel(rel):
-            raise OpError(f"执行类脚本只读不可编辑：~/{rel}")
+            raise OpError(f"执行类脚本/守卫文件只读不可编辑：~/{rel}")
         if writable and not is_writable_rel(rel, self.home):
             raise OpError(f"路径不在记忆管理范围内：~/{rel}")
         abs_path = self.home / rel
@@ -371,6 +838,145 @@ class Applier:
         if back.get("count") != count or back.get("ids") != ids:
             raise OpError("待推送镜像回读验证不一致")
         return f"待推送镜像已写 count={count}"
+
+    # ---------- setting ops (deterministic mirror channel) ----------
+    @staticmethod
+    def validate_setting_payload(p, kind):
+        """Strict {version:1, settingId:str, setAt:ISO8601} validation.
+
+        version must be the int 1 (bool True == 1 in Python, so a plain
+        == check would wrongly accept it); settingId/setAt make every
+        payload unique so toggle A->B->A is never deduped away."""
+        version = p.get("version")
+        if not isinstance(version, int) or isinstance(version, bool) \
+                or version != 1:
+            raise OpError(f"{kind} 需要 version=1")
+        setting_id = p.get("settingId")
+        if not isinstance(setting_id, str) or not setting_id.strip():
+            raise OpError(f"{kind} 需要非空字符串 settingId")
+        set_at = p.get("setAt")
+        if not isinstance(set_at, str) or not set_at.strip():
+            raise OpError(f"{kind} 需要 ISO8601 字符串 setAt")
+        try:
+            datetime.fromisoformat(set_at.replace("Z", "+00:00"))
+        except ValueError:
+            raise OpError(f"{kind} setAt 不是合法 ISO8601：{set_at!r}")
+
+    def write_setting_file(self, rel, payload):
+        target = self.home / rel
+        self.atomic_write(
+            target,
+            (json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+            .encode())
+        return json.loads(target.read_text(encoding="utf8"))
+
+    def op_evidence_card_setting(self, p):
+        self.validate_setting_payload(p, "evidence-card-setting")
+        enabled = p.get("enabled")
+        # Strict bool: isinstance(1, bool) is False, so int 0/1 and
+        # "true" are all rejected here.
+        if not isinstance(enabled, bool):
+            raise OpError("evidence-card-setting 需要布尔 enabled")
+        enabled_str = "true" if enabled else "false"
+        if self.dry_run:
+            return (f"dry-run：将写 ~/{EVIDENCE_CARD_REL} "
+                    f"enabled={enabled_str}（no-op，未写入）")
+        payload = {"version": 1, "enabled": enabled,
+                   "updatedAt": utc_now_iso()}
+        back = self.write_setting_file(EVIDENCE_CARD_REL, payload)
+        if back != payload:
+            raise OpError("evidence-card.json 回读验证不一致")
+        return (f"证据卡片开关已写 ~/{EVIDENCE_CARD_REL} "
+                f"enabled={enabled_str}")
+
+    def op_inventory_scope_setting(self, p):
+        self.validate_setting_payload(p, "inventory-scope-setting")
+        if "added" not in p:
+            raise OpError(
+                "inventory-scope-setting 需要 added 数组"
+                "（新格式 entries/added/removedDefaults，"
+                "或旧格式 added/removed）")
+        has_entries = "entries" in p
+        has_removed_defaults = "removedDefaults" in p
+        has_removed = "removed" in p
+        if has_entries or has_removed_defaults:
+            # Server payload: the full triple is required (a legacy
+            # removed list may additionally merge in).
+            if not (has_entries and has_removed_defaults):
+                raise OpError(
+                    "inventory-scope-setting 新格式需要完整 "
+                    "entries/added/removedDefaults 数组")
+        elif not has_removed:
+            raise OpError(
+                "inventory-scope-setting 需要完整 added/removed 数组"
+                "（旧格式）或 entries/added/removedDefaults（新格式）")
+        added_paths, added_kinds = parse_added_payload(p["added"])
+        removed_defaults = (parse_removed_defaults(p["removedDefaults"])
+                            if has_removed_defaults else [])
+        unmapped = [i for i in removed_defaults
+                    if i not in DEFAULT_SCOPE_ID_TO_PATH]
+        removed_mapped = [DEFAULT_SCOPE_ID_TO_PATH[i]
+                          for i in removed_defaults
+                          if i in DEFAULT_SCOPE_ID_TO_PATH]
+        removed_legacy = []
+        if has_removed:
+            if not isinstance(p["removed"], list):
+                raise OpError(
+                    "inventory-scope-setting removed 须为路径字符串数组")
+            removed_legacy = list(p["removed"])
+        # One validation pass over the string lists the collector
+        # will apply: strict customs, default-aware removals,
+        # overlap (incl. glob patterns) rejected.
+        added, removed = validate_scope_entries(
+            added_paths, removed_mapped + removed_legacy)
+        if not has_removed_defaults:
+            # Legacy payload: record which default entries the
+            # removed paths correspond to, so the file's
+            # removedDefaults provenance stays truthful.
+            removed_defaults = sorted(
+                i for i, path in DEFAULT_SCOPE_ID_TO_PATH.items()
+                if path in removed)
+            unmapped = []
+        if has_entries:
+            entries = validate_effective_entries(p["entries"])
+        else:
+            # Legacy payload: synthesize the effective entries the
+            # server would have sent (defaults minus removals, plus
+            # customs not already in the default list).
+            removed_set = set(removed)
+            entries = [
+                {"path": d["path"], "kind": d["kind"],
+                 "source": "default", "label": d["label"],
+                 "readonly": d["readonly"]}
+                for d in DEFAULT_INVENTORY_SCOPE
+                if d["path"] not in removed_set]
+            present = {e["path"] for e in entries}
+            entries += [
+                {"path": a, "kind": added_kinds[a], "source": "custom",
+                 "label": "自定义", "readonly": False}
+                for a in added if a not in present]
+        counts = (f"entries={len(entries)} added={len(added)} "
+                  f"removed={len(removed)} "
+                  f"removedDefaults={len(removed_defaults)}")
+        unmapped_note = ""
+        if unmapped:
+            shown = ", ".join(unmapped[:10])
+            if len(unmapped) > 10:
+                shown += f" 等 {len(unmapped)} 条"
+            unmapped_note = (
+                f"；未映射 removedDefaults {len(unmapped)} 条"
+                f"（保留在 removedDefaults、未计入 removed）：{shown}")
+        if self.dry_run:
+            return (f"dry-run：将写 ~/{SCOPE_REL} {counts}"
+                    f"{unmapped_note}（no-op，未写入）")
+        payload = {"version": 1, "entries": entries, "added": added,
+                   "removed": removed,
+                   "removedDefaults": removed_defaults,
+                   "updatedAt": utc_now_iso()}
+        back = self.write_setting_file(SCOPE_REL, payload)
+        if back != payload:
+            raise OpError("inventory-scope.json 回读验证不一致")
+        return f"盘点范围已写 ~/{SCOPE_REL} {counts}{unmapped_note}"
 
     def op_save_file(self, p):
         rel, abs_path = self.resolve(p.get("path", ""))
@@ -646,6 +1252,8 @@ class Applier:
         handlers = {
             "whitelist-sync": self.op_whitelist_sync,
             "pending-mirror": self.op_pending_mirror,
+            "evidence-card-setting": self.op_evidence_card_setting,
+            "inventory-scope-setting": self.op_inventory_scope_setting,
             "save-file": self.op_save_file,
             "delete-file": self.op_delete_file,
             "delete-lines": self.op_delete_lines,

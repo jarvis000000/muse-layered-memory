@@ -1906,18 +1906,18 @@ function CategoryNav({
       count: data.whitelistCount,
     },
     {
-      id: ABOUT,
-      label: "关于",
-      tip: "记忆方案仓库 muse-layered-memory 的版本与更新状态：本地/远端版本、上次检查、每日更新检查钩子。检查更新唤醒 Muse 跑 check_update.py 回写；拉取更新两步确认后也只先报告变更清单等你确认，永不自动拉取或部署。",
-      sub: "仓库版本与更新",
-      count: 1,
-    },
-    {
       id: INVENTORY,
       label: "盘点范围",
       tip: "VM 上可读、与记忆/身份/偏好/目标/技能/系统说明相关的文件逐类收录情况，以及未收录项和原因。全部收录文件可编辑，唯一不纳入的是密钥凭据。",
       sub: "",
       count: data.groupOrder.length,
+    },
+    {
+      id: ABOUT,
+      label: "关于",
+      tip: "记忆方案 muse-layered-memory 的版本与更新状态（普通模式版本戳/维护者模式本地克隆）、当前/远端版本、上次检查、每日更新检查钩子。拉取两步确认：普通模式下载归档增量部署，维护者模式先报告变更清单；永不自动拉取。",
+      sub: "仓库版本与更新",
+      count: 1,
     },
   ];
 
@@ -2047,7 +2047,7 @@ function CategoryNav({
         <div className="flex w-full min-w-0 max-w-full shrink-0 flex-col gap-2 overflow-x-hidden">
           <Tip
             label="方案内置管理"
-            text="记忆方案自带的管理入口（脚本与守卫、定时任务、任务记录、记忆备份、限制文案白名单、关于、盘点范围），在分类滚动区之外始终完整可见，不会被分类列表挤出。"
+            text="记忆方案自带的管理入口（脚本与守卫、定时任务、任务记录、记忆备份、限制文案白名单、盘点范围、关于），关于在最下面，在分类滚动区之外始终完整可见，不会被分类列表挤出。"
             mobileNote="none"
             bare
           >
@@ -2170,18 +2170,18 @@ function MobileBottomNav({
       active: category === WHITELIST || category === RESTRICT,
     },
     {
-      id: ABOUT,
-      label: "关于",
-      aria: "方案内置管理，关于",
-      count: 1,
-      active: category === ABOUT,
-    },
-    {
       id: INVENTORY,
       label: "盘点",
       aria: "方案内置管理，盘点范围",
       count: data.groupOrder.length,
       active: category === INVENTORY,
+    },
+    {
+      id: ABOUT,
+      label: "关于",
+      aria: "方案内置管理，关于",
+      count: 1,
+      active: category === ABOUT,
     },
   ];
   return (
@@ -2429,6 +2429,331 @@ const EXCLUDED: Array<{ what: string; why: string }> = [
   },
 ];
 
+type InventoryScope = ApiResponse<typeof api, "getInventoryScope">;
+
+/** 盘点范围管理：默认范围清单（与采集器静态清单一致）可删（需确认）、
+    自定义条目可增删改；保存后经写队列同步到本机
+    ~/workspace/memory-tools/inventory-scope.json，下次采集生效，
+    只影响采集/显示、不删文件、不影响审计路由。 */
+function InventoryScopeManager() {
+  const queryClient = useQueryClient();
+  const query = useQuery({
+    queryKey: ["inventory-scope"],
+    queryFn: () => api.getInventoryScope({}),
+    refetchOnMount: "always",
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  });
+  const scope: InventoryScope | undefined = query.data;
+  // Draft edits; null = follow server state until the owner edits.
+  const [draftAdded, setDraftAdded] = useState<string[] | null>(null);
+  const [draftRemoved, setDraftRemoved] = useState<string[] | null>(null);
+  const [newEntry, setNewEntry] = useState("");
+  const [editIndex, setEditIndex] = useState(-1);
+  const [editValue, setEditValue] = useState("");
+  const [showDefaults, setShowDefaults] = useState(false);
+  const [confirmSave, setConfirmSave] = useState("");
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+
+  const added =
+    draftAdded ??
+    (scope?.added.map((e) => (e.kind === "dir" ? `${e.path}/` : e.path)) ?? []);
+  const removed = draftRemoved ?? scope?.removedDefaults ?? [];
+  const dirty =
+    draftAdded !== null || draftRemoved !== null;
+
+  const save = useMutation({
+    mutationFn: (confirmRemoveDefaults: boolean) =>
+      api.setInventoryScope({
+        added,
+        removedDefaults: removed,
+        confirmRemoveDefaults,
+      }),
+    onSuccess: (r) => {
+      setConfirmSave("");
+      if (r.needsConfirm) {
+        // Server-side confirmation gate (deleting default scope):
+        // surface it as the same two-step dialog.
+        setConfirmSave(r.error);
+        return;
+      }
+      queryClient.setQueryData(["inventory-scope"], r);
+      patchWriteQueue(queryClient, r.writeQueue);
+      if (r.ok) {
+        setDraftAdded(null);
+        setDraftRemoved(null);
+        setError("");
+        setNotice(
+          `盘点范围已保存（有效条目 ${r.entriesCount} 条），同步到本机 inventory-scope.json 已入写队列（待落盘 ${r.writeQueue.total} 项），离开空间时统一落盘；下次采集生效。`,
+        );
+      } else {
+        setNotice("");
+        setError(r.error || "盘点范围保存失败。");
+      }
+    },
+    onError: (e) => {
+      setConfirmSave("");
+      setError(e instanceof Error ? e.message : "盘点范围保存失败，请重试。");
+    },
+  });
+
+  const requestSave = () => {
+    setNotice("");
+    setError("");
+    if (removed.length > 0) {
+      setConfirmSave(
+        `将删除默认范围 ${removed.length} 条：${removed.join("、")}。下次采集起这些文件不再盘点/显示（不删文件、不影响审计路由与记忆正文）；自定义条目 ${added.length} 条一并保存。确认保存？`,
+      );
+    } else {
+      save.mutate(false);
+    }
+  };
+
+  const defaultGroups = useMemo(() => {
+    const groups = new Map<string, InventoryScope["defaults"]>();
+    for (const d of scope?.defaults ?? []) {
+      const list = groups.get(d.label) ?? [];
+      list.push(d);
+      groups.set(d.label, list);
+    }
+    return [...groups.entries()];
+  }, [scope]);
+
+  const queue = scope?.writeQueue;
+  return (
+    <div className={`${CARD} px-3 py-3`}>
+      <div className="flex flex-wrap items-center gap-2">
+        <Tip
+          label="盘点范围管理说明"
+          text="默认范围与采集器静态清单一致；可删除默认条目（保存时需确认），可添加 home 内的 .md 文件或目录（以 / 结尾，收集其下 .md；脚本/守卫只读区、密钥与隐藏路径不可添加）。保存后经写队列同步到本机 ~/workspace/memory-tools/inventory-scope.json，下次采集生效，只影响采集/显示，不删文件、不影响审计路由。"
+        >
+          <h3 className="font-serif-cn text-base font-semibold">盘点范围管理</h3>
+        </Tip>
+        <span className="text-xs text-[var(--dim)]" role="status">
+          {query.isPending || !scope
+            ? "正在读取范围…"
+            : `有效条目 ${scope.entriesCount} 条 · 自定义 ${scope.added.length} · 已删默认 ${scope.removedDefaults.length}${scope.updatedAt ? ` · 上次保存 ${scope.updatedAt}` : ""}`}
+        </span>
+      </div>
+      <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
+        变更下次采集生效；同步走写队列到本机 inventory-scope.json
+        {queue
+          ? queue.total > 0
+            ? `（待落盘 ${queue.total} 项${queue.failed > 0 ? `，含失败 ${queue.failed} 项保留重试` : ""}${queue.expectedFlush ? `；${queue.expectedFlush}` : ""}）`
+            : "（当前无待落盘项）"
+          : ""}
+        。
+      </p>
+
+      <h4 className="mt-3 text-sm font-semibold">自定义条目</h4>
+      {added.length === 0 ? (
+        <p className="mt-1 text-sm text-[var(--dim)]">
+          暂无自定义条目。添加 home 内的 .md 文件（如 ~/notes/想法.md）或目录（如
+          ~/notes/，收集其下 .md）。
+        </p>
+      ) : (
+        <ul aria-label="自定义盘点条目" className="mt-1.5 space-y-1.5">
+          {added.map((entry, i) => (
+            <li
+              key={`${entry}-${i}`}
+              className="flex min-w-0 flex-wrap items-center gap-1.5 rounded-md border border-[var(--border)] px-2 py-1.5"
+            >
+              {editIndex === i ? (
+                <>
+                  <input
+                    value={editValue}
+                    onChange={(e) => setEditValue(e.target.value)}
+                    aria-label="编辑自定义条目路径"
+                    className="font-path min-h-11 min-w-0 flex-1 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2 text-[13px] md:min-h-0 md:py-1"
+                  />
+                  <button
+                    type="button"
+                    className={BTN_GHOST_SM}
+                    onClick={() => {
+                      const next = [...added];
+                      next[i] = editValue.trim();
+                      setDraftAdded(next);
+                      setEditIndex(-1);
+                    }}
+                  >
+                    确定
+                  </button>
+                  <button
+                    type="button"
+                    className={BTN_GHOST_SM}
+                    onClick={() => setEditIndex(-1)}
+                  >
+                    取消
+                  </button>
+                </>
+              ) : (
+                <>
+                  <span className="font-path nav-wrap-text min-w-0 flex-1 text-[13px]">
+                    ~/{entry}
+                  </span>
+                  <span className={CHIP} style={{ background: "var(--surface-alt)", color: "var(--dim)" }}>
+                    {entry.endsWith("/") ? "目录" : "文件"}
+                  </span>
+                  <button
+                    type="button"
+                    className={BTN_GHOST_SM}
+                    aria-label={`编辑自定义条目 ${entry}`}
+                    onClick={() => {
+                      setEditIndex(i);
+                      setEditValue(entry);
+                    }}
+                  >
+                    编辑
+                  </button>
+                  <button
+                    type="button"
+                    className={BTN_GHOST_SM}
+                    aria-label={`删除自定义条目 ${entry}`}
+                    onClick={() =>
+                      setDraftAdded(added.filter((_, j) => j !== i))
+                    }
+                  >
+                    删除
+                  </button>
+                </>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="mt-2 flex min-w-0 flex-wrap gap-1.5">
+        <input
+          value={newEntry}
+          onChange={(e) => setNewEntry(e.target.value)}
+          aria-label="新增自定义盘点路径"
+          placeholder="~/notes/ 或 ~/notes/想法.md"
+          className="font-path min-h-11 min-w-0 flex-1 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2 text-[13px] md:min-h-0 md:py-1.5"
+        />
+        <button
+          type="button"
+          className={`${BTN_GHOST} disabled:opacity-50`}
+          disabled={!newEntry.trim()}
+          onClick={() => {
+            setDraftAdded([...added, newEntry.trim()]);
+            setNewEntry("");
+          }}
+        >
+          添加条目
+        </button>
+      </div>
+
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <h4 className="text-sm font-semibold">
+          默认范围（{scope?.defaults.length ?? 0} 条
+          {removed.length > 0 ? `，待删 ${removed.length} 条` : ""}）
+        </h4>
+        <button
+          type="button"
+          className={BTN_GHOST_SM}
+          aria-expanded={showDefaults}
+          onClick={() => setShowDefaults(!showDefaults)}
+        >
+          {showDefaults ? "收起默认清单" : "展开默认清单"}
+        </button>
+      </div>
+      {showDefaults &&
+        defaultGroups.map(([label, entries]) => (
+          <div key={label} className="mt-2">
+            <h5 className="text-xs font-semibold text-[var(--dim)]">{label}</h5>
+            <ul aria-label={`默认范围，${label}`} className="mt-1 space-y-1">
+              {entries.map((d) => {
+                const isRemoved = removed.includes(d.id);
+                return (
+                  <li
+                    key={d.id}
+                    className="flex min-w-0 flex-wrap items-center gap-1.5 rounded-md border border-[var(--border)] px-2 py-1"
+                  >
+                    <span
+                      className={`font-path nav-wrap-text min-w-0 flex-1 text-[13px] ${isRemoved ? "text-[var(--dim)] line-through" : ""}`}
+                    >
+                      ~/{d.path}
+                    </span>
+                    {d.readonly && (
+                      <span className={CHIP} style={{ background: "var(--surface-alt)", color: "var(--warn)" }}>
+                        脚本/守卫只读
+                      </span>
+                    )}
+                    {isRemoved && (
+                      <span className={CHIP} style={{ background: "var(--surface-alt)", color: "var(--accent)" }}>
+                        待删除（下次采集不盘点）
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      className={BTN_GHOST_SM}
+                      aria-label={`${isRemoved ? "恢复" : "删除"}默认范围 ${d.path}`}
+                      onClick={() =>
+                        setDraftRemoved(
+                          isRemoved
+                            ? removed.filter((x) => x !== d.id)
+                            : [...removed, d.id],
+                        )
+                      }
+                    >
+                      {isRemoved ? "恢复" : "删除"}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        ))}
+
+      <div className="mt-3 flex flex-wrap gap-1.5">
+        <button
+          type="button"
+          disabled={!dirty || save.isPending || query.isPending}
+          onClick={requestSave}
+          aria-label="保存盘点范围"
+          className={`${BTN_PRIMARY} flex-1 sm:flex-none disabled:opacity-50`}
+        >
+          {save.isPending ? "保存中…" : "保存盘点范围（下次采集生效）"}
+        </button>
+        {dirty && (
+          <button
+            type="button"
+            className={`${BTN_GHOST} flex-1 sm:flex-none`}
+            onClick={() => {
+              setDraftAdded(null);
+              setDraftRemoved(null);
+              setEditIndex(-1);
+              setError("");
+            }}
+          >
+            放弃未保存修改
+          </button>
+        )}
+      </div>
+      {notice && (
+        <p role="status" className="mt-2 rounded-md bg-[var(--surface-alt)] px-3 py-1.5 text-sm">
+          {notice}
+        </p>
+      )}
+      {(error || scope?.error || query.isError) && (
+        <p role="alert" className="mt-2 rounded-md bg-[var(--surface-alt)] px-3 py-1.5 text-sm text-[var(--accent)]">
+          {error || scope?.error || "盘点范围读取失败，请重试。"}
+        </p>
+      )}
+      {confirmSave && (
+        <ConfirmDialog
+          title="确认删除默认范围并保存？"
+          body={confirmSave}
+          confirmLabel="确认保存（下次采集生效）"
+          busy={save.isPending}
+          onCancel={() => setConfirmSave("")}
+          onConfirm={() => save.mutate(true)}
+        />
+      )}
+    </div>
+  );
+}
+
 function InventoryPanel({
   data,
   onSelectCategory,
@@ -2465,6 +2790,7 @@ function InventoryPanel({
         aria-label="盘点范围滚动区"
         className="scroll-thin mt-2 min-h-16 w-full min-w-0 max-w-full flex-1 space-y-3 overflow-x-hidden overflow-y-auto overscroll-contain pb-1 pr-1"
       >
+        <InventoryScopeManager />
         <div>
           <Tip label="已收录分类" text="当前快照里实际收录到的分类与文件数，按方案内置（上）/我的记忆（下）分组；点某个分类跳到该类文件列表。没有文件的分类不会出现。" mobileNote="none" bare>
             <h3 className="font-serif-cn text-sm font-semibold">已收录分类（点分类查看文件）</h3>
@@ -3879,6 +4205,7 @@ function AboutPanel({
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [confirmPull, setConfirmPull] = useState("");
+  const [confirmResolve, setConfirmResolve] = useState("");
   const query = useQuery({
     queryKey: ["about"],
     queryFn: () => api.getAbout({}),
@@ -3886,11 +4213,41 @@ function AboutPanel({
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
     refetchInterval: (q) =>
-      q.state.data?.status === "checking" || q.state.data?.status === "reporting"
+      q.state.data?.status === "checking" ||
+      q.state.data?.status === "reporting" ||
+      q.state.data?.status === "deploying" ||
+      q.state.data?.status === "resolving-divergence"
         ? 6000
         : false,
   });
   const about: About | undefined = query.data;
+
+  // 记忆证据折叠卡片开关：app_state 持久化（默认开=折叠卡片），变更经
+  // 写队列同步到本机 ~/workspace/memory-tools/evidence-card.json；
+  // writeQueue 状态随返回原地更新，待落盘/失败在顶部队列状态可见。
+  const evidenceQuery = useQuery({
+    queryKey: ["evidence-card-setting"],
+    queryFn: () => api.getEvidenceCardSetting({}),
+    refetchOnMount: "always",
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  });
+  const evidenceEnabled = evidenceQuery.data?.enabled ?? true;
+  const evidenceToggle = useMutation({
+    mutationFn: (enabled: boolean) => api.setEvidenceCardSetting({ enabled }),
+    onSuccess: (r) => {
+      queryClient.setQueryData(["evidence-card-setting"], r);
+      patchWriteQueue(queryClient, r.writeQueue);
+      setError(r.ok ? "" : r.error || "证据卡片开关同步失败。");
+      setNotice(
+        r.ok
+          ? `记忆证据折叠卡片已${r.enabled ? "开启（折叠卡片）" : "关闭（展开显示）"}，同步到本机 evidence-card.json 已入写队列（待落盘 ${r.writeQueue.total} 项），离开空间时统一落盘。`
+          : "",
+      );
+    },
+    onError: (e) =>
+      setError(e instanceof Error ? e.message : "证据卡片开关设置失败，请重试。"),
+  });
 
   const applyAbout = (next: About) => {
     queryClient.setQueryData(["about"], next);
@@ -3903,9 +4260,11 @@ function AboutPanel({
       applyAbout(r.about);
       setError(r.ok ? "" : r.error || "检查更新失败。");
       setNotice(
-        r.ok
-          ? "已唤醒 Muse 运行 check_update.py 检查更新，结果回写后这里自动更新（任务记录同步可见）；只检查，不会拉取。"
-          : "",
+        r.alreadyRunning
+          ? r.status
+          : r.ok
+            ? "已唤醒 Muse 检查更新（普通模式比版本戳、维护者模式查本地克隆），结果回写后这里自动更新（任务记录同步可见）；只检查，不会拉取。"
+            : "",
       );
     },
     onError: (e) => setError(e instanceof Error ? e.message : "检查更新失败，请重试。"),
@@ -3932,19 +4291,52 @@ function AboutPanel({
       setError(e instanceof Error ? e.message : "拉取更新失败，请重试。");
     },
   });
+  const resolveStep1 = useMutation({
+    mutationFn: () => api.resolveDivergence({ confirmed: false }),
+    onSuccess: (r) => {
+      applyAbout(r.about);
+      if (r.needsConfirm) setConfirmResolve(r.summary);
+      else setError(r.error || "处理分叉未开始。");
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "处理分叉失败，请重试。"),
+  });
+  const resolveStep2 = useMutation({
+    mutationFn: () => api.resolveDivergence({ confirmed: true }),
+    onSuccess: (r) => {
+      setConfirmResolve("");
+      applyAbout(r.about);
+      setError(r.ok ? "" : r.error || "处理分叉未开始。");
+      setNotice(r.summary);
+    },
+    onError: (e) => {
+      setConfirmResolve("");
+      setError(e instanceof Error ? e.message : "处理分叉失败，请重试。");
+    },
+  });
   const busy =
     check.isPending ||
     pullStep1.isPending ||
     pullStep2.isPending ||
+    resolveStep1.isPending ||
+    resolveStep2.isPending ||
     about?.status === "checking" ||
-    about?.status === "reporting";
+    about?.status === "reporting" ||
+    about?.status === "deploying" ||
+    about?.status === "resolving-divergence";
+  // 双模式：普通模式（默认，无克隆+版本戳，归档增量部署，永不
+  // 分叉）/维护者模式（有克隆，git 流程，分叉入口仅此模式显示）。
+  // inconclusive（无网络/远端不可达）禁用拉取/处理分叉，检查保留重试。
+  const maintainer = about?.mode === "maintainer";
+  const inconclusive = about?.status === "inconclusive";
+  const diverged =
+    maintainer && (about?.diverged === true || about?.status === "diverged");
 
   return (
     <section aria-label="关于" className="mt-2 flex min-h-0 flex-1 flex-col md:mt-0">
       <div className="flex shrink-0 flex-wrap items-baseline gap-x-2 gap-y-1">
         <Tip
           label="关于说明"
-          text="本空间由记忆方案仓库 muse-layered-memory 部署。每日仓库更新检查钩子纯脚本比对本地/远端版本（Asia/Shanghai，每天首次轮询正式检查），有新版本才唤醒询问、永不自动拉取。这里可手动检查更新；拉取更新需两步确认，确认后也只先让 Muse 报告变更清单（新提交/变更文件/本地改动/部署影响）等你再次确认，未确认不拉取、不部署、不覆盖本地改动与记忆数据。"
+          text="本空间由记忆方案 muse-layered-memory 部署。普通模式（默认，无本地克隆）：当前版本记在版本戳 ~/workspace/memory-tools/scheme-version.json，检查比对远端，拉取两步确认后下载远端归档增量部署（备份被覆盖文件、检测本地改动并报告、不动记忆数据、更新版本戳、重建空间），永不出现分叉。维护者模式（有本地克隆）：git 流程，拉取先报告变更清单等再次确认，分叉时才有处理入口。无网络/查不到远端如实显示无法判定，永不自动拉取。"
         >
           <h2 className="font-serif-cn text-base font-semibold">关于</h2>
         </Tip>
@@ -3981,18 +4373,43 @@ function AboutPanel({
                 >
                   {about.statusText}
                 </span>
+                <span
+                  className={CHIP}
+                  style={{ background: "var(--surface-alt)", color: "var(--dim)" }}
+                >
+                  {maintainer ? "维护者模式（本地克隆）" : "普通模式（版本戳）"}
+                </span>
               </div>
               <dl className="mt-2 space-y-1.5 text-sm">
-                <div>
-                  <dt className="inline text-[var(--dim)]">本地克隆：</dt>
-                  <dd className="font-path inline break-all text-[13px]">{about.clonePath}</dd>
-                </div>
-                <div>
-                  <dt className="inline text-[var(--dim)]">本地版本：</dt>
-                  <dd className="font-path inline text-[13px]">
-                    {about.localVersion || "未知（尚未检查或克隆缺失）"}
-                  </dd>
-                </div>
+                {maintainer ? (
+                  <>
+                    <div>
+                      <dt className="inline text-[var(--dim)]">本地克隆：</dt>
+                      <dd className="font-path inline break-all text-[13px]">{about.clonePath}</dd>
+                    </div>
+                    <div>
+                      <dt className="inline text-[var(--dim)]">本地版本：</dt>
+                      <dd className="font-path inline text-[13px]">
+                        {about.localVersion || "未知（尚未检查）"}
+                      </dd>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div>
+                      <dt className="inline text-[var(--dim)]">当前版本：</dt>
+                      <dd className="inline">
+                        {about.schemeVersion || about.localVersion
+                          ? `${about.schemeVersion || "—"}${about.schemeCommitSha || about.localVersion ? `（${about.schemeCommitSha || about.localVersion}）` : ""}${about.schemeDeployedAt ? ` · 部署于 ${about.schemeDeployedAt}` : ""}`
+                          : "未知（无版本戳，检查更新后显示；拉取将部署远端并建立版本戳）"}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="inline text-[var(--dim)]">版本戳：</dt>
+                      <dd className="font-path inline break-all text-[13px]">{about.schemeVersionFile}</dd>
+                    </div>
+                  </>
+                )}
                 <div>
                   <dt className="inline text-[var(--dim)]">远端版本：</dt>
                   <dd className="font-path inline text-[13px]">
@@ -4003,10 +4420,12 @@ function AboutPanel({
                   <dt className="inline text-[var(--dim)]">上次检查：</dt>
                   <dd className="inline">{about.lastCheckedAt || "暂无记录"}</dd>
                 </div>
-                <div>
-                  <dt className="inline text-[var(--dim)]">检查脚本：</dt>
-                  <dd className="font-path inline break-all text-[13px]">{about.checkScript}</dd>
-                </div>
+                {maintainer && (
+                  <div>
+                    <dt className="inline text-[var(--dim)]">检查脚本：</dt>
+                    <dd className="font-path inline break-all text-[13px]">{about.checkScript}</dd>
+                  </div>
+                )}
                 <div>
                   <dt className="inline text-[var(--dim)]">每日更新检查钩子：</dt>
                   <dd className="inline">
@@ -4030,6 +4449,28 @@ function AboutPanel({
                   </div>
                 )}
               </dl>
+              {diverged && (
+                <div
+                  role="alert"
+                  className="mt-3 rounded-md border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-2 text-sm"
+                >
+                  <p className="font-medium">本地与远端已分叉</p>
+                  <p className="mt-1 leading-relaxed">
+                    本地版本{" "}
+                    <span className="font-path text-[13px]">{about.localVersion || "未知"}</span>
+                    {" · "}远端版本{" "}
+                    <span className="font-path text-[13px]">{about.remoteVersion || "未知"}</span>
+                    。两边互不为祖先，普通拉取无法快进。点「处理分叉」两步确认后，Muse
+                    会备份本地改动、merge 远端、冲突保留本地部署相关改动并报告、复跑
+                    check_update 确认不分叉；绝不 force push、绝不覆盖远端。
+                  </p>
+                </div>
+              )}
+              {inconclusive && (
+                <p className="mt-3 rounded-md border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-2 text-sm leading-relaxed">
+                  上次检查无法判定（无网络或远端不可达）：拉取更新{maintainer ? "与处理分叉" : ""}已禁用，不能带病操作；方案本体功能不受影响。联网后点「检查更新」重试判定。
+                </p>
+              )}
               <div className="mt-3 flex flex-wrap gap-1.5">
                 <button
                   type="button"
@@ -4042,20 +4483,91 @@ function AboutPanel({
                 </button>
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={busy || inconclusive}
                   onClick={() => pullStep1.mutate()}
-                  aria-label="拉取更新（先报告变更清单）"
+                  aria-label={maintainer ? "拉取更新（先报告变更清单）" : "拉取更新（下载归档增量部署）"}
                   className={`${BTN_GHOST} flex-1 sm:flex-none disabled:opacity-50`}
                 >
-                  {about.status === "reporting" || pullStep1.isPending || pullStep2.isPending
-                    ? "整理清单中…"
-                    : "拉取更新（先报告清单）"}
+                  {about.status === "deploying"
+                    ? "增量部署中…"
+                    : about.status === "reporting" || pullStep1.isPending || pullStep2.isPending
+                      ? maintainer
+                        ? "整理清单中…"
+                        : "拉取中…"
+                      : maintainer
+                        ? "拉取更新（先报告清单）"
+                        : "拉取更新（归档增量部署）"}
                 </button>
+                {maintainer && (diverged || about.status === "resolving-divergence") && (
+                  <button
+                    type="button"
+                    disabled={busy || inconclusive}
+                    onClick={() => resolveStep1.mutate()}
+                    aria-label="处理分叉（两步确认）"
+                    className={`${BTN_GHOST} flex-1 sm:flex-none disabled:opacity-50`}
+                  >
+                    {about.status === "resolving-divergence" ||
+                    resolveStep1.isPending ||
+                    resolveStep2.isPending
+                      ? "处理分叉中…"
+                      : "处理分叉"}
+                  </button>
+                )}
               </div>
               <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
-                拉取更新需两步确认；确认后也只先报告变更清单等你再次确认，永不自动拉取、合并或部署，不覆盖本地改动与记忆数据。检查与清单结果同步记录在「任务记录」。
+                {maintainer
+                  ? "拉取更新需两步确认；确认后也只先报告变更清单等你再次确认，永不自动拉取、合并或部署，不覆盖本地改动与记忆数据。分叉时「处理分叉」同样两步确认，绝不 force push。"
+                  : "拉取更新需两步确认；确认后下载远端归档增量部署：备份被覆盖文件、检测本地改动并报告（默认保留）、不动记忆数据、更新版本戳、重建空间。普通模式永不出现分叉。"}
+                检查与拉取结果同步记录在「任务记录」。
               </p>
             </>
+          )}
+        </div>
+        <div className={`${CARD} mt-2 px-3 py-3`}>
+          <div className="flex flex-wrap items-center gap-2">
+            <Tip
+              label="记忆证据折叠卡片开关说明"
+              text="开启（默认）时记忆证据以折叠卡片显示，关闭时展开显示。开关在空间内立即生效并持久保存，同时经写队列同步到本机 ~/workspace/memory-tools/evidence-card.json（离开空间时统一落盘，顶部显示待落盘/落盘失败项数，失败保留重试）。"
+            >
+              <h3 className="font-serif-cn text-base font-semibold">记忆证据折叠卡片</h3>
+            </Tip>
+            <span
+              className={CHIP}
+              role="status"
+              style={{
+                background: "var(--surface-alt)",
+                color: evidenceEnabled ? "var(--ok)" : "var(--dim)",
+              }}
+            >
+              {evidenceQuery.isPending
+                ? "正在读取…"
+                : evidenceEnabled
+                  ? "当前：开（折叠卡片）"
+                  : "当前：关（展开显示）"}
+            </span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={evidenceEnabled}
+              aria-label="记忆证据折叠卡片开关"
+              disabled={evidenceQuery.isPending || evidenceToggle.isPending}
+              onClick={() => evidenceToggle.mutate(!evidenceEnabled)}
+              className={`${BTN_GHOST} ml-auto disabled:opacity-50`}
+            >
+              {evidenceToggle.isPending
+                ? "保存中…"
+                : evidenceEnabled
+                  ? "关闭（展开显示）"
+                  : "开启（折叠卡片）"}
+            </button>
+          </div>
+          <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
+            默认开启。变更同步到本机 ~/workspace/memory-tools/evidence-card.json，走写队列统一落盘；待落盘/落盘失败见顶部队列状态，失败会保留重试。
+          </p>
+          {(evidenceQuery.data?.error || evidenceQuery.isError) && (
+            <p role="alert" className="mt-2 text-sm text-[var(--accent)]">
+              {evidenceQuery.data?.error || "证据卡片开关读取失败，请重试。"}
+            </p>
           )}
         </div>
         {notice && (
@@ -4077,6 +4589,16 @@ function AboutPanel({
           busy={pullStep2.isPending}
           onCancel={() => setConfirmPull("")}
           onConfirm={() => pullStep2.mutate()}
+        />
+      )}
+      {confirmResolve && (
+        <ConfirmDialog
+          title="确认处理分叉？"
+          body={confirmResolve}
+          confirmLabel="确认，备份后 merge 远端"
+          busy={resolveStep2.isPending}
+          onCancel={() => setConfirmResolve("")}
+          onConfirm={() => resolveStep2.mutate()}
         />
       )}
     </section>

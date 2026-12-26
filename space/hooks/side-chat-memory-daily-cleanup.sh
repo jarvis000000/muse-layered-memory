@@ -27,7 +27,11 @@ done
 # matching mirrors the server exactly (actions.ts restrictionHash:
 # cyrb53 two seeds over "~/<rel>\n<whitespace-collapsed trimmed
 # line>", UTF-16 code units), plus snippet comparison on the full
-# untruncated line with prefix compatibility for truncated snippets.
+# untruncated line. Prefix compatibility exists ONLY for old-format
+# records whose snippet was truncated at exactly 500 UTF-16 units
+# (the pre-fix slice(0, 500)); see whitelist_hit for the exact
+# length/boundary conditions — a new entry that merely shares a
+# prefix with a whitelisted line is still a candidate.
 # Excluded whitelist hits are counted as excluded_whitelist in every
 # log payload.
 
@@ -114,6 +118,19 @@ def utf16_slice(text, limit):
     return raw.decode("utf-16-be", "surrogatepass")
 
 
+# Old-format whitelist records stored snippet = line.trim().slice(0, 500)
+# (JS UTF-16 units); the current server stores the full line. A snippet
+# of exactly 500 UTF-16 units is therefore the truncation signature:
+# shorter was never truncated, longer is a new full-line record. Only
+# such records may prefix-match, and only under the boundary conditions
+# in whitelist_hit, so a NEW entry that shares a long prefix with a
+# whitelisted line is not silently excluded.
+_OLD_SNIPPET_CAP_UNITS = 500
+# A snippet ending at a natural boundary looks like a complete entry
+# with more text appended after it, not a mid-flow truncation cut.
+_SNIPPET_BOUNDARY_END = "。；;.!！?？）)】」』…"
+
+
 def whitelist_hit(rel, text, wl_hashes, wl_by_path):
     """True when a memory line is on the shared restriction whitelist.
 
@@ -121,9 +138,20 @@ def whitelist_hit(rel, text, wl_hashes, wl_by_path):
     hashes line.trim().slice(0, 2000), so that truncated form is also
     accepted for long lines until the server stops truncating.
     Snippet path: normalized full line equals the normalized snippet,
-    or — for a snippet long enough to plausibly be truncated
-    (>=180 chars raw; stored snippets are capped at 500) — the
-    normalized line starts with the normalized snippet.
+    or the old-format truncated-snippet prefix case, which requires
+    ALL of:
+      - raw snippet is exactly 500 UTF-16 units (the old slice cap;
+        any other length is a complete snippet, equality only);
+      - normalized snippet is still >=400 chars (whitespace
+        collapsing did not shrink the evidence away);
+      - normalized line is strictly longer and starts with the
+        normalized snippet;
+      - boundary: the snippet does not end at a natural boundary
+        (sentence punctuation / closing bracket) and the remainder
+        does not start with a space — both shapes mean "complete
+        entry + appended text", i.e. a different, new entry.
+    Anything failing these stays a candidate (fail-safe: wake and
+    let the owner re-confirm rather than silently exclude).
     """
     path = "~/" + rel
     if restriction_hash(path, text) in wl_hashes:
@@ -136,9 +164,18 @@ def whitelist_hit(rel, text, wl_hashes, wl_by_path):
     for raw_snippet, snippet in wl_by_path.get(rel, ()):
         if normalized == snippet:
             return True
-        if len(raw_snippet) >= 180 and snippet \
-                and normalized.startswith(snippet):
-            return True
+        if len(_utf16_units(raw_snippet)) != _OLD_SNIPPET_CAP_UNITS:
+            continue
+        if len(snippet) < 400 or len(normalized) <= len(snippet):
+            continue
+        if not normalized.startswith(snippet):
+            continue
+        remainder = normalized[len(snippet):]
+        if snippet[-1] in _SNIPPET_BOUNDARY_END:
+            continue
+        if remainder[:1] in (" ", "\t"):
+            continue
+        return True
     return False
 
 

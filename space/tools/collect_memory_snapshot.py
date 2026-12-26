@@ -82,7 +82,7 @@ HOOKS = [
         "id": "memory-snapshot-daily",
         "kind": "daily",
         "name": "每日快照采集与维护（纯脚本）",
-        "triggerDesc": "每小时纯脚本轮询 · 每天 02:20（Asia/Shanghai，UTC+8）后采集一次快照到 ~/workspace/memory-tools/memory-snapshot.json（零 AI，打开空间/手动同步时增量导入，只传变化文件），同时执行备份保留（每源文件留最近 5 份、超 30 天清理、最新一份永不删）与记忆钩子日志轮转（保留最近 500 行）；成功静默，失败才唤醒 Muse",
+        "triggerDesc": "每小时纯脚本轮询 · 每天 02:20（Asia/Shanghai，UTC+8）后采集一次快照到 ~/workspace/memory-tools/memory-snapshot.json（零 AI，打开空间/手动同步时增量导入，只传变化文件），同时跑备份保留（opt-in，默认关闭：未启用时只报告本应删除数、不删任何备份；启用后每源文件留最近 5 份、超 30 天清理、最新一份永不删）与记忆钩子日志轮转（保留最近 500 行）；成功静默，失败才唤醒 Muse",
         "scriptPath": "~/hooks/scripts/memory-snapshot-daily.sh",
         "extraPaths": [
             "~/workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py",
@@ -104,6 +104,11 @@ HOOKS = [
         ],
         "formalHour": 0,
         "formalMinute": 0,
+        # No time-of-day gate in the hook script: the first poll of
+        # the Shanghai day IS the formal run, whenever it happens.
+        # nextFormalAt must say so (today / next poll) instead of
+        # pointing at tomorrow 00:00 all day.
+        "firstPollDaily": True,
     },
 ]
 
@@ -154,10 +159,13 @@ def is_script_rel(rel):
 
 # --- Server path policy mirror (space/server/src/pathPolicy.ts) ---
 # The snapshot schema rejects the WHOLE snapshot if any file path is
-# outside this static inventory, so the collector must only emit
-# inventoried paths: routed paths, directory listings and backup
-# sourcePaths are all filtered through is_inventoried(). Keep these
-# lists in sync with pathPolicy.ts. Filename segments are
+# outside the inventory, so the collector must only emit inventoried
+# paths: routed paths, directory listings and backup sourcePaths are
+# all filtered through is_inventoried(). The inventory is this static
+# list adjusted by the owner scope file (inventory-scope.json, see
+# load_inventory_scope below); the pathPolicy side must honour the
+# same file for added paths to import. Keep these lists in sync with
+# pathPolicy.ts. Filename segments are
 # Unicode-aware on both sides (TS [\p{L}\p{N}_@.:-], Python \w), so
 # a CJK topic filename is inventoried; only the cron.d patterns keep
 # ASCII \w, exactly as in pathPolicy.ts.
@@ -231,14 +239,337 @@ POLICY_EXTRA_PATTERNS = [
 ]
 
 
-def is_inventoried(rel):
-    """Mirror of pathPolicy.isInventoried for a home-relative path."""
+def is_inventoried(rel, scope=None):
+    """Mirror of pathPolicy.isInventoried for a home-relative path,
+    adjusted by the owner inventory scope when one is passed:
+    removed entries (exact file, glob pattern, or .md under a
+    directory entry) leave the inventory — MEMORY.md excepted, it
+    is always collected —
+    and added entries join it. scope=None means the static inventory
+    only (no scope file is read), so direct callers/tests never depend
+    on the real home's scope file; collect_files/collect_backups load
+    and pass the scope explicitly."""
     if not rel or ".." in rel:
         return False
+    if scope:
+        if rel != "MEMORY.md" and scope_matches(rel, scope["removed"]):
+            return False
+        if rel.endswith(".md") and scope_matches(rel, scope["added"]):
+            return True
     if rel in POLICY_MANAGED_ROOT or rel in POLICY_SCRIPT_EXTRA \
             or rel in POLICY_EXTRA_EXACT:
         return True
     return any(p.match(rel) for p in POLICY_EXTRA_PATTERNS)
+
+
+# --- inventory scope (~/workspace/memory-tools/inventory-scope.json) ---
+# Owner-adjustable盘点范围 layered on the static inventory above.
+# The file (written only by apply_write_queue.py's
+# inventory-scope-setting op) is:
+#   {"version":1,
+#    "entries":[{"path","kind","source","label","readonly"}...],
+#    "added":[rel...], "removed":[rel...],
+#    "removedDefaults":[defaultId...], "updatedAt":...}
+# added/removed are plain string path arrays and are what collection
+# applies here (and writability in apply_write_queue.py, with
+# identical validation — keep the two validators in sync); entries
+# and removedDefaults are metadata/provenance and are ignored when
+# removed is present. removed may contain default file paths of
+# any type and glob patterns (memory/topics/*.md, docs/**/*.md)
+# mapped from removedDefaults by the apply side; scope_matches
+# applies those patterns. Custom added entries stay strict:
+# home-relative .md file or directory (all .md under it,
+# recursively), never wildcards/scripts/guard/secret paths.
+# Missing file -> static default; corrupt/invalid file -> static
+# default too, never a partial scope. Either way the snapshot
+# carries an "inventoryScope" metadata block saying which happened.
+SCOPE_REL =SCOPE_REL = "workspace/memory-tools/inventory-scope.json"
+SCOPE_FORBIDDEN_DIRS = (
+    "hooks/scripts",
+    "workspace/side-chat-memory-guard",
+    "workspace/memory-tools",
+    "workspace/ts-spaces/memory-manager/tools",
+)
+SCOPE_FILE_EXTS = {
+    ".txt", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".sh", ".py",
+    ".js", ".ts", ".tsx", ".html", ".css", ".bak", ".log", ".env",
+    ".pem", ".key",
+}
+SCOPE_MAX_ENTRIES = 200
+
+# Default-scope id -> path map, mirroring DEFAULT_INVENTORY_SCOPE in
+# space/server/src/pathPolicy.ts (today id == path for every entry;
+# the map is explicit so removedDefaults derivation below keeps
+# working if an id is ever renamed — a contract test parses the TS
+# table and compares). Only used to derive removed when a scope
+# file carries removedDefaults without a removed string array;
+# files written by apply always carry removed.
+_DEFAULT_SCOPE_PATHS = (
+    "MEMORY.md",
+    "IDENTITY.md",
+    "USER.md",
+    "SOUL.md",
+    "AGENTS.md",
+    "TOOLS.md",
+    "workspace/system/system_prompt.md",
+    "HEARTBEAT.md",
+    "PROACTIVE_PREFERENCES.md",
+    "memory/topics/*.md",
+    "memory/people/*.md",
+    "memory/groups/*.md",
+    "memory/????-??-??.md",
+    "docs/**/*.md",
+    "assets/onboarding_tour/memory_import.md",
+    "dreams/**/*.md",
+    "workspace/self_improvement/*/NOTES.md",
+    "workspace/custom-skills/*/SKILL.md",
+    "workspace/custom-skills/*/skill.yaml",
+    "workspace/goals/*/GOAL.md",
+    "hooks/definitions/side-chat-memory-daily-cleanup.json",
+    "hooks/definitions/memory-architecture-audit.json",
+    "hooks/definitions/memory-pending-push-watch.json",
+    "hooks/definitions/memory-snapshot-daily.json",
+    "hooks/definitions/memory-repo-update-check.json",
+    "hooks/logs/side-chat-memory-daily-cleanup.jsonl",
+    "hooks/logs/memory-architecture-audit.jsonl",
+    "hooks/logs/memory-pending-push-watch.jsonl",
+    "hooks/logs/memory-snapshot-daily.jsonl",
+    "hooks/logs/memory-repo-update-check.jsonl",
+    "hooks/state/baseline-hashes.txt",
+    "hooks/state/candidates.json",
+    "hooks/state/last-scan-date",
+    "workspace/memory-tools/pending-push.json",
+    "workspace/cron.d/minutely/heartbeat*.md",
+    "workspace/cron.d/minutely/memory-pending-push-check*.md",
+    "workspace/cron.d/daily/memory-manager-*.md",
+    ".hermes/memories/MEMORY.md",
+    ".hermes/memories/USER.md",
+    ".hermes/SOUL.md",
+    ".hermes/pending/memory/*.json",
+    "config/skills.yaml",
+    "config/home.yaml",
+    "config/workspace-state.json",
+    "user/voice_lifecycle.json",
+    ".MEMORY.md.new",
+    "workspace/your_files/memory-system-reuse-guide.md",
+    "hooks/scripts/side-chat-memory-daily-cleanup.sh",
+    "hooks/scripts/memory-architecture-audit.sh",
+    "hooks/scripts/memory-pending-push-watch.sh",
+    "hooks/scripts/memory-snapshot-daily.sh",
+    "hooks/scripts/memory-repo-update-check.sh",
+    "workspace/memory-tools/memory_audit.py",
+    "workspace/memory-tools/apply_write_queue.py",
+    "workspace/memory-tools/check_update.py",
+    "workspace/memory-tools/collect_memory_snapshot.py",
+    "workspace/memory-tools/backup_retention.py",
+    "workspace/memory-tools/find_duplicates.py",
+    "workspace/side-chat-memory-guard/README.md",
+    "workspace/side-chat-memory-guard/authorized-hashes.txt",
+    "workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py",
+    "workspace/ts-spaces/memory-manager/tools/backup_retention.py",
+    "workspace/ts-spaces/memory-manager/tools/apply_write_queue.py",
+)
+DEFAULT_SCOPE_ID_TO_PATH = {p: p for p in _DEFAULT_SCOPE_PATHS}
+DEFAULT_SCOPE_PATHS = frozenset(DEFAULT_SCOPE_ID_TO_PATH.values())
+# Scope used by the most recent collect_files() call, for main()'s
+# snapshot metadata (collect_files' return tuple stays unchanged).
+LAST_SCOPE = {"source": "default", "added": [], "removed": [],
+              "error": ""}
+
+
+def validate_scope_entry(raw):
+    """Normalize one *added* (custom) scope entry or raise.
+
+    Custom entries are home-relative .md files or directories, never
+    wildcards, scripts/guard files, secret paths, or anything inside
+    (or swallowing) a script/guard read-only zone. Mirrors the
+    server validateCustomScopeEntry rejections that matter here;
+    keep the apply/collector copies in sync."""
+    rel = safe_rel(raw)
+    if rel is None or len(rel) > 300:
+        raise ValueError(f"盘点范围路径不合法（须为 home 内相对路径）：{raw!r}")
+    if "*" in rel or "?" in rel:
+        raise ValueError(f"自定义盘点范围不支持通配符：~/{rel}")
+    if is_secret_rel(rel):
+        raise ValueError(f"盘点范围路径指向密钥/凭据范围，拒绝：~/{rel}")
+    if is_script_rel(rel) or rel.endswith((".sh", ".py")):
+        raise ValueError(f"执行类脚本/守卫文件不可增删盘点范围：~/{rel}")
+    for forbidden in SCOPE_FORBIDDEN_DIRS:
+        if rel == forbidden or rel.startswith(forbidden + "/") \
+                or forbidden.startswith(rel + "/"):
+            raise ValueError(
+                f"脚本/守卫只读区不可增删盘点范围：~/{rel}")
+    for script in POLICY_SCRIPT_EXTRA:
+        if rel == script or script.startswith(rel + "/"):
+            raise ValueError(
+                f"执行类脚本/守卫文件不可增删盘点范围：~/{rel}")
+    base = rel.rsplit("/", 1)[-1]
+    if base == ".md" or ("." in base and not base.endswith(".md")
+                         and "." + base.rsplit(".", 1)[-1].lower()
+                         in SCOPE_FILE_EXTS):
+        raise ValueError(
+            f"盘点范围条目须为 .md 文件或目录：~/{rel}")
+    return rel
+
+
+def validate_removed_entry(raw):
+    """Normalize one *removed* scope entry or raise.
+
+    A removed entry that is exactly a default-scope path (file or
+    glob pattern, incl. script/guard/JSON/YAML defaults and
+    MEMORY.md) is legal: the owner may narrow the default scope.
+    Anything else must pass the same strict rules as an added
+    entry, so an unknown script/guard/non-.md/wildcard/broad-dir
+    removal is still rejected. MEMORY.md may be recorded as
+    removed, but collection/writability always except it (the
+    routing index is never actually dropped)."""
+    rel = safe_rel(raw)
+    if rel is None or len(rel) > 300:
+        raise ValueError(f"盘点范围路径不合法（须为 home 内相对路径）：{raw!r}")
+    if is_secret_rel(rel):
+        raise ValueError(f"盘点范围路径指向密钥/凭据范围，拒绝：~/{rel}")
+    if rel in DEFAULT_SCOPE_PATHS:
+        return rel
+    return validate_scope_entry(raw)
+
+
+def validate_scope_entries(added_raw, removed_raw):
+    """Validate + normalize the full added/removed string lists.
+
+    Returns (added, removed) deduped and sorted. Raises on any
+    illegal entry or added/removed overlap (exact, directory, or
+    glob-pattern overlap, via scope_matches)."""
+    if not isinstance(added_raw, list) \
+            or not isinstance(removed_raw, list):
+        raise ValueError("inventory-scope 需要 added/removed 数组")
+    if len(added_raw) > SCOPE_MAX_ENTRIES \
+            or len(removed_raw) > SCOPE_MAX_ENTRIES:
+        raise ValueError(f"盘点范围条目过多（每侧上限 {SCOPE_MAX_ENTRIES}）")
+    added = sorted({validate_scope_entry(e) for e in added_raw})
+    removed = sorted({validate_removed_entry(e) for e in removed_raw})
+    for a in added:
+        for r in removed:
+            if scope_matches(a, [r]) or scope_matches(r, [a]):
+                raise ValueError(
+                    f"盘点范围 added/removed 重叠：~/{a} 与 ~/{r}")
+    return added, removed
+
+
+_SCOPE_GLOB_CACHE = {}
+
+
+def _scope_glob_re(pattern):
+    """Glob -> regex for default-scope patterns: ** crosses
+    directories (**/ also matches zero directories), * and ? stay
+    within one path segment."""
+    cached = _SCOPE_GLOB_CACHE.get(pattern)
+    if cached is not None:
+        return cached
+    out = []
+    i = 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif pattern[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(pattern[i]))
+            i += 1
+    compiled = re.compile("^" + "".join(out) + "$")
+    _SCOPE_GLOB_CACHE[pattern] = compiled
+    return compiled
+
+
+def scope_matches(rel, entries):
+    """True when rel is an entry itself, matches a glob-pattern
+    entry (removed default patterns), or is a .md file under a
+    directory entry."""
+    for entry in entries:
+        if rel == entry:
+            return True
+        if "*" in entry or "?" in entry:
+            if _scope_glob_re(entry).match(rel):
+                return True
+            continue
+        if rel.startswith(entry + "/") and rel.endswith(".md"):
+            return True
+    return False
+
+
+def _scope_file_lists(raw):
+    """(added, removed) string lists from an inventory-scope.json
+    dict. The file written by apply carries added/removed as string
+    arrays (authoritative for collection/writability) plus entries
+    and removedDefaults metadata, which readers ignore here. For
+    shape tolerance, added elements may also be {path, kind}
+    objects, and a file without removed but with removedDefaults
+    derives removed through the default id->path map (unmappable
+    ids contribute nothing). Anything else raises."""
+    added_raw = raw.get("added")
+    if not isinstance(added_raw, list):
+        raise ValueError("inventory-scope.json 需要 added 数组")
+    added = []
+    for e in added_raw:
+        if isinstance(e, str):
+            added.append(e)
+        elif isinstance(e, dict) and isinstance(e.get("path"), str) \
+                and e.get("kind", "file") in ("file", "dir"):
+            added.append(e["path"])
+        else:
+            raise ValueError(
+                "inventory-scope.json added 条目须为路径字符串"
+                "或 {path, kind} 对象")
+    if "removed" in raw:
+        removed_raw = raw.get("removed")
+        if not isinstance(removed_raw, list) or not all(
+                isinstance(e, str) for e in removed_raw):
+            raise ValueError("inventory-scope.json removed 须为路径字符串数组")
+        removed = list(removed_raw)
+    elif "removedDefaults" in raw:
+        ids = raw.get("removedDefaults")
+        if not isinstance(ids, list) or not all(
+                isinstance(e, str) for e in ids):
+            raise ValueError(
+                "inventory-scope.json removedDefaults 须为 id 字符串数组")
+        removed = [DEFAULT_SCOPE_ID_TO_PATH[i] for i in ids
+                   if i in DEFAULT_SCOPE_ID_TO_PATH]
+    else:
+        raise ValueError(
+            "inventory-scope.json 需要 removed 数组"
+            "（或 removedDefaults 数组）")
+    return added, removed
+
+def load_inventory_scope():
+    """Read ~/workspace/memory-tools/inventory-scope.json under HOME.
+
+    Returns {"source": "default" (file absent) |
+    "inventory-scope.json" (valid, applied) | "fallback-invalid"
+    (present but corrupt/invalid: static default, error says why),
+    "added": [...], "removed": [...], "error": str}."""
+    path = os.path.join(HOME, SCOPE_REL)
+    if not os.path.isfile(path):
+        return {"source": "default", "added": [], "removed": [],
+                "error": ""}
+    try:
+        with open(path, encoding="utf8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict) or raw.get("version") != 1 \
+                or isinstance(raw.get("version"), bool):
+            raise ValueError("inventory-scope.json version 须为 1")
+        added, removed = validate_scope_entries(*_scope_file_lists(raw))
+    except (OSError, ValueError) as e:
+        return {"source": "fallback-invalid", "added": [],
+                "removed": [], "error": str(e)}
+    return {"source": "inventory-scope.json", "added": added,
+            "removed": removed, "error": ""}
 
 # Full VM inventory of readable memory-related files ( owner asked
 # why ~/workspace/system/system_prompt.md was not in L0 and whether every
@@ -423,7 +754,7 @@ def file_info(rel, group, scene, readonly=False, with_content=True):
     }
 
 
-def parse_routing(memory_text):
+def parse_routing(memory_text, scope=None):
     routes = {}
     group_order = []
     group = ""
@@ -444,7 +775,8 @@ def parse_routing(memory_text):
         # cannot get the whole snapshot rejected.
         for p in re.findall(r"~/([^\s`|]+\.md)", row.group(2)):
             rel = safe_rel(p)
-            if rel is not None and rel not in routes and is_inventoried(rel):
+            if rel is not None and rel not in routes \
+                    and is_inventoried(rel, scope):
                 routes[rel] = {"group": group, "scene": row.group(1).strip()}
     return routes, group_order
 
@@ -460,7 +792,10 @@ def list_dir(rel, pattern=None):
 
 
 def collect_files(memory_text):
-    routes, group_order = parse_routing(memory_text)
+    global LAST_SCOPE
+    scope = load_inventory_scope()
+    LAST_SCOPE = scope
+    routes, group_order = parse_routing(memory_text, scope)
     files = []
     seen = set()
 
@@ -468,7 +803,9 @@ def collect_files(memory_text):
         rel = safe_rel(rel)
         # Out-of-inventory paths are skipped, never emitted:
         # the server rejects the whole snapshot over one such path.
-        if rel is None or rel in seen or not is_inventoried(rel):
+        # The inventory here is static + owner scope (added joins,
+        # removed leaves; see load_inventory_scope).
+        if rel is None or rel in seen or not is_inventoried(rel, scope):
             return
         seen.add(rel)
         info = file_info(rel, group, scene, readonly=is_script_rel(rel))
@@ -519,13 +856,40 @@ def collect_files(memory_text):
         for rel in sorted(set(rels)):
             add(rel, group, scene)
 
+    # Owner-added scope entries: a .md file is collected directly, a
+    # directory contributes every .md under it recursively (symlinked
+    # dirs are not followed; secret/script/guard subtrees are pruned,
+    # and file_info/contained_abs still reject symlink escapes).
+    # Entries already collected via the static inventory keep their
+    # original group (add() dedupes by path).
+    for entry in scope["added"]:
+        if entry.endswith(".md"):
+            add(entry, "自定义盘点范围",
+                "inventory-scope.json 新增盘点（.md 文件）")
+            continue
+        for dirpath, dirnames, filenames in os.walk(
+                os.path.join(HOME, entry)):
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if not os.path.islink(os.path.join(dirpath, d))
+                and not is_secret_rel(os.path.relpath(
+                    os.path.join(dirpath, d), HOME)))
+            for name in sorted(filenames):
+                if not name.endswith(".md"):
+                    continue
+                rel = os.path.relpath(
+                    os.path.join(dirpath, name), HOME)
+                add(rel, "自定义盘点范围",
+                    "inventory-scope.json 新增盘点（目录内 .md）")
+
     for rel in SCRIPT_EXTRA:
         add(rel, "脚本与守卫",
             "记忆清理/审计脚本与守卫（执行类脚本只读展示，不可编辑）")
 
     order = ["路由索引"] + group_order + [
         "人物页", "每日流水", "未路由主题（审计会告警）",
-    ] + [group for group, _scene, _patterns in EXTRA_CATEGORIES] + ["脚本与守卫"]
+    ] + [group for group, _scene, _patterns in EXTRA_CATEGORIES] \
+        + ["自定义盘点范围", "脚本与守卫"]
     present = [g for g in order if any(f["group"] == g for f in files)]
     for f in files:
         if f["group"] not in present:
@@ -547,8 +911,18 @@ def collect_files(memory_text):
             truncated = True
         else:
             budget -= size
-    return (files, present, len(topics), len(daily),
-            len([n for n in people if n != "INDEX.md"]), truncated, budget)
+    # Counts describe what was actually inventoried (scope-removed
+    # topics/daily/people no longer count), not raw directory sizes.
+    collected = [f["path"].removeprefix("~/") for f in files]
+    topic_count = sum(1 for r in collected
+                      if re.match(r"^memory/topics/[^/]+\.md$", r))
+    daily_count = sum(1 for r in collected
+                      if re.match(r"^memory/\d{4}-\d{2}-\d{2}\.md$", r))
+    people_count = sum(1 for r in collected
+                       if re.match(r"^memory/people/[^/]+\.md$", r)
+                       and not r.endswith("/INDEX.md"))
+    return (files, present, topic_count, daily_count, people_count,
+            truncated, budget)
 
 
 BACKUP_DIR_REL = "workspace/memory-tools/backups"
@@ -585,7 +959,7 @@ def guess_source_name(name):
     return ""
 
 
-def collect_backups(managed_paths, content_budget=None):
+def collect_backups(managed_paths, content_budget=None, scope=None):
     """List ~/workspace/memory-tools/backups/ newest first.
 
     Backups are created before every page edit / organize / modify.
@@ -596,6 +970,8 @@ def collect_backups(managed_paths, content_budget=None):
     older-than-30-days, never delete the newest copy. This collector
     itself never deletes backups.
     """
+    if scope is None:
+        scope = load_inventory_scope()
     backup_dir = os.path.join(HOME, BACKUP_DIR_REL)
     try:
         names = os.listdir(backup_dir)
@@ -628,8 +1004,12 @@ def collect_backups(managed_paths, content_budget=None):
         matches = ([by_rel[guessed]] if guessed in by_rel
                    else by_basename.get(guessed, []))
         # A sourcePath outside the server inventory rejects the whole
-        # snapshot; unknown origin ("") is the honest fallback.
-        matches = [m for m in matches if is_inventoried(m.removeprefix("~/"))]
+        # snapshot; unknown origin ("") is the honest fallback. The
+        # scope-adjusted inventory applies here too: a backup of a
+        # scope-removed file loses its sourcePath, one of a
+        # scope-added file keeps it.
+        matches = [m for m in matches
+                   if is_inventoried(m.removeprefix("~/"), scope)]
         entries.append({
             "name": name,
             "sizeBytes": st.st_size,
@@ -711,8 +1091,22 @@ def classify(hook_id, row):
             result += "；规则节在位"
     elif hook_id == "memory-snapshot-daily":
         if isinstance(payload.get("files"), int):
+            # Retention is opt-in (default off): the hook payload
+            # carries backupsDeleted=0 plus backupsWouldDelete when
+            # disabled/dry-run, so never claim deletions that did
+            # not happen. Old payloads without backupsWouldDelete
+            # keep the plain wording.
+            would = payload.get("backupsWouldDelete")
+            if isinstance(would, int) and would > 0:
+                retention_desc = (f"备份保留未启用/试运行（opt-in），"
+                                  f"本应删除 {would} 个（未删）")
+            elif payload.get("retentionEnabled") is False:
+                retention_desc = "备份保留未启用（opt-in），删除 0 个"
+            else:
+                retention_desc = (f"备份保留删除 "
+                                  f"{payload.get('backupsDeleted', 0)} 个")
             result = (f"已采集快照 {payload['files']} 个文件"
-                      f" · 备份保留删除 {payload.get('backupsDeleted', 0)} 个"
+                      f" · {retention_desc}"
                       f" · 日志轮转 {payload.get('logsRotated', 0)} 个（纯脚本零 AI）")
         elif payload.get("error"):
             result = f"每日采集/维护失败，已唤醒 Muse：{payload['error']}"
@@ -785,7 +1179,8 @@ def classify(hook_id, row):
     return label, result, formal
 
 
-def next_formal(hour, minute, last_formal_ms, now_ms=None):
+def next_formal(hour, minute, last_formal_ms, now_ms=None,
+                first_poll=False, poll_secs=3600):
     # Formal windows in HOOKS are Asia/Shanghai wall time; the day
     # boundary and the rendered result are Shanghai too (privileged.ts
     # nextFormalAt does the same with a fixed +8 offset).
@@ -796,6 +1191,17 @@ def next_formal(hour, minute, last_formal_ms, now_ms=None):
         last_formal_ms
         and datetime.fromtimestamp(last_formal_ms / 1000, SHANGHAI).date() == now.date()
     )
+    if first_poll:
+        # memory-repo-update-check has no time-of-day gate: the
+        # first poll of the day is the formal run. Not run yet
+        # today -> the next poll today (now + poll interval), never
+        # tomorrow 00:00. Already run today -> tomorrow's first
+        # poll, whose earliest boundary is tomorrow 00:00.
+        if formal_today:
+            candidate += timedelta(days=1)
+            return candidate.strftime("%Y/%m/%d %H:%M:%S")
+        return (now + timedelta(seconds=poll_secs)) \
+            .strftime("%Y/%m/%d %H:%M:%S")
     if candidate <= now or formal_today:
         candidate += timedelta(days=1)
     return candidate.strftime("%Y/%m/%d %H:%M:%S")
@@ -851,6 +1257,8 @@ def collect_hook(defn):
             if defn.get("kind") == "push" else next_formal(
                 defn["formalHour"], defn["formalMinute"],
                 last_formal["row"].get("started_at_ms", 0) if last_formal else 0,
+                first_poll=bool(defn.get("firstPollDaily")),
+                poll_secs=poll,
             )
         ),
         "records": [
@@ -895,7 +1303,14 @@ def main(argv=None):
         "auditOutput": audit_output,
         "auditWarnings": audit_warnings,
         "hooks": [collect_hook(h) for h in HOOKS],
-        "backups": collect_backups([f["path"] for f in files], content_budget),
+        "backups": collect_backups([f["path"] for f in files],
+                                   content_budget, scope=LAST_SCOPE),
+        # Which inventory scope produced this snapshot: "default"
+        # (no inventory-scope.json), "inventory-scope.json" (valid
+        # file applied, added/removed as listed), or
+        # "fallback-invalid" (file present but corrupt/invalid ->
+        # static default, error says why).
+        "inventoryScope": LAST_SCOPE,
         "truncated": truncated,
         "backupDir": "~/" + BACKUP_DIR_REL + "/",
         "capturedAt": utc_now_iso(),
