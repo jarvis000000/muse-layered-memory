@@ -133,7 +133,8 @@ def audit(home, repo_dir, now=None):
     # index (material library topic, people/groups INDEX.md) by
     # tag/entry; routing them from MEMORY.md too duplicates the
     # index and bloats the always-injected layer.
-    all_refs = re.findall(r"~/([\w@.:/-]+\.md)", mem)
+    route_lines = [ln for ln in mem.splitlines() if ln.lstrip().startswith("|")]
+    all_refs = re.findall(r"~/([\w@.:/-]+\.md)", "\n".join(route_lines))
     for rel in sorted(set(all_refs)):
         m = re.match(r"memory/(materials|people|groups)/([^/]+\.md)$", rel)
         if m and m.group(2) != "INDEX.md":
