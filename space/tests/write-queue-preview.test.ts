@@ -144,3 +144,13 @@ describe("preview dialog UI (source pinned)", () => {
     expect(block).toContain('aria-label="待落盘内容预览"');
   });
 });
+
+describe("audit warnings dialog UI (source pinned)", () => {
+  test("warnings not inline; badge opens dialog, clean shows 审计通过", () => {
+    expect(APP).toContain("AuditWarningsDialog");
+    expect(APP).toContain("查看审计告警详情");
+    expect(APP).toContain('aria-label="审计告警详情"');
+    expect(APP).toContain('"审计通过"');
+    expect(APP).not.toContain("data.auditWarnings.map((w) => (\n            <li key={w}>");
+  });
+});

@@ -1788,6 +1788,47 @@ function SyncBanner({ data }: { data: Overview }) {
   return null;
 }
 
+/* 审计告警弹窗：告警不在页面内联展示，点头部「审计告警 N 条」
+   徽标打开，逐条列出告警详情，关闭按钮/点遮罩关闭。 */
+function AuditWarningsDialog({
+  warnings,
+  onClose,
+}: {
+  warnings: string[];
+  onClose: () => void;
+}) {
+  return createPortal(
+    <div
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 sm:items-center sm:p-4"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="审计告警详情"
+        className="flex max-h-[85dvh] w-full max-w-lg flex-col rounded-t-lg border border-[var(--border)] bg-[var(--bg)] shadow-xl sm:rounded-lg"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between px-4 pt-4">
+          <p className="text-base font-medium md:text-sm">审计告警（{warnings.length} 条）</p>
+          <button type="button" onClick={onClose} aria-label="关闭审计告警" className="rounded px-2 py-1 text-sm text-[var(--dim)]" style={{ minHeight: 0 }}>关闭</button>
+        </div>
+        <div className="scroll-thin min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-3">
+          <ul className="flex flex-col gap-2">
+            {warnings.map((w, i) => (
+              <li key={`${i}-${w}`} className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm break-words text-[var(--accent)]">{w}</li>
+            ))}
+          </ul>
+        </div>
+        <div className="flex items-center justify-end px-4 pb-4">
+          <button type="button" onClick={onClose} className={`${BTN_GHOST} flex-1 sm:flex-none`}>关闭</button>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
 function OverviewPanel({
   data,
   onWake,
@@ -1813,9 +1854,10 @@ function OverviewPanel({
     onError: (e) => onNotice(e instanceof Error ? e.message : "同步失败，请重试。"),
   });
 
+  const [auditOpen, setAuditOpen] = useState(false);
   const auditText =
     data.auditOk === true
-      ? "审计干净"
+      ? "审计通过"
       : data.auditOk === false
         ? `审计告警 ${data.auditWarnings.length} 条`
         : "审计未知";
@@ -1841,19 +1883,31 @@ function OverviewPanel({
         <h1 className="font-serif-cn text-lg font-semibold leading-tight">记忆案卷</h1>
         <Tip
           label="记忆架构审计"
-          text="记忆架构审计的最近结果：「审计干净」表示 MEMORY.md 路由与主题文件结构符合方案（索引只路由、正文在主题文件、引用不失效）；有告警时下方列出条目。点「运行审计」可重新执行，机械性问题直接修复、涉及拆分/移动内容的汇报告警等你确认。"
+          text="记忆架构审计的最近结果：「审计通过」表示 MEMORY.md 路由与主题文件结构符合方案（索引只路由、正文在主题文件、引用不失效）；有告警时点徽标弹窗逐条查看。点「运行审计」可重新执行，机械性问题直接修复、涉及拆分/移动内容的汇报告警等你确认。"
           mobileNote="none"
           bare
         >
-          <span
-            className={CHIP}
-            style={{
-              color: data.auditOk ? "var(--ok)" : "var(--accent)",
-              background: "var(--surface-alt)",
-            }}
-          >
-            {auditText}
-          </span>
+          {data.auditWarnings.length > 0 ? (
+            <button
+              type="button"
+              onClick={() => setAuditOpen(true)}
+              aria-label={`查看审计告警详情，共 ${data.auditWarnings.length} 条`}
+              className={`${CHIP} underline decoration-dotted underline-offset-2`}
+              style={{ color: "var(--accent)", background: "var(--surface-alt)", minHeight: 0 }}
+            >
+              {auditText}
+            </button>
+          ) : (
+            <span
+              className={CHIP}
+              style={{
+                color: data.auditOk ? "var(--ok)" : "var(--accent)",
+                background: "var(--surface-alt)",
+              }}
+            >
+              {auditText}
+            </span>
+          )}
         </Tip>
         <Tip
           label="数据时间"
@@ -1984,12 +2038,11 @@ function OverviewPanel({
       </div>
 
       <SyncBanner data={data} />
-      {data.auditWarnings.length > 0 && (
-        <ul className={`scroll-thin mt-2 max-h-20 list-disc md:max-h-16 overflow-y-auto overscroll-contain ${CARD} px-3 py-1.5 pl-8 text-sm text-[var(--accent)]`}>
-          {data.auditWarnings.map((w) => (
-            <li key={w}>{w}</li>
-          ))}
-        </ul>
+      {auditOpen && data.auditWarnings.length > 0 && (
+        <AuditWarningsDialog
+          warnings={data.auditWarnings}
+          onClose={() => setAuditOpen(false)}
+        />
       )}
     </section>
   );

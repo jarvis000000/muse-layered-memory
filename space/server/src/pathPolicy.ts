@@ -92,6 +92,13 @@ export function hasTimestampedBackupNote(note: string, rel: string): boolean {
 /** Executable scripts + their guard files. Owner decision (1.3,方案 A):
     execution-class scripts are read-only in the space — listed and
     viewable, but saveFile refuses to save them. */
+/** Memory-scheme hook scripts incl. platform "-2" registration copies
+    (hooks.update may point script_path at <id>-2.sh): inventoried
+    read-only like the canonical names, so a stale space snapshot can
+    never queue-save/delete them back over the deployed scripts. */
+export const HOOK_SCRIPT_PATTERN =
+  /^hooks\/scripts\/(?:side-chat-memory-daily-cleanup|memory-architecture-audit|memory-pending-push-watch|memory-snapshot-daily|memory-repo-update-check)(?:-2)?\.sh$/;
+
 export const SCRIPT_EXTRA = [
   "hooks/scripts/side-chat-memory-daily-cleanup.sh",
   "hooks/scripts/memory-architecture-audit.sh",
@@ -263,6 +270,7 @@ export function isInventoried(
   if (!rel || rel.includes("..")) return false;
   if (isManagedMd(rel)) return true;
   if (SCRIPT_EXTRA.includes(rel) || EXTRA_EXACT.includes(rel)) return true;
+  if (HOOK_SCRIPT_PATTERN.test(rel)) return true;
   if (EXTRA_PATTERNS.some((re) => re.test(rel))) return true;
   return isCustomScopeMd(rel, scopeEntries);
 }
@@ -278,7 +286,7 @@ export function isInventoried(
  */
 export function isReadonlyScriptPath(input: string): boolean {
   const rel = input.startsWith("~/") ? input.slice(2) : input;
-  if (SCRIPT_EXTRA.includes(rel)) return true;
+  if (SCRIPT_EXTRA.includes(rel) || HOOK_SCRIPT_PATTERN.test(rel)) return true;
   // Per-chat evidence logs are script-written流水: display-only.
   if (/^memory\/evidence-[\p{L}\p{N}_-]+\.md$/u.test(rel)) return true;
   return /\.(sh|py)$/.test(rel) && isInventoried(rel);

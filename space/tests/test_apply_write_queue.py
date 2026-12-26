@@ -268,6 +268,8 @@ class ApplyWriteQueueTest(unittest.TestCase):
                     ".ssh/config", "/etc/passwd", "~/memory/topics/../topics/a.md",
                     "~/memory//topics/a.md", "~/./MEMORY.md", "~/workspace/.env",
                     "~/hooks/scripts/memory-architecture-audit.sh",
+                    "~/hooks/scripts/memory-snapshot-daily-2.sh",
+                    "~/hooks/scripts/memory-pending-push-watch-2.sh",
                     "~/workspace/memory-tools/memory_audit.py",
                     "~/not-inventoried.txt"]:
             code, r = self.run_ops([self.save_op(bad, "x\n")])

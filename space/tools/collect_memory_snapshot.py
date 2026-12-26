@@ -183,6 +183,12 @@ def is_script_rel(rel):
 # Unicode-aware on both sides (TS [\p{L}\p{N}_@.:-], Python \w), so
 # a CJK topic filename is inventoried; only the cron.d patterns keep
 # ASCII \w, exactly as in pathPolicy.ts.
+# Memory-scheme hook scripts incl. platform "-2" registration copies:
+# inventoried read-only (mirror HOOK_SCRIPT_PATTERN in pathPolicy.ts).
+HOOK_SCRIPT_RE = re.compile(
+    r"^hooks/scripts/(?:side-chat-memory-daily-cleanup|"
+    r"memory-architecture-audit|memory-pending-push-watch|"
+    r"memory-snapshot-daily|memory-repo-update-check)(?:-2)?\.sh$")
 POLICY_MANAGED_ROOT = {
     "MEMORY.md", "IDENTITY.md", "USER.md", "SOUL.md", "AGENTS.md",
     "HEARTBEAT.md", "TOOLS.md", "PROACTIVE_PREFERENCES.md",
@@ -283,6 +289,8 @@ def is_inventoried(rel, scope=None):
             return True
     if rel in POLICY_MANAGED_ROOT or rel in POLICY_SCRIPT_EXTRA \
             or rel in POLICY_EXTRA_EXACT:
+        return True
+    if HOOK_SCRIPT_RE.match(rel):
         return True
     return any(p.match(rel) for p in POLICY_EXTRA_PATTERNS)
 
@@ -995,6 +1003,13 @@ def collect_files(memory_text):
     for rel in SCRIPT_EXTRA:
         add(rel, "脚本与守卫",
             "记忆清理/审计脚本与守卫（执行类脚本只读展示，不可编辑）")
+
+    for rel in list(SCRIPT_EXTRA):
+        if rel.startswith("hooks/scripts/") and rel.endswith(".sh"):
+            variant = rel[:-3] + "-2.sh"
+            if os.path.isfile(os.path.join(HOME, variant)):
+                add(variant, "脚本与守卫",
+                    "钩子注册副本（执行类脚本只读展示，不可编辑）")
 
     order = ["路由索引"] + group_order + [
         "人物页", "素材详情", "每日流水", "记忆证据流水", "未路由主题（审计会告警）",

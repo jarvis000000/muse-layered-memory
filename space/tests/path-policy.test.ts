@@ -333,5 +333,17 @@ describe("custom scope paths in snapshot/file validation", () => {
     expect(
       isReadonlyScriptPath("~/workspace/side-chat-memory-guard/README.md"),
     ).toBe(true);
+    // Hook scripts incl. platform "-2" registration copies: inventoried
+    // read-only, never editable (stale snapshot cannot overwrite them).
+    for (const p of [
+      "~/hooks/scripts/memory-snapshot-daily.sh",
+      "~/hooks/scripts/memory-snapshot-daily-2.sh",
+      "~/hooks/scripts/memory-pending-push-watch-2.sh",
+      "~/hooks/scripts/side-chat-memory-daily-cleanup-2.sh",
+    ]) {
+      expect(normalizeManagedPath(p)).toBe(p);
+      expect(isReadonlyScriptPath(p)).toBe(true);
+    }
+    expect(isReadonlyScriptPath("~/hooks/scripts/other-hook.sh")).toBe(false);
   });
 });

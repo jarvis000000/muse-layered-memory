@@ -85,6 +85,10 @@ DEPLOYED_PAIRS = [
 # absence is fine (note only) — but a present copy that has drifted
 # from the repo would silently run stale code on fallback, so drift
 # warns exactly like a drifted primary deployment.
+# Platform "-2" hook registration copies: absence fine, drift warns.
+HOOK_VARIANT_PAIRS = [
+    (f"hooks/scripts/{h}-2.sh", f"space/hooks/{h}.sh") for h in HOOK_IDS
+]
 TS_SPACE_PAIRS = [
     ("workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py",
      "space/tools/collect_memory_snapshot.py"),
@@ -263,6 +267,17 @@ def audit(home, repo_dir, now=None):
             notes.append("deployed skill matches repo "
                          "(slug-normalized)")
         elif sha256_file(deployed) != sha256_file(canonical):
+            warnings.append(f"deployed file differs from repo: "
+                            f"~/{deployed_rel} != {repo_rel} "
+                            "(redeploy or commit the change)")
+    # Hook "-2" registration copies: absence fine, drift warns (a
+    # stale copy is what the platform actually runs).
+    for deployed_rel, repo_rel in HOOK_VARIANT_PAIRS:
+        deployed = home / deployed_rel
+        if not deployed.is_file() or not repo_present:
+            continue
+        canonical = repo_dir / repo_rel
+        if canonical.is_file() and sha256_file(deployed) != sha256_file(canonical):
             warnings.append(f"deployed file differs from repo: "
                             f"~/{deployed_rel} != {repo_rel} "
                             "(redeploy or commit the change)")
