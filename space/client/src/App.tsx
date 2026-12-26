@@ -861,7 +861,7 @@ function WriteQueuePreviewDialog({
           以下操作已在空间里生效，落盘后写入真实文件；离开空间时也会统一落盘。
           {queue.expectedFlush ? `预计方式：${queue.expectedFlush}。` : ""}
         </p>
-        <div className="scroll-thin min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-3">
+        <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-4 py-3">
           {preview.isPending ? (
             <p className="text-sm text-[var(--dim)]">正在读取待落盘明细…</p>
           ) : preview.isError || preview.data?.error ? (
@@ -1813,7 +1813,7 @@ function AuditWarningsDialog({
           <p className="text-base font-medium md:text-sm">审计告警（{warnings.length} 条）</p>
           <button type="button" onClick={onClose} aria-label="关闭审计告警" className="rounded px-2 py-1 text-sm text-[var(--dim)]" style={{ minHeight: 0 }}>关闭</button>
         </div>
-        <div className="scroll-thin min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-3">
+        <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-4 py-3">
           <ul className="flex flex-col gap-2">
             {warnings.map((w, i) => (
               <li key={`${i}-${w}`} className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm break-words text-[var(--accent)]">{w}</li>
@@ -2279,7 +2279,7 @@ function CategoryNav({
           </Tip>
           <div
             aria-label="全部文件分类树，方案内置在上，我的记忆在下"
-            className="scroll-thin mt-0.5 max-h-[min(44dvh,20rem)] min-h-0 w-full min-w-0 max-w-full overflow-x-hidden overflow-y-auto overscroll-contain pb-1 pr-0.5"
+            className="scroll-thin mt-0.5 max-h-[min(44dvh,20rem)] min-h-0 w-full min-w-0 max-w-full overflow-x-hidden overflow-y-auto pb-1 pr-0.5"
           >
             {renderGroupSection("builtin", "方案内置", builtinGroups)}
             {renderGroupSection("own", "我的记忆", ownGroups)}
@@ -2540,7 +2540,7 @@ function MobileCategorySheet({
             关闭
           </button>
         </div>
-        <div className="scroll-thin min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain px-3 py-2">
+        <div className="scroll-thin min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-3 py-2">
             <button
               type="button"
               onClick={() => onSelect(ALL)}
@@ -3032,7 +3032,7 @@ function InventoryPanel({
         ref={scrollRef}
         onScroll={handleScroll}
         aria-label="盘点范围滚动区"
-        className="scroll-thin mt-2 min-h-16 w-full min-w-0 max-w-full flex-1 space-y-3 overflow-x-hidden overflow-y-auto overscroll-contain pb-1 pr-1"
+        className="scroll-thin mt-2 min-h-16 w-full min-w-0 max-w-full flex-1 space-y-3 overflow-x-hidden overflow-y-auto pb-1 pr-1"
       >
         <InventoryScopeManager />
         <div>
@@ -3442,7 +3442,7 @@ function FilePanel({
           ref={scrollRef}
           onScroll={handleScroll}
           aria-label="文件列表滚动区"
-          className="scroll-thin mt-2 min-h-16 flex-1 space-y-1.5 overflow-y-auto overscroll-contain pb-1 pr-1"
+          className="scroll-thin mt-2 min-h-16 flex-1 space-y-1.5 overflow-y-auto pb-1 pr-1"
         >
           {files.map((f) => {
             const hit = activeGrep ? hitByPath.get(f.path) : undefined;
@@ -4298,7 +4298,7 @@ function FileDetail({
       <div
         ref={scrollRef}
         onScroll={(e) => onScrollChange(e.currentTarget.scrollTop)}
-        className={`scroll-thin min-h-0 flex-1 overscroll-contain ${
+        className={`scroll-thin min-h-0 flex-1 ${
           mode === "edit" ? "flex flex-col overflow-hidden py-2" : "overflow-y-auto py-3"
         }`}
       >
@@ -4568,7 +4568,7 @@ function AboutPanel({
         ref={scrollRef}
         onScroll={handleScroll}
         aria-label="关于滚动区"
-        className="scroll-thin mt-2 min-h-16 flex-1 overflow-y-auto overscroll-contain pb-1 pr-1"
+        className="scroll-thin mt-2 min-h-16 flex-1 overflow-y-auto pb-1 pr-1"
       >
         <div className={`${CARD} px-3 py-3`}>
           {query.isPending || !about ? (
@@ -4856,7 +4856,7 @@ function HookPanel({
       <div
         ref={scrollRef}
         onScroll={handleScroll}
-        className="scroll-thin mt-2 grid min-h-0 flex-1 content-start gap-2 overflow-y-auto overscroll-contain pr-1 sm:grid-cols-2"
+        className="scroll-thin mt-2 grid min-h-0 flex-1 content-start gap-2 overflow-y-auto pr-1 sm:grid-cols-2"
       >
         {hooks.map((h) => (
           <button
@@ -5024,7 +5024,7 @@ function HookDetail({
       <div
         ref={scrollRef}
         onScroll={(e) => onScrollChange(e.currentTarget.scrollTop)}
-        className="scroll-thin min-h-0 flex-1 overflow-y-auto overscroll-contain py-3"
+        className="scroll-thin min-h-0 flex-1 overflow-y-auto py-3"
       >
         <div className={`${CARD} px-3 py-3`}>
           <dl className="space-y-1.5 text-sm">
@@ -5086,7 +5086,7 @@ function HookDetail({
           {hook.records.length === 0 ? (
             <p className="mt-2 text-sm text-[var(--dim)]">日志里暂无记录。</p>
           ) : (
-            <ul className="mt-2 space-y-1.5 text-sm md:scroll-thin md:max-h-[45vh] md:overflow-y-auto md:overscroll-contain md:pr-1">
+            <ul className="mt-2 space-y-1.5 text-sm md:scroll-thin md:max-h-[45vh] md:overflow-y-auto md:pr-1">
               {hook.records.map((r, i) => (
                 <li key={`${r.at}-${i}`} className="flex flex-wrap gap-x-2 gap-y-0.5 py-0.5">
                   <span className="font-path text-[13px] text-[var(--dim)]">{fmtShanghaiTime(r.at)}</span>
@@ -5366,7 +5366,7 @@ function BackupsPanel({
           ref={scrollRef}
           onScroll={handleScroll}
           aria-label="备份列表滚动区"
-          className="scroll-thin mt-2 min-h-16 flex-1 space-y-1.5 overflow-y-auto overscroll-contain pb-1 pr-1"
+          className="scroll-thin mt-2 min-h-16 flex-1 space-y-1.5 overflow-y-auto pb-1 pr-1"
         >
           {backups.map((b) => (
             <li key={b.name} className={`${CARD} px-3 py-3 md:py-2`}>
@@ -5627,7 +5627,7 @@ function BackupDetail({
       <div
         ref={scrollRef}
         onScroll={handleScroll}
-        className="scroll-thin min-h-0 flex-1 overflow-y-auto overscroll-contain py-3"
+        className="scroll-thin min-h-0 flex-1 overflow-y-auto py-3"
       >
         {query.isPending && <p className="text-[var(--dim)]">正在打开备份…</p>}
         {query.data?.error && (
@@ -6114,7 +6114,7 @@ function RestrictPanel({
               ref={scrollRef}
               onScroll={handleScroll}
               aria-label="限制文案扫描结果滚动区"
-              className="scroll-thin mt-2 min-h-16 flex-1 space-y-2 overflow-y-auto overscroll-contain pb-1 pr-1"
+              className="scroll-thin mt-2 min-h-16 flex-1 space-y-2 overflow-y-auto pb-1 pr-1"
             >
               {grouped.map(([path, hits]) => {
                 const fileSelected = hits.filter((h) => selectedSet.has(h.hash)).length;
@@ -6365,7 +6365,7 @@ function WhitelistPanel({
           ref={scrollRef}
           onScroll={handleScroll}
           aria-label="白名单列表滚动区"
-          className="scroll-thin mt-2 min-h-16 flex-1 space-y-1.5 overflow-y-auto overscroll-contain pb-1 pr-1"
+          className="scroll-thin mt-2 min-h-16 flex-1 space-y-1.5 overflow-y-auto pb-1 pr-1"
         >
           {items.map((item) => (
             <li key={item.hash} className={`${CARD} px-3 py-3 md:py-2`}>
@@ -6603,7 +6603,7 @@ function RunsPanel({
         <ul
           ref={scrollRef}
           onScroll={handleScroll}
-          className="scroll-thin mt-2 min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain pr-1"
+          className="scroll-thin mt-2 min-h-0 flex-1 space-y-2 overflow-y-auto pr-1"
         >
           {visible.map((session) => {
             const checkedTurns = session.turns.filter((t) => t.pushToMain);
@@ -7085,7 +7085,7 @@ function WakeDialog({
         </div>
 
         {pane === "history" && (
-          <div className="scroll-thin min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-2">
+          <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-3 py-2">
             {sessions.length === 0 ? (
               <p className="py-8 text-center text-sm text-[var(--dim)]">
                 还没有历史会话，发送一条后会出现在这里。
@@ -7161,7 +7161,7 @@ function WakeDialog({
                 {askText(selectedSession.first.input)} · 共 {selectedSession.turns.length} 轮
               </span>
             </div>
-            <div className="scroll-thin min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-3 py-3">
+            <div className="scroll-thin min-h-0 flex-1 space-y-4 overflow-y-auto px-3 py-3">
               {turnBubbles(selectedSession.turns)}
             </div>
           </>
@@ -7170,7 +7170,7 @@ function WakeDialog({
         {pane === "chat" && (
           <div
             ref={scrollRef}
-            className="scroll-thin min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-3"
+            className="scroll-thin min-h-0 flex-1 overflow-y-auto px-3 py-3"
           >
             {currentTurns.length === 0 && !pendingText && grepBlocks.length === 0 && (
               <p className="py-6 text-center text-sm text-[var(--dim)]">
@@ -7197,7 +7197,7 @@ function WakeDialog({
                     ) : g.total === 0 ? (
                       <p className="mt-1 text-[var(--dim)]">没有命中。</p>
                     ) : (
-                      <ul className="scroll-thin mt-2 max-h-56 divide-y divide-[var(--border)] overflow-y-auto overscroll-contain pr-1">
+                      <ul className="scroll-thin mt-2 max-h-56 divide-y divide-[var(--border)] overflow-y-auto pr-1">
                         {g.hits.map((h, i) => (
                           <li key={`${h.path}-${h.line}-${i}`} className="py-2 first:pt-0 last:pb-0">
                             <button

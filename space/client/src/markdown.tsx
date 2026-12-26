@@ -522,7 +522,7 @@ export const Markdown = memo(function Markdown({
         i++;
       }
       blocks.push(
-        <div key={k++} className="scroll-thin mt-3 max-w-full overflow-x-auto overscroll-contain rounded-[var(--radius)] border border-[var(--border)]">
+        <div key={k++} className="scroll-thin mt-3 max-w-full overflow-x-auto rounded-[var(--radius)] border border-[var(--border)]">
           <table className="w-full border-collapse text-xs sm:text-[13px] md:text-sm">
             <thead>
               <tr className="bg-[var(--surface-alt)]">
