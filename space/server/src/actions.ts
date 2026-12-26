@@ -873,6 +873,120 @@ async function loadWriteQueueSummary(ctx: Ctx): Promise<WriteQueueSummary> {
   return summary;
 }
 
+
+/* ---------------- 写队列落盘预览（只读明细） ----------------
+   Owner clicks the 待落盘计数 chip to see WHAT will land before
+   flushing: kind, target file, summary, enqueue time, status.
+   Read-only and owner-only; the response NEVER carries payloadJson,
+   batchId or token (payloads can hold full file contents). Target
+   is derived from the payload's path-like fields only. */
+const WRITE_OP_KIND_LABELS: Record<string, string> = {
+  "whitelist-sync": "白名单同步",
+  "pending-mirror": "待推送镜像同步",
+  "evidence-card-setting": "证据卡片开关同步",
+  "inventory-scope-setting": "盘点范围同步",
+  "save-file": "保存文件",
+  "delete-file": "删除文件",
+  "delete-lines": "删除限制文案行",
+  "hook-toggle": "钩子启停",
+  "delete-backups": "删除备份",
+};
+const WRITE_OP_STATUS_LABELS: Record<string, string> = {
+  pending: "待落盘",
+  flushing: "落盘中",
+  failed: "落盘失败（保留重试）",
+};
+
+function previewTargetList(paths: string[]): string {
+  const uniq = [...new Set(paths.filter(Boolean))];
+  if (uniq.length === 0) return "";
+  if (uniq.length <= 3) return uniq.join("、");
+  return `${uniq.slice(0, 3).join("、")} 等 ${uniq.length} 个文件`;
+}
+
+function writeQueuePreviewTarget(row: WriteOpRow): string {
+  let payload: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(row.payloadJson) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      payload = parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Unparseable payload: preview still lists the op by summary.
+  }
+  const str = (v: unknown) => (typeof v === "string" ? v : "");
+  switch (row.kind) {
+    case "save-file":
+    case "delete-file":
+      return str(payload.path);
+    case "delete-lines": {
+      const stages = Array.isArray(payload.stages) ? payload.stages : [];
+      const items = Array.isArray(payload.items) ? payload.items : [];
+      const paths = [
+        ...stages.map((st) =>
+          st && typeof st === "object" ? str((st as Record<string, unknown>).path) : "",
+        ),
+        ...items.map((it) =>
+          it && typeof it === "object" ? str((it as Record<string, unknown>).path) : "",
+        ),
+      ];
+      return previewTargetList(paths);
+    }
+    case "delete-backups": {
+      const names = Array.isArray(payload.names)
+        ? payload.names.filter((n): n is string => typeof n === "string")
+        : [];
+      const shown = names.slice(0, 3).join("、");
+      const suffix = names.length > 3 ? ` 等 ${names.length} 个备份` : "";
+      return `~/workspace/memory-tools/backups/${shown ? `（${shown}${suffix}）` : ""}`;
+    }
+    case "hook-toggle":
+      return str(payload.hookId)
+        ? `~/hooks/definitions/${str(payload.hookId)}.json`
+        : "~/hooks/definitions/";
+    case "whitelist-sync":
+      return "~/workspace/memory-tools/restriction-whitelist.json";
+    case "pending-mirror":
+      return "~/workspace/memory-tools/pending-push.json";
+    case "evidence-card-setting":
+      return "~/workspace/memory-tools/evidence-card.json";
+    case "inventory-scope-setting":
+      return "~/workspace/memory-tools/inventory-scope.json";
+    default:
+      return "";
+  }
+}
+
+const writeQueuePreviewItemOut = z.object({
+  id: z.number(),
+  kind: z.string(),
+  kindLabel: z.string(),
+  target: z.string(),
+  summary: z.string(),
+  status: z.string(),
+  statusLabel: z.string(),
+  enqueuedAt: z.string(),
+  updatedAt: z.string(),
+  attempts: z.number(),
+  error: z.string(),
+});
+
+function writeQueuePreviewItem(row: WriteOpRow) {
+  return {
+    id: row.id,
+    kind: row.kind,
+    kindLabel: WRITE_OP_KIND_LABELS[row.kind] ?? row.kind,
+    target: writeQueuePreviewTarget(row).slice(0, 500),
+    summary: row.summary.slice(0, 500),
+    status: row.status,
+    statusLabel: WRITE_OP_STATUS_LABELS[row.status] ?? row.status,
+    enqueuedAt: fmtTimeFull(row.createdAt),
+    updatedAt: fmtTimeFull(row.updatedAt),
+    attempts: row.attempts,
+    error: row.error.slice(0, 500),
+  };
+}
+
 async function loadPendingWriteOp(
   ctx: Ctx,
   dedupeKey: string,
@@ -3378,6 +3492,33 @@ export const Actions = {
         snapshotVersionOf(ctx),
       ]);
       return { runs, writeQueue, snapshotVersion };
+    },
+  }),
+
+
+  listWriteQueue: defineAction({
+    description: "写队列落盘预览（只读、仅用户）：列出全部未落盘操作（pending/flushing/failed，不含已完成）的类型、目标文件、摘要、入队时间（Asia/Shanghai）、状态、尝试次数与失败原因，供用户点「待落盘 N 项」弹窗查看将要落盘的内容再决定立即落盘。不返回 payloadJson/batchId/token（载荷可能含文件全文），不触发落盘、不唤醒 AI。",
+    request: z.object({}),
+    response: z.object({
+      items: z.array(writeQueuePreviewItemOut),
+      writeQueue: writeQueueOut,
+      error: z.string(),
+    }),
+    async handler(ctx) {
+      if (!isOwner(ctx)) {
+        return { items: [], writeQueue: EMPTY_WRITE_QUEUE, error: "只有用户能查看落盘预览。" };
+      }
+      await expireStaleWriteOps(ctx);
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.writeQueue)
+        .orderBy(schema.writeQueue.id)
+        .limit(500);
+      const items = rows
+        .filter((r) => r.status !== "done")
+        .map(writeQueuePreviewItem);
+      return { items, writeQueue: await loadWriteQueueSummary(ctx), error: "" };
     },
   }),
 

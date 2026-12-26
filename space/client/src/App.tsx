@@ -739,10 +739,12 @@ function patchWriteQueue(qc: QueryClientT, queue: WriteQueue) {
 
 function WriteQueueStatus({ queue }: { queue: WriteQueue }) {
   const queryClient = useQueryClient();
+  const [previewOpen, setPreviewOpen] = useState(false);
   const flush = useMutation({
     mutationFn: () => api.flushWriteQueue({ reason: "manual" }),
     onSuccess: (r) => {
       patchWriteQueue(queryClient, r.writeQueue);
+      void queryClient.invalidateQueries({ queryKey: ["write-queue-preview"] });
     },
   });
   const waiting = queue.pending + queue.failed;
@@ -758,13 +760,16 @@ function WriteQueueStatus({ queue }: { queue: WriteQueue }) {
     <span className="inline-flex min-w-0 items-center gap-1.5" role="status">
       <Tip
         label="写队列"
-        text={`保存文件、删除文件/限制文案行、钩子启停、白名单与待推送镜像同步、删除备份等写真实文件的操作，先在空间里原地生效并入写队列；你离开空间或页面隐藏时，统一批量唤醒 Muse 一次落盘到真实文件并逐项回执，操作期间不刷新页面。滞留超过 2 分钟的待落盘会由轮询后台落盘（外部定时调用自动刷新时也会强制检查，默认无此调用方）；落盘失败会保留在队列里重试。${queue.oldestPendingAt ? `当前最早入队 ${queue.oldestPendingAt}（Asia/Shanghai）。` : ""}${queue.expectedFlush ? `预计方式：${queue.expectedFlush}。` : ""}AI 编辑文件后推送的新快照会原地热合并进当前页面，不整页刷新。`}
+        text={`保存文件、删除文件/限制文案行、钩子启停、白名单与待推送镜像同步、删除备份等写真实文件的操作，先在空间里原地生效并入写队列；你离开空间或页面隐藏时，统一批量唤醒 Muse 一次落盘到真实文件并逐项回执，操作期间不刷新页面。点计数可打开落盘预览，逐项查看将要落盘的类型、目标文件、摘要、入队时间与状态。滞留超过 2 分钟的待落盘会由轮询后台落盘（外部定时调用自动刷新时也会强制检查，默认无此调用方）；落盘失败会保留在队列里重试。${queue.oldestPendingAt ? `当前最早入队 ${queue.oldestPendingAt}（Asia/Shanghai）。` : ""}${queue.expectedFlush ? `预计方式：${queue.expectedFlush}。` : ""}AI 编辑文件后推送的新快照会原地热合并进当前页面，不整页刷新。`}
         mobileNote="none"
         bare
       >
-        <span
-          className={CHIP}
-          title={[queue.lastError, queue.expectedFlush].filter(Boolean).join(" · ") || undefined}
+        <button
+          type="button"
+          onClick={() => setPreviewOpen(true)}
+          aria-label="查看待落盘内容"
+          title={[queue.lastError, queue.expectedFlush, "点击查看将要落盘的内容"].filter(Boolean).join(" · ")}
+          className={`${CHIP} cursor-pointer underline decoration-dotted underline-offset-2`}
           style={{
             color:
               queue.failed > 0
@@ -773,10 +778,11 @@ function WriteQueueStatus({ queue }: { queue: WriteQueue }) {
                   ? "var(--warn)"
                   : "var(--dim)",
             background: "var(--surface-alt)",
+            minHeight: 0,
           }}
         >
           {label}
-        </span>
+        </button>
       </Tip>
       {waiting > 0 && queue.flushing === 0 && (
         <button
@@ -790,7 +796,140 @@ function WriteQueueStatus({ queue }: { queue: WriteQueue }) {
           {flush.isPending ? "落盘中…" : queue.failed > 0 && queue.pending === 0 ? "重试落盘" : "立即落盘"}
         </button>
       )}
+      {previewOpen && (
+        <WriteQueuePreviewDialog
+          queue={queue}
+          flushing={flush.isPending}
+          onFlush={() => flush.mutate()}
+          onClose={() => setPreviewOpen(false)}
+        />
+      )}
     </span>
+  );
+}
+
+/* 落盘预览弹窗：点待落盘计数打开，逐项列出将要落盘的操作
+   （类型/目标文件/摘要/入队时间/状态），窗口内可立即落盘或关闭。
+   明细走只读 listWriteQueue（不含 payload/token）；打开时拉取、
+   落盘后失效重拉，弹窗开着时状态变化以最新拉取为准。 */
+function WriteQueuePreviewDialog({
+  queue,
+  flushing,
+  onFlush,
+  onClose,
+}: {
+  queue: WriteQueue;
+  flushing: boolean;
+  onFlush: () => void;
+  onClose: () => void;
+}) {
+  const preview = useQuery({
+    queryKey: ["write-queue-preview"],
+    queryFn: () => api.listWriteQueue({}),
+    staleTime: 0,
+  });
+  const items = preview.data?.items ?? [];
+  const waiting = queue.pending + queue.failed;
+  const canFlush = waiting > 0 && queue.flushing === 0 && !flushing;
+  return createPortal(
+    <div
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 sm:items-center sm:p-4"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="待落盘内容预览"
+        className="flex max-h-[85dvh] w-full max-w-lg flex-col rounded-t-lg border border-[var(--border)] bg-[var(--bg)] shadow-xl sm:rounded-lg"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between px-4 pt-4">
+          <p className="text-base font-medium md:text-sm">
+            待落盘内容{items.length > 0 ? `（${items.length} 项）` : ""}
+          </p>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭落盘预览"
+            className="rounded px-2 py-1 text-sm text-[var(--dim)]"
+            style={{ minHeight: 0 }}
+          >
+            关闭
+          </button>
+        </div>
+        <p className="px-4 pt-1 text-[13px] text-[var(--dim)]">
+          以下操作已在空间里生效，落盘后写入真实文件；离开空间时也会统一落盘。
+          {queue.expectedFlush ? `预计方式：${queue.expectedFlush}。` : ""}
+        </p>
+        <div className="scroll-thin min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-3">
+          {preview.isPending ? (
+            <p className="text-sm text-[var(--dim)]">正在读取待落盘明细…</p>
+          ) : preview.isError || preview.data?.error ? (
+            <p className="text-sm text-[var(--accent)]">
+              读取失败：{preview.data?.error || "网络错误，请关闭后重试。"}
+            </p>
+          ) : items.length === 0 ? (
+            <p className="text-sm text-[var(--dim)]">当前没有待落盘内容，全部已落盘。</p>
+          ) : (
+            <ul className="flex flex-col gap-2">
+              {items.map((item) => (
+                <li
+                  key={item.id}
+                  className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-2"
+                >
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <span className={CHIP} style={{ background: "var(--surface-alt)" }}>
+                      {item.kindLabel}
+                    </span>
+                    <span
+                      className="text-xs"
+                      style={{
+                        color:
+                          item.status === "failed"
+                            ? "var(--accent)"
+                            : item.status === "flushing"
+                              ? "var(--warn)"
+                              : "var(--dim)",
+                      }}
+                    >
+                      {item.statusLabel}
+                      {item.attempts > 0 ? ` · 已尝试 ${item.attempts} 次` : ""}
+                    </span>
+                    <span className="text-xs text-[var(--dim)]">入队 {item.enqueuedAt}</span>
+                  </div>
+                  {item.target && (
+                    <p className="mt-1 break-all text-[13px] font-medium">{item.target}</p>
+                  )}
+                  <p className="mt-0.5 break-words text-[13px] text-[var(--dim)]">{item.summary}</p>
+                  {item.error && (
+                    <p className="mt-0.5 break-words text-[13px] text-[var(--accent)]">{item.error}</p>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+        <div className="flex items-center justify-end gap-2 px-4 pb-4">
+          <button type="button" onClick={onClose} className={`${BTN_GHOST} flex-1 sm:flex-none`}>
+            关闭
+          </button>
+          <button
+            type="button"
+            onClick={onFlush}
+            disabled={!canFlush}
+            className={`${BTN_PRIMARY} flex-1 sm:flex-none`}
+          >
+            {flushing || queue.flushing > 0
+              ? "落盘中…"
+              : queue.failed > 0 && queue.pending === 0
+                ? "重试落盘"
+                : "立即落盘"}
+          </button>
+        </div>
+        <div aria-hidden="true" className="pb-safe" />
+      </div>
+    </div>,
+    document.body,
   );
 }
 

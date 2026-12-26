@@ -114,7 +114,7 @@ describe("simplified update model (source pins)", () => {
     expect(privileged).toContain("自定义盘点范围");
   });
 
-  test("action count is 35", () => {
-    expect(actions.split("defineAction({").length - 1).toBe(35);
+  test("action count is 36", () => {
+    expect(actions.split("defineAction({").length - 1).toBe(36);
   });
 });

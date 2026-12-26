@@ -267,8 +267,8 @@ class SpaceSourcePinTest(unittest.TestCase):
         self.assertIn("自定义盘点范围", self.privileged)
         self.assertIn("scopeEntries", self.privileged)
 
-    def test_action_count_is_35(self):
-        self.assertEqual(self.actions.count("defineAction({"), 35)
+    def test_action_count_is_36(self):
+        self.assertEqual(self.actions.count("defineAction({"), 36)
 
 
 class DocsPinTest(unittest.TestCase):
@@ -289,9 +289,9 @@ class DocsPinTest(unittest.TestCase):
         self.assertIn("第 0 步", self.zh)
         self.assertIn("step 0", self.en.lower())
 
-    def test_action_count_35_both_guides(self):
-        self.assertIn("共 35 个", self.zh)
-        self.assertIn("Actions (35", self.en)
+    def test_action_count_36_both_guides(self):
+        self.assertIn("共 36 个", self.zh)
+        self.assertIn("Actions (36", self.en)
         for doc in (self.zh, self.en, self.readme, self.skill):
             self.assertNotIn("pullUpdate", doc)
             self.assertNotIn("resolveDivergence", doc)
