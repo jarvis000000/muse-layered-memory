@@ -10,6 +10,8 @@ import {
   isReadonlyScriptPath,
   isRemovedDefaultPath,
   normalizeManagedPath,
+  readonlyWriteError,
+  readonlyWriteTargets,
   partitionSnapshotEntries,
   validateInventoryScopeEdit,
   type CustomScopeEntry,
@@ -638,6 +640,17 @@ const SNAPSHOT_PUSH_KINDS = new Set([
   "refresh",
 ]);
 
+/** Fixed deploy direction for executable scripts, repeated in every
+    dispatch prompt that could touch files (wake organize/audit/
+    modify/cleanup, snapshot sync, main-chat update): deployed
+    scripts only ever flow repo -> deployed; snapshot content,
+    ts-spaces space copies and backups are display-only and must
+    never be written back over ~/hooks/scripts or
+    ~/workspace/memory-tools (that write-back of stale snapshot
+    script content is the recurring drift root cause). */
+const READONLY_DEPLOY_RULE =
+  "【只读脚本部署方向】执行类脚本/工具文件（~/hooks/scripts/*.sh 含 -2 副本、~/workspace/memory-tools/*.py、ts-spaces 空间副本 tools、守卫、证据流水）只能从仓库源码同步到 ~/hooks/scripts 与 ~/workspace/memory-tools（repo→deployed）；禁止从空间快照内容、ts-spaces 空间副本或备份恢复/回写脚本，旧快照里的脚本内容仅供展示；审计报 deployed 与 repo 不一致（drift）时修复方向固定 repo→deployed，不要把部署版或快照版反向覆盖仓库，也不要用文件工具把快照里的旧脚本写回磁盘。";
+
 function snapshotPushInstruction(
   token: string,
   runId?: number,
@@ -651,6 +664,7 @@ function snapshotPushInstruction(
     `最后刷新空间快照（点击同步=主动采集真实数据）：先核对指纹快照新鲜度——待推送钩子每分钟指纹检测、记忆变化即纯脚本重采 ${COLLECTED_SNAPSHOT}，所以它基本就是最新真实数据。核对方法：读该文件 capturedAt，且确认没有盘点范围内文件比它新（指纹范围含 L0、~/memory、~/docs、~/dreams、自定义技能/目标、钩子定义/日志/脚本、配置与备份清单：find ~/memory ~/docs ~/dreams ~/workspace/custom-skills ~/workspace/goals ~/hooks/definitions ~/hooks/logs -newer ${COLLECTED_SNAPSHOT}，并比对 ~/MEMORY.md 等 L0 文件 mtime）。capturedAt 在 5 分钟内、files 非空、且无更新的记忆文件时，快照跟得上当前指纹，直接用它 saveSnapshot 映射导入，不要重复采集；跟不上（有更新文件）、超过 5 分钟、不存在或为空时，当场运行采集器重采真实数据（与钩子共用采集锁防并发，锁文件 ~/workspace/memory-tools/.collect.lock）：flock -w 300 ~/workspace/memory-tools/.collect.lock python3 ${COLLECTOR} > ${COLLECTED_SNAPSHOT}.tmp 后原子 mv 覆盖 ${COLLECTED_SNAPSHOT}（chmod 600），再用新文件导入（脚本读不到 ~/MEMORY.md 时会报错退出，不要推送空数据）。`,
     `然后调用 saveSnapshot 动作，参数 stateBase64 传 {"$file": "<快照文件路径>"}、token 传 ${token}${binding}。服务端按 contentHash 增量合并：未变化文件保留已存内容；尚未落盘的写队列操作会叠加在快照上显示（不要重复执行队列里的写入），打开着的页面会原地热合并新快照、不刷新。`,
     "saveSnapshot 返回 ok=false 时不要声称刷新成功，在结果摘要里写明失败原因。",
+    READONLY_DEPLOY_RULE,
   ].join("");
 }
 
@@ -684,6 +698,93 @@ type WriteOpKind =
   | "hook-toggle"
   | "delete-backups";
 type WriteOpRow = typeof schema.writeQueue.$inferSelect;
+
+/* ---------------- 只读脚本/工具文件：写队列全路径封堵 ----------------
+   Root cause of the recurring deployed-vs-repo drift: a stale space
+   snapshot still carries OLD hook/tool script contents, and any
+   write path that lets that content (or a delete) reach the real
+   home overwrites the deployed scripts with the old version. The
+   entry points (saveFile/deleteFile/deleteRestrictionLines) already
+   refuse readonly targets, but that is not enough — a queued op can
+   also arrive via merged legacy stages, an old queue row written
+   before the entry guards, or a forged/mistaken receipt. So EVERY
+   stage re-checks with the same predicate (isReadonlyScriptPath:
+   hooks/scripts/*.sh incl. "-2" copies, workspace/memory-tools/*.py,
+   ts-spaces tools copies, guard dir, evidence logs):
+   enqueueWriteOp refuses to enqueue, flushWriteQueue cancels queued
+   rows instead of dispatching them, getWriteQueueBatch never hands
+   them to the agent, saveWriteQueueResult rejects ok=true receipts
+   for them, and applyPendingWriteOpsToSnapshot never overlays them
+   onto an imported snapshot. Deployed scripts are only ever synced
+   repo -> deployed (~/hooks/scripts, ~/workspace/memory-tools);
+   snapshot content, ts-spaces space copies and backups are display
+   only and must never be written back over them. */
+/** Readonly targets of a queued row (payloadJson parsed defensively). */
+function readonlyRowTargets(row: WriteOpRow): string[] {
+  let payload: unknown = null;
+  try {
+    payload = JSON.parse(row.payloadJson) as unknown;
+  } catch {
+    // Unparseable payload: the dedupeKey fallback still applies.
+  }
+  return readonlyWriteTargets(row.kind, payload, row.dedupeKey);
+}
+
+/**
+ * Terminally cancel queued readonly-script ops: status "cancelled"
+ * with the reason in error, batch/token cleared. Cancelled is a
+ * terminal state — never dispatched, never retried, excluded from
+ * queue counts and from the snapshot overlay; the preview still
+ * lists the latest few so the owner can see what was refused and
+ * why. Returns the rows that were cancelled.
+ */
+async function cancelReadonlyWriteOps(
+  ctx: Ctx,
+  rows: WriteOpRow[],
+): Promise<WriteOpRow[]> {
+  const targets = rows.filter(
+    (r) =>
+      (r.status === "pending" ||
+        r.status === "failed" ||
+        r.status === "flushing") &&
+      readonlyRowTargets(r).length > 0,
+  );
+  if (targets.length === 0) return [];
+  const db = ctx.db<typeof schema>();
+  const now = new Date();
+  for (const row of targets) {
+    await db
+      .update(schema.writeQueue)
+      .set({
+        status: "cancelled",
+        error: readonlyWriteError(readonlyRowTargets(row)),
+        batchId: "",
+        token: "",
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(schema.writeQueue.id, row.id),
+          inArray(schema.writeQueue.status, [
+            "pending",
+            "failed",
+            "flushing",
+          ]),
+        ),
+      );
+  }
+  // Prune old cancelled rows (keep latest 20 for the preview).
+  const cancelled = await db
+    .select({ id: schema.writeQueue.id })
+    .from(schema.writeQueue)
+    .where(eq(schema.writeQueue.status, "cancelled"))
+    .orderBy(desc(schema.writeQueue.id))
+    .limit(200);
+  for (const r of cancelled.slice(20)) {
+    await db.delete(schema.writeQueue).where(eq(schema.writeQueue.id, r.id));
+  }
+  return targets;
+}
 
 /** Flush receipt window: deliberately the SAME 12 minutes as the
     task-run timeout (RUN_TIMEOUT_MS) so a flush agent is never timed
@@ -869,11 +970,17 @@ async function expireStaleWriteOps(ctx: Ctx): Promise<void> {
     .limit(200);
   for (const r of rows) {
     if (r.updatedAt.getTime() >= cutoff) continue;
+    // A stale flushing readonly-script op is cancelled outright,
+    // never failed-retained for a retry that must not happen.
+    const readonlyTargets = readonlyRowTargets(r);
     await db
       .update(schema.writeQueue)
       .set({
-        status: "failed",
-        error: "落盘超时：唤醒的 Muse 超过 12 分钟未回执，已保留在队列，下次离开空间或点「立即落盘」自动重试。",
+        status: readonlyTargets.length > 0 ? "cancelled" : "failed",
+        error:
+          readonlyTargets.length > 0
+            ? readonlyWriteError(readonlyTargets)
+            : "落盘超时：唤醒的 Muse 超过 12 分钟未回执，已保留在队列，下次离开空间或点「立即落盘」自动重试。",
         token: "",
         batchId: "",
         updatedAt: new Date(),
@@ -907,12 +1014,18 @@ async function loadWriteQueueSummary(ctx: Ctx): Promise<WriteQueueSummary> {
       summary.failed += 1;
       if (!summary.lastError && r.error) summary.lastError = r.error;
       if (r.attempts >= 3) retryExhausted = true;
+    } else if (r.status === "cancelled") {
+      // Terminal readonly refusal: not counted as waiting/failed and
+      // never retried, but its reason stays visible via lastError
+      // when nothing else failed.
+      if (!summary.lastError && r.error) summary.lastError = r.error;
     }
     if (r.status === "pending" || r.status === "failed") {
       const enqueued = r.createdAt.getTime();
       if (!oldestWaiting || enqueued < oldestWaiting) oldestWaiting = enqueued;
     }
-    if (r.status !== "done") latest = Math.max(latest, r.updatedAt.getTime());
+    if (r.status !== "done" && r.status !== "cancelled")
+      latest = Math.max(latest, r.updatedAt.getTime());
   }
   summary.total = summary.pending + summary.flushing + summary.failed;
   summary.updatedAt = latest ? fmtTime(new Date(latest)) : "";
@@ -955,6 +1068,7 @@ const WRITE_OP_STATUS_LABELS: Record<string, string> = {
   pending: "待落盘",
   flushing: "落盘中",
   failed: "落盘失败（保留重试）",
+  cancelled: "已取消（只读不可落盘）",
 };
 
 function previewTargetList(paths: string[]): string {
@@ -1110,6 +1224,21 @@ async function enqueueWriteOp(
   ctx: Ctx,
   op: { kind: WriteOpKind; dedupeKey: string; payload: unknown; summary: string },
 ): Promise<WriteQueueSummary> {
+  // Central readonly guard (defense in depth behind the entry-point
+  // checks): a save/delete/delete-lines op naming a readonly
+  // script/tool target is NEVER enqueued, however it was constructed
+  // (merged legacy stages, restore-from-backup, future callers).
+  // Throwing makes the failure visible to the caller instead of
+  // silently queueing a write that would overwrite a deployed
+  // script with stale snapshot content.
+  const readonlyTargets = readonlyWriteTargets(
+    op.kind,
+    op.payload,
+    op.dedupeKey,
+  );
+  if (readonlyTargets.length > 0) {
+    throw new Error(readonlyWriteError(readonlyTargets));
+  }
   const db = ctx.db<typeof schema>();
   const payloadJson = JSON.stringify(op.payload);
   const payloadHash = await sha256Hex(payloadJson);
@@ -1280,14 +1409,18 @@ function writeFlushMessage(
   // the script fails with errorCode="permission" (EPERM/EACCES on
   // root-owned L0 standing files such as ~/TOOLS.md, which only the
   // Muse file tools may write) are landed by the agent directly with
-  // those file tools — same backup + readback + receipt-note contract.
-  // Conflicts (errorCode="conflict", baseHash mismatch) are never
-  // force-written by the fallback.
+  // those file tools — same backup + readback + receipt-note contract,
+  // and ONLY for the L0 whitelist (L0_REL_PATHS). Readonly
+  // script/tool targets are never file-tool fallback material and
+  // never written back from snapshot content (they are refused at
+  // enqueue and cancelled pre-dispatch; the prompt repeats the ban
+  // as the last line of defense). Conflicts (errorCode="conflict",
+  // baseHash mismatch) are never force-written by the fallback.
   return [
     `「记忆管理」空间有 ${ops.length} 项写操作需要落盘到用户真实 home。不要给用户发聊天消息，不要询问用户。严格按三步机械执行，不要逐条判断内容：`,
     `第一步（取数）：调用 getWriteQueueBatch 动作，参数 batchId=${batchId}、token=${token}，取回本批 ops 数组（opId/kind/summary/payloadJson）。归属校验在服务端：batchId+token 必须与本批 flushing 操作匹配且未超 12 分钟，否则服务端拒绝取数。`,
     `第二步（喂脚本落盘）：先用 mktemp 建临时文件并 chmod 600（ops 可能含文件全文，绝不写进可预测路径或宽权限文件）：OPS_FILE=$(mktemp /tmp/memory-write-queue-XXXXXX.json) && chmod 600 "$OPS_FILE"，把第一步返回的 ops JSON 原样写入 "$OPS_FILE"（内容为 {"ops": [...]} 或 ops 数组本身），再运行：MEMORY_WRITE_QUEUE_TOKEN=${token} python3 ~/workspace/memory-tools/apply_write_queue.py --batch ${batchId} --ops "$OPS_FILE"（token 只走环境变量、绝不进 argv，进程列表任何人可读；脚本不自己取数，只读 --ops 文件；--batch 与 token 只是回执标识，不做归属校验）。不要自行解析/增删 ops，不要逐条手动执行。临时文件用完必须删除：脚本运行结束（无论成功、失败还是走第二步半兜底）后立即 rm -f "$OPS_FILE"，不要把 ops 内容留在 /tmp；删除失败要在回执 summary 里如实说明。`,
-    "第二步半（受保护文件兜底，仅限权限失败项）：脚本回执中 ok=false 且 errorCode=\"permission\"（或 error 含 Operation not permitted / EPERM / EACCES）的 save-file/delete-lines/delete-file 项，是 L0 常驻等受保护文件（AGENTS/MEMORY/TOOLS/IDENTITY/USER/SOUL 等 root 所有、脚本写不进去）——这类直接用你的文件工具（muse.write/muse.edit/muse.read 等）落盘，不要绕：①先核对当前文件 hash 与该 op 的 baseHash 一致（或当前内容已是目标内容则按 no-op 回执），不一致即冲突、不得强写、保持失败回执；②把原文件备份到 ~/workspace/memory-tools/backups/，备份名用「<相对路径，/ 换成 __>.<YYYYMMDD-HHMMSS-ffffff>.pre-edit.bak」（delete-file 用 .pre-delete.bak；cp 可读即可，备份失败就不要写）；③用文件工具写目标内容（save-file 写 payload 的 content；delete-lines 按 payload.stages 逐阶段核对：当前文件 hash 须等于该 stage 的 baseHash 才删其 items 指定处数（含从属 quote/claim/来源子行）且删后 hash 须等于 afterHash，当前 hash 已等于 afterHash 或目标行已不存在且上下文（prev/next 相邻）匹配已删状态时按已删除过 no-op 回执、绝不删第二处相同行，hash 既非 baseHash 也非已删状态即冲突、保持失败回执不得强删；delete-file 删除文件）；④回读验证内容/hash 与目标一致；⑤该项回执改 ok=true，note 必须含 backups/<相对路径，/ 换成 __>.<YYYYMMDD-HHMMSS-ffffff>.pre-edit.bak（delete-file 用 .pre-delete.bak；服务端对 L0 文件强制校验该时间戳备份名格式与源文件对应，写 backups/随便一个名字.bak 会被标失败保留重试；新建文件无原文件可备份时 note 含「新建」并说明原文件已不存在，no-op 时明说已是目标内容/文件已不存在/无匹配行）。errorCode=\"conflict\" 或其他失败一律不兜底、保持失败。兜底改动了记忆文件时补跑 python3 ~/workspace/memory-tools/memory_audit.py 并把结果并入回执 audit。",
+    "第二步半（受保护文件兜底，仅限 L0 白名单文件的权限失败项）：【只读红线】执行类脚本/工具文件（~/hooks/scripts/*.sh 含 -2 副本、~/workspace/memory-tools/*.py、ts-spaces 空间副本 tools、~/workspace/side-chat-memory-guard/ 守卫、~/memory/evidence-*.md 证据流水）永不用文件工具兜底、永不从空间快照内容回写磁盘、永不从快照/ts-spaces 空间副本/备份恢复脚本——这类 op 本不该出现在本批（服务端入队/派发前已拒绝取消），万一出现或脚本以只读为由拒绝，保持 ok=false 失败回执并在 summary 说明只读不可落盘，绝不改 ok=true；部署脚本只能从仓库源码同步到 ~/hooks/scripts 与 ~/workspace/memory-tools，审计 drift 修复方向固定 repo→deployed。【兜底范围】permission 兜底仅限 L0 白名单文件（~/MEMORY.md、~/IDENTITY.md、~/USER.md、~/SOUL.md、~/AGENTS.md、~/HEARTBEAT.md、~/TOOLS.md、~/PROACTIVE_PREFERENCES.md、~/workspace/system/system_prompt.md）：脚本回执中 ok=false 且 errorCode=\"permission\"（或 error 含 Operation not permitted / EPERM / EACCES）且目标在该白名单内的 save-file/delete-lines/delete-file 项，是 L0 常驻等受保护文件（root 所有、脚本写不进去）——这类直接用你的文件工具（muse.write/muse.edit/muse.read 等）落盘，不要绕；白名单外的 permission 失败一律不兜底、保持失败回执：①先核对当前文件 hash 与该 op 的 baseHash 一致（或当前内容已是目标内容则按 no-op 回执），不一致即冲突、不得强写、保持失败回执；②把原文件备份到 ~/workspace/memory-tools/backups/，备份名用「<相对路径，/ 换成 __>.<YYYYMMDD-HHMMSS-ffffff>.pre-edit.bak」（delete-file 用 .pre-delete.bak；cp 可读即可，备份失败就不要写）；③用文件工具写目标内容（save-file 写 payload 的 content；delete-lines 按 payload.stages 逐阶段核对：当前文件 hash 须等于该 stage 的 baseHash 才删其 items 指定处数（含从属 quote/claim/来源子行）且删后 hash 须等于 afterHash，当前 hash 已等于 afterHash 或目标行已不存在且上下文（prev/next 相邻）匹配已删状态时按已删除过 no-op 回执、绝不删第二处相同行，hash 既非 baseHash 也非已删状态即冲突、保持失败回执不得强删；delete-file 删除文件）；④回读验证内容/hash 与目标一致；⑤该项回执改 ok=true，note 必须含 backups/<相对路径，/ 换成 __>.<YYYYMMDD-HHMMSS-ffffff>.pre-edit.bak（delete-file 用 .pre-delete.bak；服务端对 L0 文件强制校验该时间戳备份名格式与源文件对应，写 backups/随便一个名字.bak 会被标失败保留重试；新建文件无原文件可备份时 note 含「新建」并说明原文件已不存在，no-op 时明说已是目标内容/文件已不存在/无匹配行）。errorCode=\"conflict\" 或其他失败一律不兜底、保持失败。兜底改动了记忆文件时补跑 python3 ~/workspace/memory-tools/memory_audit.py 并把结果并入回执 audit。",
     "第三步（回执）：把脚本输出的 JSON 传给 saveWriteQueueResult 动作（batchId、token 用上面的值，results/summary/audit 用脚本输出值；第二步半兜底成功的项在 results 里改为 ok=true 并填含 backups/<备份名>.bak 的 note，其余原样）逐项回执；服务端再次校验 batchId+token 归属与 12 分钟时效。脚本整体失败（非零退出且无 JSON 输出）时如实回传：把失败原因原样写进 saveWriteQueueResult 的 summary、results 传空数组，不要声称成功。",
     `最后确认临时文件 "$OPS_FILE" 已删除（rm -f），再通过 saveTaskResult 写回任务记录（runId=${runId}，sessionId=${sessionId}，token=${token}，summary 一句话写清脚本回执的成功/失败项数与审计结果；临时文件删除失败也要写进 summary）。`,
   ].join("\n");
@@ -1312,11 +1445,19 @@ async function flushWriteQueue(
 }> {
   await expireStaleWriteOps(ctx);
   const db = ctx.db<typeof schema>();
-  const rows = await db
+  const allRows = await db
     .select()
     .from(schema.writeQueue)
     .orderBy(schema.writeQueue.id)
     .limit(500);
+  // Pre-dispatch readonly filter: legacy queued save/delete/
+  // delete-lines ops naming readonly script/tool targets are
+  // cancelled here (terminal, reason recorded) and NEVER dispatched
+  // to Muse — dispatching them would invite a file-tool fallback
+  // write-back of stale snapshot content over deployed scripts.
+  const cancelled = await cancelReadonlyWriteOps(ctx, allRows);
+  const cancelledIds = new Set(cancelled.map((r) => r.id));
+  const rows = allRows.filter((r) => !cancelledIds.has(r.id));
   const flushing = rows.filter((r) => r.status === "flushing");
   if (flushing.length > 0) {
     return {
@@ -1515,6 +1656,10 @@ async function maybeFlushStrandedWriteQueue(
  * snapshot (agent push / script import). Without this, an AI edit's
  * snapshot — collected from real files that do not yet include the
  * owner's queued edits — would silently revert those edits in the UI.
+ * Readonly script/tool targets are NEVER overlaid (save, delete and
+ * delete-lines alike): an old snapshot's script content is display
+ * only, and a queued readonly op must not hide or alter the script
+ * entry an incoming snapshot carries — let alone write it back.
  */
 async function applyPendingWriteOpsToSnapshot(
   ctx: Ctx,
@@ -1527,7 +1672,7 @@ async function applyPendingWriteOpsToSnapshot(
     .orderBy(schema.writeQueue.id)
     .limit(500);
   for (const row of rows) {
-    if (row.status === "done") continue;
+    if (row.status === "done" || row.status === "cancelled") continue;
     let payload: Record<string, unknown>;
     try {
       payload = JSON.parse(row.payloadJson) as Record<string, unknown>;
@@ -1565,6 +1710,7 @@ async function applyPendingWriteOpsToSnapshot(
       }
     } else if (row.kind === "delete-file") {
       const path = String(payload.path ?? "");
+      if (isReadonlyScriptPath(path)) continue;
       snapshot.files = snapshot.files.filter((f) => f.path !== path);
       if (path === "~/MEMORY.md") snapshot.memoryChars = 0;
     } else if (row.kind === "delete-lines") {
@@ -1616,6 +1762,7 @@ async function applyPendingWriteOpsToSnapshot(
           stages.push({ path, items: fileItems });
       }
       for (const stage of stages) {
+        if (isReadonlyScriptPath(stage.path)) continue;
         const file = snapshot.files.find((f) => f.path === stage.path);
         if (!file || file.truncated) continue;
         const lines = file.content.split("\n");
@@ -2269,7 +2416,7 @@ function wakeMessage(
       break;
     case "audit":
       instruction = [
-        "运行记忆架构审计：执行 python3 ~/workspace/memory-tools/memory_audit.py 复核；有告警时按 ~/memory/topics/memory-architecture.md 处理——机械性问题（路由缺失、引用写错）可直接修复并回读验证，涉及拆分/移动内容的问题不要擅自删改，在 summary 里汇报告警、影响与修复方案等用户确认。无告警也写一句干净结论。",
+        "运行记忆架构审计：执行 python3 ~/workspace/memory-tools/memory_audit.py 复核；有告警时按 ~/memory/topics/memory-architecture.md 处理——机械性问题（路由缺失、引用写错）可直接修复并回读验证，涉及拆分/移动内容的问题不要擅自删改，在 summary 里汇报告警、影响与修复方案等用户确认。部署脚本 drift 告警（deployed hooks/scripts 或 memory-tools 与 repo 不一致）修复方向固定 repo→deployed：只能把仓库源码同步到 ~/hooks/scripts 与 ~/workspace/memory-tools，禁止从空间快照、ts-spaces 空间副本或备份恢复脚本、禁止反向覆盖仓库。无告警也写一句干净结论。",
         ...(input
           ? [
               `用户补充要求（提示词）：「${input}」。在脚本审计结果基础上按补充要求重点核查（如重点看某主题、只查某类问题），summary 里单独汇报补充核查的结果；补充要求涉及删改记忆内容时，机械性修复可直接做并备份，涉及删除/合并冲突或重复条目的先列清单请用户确认，不要静默删除。`,
@@ -3659,7 +3806,7 @@ function buildMainChatUpdatePrompt(state: RepoUpdateState): string {
     ``,
     `【第二阶段：我确认后才执行】`,
     `4. 先备份、验证备份再动手：完整备份本地未提交改动（patch + 未跟踪文件拷贝/清单）、本地独有提交（记 SHA 并建备份分支或 bundle），以及全部将被覆盖的已部署文件（~/workspace/memory-tools/ 脚本、~/hooks/scripts/ 钩子、skill、空间源码副本）到带时间戳的备份目录；回读校验备份完整并报告备份位置。任一备份失败就停手报告，不要带病更新。`,
-    `5. 引入新内容、保留本地修改：有本地克隆就 merge 远端 main（不用 rebase 改写本地历史，绝不 reset --hard / checkout 硬盖、绝不 force push）；冲突逐个解，本地部署相关改动（部署配置、本地适配、slug/名称替换、三边契约一致性）默认保留本地版并逐项报告保留了什么、远端改动如何兼容，拿不准的停下来问我、不要自行覆盖。无本地克隆就用第一阶段已校验的归档增量部署：被覆盖文件先备份，检测到的本地改动默认保留不覆盖并逐项报告。增量部署范围：工具脚本同步到 ~/workspace/memory-tools/、钩子脚本同步到 ~/hooks/scripts/（注册/启用状态不变）、skill 同步到 ~/workspace/custom-skills/memory-management/SKILL.md（保留本地 slug 替换）、空间源码同步到已部署空间副本（保留本地 slug/名称替换）并按平台方式重建/更新空间；AGENTS.md 只合并规则段、不整文件覆盖。`,
+    `5. 引入新内容、保留本地修改：有本地克隆就 merge 远端 main（不用 rebase 改写本地历史，绝不 reset --hard / checkout 硬盖、绝不 force push）；冲突逐个解，本地部署相关改动（部署配置、本地适配、slug/名称替换、三边契约一致性）默认保留本地版并逐项报告保留了什么、远端改动如何兼容，拿不准的停下来问我、不要自行覆盖。无本地克隆就用第一阶段已校验的归档增量部署：被覆盖文件先备份，检测到的本地改动默认保留不覆盖并逐项报告。增量部署范围：工具脚本同步到 ~/workspace/memory-tools/、钩子脚本同步到 ~/hooks/scripts/（注册/启用状态不变）、skill 同步到 ~/workspace/custom-skills/memory-management/SKILL.md（保留本地 slug 替换）、空间源码同步到已部署空间副本（保留本地 slug/名称替换）并按平台方式重建/更新空间；AGENTS.md 只合并规则段、不整文件覆盖。部署脚本只能从仓库源码同步（repo→deployed），禁止从空间快照、ts-spaces 空间副本或备份恢复脚本；审计 drift 修复方向固定 repo→deployed。`,
     `6. 绝不覆盖记忆数据：~/MEMORY.md、~/memory/**、L0 常驻文件、备份目录、白名单/授权哈希/基线、盘点范围与证据开关等用户数据与状态一律不动；模板与我的实际文件冲突时以我的文件为准、只报告差异。`,
     `7. 部署后验证，验证通过才写版本戳：跑仓库测试（space 下 bun run typecheck 与 bun test、python3 -m unittest discover -s space/tests）、python3 ~/workspace/memory-tools/memory_audit.py，并确认钩子注册/启用状态未被改动。任一验证失败：先用第 4 条备份回滚被覆盖文件、如实报告失败与回滚结果，不要写新版本戳、不要带病宣称完成。验证全部通过后，原子写版本戳 ${SCHEME_VERSION_FILE}，格式固定 {"version":1,"commit":"<远端SHA>","deployedAt":"<当前 ISO8601 时间>","source":"archive"}（克隆部署写 "clone"；source 只能是这两个字面值之一，不要把说明写进值里；旧格式版本戳就此迁移）；再复跑 check_update.py 确认本地与远端已相同（或说明本地领先的提交），并确认空间「关于」显示已是最新。`,
     `8. 汇报：更新前/后版本、备份位置、实际 merge/部署了什么、冲突与保留本地改动的清单、记忆数据未动的确认、版本戳已更新、测试/审计/check_update 结果。本地合并提交如需推送等我另行确认，不要自行推送。`,
@@ -3737,7 +3884,7 @@ export const Actions = {
 
 
   listWriteQueue: defineAction({
-    description: "写队列落盘预览（只读、仅用户）：列出全部未落盘操作（pending/flushing/failed，不含已完成）的类型、目标文件、摘要、入队时间（Asia/Shanghai）、状态、尝试次数与失败原因，供用户点「待落盘 N 项」弹窗查看将要落盘的内容再决定立即落盘。不返回 payloadJson/batchId/token（载荷可能含文件全文），不触发落盘、不唤醒 AI。",
+    description: "写队列落盘预览（只读、仅用户）：列出全部未落盘操作（pending/flushing/failed，不含已完成；另含最近已取消的只读脚本/工具文件操作 cancelled 并注明只读不可落盘、不会重试）的类型、目标文件、摘要、入队时间（Asia/Shanghai）、状态、尝试次数与失败原因，供用户点「待落盘 N 项」弹窗查看将要落盘的内容再决定立即落盘。不返回 payloadJson/batchId/token（载荷可能含文件全文），不触发落盘、不唤醒 AI。",
     request: z.object({}),
     response: z.object({
       items: z.array(writeQueuePreviewItemOut),
@@ -3819,14 +3966,14 @@ export const Actions = {
         .where(eq(schema.writeQueue.batchId, args.batchId))
         .orderBy(schema.writeQueue.id)
         .limit(500);
-      const valid = rows.filter(
+      const flushingRows = rows.filter(
         (r) => r.status === "flushing" && r.token && r.token === args.token,
       );
-      if (valid.length === 0) {
+      if (flushingRows.length === 0) {
         return { ok: false, ops: [], error: "落盘批次不存在或 token 无效/已过期。" };
       }
       if (
-        valid.some(
+        flushingRows.some(
           (r) => Date.now() - r.updatedAt.getTime() > WRITE_FLUSH_TIMEOUT_MS,
         )
       ) {
@@ -3835,6 +3982,21 @@ export const Actions = {
           ok: false,
           ops: [],
           error: "落盘 token 已超时（12 分钟），本批已置为落盘失败保留重试。",
+        };
+      }
+      // Readonly script/tool ops are never handed to the agent, even
+      // in a batch dispatched before this guard existed: cancel them
+      // terminally and return only the legitimate remainder.
+      const cancelled = await cancelReadonlyWriteOps(ctx, flushingRows);
+      const cancelledIds = new Set(cancelled.map((r) => r.id));
+      const valid = flushingRows.filter((r) => !cancelledIds.has(r.id));
+      if (valid.length === 0) {
+        return {
+          ok: false,
+          ops: [],
+          error: `本批操作全部指向只读脚本/工具文件，已取消且不会落盘：${cancelled
+            .flatMap((r) => readonlyRowTargets(r))
+            .join("、")}。不要用文件工具兜底，不要从快照内容回写；部署脚本只能从仓库源码同步（repo→deployed）。`,
         };
       }
       return {
@@ -3851,7 +4013,7 @@ export const Actions = {
   }),
 
   saveWriteQueueResult: defineAction({
-    description: "落盘派发第三步（回执）：被唤醒的 Muse 把 apply_write_queue.py 输出的 JSON 原样传回（batchId+token 归属校验在服务端，12 分钟过期；results 每项 {opId, ok, error, note}，summary/audit 为脚本原值）。results 必须覆盖本批全部 opId，漏项保持落盘中不置完成。回执契约（与脚本侧统一，服务端校验防造假）：save-file/delete-file/delete-lines 实际改动时 note 必须含 backups/<合法备份名>；delete-backups 的 note 必须含「已删备份 X 个」计数（另有已不存在/保留本批新备份计数时一并计入，合计须与载荷 names 去重后条数一致），且 note 中所列每个 .bak 名都必须在载荷 names 内（部分名字已不存在按已不存在计数、不算失败）；无操作回执须明说已是目标内容/文件已不存在/无匹配行等 no-op 文案；save-file 新建文件回执须含「新建」标记；涉及 L0 常驻文件的回执加强校验：note 须含 backups/<相对路径，/ 换成 __>.<YYYYMMDD-HHMMSS-…>.pre-edit.bak 形式的时间戳备份名且与该文件对应（delete-file 用 .pre-delete.bak），随便一个 .bak 名不合规标失败；evidence-card-setting 回执 note 须含 evidence-card.json 与 enabled=true/false 且与载荷一致；inventory-scope-setting 回执 note 须含 inventory-scope.json 与 entries=<条目数> 且与载荷 entries 长度一致；whitelist-sync 回执 note 须含 restriction-whitelist.json 与 entries=<条目数> 且与载荷一致，并含旧文件 backups/<备份名> 或新建标记；pending-mirror 回执 note 须含 pending-push.json 与 count=<N>、ids=<N> 且与载荷一致；hook-toggle 回执 note 须含 hooks/definitions/<hookId>.json 与 enabled=true/false 且与载荷一致。伪造的裸 ok=true（无可验证证据）一律拒绝、保留队列重试。缺失/不合规按失败保留重试；ok=false 保留在队列重试。不要假装成功。",
+    description: "落盘派发第三步（回执）：被唤醒的 Muse 把 apply_write_queue.py 输出的 JSON 原样传回（batchId+token 归属校验在服务端，12 分钟过期；results 每项 {opId, ok, error, note}，summary/audit 为脚本原值）。results 必须覆盖本批全部 opId，漏项保持落盘中不置完成。回执契约（与脚本侧统一，服务端校验防造假）：save-file/delete-file/delete-lines 实际改动时 note 必须含 backups/<合法备份名>；delete-backups 的 note 必须含「已删备份 X 个」计数（另有已不存在/保留本批新备份计数时一并计入，合计须与载荷 names 去重后条数一致），且 note 中所列每个 .bak 名都必须在载荷 names 内（部分名字已不存在按已不存在计数、不算失败）；无操作回执须明说已是目标内容/文件已不存在/无匹配行等 no-op 文案；save-file 新建文件回执须含「新建」标记；涉及 L0 常驻文件的回执加强校验：note 须含 backups/<相对路径，/ 换成 __>.<YYYYMMDD-HHMMSS-…>.pre-edit.bak 形式的时间戳备份名且与该文件对应（delete-file 用 .pre-delete.bak），随便一个 .bak 名不合规标失败；evidence-card-setting 回执 note 须含 evidence-card.json 与 enabled=true/false 且与载荷一致；inventory-scope-setting 回执 note 须含 inventory-scope.json 与 entries=<条目数> 且与载荷 entries 长度一致；whitelist-sync 回执 note 须含 restriction-whitelist.json 与 entries=<条目数> 且与载荷一致，并含旧文件 backups/<备份名> 或新建标记；pending-mirror 回执 note 须含 pending-push.json 与 count=<N>、ids=<N> 且与载荷一致；hook-toggle 回执 note 须含 hooks/definitions/<hookId>.json 与 enabled=true/false 且与载荷一致。指向只读脚本/工具文件（hooks/scripts/*.sh 含 -2、workspace/memory-tools/*.py、ts-spaces 副本、守卫、证据流水）的 save-file/delete-file/delete-lines 操作 ok=true 回执一律拒绝并终态取消、永不重试（落盘脚本本就拒绝这类目标，成功回执必为伪造/误报）。伪造的裸 ok=true（无可验证证据）一律拒绝、保留队列重试。缺失/不合规按失败保留重试；ok=false 保留在队列重试。不要假装成功。",
     request: z.object({
       batchId: z.string().min(1).max(100),
       token: z.string().min(1).max(100),
@@ -3925,8 +4087,11 @@ export const Actions = {
       }
       const now = new Date();
       // Script-level failure with no per-op results: fail the whole
-      // batch (retained for retry) with the script's own summary.
+      // batch (retained for retry) with the script's own summary —
+      // except readonly script/tool ops, cancelled terminally first
+      // so they are never retained for retry.
       if (args.ok === false && args.results.length === 0) {
+        await cancelReadonlyWriteOps(ctx, [...valid.values()]);
         await db
           .update(schema.writeQueue)
           .set({
@@ -4215,6 +4380,15 @@ export const Actions = {
       };
       /** Why an ok=true receipt violates its contract, or null. */
       const contractProblem = (op: WriteOpRow, note: string): string | null => {
+        // Readonly script/tool op: an ok=true receipt is NEVER
+        // accepted, however well-formed the note — the apply script
+        // refuses these targets, so a success claim is forged or
+        // mistaken (e.g. a file-tool fallback write-back of stale
+        // snapshot content). The op is cancelled terminally below.
+        const readonlyTargets = readonlyRowTargets(op);
+        if (readonlyTargets.length > 0) {
+          return `${readonlyWriteError(readonlyTargets)}；ok=true 回执已拒绝`;
+        }
         const kind = op.kind;
         if (kind === "evidence-card-setting") {
           return evidenceNoteOk(op, note)
@@ -4255,7 +4429,12 @@ export const Actions = {
       for (const result of args.results) {
         const op = valid.get(result.opId);
         if (!op) continue;
-        const problem = result.ok ? contractProblem(op, result.note) : null;
+        const readonlyTargets = readonlyRowTargets(op);
+        const problem = result.ok
+          ? contractProblem(op, result.note)
+          : readonlyTargets.length > 0
+            ? readonlyWriteError(readonlyTargets)
+            : null;
         if (result.ok && !problem) {
           done += 1;
           await db
@@ -4299,9 +4478,14 @@ export const Actions = {
           await db
             .update(schema.writeQueue)
             .set({
-              status: "failed",
+              // Readonly ops are cancelled terminally (never
+              // failed-retained for a retry that must not happen);
+              // everything else keeps the failed-retry semantics.
+              status: readonlyTargets.length > 0 ? "cancelled" : "failed",
               error: problem
-                ? `${problem}，未置已落盘，已保留在队列重试。`
+                ? readonlyTargets.length > 0
+                  ? `${problem}，未置已落盘，已取消且不会重试。`
+                  : `${problem}，未置已落盘，已保留在队列重试。`
                 : result.error.trim() ||
                   "落盘失败（执行者未注明原因），已保留在队列，下次离开空间或点「立即落盘」重试。",
               batchId: "",
@@ -5947,11 +6131,16 @@ export const Actions = {
           const prev = JSON.parse(existing.payloadJson) as {
             stages?: DeleteLinesStage[];
           };
+          // Readonly stages from a legacy queued op are dropped, not
+          // merged: carrying them into the new payload would either
+          // poison this legitimate deletion at the enqueue guard or,
+          // worse, land a script edit.
           const prevStages = (Array.isArray(prev.stages) ? prev.stages : [])
             .filter(
               (s) =>
                 s &&
                 typeof s.path === "string" &&
+                !isReadonlyScriptPath(s.path) &&
                 typeof s.baseHash === "string" &&
                 typeof s.afterHash === "string" &&
                 Array.isArray(s.items) &&

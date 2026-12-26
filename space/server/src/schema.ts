@@ -209,7 +209,12 @@ export const writeQueue = sqliteTable("write_queue", {
   payloadJson: text("payload_json").notNull().default("{}"),
   payloadHash: text("payload_hash").notNull().default(""),
   summary: text("summary").notNull().default(""),
-  status: text("status", { enum: ["pending", "flushing", "done", "failed"] })
+  // "cancelled" is terminal: readonly script/tool ops found in the
+  // queue are cancelled (never dispatched, never retried) instead of
+  // being written back over the deployed scripts.
+  status: text("status", {
+    enum: ["pending", "flushing", "done", "failed", "cancelled"],
+  })
     .notNull()
     .default("pending"),
   batchId: text("batch_id").notNull().default(""),

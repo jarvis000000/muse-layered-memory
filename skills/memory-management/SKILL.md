@@ -151,7 +151,15 @@ following must be done and verified; report any missing piece as
   directly with the Muse file tools — verify baseHash, back up to
   `~/workspace/memory-tools/backups/`, write, read back, receipt note
   with `backups/<name>.bak`; `errorCode="conflict"` is never
-  force-written).
+  force-written). The permission fallback is L0-whitelist only
+  (MEMORY/IDENTITY/USER/SOUL/AGENTS/HEARTBEAT/TOOLS/
+  PROACTIVE_PREFERENCES + `workspace/system/system_prompt.md`):
+  readonly script/tool files (`~/hooks/scripts/*.sh` incl. `-2`
+  copies, `~/workspace/memory-tools/*.py`, ts-spaces space-copy
+  tools, guard, evidence logs) are NEVER file-tool fallback material
+  and NEVER written back from snapshot content; the server refuses
+  them at enqueue, cancels queued ones pre-dispatch, and rejects
+  ok=true receipts for them.
 - `tools/find_duplicates.py` → `~/workspace/memory-tools/find_duplicates.py`
   (duplicate-candidate scan, script-only).
 - `tools/check_update.py` → `~/workspace/memory-tools/check_update.py`
@@ -204,6 +212,16 @@ Asia/Shanghai):
 
 A hook script file existing in the repo is not registration: verify each
 hook in the platform hook list (enabled, last/next trigger).
+
+**Deployed-script direction is fixed repo→deployed.** Hook/tool scripts
+are only ever synced from repo source to `~/hooks/scripts/` and
+`~/workspace/memory-tools/` (plus the ts-spaces space copy, slug-adapted).
+Never restore or write back a script from space snapshot content, a
+ts-spaces space copy, or a backup — an old snapshot carrying old script
+text is display-only, and writing it back over the deployed copy is the
+recurring drift root cause. When the audit reports deployed-vs-repo
+drift, fix it repo→deployed only; never overwrite the repo with the
+deployed/snapshot version.
 
 ### 3. Guard files and standing rules
 

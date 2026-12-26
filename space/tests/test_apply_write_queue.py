@@ -277,6 +277,72 @@ class ApplyWriteQueueTest(unittest.TestCase):
             self.assertFalse(r["results"][0]["ok"], bad)
         self.assertFalse((self.home / ".ssh").exists())
 
+    def test_readonly_scripts_reject_save_delete_delete_lines(self):
+        # Every deployed executable: the five scheme hooks, their
+        # platform "-2" registration copies, the seven memory-tools,
+        # plus guard/evidence/ts-spaces-copy representatives. Save,
+        # delete and delete-lines must ALL refuse (readonly, never
+        # errorCode=permission — that would invite the file-tool
+        # fallback), leave the file byte-identical and make no backup.
+        hooks = ["side-chat-memory-daily-cleanup",
+                 "memory-architecture-audit",
+                 "memory-pending-push-watch",
+                 "memory-snapshot-daily",
+                 "memory-repo-update-check"]
+        tools = ["memory_audit.py", "apply_write_queue.py",
+                 "collect_memory_snapshot.py", "backup_retention.py",
+                 "find_duplicates.py", "check_update.py",
+                 "evidence_log.py"]
+        rels = ([f"hooks/scripts/{h}.sh" for h in hooks]
+                + [f"hooks/scripts/{h}-2.sh" for h in hooks]
+                + [f"workspace/memory-tools/{t}" for t in tools]
+                + ["hooks/scripts/other-hook.sh",
+                   "workspace/memory-tools/bootstrap.py",
+                   "workspace/ts-spaces/memory-manager/tools/"
+                   "apply_write_queue.py",
+                   "workspace/side-chat-memory-guard/README.md",
+                   "workspace/side-chat-memory-guard/authorized-hashes.txt",
+                   "workspace/side-chat-memory-guard/extra.md",
+                   "memory/evidence-abcdef12.md"])
+        before = "old line\nkeep\n"
+        after = "keep\n"
+        for rel in rels:
+            path = self.home / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(before, encoding="utf8")
+        batches = {
+            "save-file": [
+                {"opId": i + 1, "kind": "save-file", "summary": "s",
+                 "payloadJson": json.dumps(
+                     {"path": f"~/{rel}", "content": "stale snapshot\n",
+                      "baseHash": sha(before),
+                      "newHash": sha("stale snapshot\n")})}
+                for i, rel in enumerate(rels)],
+            "delete-file": [
+                {"opId": i + 1, "kind": "delete-file", "summary": "s",
+                 "payloadJson": {"path": f"~/{rel}",
+                                 "baseHash": sha(before)}}
+                for i, rel in enumerate(rels)],
+            "delete-lines": [
+                delete_lines_op(
+                    [delete_stage(f"~/{rel}", before, after,
+                                  [(1, "old line")])], op_id=i + 1)
+                for i, rel in enumerate(rels)],
+        }
+        for kind, ops in batches.items():
+            code, r = self.run_ops(ops)
+            self.assertEqual(code, 1, (kind, r))
+            self.assertEqual(len(r["results"]), len(rels), kind)
+            for rel, result in zip(rels, r["results"]):
+                self.assertFalse(result["ok"], (kind, rel, result))
+                self.assertIn("只读", result["error"], (kind, rel, result))
+                self.assertNotEqual(result.get("errorCode"), "permission",
+                                    (kind, rel, result))
+            for rel in rels:
+                self.assertEqual((self.home / rel).read_text(
+                    encoding="utf8"), before, (kind, rel))
+            self.assertEqual(self.backups(), [], kind)
+
     def test_symlink_escape_rejected(self):
         (self.home / ".ssh").mkdir()
         secret = self.home / ".ssh/id_ed25519"

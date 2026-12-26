@@ -870,7 +870,7 @@ function WriteQueuePreviewDialog({
           </button>
         </div>
         <p className="px-4 pt-1 text-[13px] text-[var(--dim)]">
-          以下操作已在空间里生效，落盘后写入真实文件；离开空间时也会统一落盘。
+          以下操作已在空间里生效，落盘后写入真实文件；离开空间时也会统一落盘。标「已取消（只读不可落盘）」的是指向执行类脚本/工具文件的操作，已拒绝落盘、不会重试。
           {queue.expectedFlush ? `预计方式：${queue.expectedFlush}。` : ""}
         </p>
         <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-4 py-3">

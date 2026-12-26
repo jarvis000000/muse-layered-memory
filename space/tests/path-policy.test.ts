@@ -351,6 +351,25 @@ describe("custom scope paths in snapshot/file validation", () => {
       expect(normalizeManagedPath(p)).toBe(p);
       expect(isReadonlyScriptPath(p)).toBe(true);
     }
-    expect(isReadonlyScriptPath("~/hooks/scripts/other-hook.sh")).toBe(false);
+    // Readonly判定 is broader than the display inventory (mirrors
+    // apply_write_queue.py is_script_rel): ANY hooks/scripts/*.sh and
+    // ANY memory-tools/*.py is readonly, so a stale queue/snapshot
+    // naming one is refused on every write path — but readonly never
+    // makes it inventoried/openable.
+    expect(isReadonlyScriptPath("~/hooks/scripts/other-hook.sh")).toBe(true);
+    expect(normalizeManagedPath("~/hooks/scripts/other-hook.sh")).toBeNull();
+    expect(
+      isReadonlyScriptPath("~/workspace/memory-tools/bootstrap.py"),
+    ).toBe(true);
+    expect(
+      isReadonlyScriptPath(
+        "~/workspace/ts-spaces/memory-manager/tools/apply_write_queue.py",
+      ),
+    ).toBe(true);
+    expect(
+      isReadonlyScriptPath("~/workspace/side-chat-memory-guard/extra.md"),
+    ).toBe(true);
+    expect(isReadonlyScriptPath("~/memory/evidence-abcdef12.md")).toBe(true);
+    expect(isReadonlyScriptPath("~/memory/topics/a.md")).toBe(false);
   });
 });

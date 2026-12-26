@@ -277,10 +277,20 @@ export function isInventoried(
 
 /**
  * Execution-class script (read-only in the space): everything in
- * SCRIPT_EXTRA plus script extras elsewhere in the inventory (the
- * collector / backup-retention .py tools), i.e. any inventoried
- * .sh/.py. Ordinary memory text stays editable. Custom scope
- * additions are .md-only and can never cover a script/guard path
+ * SCRIPT_EXTRA, ANY hooks/scripts/*.sh (the five scheme hooks, their
+ * platform "-2" registration copies, and any other hook script a
+ * stale queue/snapshot might name), ANY workspace/memory-tools/*.py
+ * tool, .sh/.py under hooks/ or a tools/ directory (the ts-spaces
+ * space-copy tools), the whole side-chat guard directory, and
+ * per-chat evidence logs. This mirrors is_script_rel in
+ * apply_write_queue.py and is deliberately BROADER than the display
+ * inventory: being readonly here never makes a path inventoried
+ * (normalizeManagedPath still rejects non-inventoried scripts), it
+ * only ensures every write path — entry points, the enqueueWriteOp
+ * central guard, flush filtering, receipts, snapshot overlay —
+ * refuses to write these files back over the deployed copies.
+ * Ordinary memory text stays editable. Custom scope additions are
+ * .md-only and can never cover a script/guard path
  * (validateCustomScopeEntry + isCustomScopeMd), so no scope edit
  * makes a script writable.
  */
@@ -289,7 +299,80 @@ export function isReadonlyScriptPath(input: string): boolean {
   if (SCRIPT_EXTRA.includes(rel) || HOOK_SCRIPT_PATTERN.test(rel)) return true;
   // Per-chat evidence logs are script-written流水: display-only.
   if (/^memory\/evidence-[\p{L}\p{N}\p{M}_-]+\.md$/u.test(rel)) return true;
-  return /\.(sh|py)$/.test(rel) && isInventoried(rel);
+  // Guard directory: README + authorized hashes are in SCRIPT_EXTRA,
+  // but no file in the guard zone is ever queue-writable.
+  if (rel.startsWith("workspace/side-chat-memory-guard/")) return true;
+  if (/^hooks\/scripts\/[^/]+\.sh$/.test(rel)) return true;
+  if (
+    /\.(sh|py)$/.test(rel) &&
+    (rel.startsWith("workspace/memory-tools/") ||
+      rel.startsWith("hooks/") ||
+      rel.includes("/tools/") ||
+      isInventoried(rel))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/** Write-queue kinds that name a file target and must never land on
+    a readonly script/tool path. */
+export const READONLY_WRITE_KINDS = new Set([
+  "save-file",
+  "delete-file",
+  "delete-lines",
+]);
+
+/** Owner/agent-facing refusal for a readonly write target. The
+    deploy direction is part of the message on purpose: whoever
+    reads it (UI preview, receipt problem, dispatch summary) is told
+    the only legitimate fix direction. */
+export function readonlyWriteError(targets: string[]): string {
+  return `执行类脚本/工具文件只读，不可通过写队列落盘：${targets.join("、")}（已拒绝/取消，不会重试；部署脚本只能从仓库源码同步到 ~/hooks/scripts 与 ~/workspace/memory-tools，禁止从空间快照、ts-spaces 空间副本或备份回写恢复，审计 drift 修复方向固定 repo→deployed）`;
+}
+
+/**
+ * Readonly targets named by a save/delete/delete-lines payload
+ * (stages/items/files shapes included), plus the dedupeKey fallback
+ * (save-file:<path> / delete-file:<path>) so a missing or malformed
+ * payload cannot hide its target. Empty for other kinds and for
+ * ordinary memory files. Pure: shared by every server write stage
+ * (enqueue guard, flush filter, batch hand-out, receipt validation,
+ * snapshot overlay) so they can never disagree.
+ */
+export function readonlyWriteTargets(
+  kind: string,
+  payload: unknown,
+  dedupeKey = "",
+): string[] {
+  if (!READONLY_WRITE_KINDS.has(kind)) return [];
+  const paths: string[] = [];
+  const add = (v: unknown) => {
+    if (typeof v === "string" && v) paths.push(v);
+  };
+  if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+    const p = payload as Record<string, unknown>;
+    add(p.path);
+    for (const key of ["stages", "items", "files"] as const) {
+      const list = p[key];
+      if (!Array.isArray(list)) continue;
+      for (const entry of list) {
+        if (entry && typeof entry === "object") {
+          add((entry as Record<string, unknown>).path);
+          const items = (entry as Record<string, unknown>).items;
+          if (Array.isArray(items)) {
+            for (const it of items) {
+              if (it && typeof it === "object")
+                add((it as Record<string, unknown>).path);
+            }
+          }
+        }
+      }
+    }
+  }
+  const prefix = `${kind}:`;
+  if (dedupeKey.startsWith(prefix)) add(dedupeKey.slice(prefix.length));
+  return [...new Set(paths.filter((p) => isReadonlyScriptPath(p)))];
 }
 
 /**

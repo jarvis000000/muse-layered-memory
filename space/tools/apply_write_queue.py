@@ -441,6 +441,10 @@ def is_script_rel(rel: str) -> bool:
     # Per-chat evidence logs are script-written流水: never queue-edited.
     if re.match(r"^memory/evidence-[\w-]+\.md$", rel):
         return True
+    # Guard directory: no file in the guard zone is ever writable
+    # (mirrors isReadonlyScriptPath in pathPolicy.ts).
+    if rel.startswith("workspace/side-chat-memory-guard/"):
+        return True
     if rel.startswith("hooks/scripts/") and rel.endswith(".sh"):
         return True
     if rel.endswith((".sh", ".py")) and (

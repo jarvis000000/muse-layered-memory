@@ -2,7 +2,10 @@
 """Memory architecture v3 audit (script-only, zero AI).
 
 Canonical copy: repo tools/memory_audit.py, deployed to
-~/workspace/memory-tools/memory_audit.py.
+~/workspace/memory-tools/memory_audit.py. Deploy direction is fixed
+repo->deployed: drift is fixed by syncing repo source over the
+deployed copy, never by restoring scripts from a space snapshot,
+a ts-spaces space copy or a backup.
 
 Checks:
 - MEMORY.md is a routing index only: size, content-leakage lines,
@@ -279,7 +282,9 @@ def audit(home, repo_dir, now=None):
         elif sha256_file(deployed) != sha256_file(canonical):
             warnings.append(f"deployed file differs from repo: "
                             f"~/{deployed_rel} != {repo_rel} "
-                            "(redeploy or commit the change)")
+                            "(fix repo->deployed: sync the repo source over the "
+                            "deployed copy; never restore scripts from a "
+                            "snapshot, ts-spaces copy or backup)")
     # Hook "-2" registration copies: absence fine, drift warns (a
     # stale copy is what the platform actually runs).
     for deployed_rel, repo_rel in HOOK_VARIANT_PAIRS:
@@ -290,7 +295,9 @@ def audit(home, repo_dir, now=None):
         if canonical.is_file() and sha256_file(deployed) != sha256_file(canonical):
             warnings.append(f"deployed file differs from repo: "
                             f"~/{deployed_rel} != {repo_rel} "
-                            "(redeploy or commit the change)")
+                            "(fix repo->deployed: sync the repo source over the "
+                            "deployed copy; never restore scripts from a "
+                            "snapshot, ts-spaces copy or backup)")
     # ts-spaces fallback copies: checked whenever present, against
     # the repo canonical when available, else against the primary
     # memory-tools deployment of the same tool.
@@ -322,7 +329,8 @@ def audit(home, repo_dir, now=None):
             warnings.append(f"ts-spaces fallback copy differs from "
                             f"{canonical_desc}: ~/{deployed_rel} "
                             "(stale fallback would run old code; "
-                            "redeploy or remove the copy)")
+                            "fix repo->deployed or remove the copy; "
+                            "never restore from snapshot/backup)")
     tools_dir = home / "workspace" / "memory-tools"
     # Private directories (exactly 700): they hold the snapshot,
     # backups and guard state with full memory contents, so any
