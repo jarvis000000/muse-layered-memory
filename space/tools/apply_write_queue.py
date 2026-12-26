@@ -818,15 +818,46 @@ class Applier:
             "entries": entries,
             "updatedAt": utc_now_iso(),
         }
+        target = self.home / "workspace/memory-tools/restriction-whitelist.json"
+        # Anti-wipe guard: an empty/stale space DB once exported count=0
+        # over 78 user-confirmed entries. Refuse a sudden drop (old>0 and
+        # new < old/2) unless the payload explicitly says all=true (the
+        # UI "clear all" action); the old file stays untouched so the
+        # owner can recover instead of silently losing the whitelist.
+        old_bytes = target.read_bytes() if target.is_file() else None
+        old_count = 0
+        if old_bytes:
+            try:
+                old = json.loads(old_bytes.decode("utf8"))
+                if isinstance(old, dict):
+                    if isinstance(old.get("entries"), list):
+                        old_count = len(old["entries"])
+                    elif isinstance(old.get("hashes"), list):
+                        old_count = len(old["hashes"])
+                    elif isinstance(old.get("count"), int):
+                        old_count = old["count"]
+            except (ValueError, UnicodeDecodeError):
+                old_count = 0  # unparseable old file: backup still taken
+        if old_count > 0 and len(entries) * 2 < old_count \
+                and p.get("all") is not True:
+            raise OpError(
+                f"白名单条数骤降（旧 {old_count} 条 → 新 {len(entries)} 条），"
+                "疑似空间 DB 空导出覆盖，已拒绝落盘、旧文件未动；"
+                "确要清空请在界面用「清空全部」（payload all=true）")
         if self.dry_run:
             return f"dry-run：将同步白名单 {len(entries)} 条"
-        target = self.home / "workspace/memory-tools/restriction-whitelist.json"
+        backup_note = ""
+        if old_bytes:
+            backup_name = self.backup(
+                "workspace/memory-tools/restriction-whitelist.json",
+                old_bytes, "pre-edit")
+            backup_note = f"（旧白名单备份 backups/{backup_name}）"
         self.atomic_write(target, (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode())
         back = json.loads(target.read_text(encoding="utf8"))
         if back.get("count") != len(entries) or back.get("hashes") != payload["hashes"] \
                 or len(back.get("entries", [])) != len(entries):
             raise OpError("白名单文件回读验证不一致")
-        return f"白名单已同步 {len(entries)} 条"
+        return f"白名单已同步 {len(entries)} 条{backup_note}"
 
     def op_pending_mirror(self, p):
         ids = p.get("ids", [])

@@ -835,12 +835,20 @@ async function enqueueWriteOp(
         })
         .where(eq(schema.writeQueue.id, existing.id));
     } else {
-      // Identical state already landed once = real file already holds
-      // it; never re-enqueue (otherwise every snapshot store / whitelist
-      // page open would wake AI on leave for a no-op rewrite).
-      const recentDone = rows.find(
-        (r) => r.status === "done" && r.payloadHash === payloadHash,
-      );
+      // Identical state landed within the last 30 minutes = real file
+      // already holds it; skip (otherwise every snapshot store /
+      // whitelist page open would wake AI on leave for a no-op
+      // rewrite). Older done rows must NOT dedupe: a rollback
+      // (add -> remove -> re-add, toggle off -> on) reproduces an old
+      // payload exactly, and swallowing it leaves UI and disk split.
+      // State-type payloads additionally carry a unique
+      // settingId/setAt, so their rollbacks never hash-collide at all.
+      const DEDUPE_WINDOW_MS = 30 * 60 * 1000;
+      const recentDone = rows.find((r) => {
+        if (r.status !== "done" || r.payloadHash !== payloadHash) return false;
+        const doneAt = (r.appliedAt ?? r.updatedAt)?.getTime() ?? 0;
+        return now.getTime() - doneAt < DEDUPE_WINDOW_MS;
+      });
       if (!recentDone) {
         await db.insert(schema.writeQueue).values({
           kind,
@@ -1998,6 +2006,7 @@ const whitelistItemOut = z.object({
  */
 async function enqueueWhitelistSync(
   ctx: Ctx,
+  opts?: { all?: boolean },
 ): Promise<{
   syncOk: boolean;
   syncError: string;
@@ -2023,6 +2032,14 @@ async function enqueueWhitelistSync(
         line: r.lineNo,
         snippet: r.snippet,
       })),
+      // Unique per enqueue (same rollback reason as
+      // evidence-card-setting): add -> remove -> re-add must land.
+      settingId: crypto.randomUUID(),
+      setAt: new Date().toISOString(),
+      // Only the explicit UI "clear all" may wipe a large whitelist;
+      // apply_write_queue.py refuses a sudden count drop otherwise
+      // (empty-DB export guard).
+      ...(opts?.all ? { all: true } : {}),
     },
     summary: `同步限制文案白名单到旁聊钩子文件（共 ${rows.length} 条）`,
   });
@@ -4344,7 +4361,14 @@ export const Actions = {
       const writeQueue = await enqueueWriteOp(ctx, {
         kind: "hook-toggle",
         dedupeKey: `hook-toggle:${args.hookId}`,
-        payload: { hookId: args.hookId, enabled: args.enabled },
+        // settingId/setAt: off -> on rollback must not hash-collide
+        // with the earlier done "on" op and get deduped away.
+        payload: {
+          hookId: args.hookId,
+          enabled: args.enabled,
+          settingId: crypto.randomUUID(),
+          setAt: new Date().toISOString(),
+        },
         summary: `${args.enabled ? "启用" : "停用"}钩子 ${hookName || args.hookId}`,
       });
       return {
@@ -4855,8 +4879,10 @@ export const Actions = {
           .returning({ hash: schema.restrictionWhitelist.hash });
         removed = gone.length;
       }
-      // One queued whitelist-sync op; page patches in place.
-      const sync = await enqueueWhitelistSync(ctx);
+      // One queued whitelist-sync op; page patches in place. An
+      // explicit clear-all carries all=true so the apply-side
+      // anti-wipe guard lets the intentional empty state land.
+      const sync = await enqueueWhitelistSync(ctx, { all: args.all });
       return { ok: true, removed, error: "", ...sync };
     },
   }),

@@ -141,6 +141,58 @@ class ApplyWriteQueueTest(unittest.TestCase):
                      if ".tmp-" in p.name]
         self.assertEqual(leftovers, [])
 
+    def _seed_whitelist(self, n):
+        target = self.home / "workspace/memory-tools/restriction-whitelist.json"
+        entries = [{"hash": f"h{i}", "path": "~/memory/topics/a.md",
+                    "line": i + 1, "snippet": f"line {i}"} for i in range(n)]
+        target.write_text(json.dumps(
+            {"version": 1, "count": n,
+             "hashes": [e["hash"] for e in entries], "entries": entries}),
+            encoding="utf8")
+        return target
+
+    def test_whitelist_sudden_drop_refused_and_old_kept(self):
+        target = self._seed_whitelist(78)
+        before = target.read_text()
+        # empty export (the real wipe) must be refused, old file intact
+        code, r = self.run_ops([{"opId": 1, "kind": "whitelist-sync",
+                                 "payloadJson": {"entries": []}}])
+        self.assertEqual(code, 1, r)
+        self.assertFalse(r["results"][0]["ok"])
+        self.assertIn("骤降", r["results"][0]["error"])
+        self.assertEqual(target.read_text(), before)
+        # drop to under half also refused
+        few = [{"hash": f"h{i}"} for i in range(10)]
+        code, r = self.run_ops([{"opId": 2, "kind": "whitelist-sync",
+                                 "payloadJson": {"entries": few}}])
+        self.assertEqual(code, 1, r)
+        self.assertEqual(target.read_text(), before)
+
+    def test_whitelist_explicit_clear_and_backup(self):
+        target = self._seed_whitelist(78)
+        code, r = self.run_ops([{"opId": 1, "kind": "whitelist-sync",
+                                 "payloadJson": {"entries": [],
+                                                 "all": True}}])
+        self.assertEqual(code, 0, r)
+        self.assertEqual(json.loads(target.read_text())["count"], 0)
+        # old 78-entry file was backed up before the wipe landed
+        wl_backups = [b for b in self.backups()
+                      if "restriction-whitelist" in b]
+        self.assertEqual(len(wl_backups), 1)
+        bak = json.loads((self.home / "workspace/memory-tools/backups"
+                          / wl_backups[0]).read_text())
+        self.assertEqual(bak["count"], 78)
+        self.assertIn("backups/", r["results"][0]["note"])
+
+    def test_whitelist_normal_sync_backs_up_old(self):
+        self._seed_whitelist(4)
+        entries = [{"hash": f"h{i}"} for i in range(5)]
+        code, r = self.run_ops([{"opId": 1, "kind": "whitelist-sync",
+                                 "payloadJson": {"entries": entries}}])
+        self.assertEqual(code, 0, r)
+        self.assertEqual(len([b for b in self.backups()
+                              if "restriction-whitelist" in b]), 1)
+
     def test_delete_backups_keeps_batch_new(self):
         target = self.home / "memory/topics/a.md"
         target.write_text("old\n", encoding="utf8")

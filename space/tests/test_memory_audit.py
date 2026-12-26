@@ -72,6 +72,31 @@ class AuditHealthTest(unittest.TestCase):
         self.assertTrue(any("restriction-whitelist.json absent" in n
                             for n in notes))
 
+    def test_zero_whitelist_with_scan_exclusions_warns(self):
+        # count=0 (fixture) + scan log showing past exclusions = wipe alarm
+        logs = self.home / "hooks/logs"
+        logs.mkdir(parents=True)
+        (logs / "side-chat-memory-daily-cleanup.jsonl").write_text(
+            json.dumps({"outcome": "silent",
+                        "payload": {"excluded_whitelist": 78}}) + "\n")
+        warnings, _ = audit_mod.audit(self.home, self.home / "no-repo")
+        self.assertTrue(any("count=0" in w and "excluded_whitelist=78" in w
+                            for w in warnings), warnings)
+
+    def test_zero_whitelist_with_backup_entries_warns(self):
+        backups = self.home / "workspace/memory-tools/backups"
+        backups.mkdir(parents=True)
+        (backups / "workspace__memory-tools__restriction-whitelist.json"
+         ".20261226-000000-000001.pre-edit.bak").write_text(json.dumps(
+            {"count": 78, "entries": [{"hash": "h"}] * 78}))
+        warnings, _ = audit_mod.audit(self.home, self.home / "no-repo")
+        self.assertTrue(any("count=0" in w and "78 entries" in w
+                            for w in warnings), warnings)
+
+    def test_zero_whitelist_without_history_is_quiet(self):
+        warnings, _ = audit_mod.audit(self.home, self.home / "no-repo")
+        self.assertEqual(warnings, [])
+
     def test_unparseable_whitelist_still_warns(self):
         (self.home / "workspace/memory-tools"
          / "restriction-whitelist.json").write_text("{broken")

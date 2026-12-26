@@ -23,7 +23,9 @@ Checks:
   freshness (~/workspace/memory-tools/memory-snapshot.json
   capturedAt within 26 hours); restriction-whitelist.json parses
   when present (absent = note only, no whitelist synced yet is not
-  a warning; present but unparseable still warns);
+  a warning; present but unparseable still warns; count=0 while scan
+  logs show excluded_whitelist>0 or a backup holds entries warns —
+  an empty export may have wiped the confirmed whitelist);
   pending-push.json parses; inventory-scope.json /
   evidence-card.json parse with version=1 (and list/bool payloads)
   when present — absent is note only (static inventory / default
@@ -235,7 +237,68 @@ def audit(home, repo_dir, now=None):
                      "synced yet; not a warning)")
     else:
         try:
-            json.loads(whitelist.read_text(encoding="utf8"))
+            wl = json.loads(whitelist.read_text(encoding="utf8"))
+            wl_count = None
+            if isinstance(wl, dict):
+                if isinstance(wl.get("entries"), list):
+                    wl_count = len(wl["entries"])
+                elif isinstance(wl.get("hashes"), list):
+                    wl_count = len(wl["hashes"])
+                elif isinstance(wl.get("count"), int):
+                    wl_count = wl["count"]
+            if wl_count == 0:
+                # Mutation alarm: count=0 while scan history shows
+                # whitelist exclusions (or a pre-wipe backup holds
+                # entries) means an empty export likely overwrote the
+                # user-confirmed whitelist — warn instead of passing.
+                evidence = []
+                log_file = (home / "hooks/logs"
+                            / "side-chat-memory-daily-cleanup.jsonl")
+                try:
+                    for line in log_file.read_text(
+                            encoding="utf8").splitlines()[-200:]:
+                        if '"excluded_whitelist"' in line:
+                            try:
+                                rec = json.loads(line)
+                            except ValueError:
+                                continue
+                            payload = rec.get("payload") or rec
+                            if isinstance(payload, str):
+                                try:
+                                    payload = json.loads(payload)
+                                except ValueError:
+                                    payload = {}
+                            n = payload.get("excluded_whitelist") \
+                                if isinstance(payload, dict) else None
+                            if isinstance(n, int) and n > 0:
+                                evidence.append(
+                                    f"scan log excluded_whitelist={n}")
+                                break
+                except OSError:
+                    pass
+                backup_dir = tools_dir / "backups"
+                try:
+                    for bak in sorted(backup_dir.glob(
+                            "*restriction-whitelist*.bak")):
+                        try:
+                            old = json.loads(bak.read_text(encoding="utf8"))
+                        except (ValueError, OSError):
+                            continue
+                        n = len(old.get("entries") or old.get("hashes")
+                                or []) if isinstance(old, dict) else 0
+                        if n > 0:
+                            evidence.append(
+                                f"backup {bak.name} holds {n} entries")
+                            break
+                except OSError:
+                    pass
+                if evidence:
+                    warnings.append(
+                        "restriction-whitelist.json count=0 but "
+                        + "; ".join(evidence)
+                        + " — whitelist may have been wiped by an empty "
+                        "export; re-scan and restore before the next "
+                        "side-chat cleanup run")
         except (ValueError, OSError) as e:
             warnings.append(f"restriction-whitelist.json unparseable: {e}")
     pending = tools_dir / "pending-push.json"
