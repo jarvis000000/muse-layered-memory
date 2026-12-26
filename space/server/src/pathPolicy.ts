@@ -522,7 +522,7 @@ export interface CustomScopeEntry {
 
 const SECRET_SEGMENTS = new Set([".ssh", ".aws", ".gnupg", ".netrc"]);
 const SECRET_NAME_RE =
-  /(^\.env($|\.)|credentials|secret|\.(pem|key)$|^id_(rsa|ed25519|ecdsa|dsa)($|\.))/i;
+  /(^\.env($|\.)|credentials?|secret|token|password|passwd|\.(pem|key)$|^id_(rsa|ed25519|ecdsa|dsa)($|\.))/i;
 
 /** Script/guard read-only directory zones (mirrors
     SCOPE_FORBIDDEN_DIRS in collect_memory_snapshot.py /

@@ -28,7 +28,7 @@ L3 每日流水（搜索召回）     ~/memory/YYYY-MM-DD.md
 
 管理层：
   「记忆管理」空间（全栈 web artifact）  面板型文件管理 + 弹窗唤醒 Muse + 定时任务管理 + 「关于」更新卡片
-  进空间即最新：每小时脚本采集 + 变更预推送（>5 分钟节流）+ 打开时快照 >30 分钟自动同步（零 AI 特权通道导入、失败唤醒推送兜底）；无变化零 AI
+  进空间即最新：每小时脚本兜底采集 + 每分钟指纹检测、变化纯脚本采集更新快照文件（不唤醒 AI）+ 打开时快照 >30 分钟自动同步（只映射导入已采集文件，失败唤醒推送兜底）；无变化不采集
 ```
 
 三条核心原则：
@@ -139,11 +139,12 @@ L3 每日流水（搜索召回）     ~/memory/YYYY-MM-DD.md
 
 | 场景 | 打开文件 |
 |---|---|
-| 记忆架构规范、写入/读取流程、审计规则 | `~/memory/topics/memory-architecture.md` |
+| 记忆架构规范、写入/读取流程、审计规则、记忆管理空间（空间一节） | `~/memory/topics/memory-architecture.md` |
 | 旁聊默认不记忆：钩子机制与清理历史 | `~/memory/topics/side-chat-no-memory.md` |
 | 每日流水（当天事件与来源） | `~/memory/YYYY-MM-DD.md`（按日期打开） |
-| 记忆管理空间 | 见 `~/memory/topics/memory-architecture.md` 的空间一节 |
 ```
+
+注意上表每个文件只出现一次：记忆管理空间不单独再路由一行，它是 `memory-architecture.md` 的一节——同一文件在 MEMORY.md 路由两次会被审计告警（§1.3）。模板来源：本节即唯一模板原文，仓库里没有单独的 MEMORY.md 模板文件，部署时从这里复制后按用户实际主题增删分组，不要从某个已部署用户的 MEMORY.md 照抄分组。
 
 ### 2.2 写入 ~/AGENTS.md 的核心规则（英文原文，可直接粘贴）
 
@@ -165,14 +166,45 @@ Full design: `~/memory/topics/memory-architecture.md` — open it before changin
 
 ### 2.3 旁聊默认不记忆规则（写入 ~/AGENTS.md，标记 side-chat-no-memory:v1）
 
-要点（部署时写全，标记字符串必须存在，清理脚本靠它检测规则是否丢失）：
+下面是可整段粘贴进 `~/AGENTS.md` 的原文（标记字符串 `side-chat-no-memory:v1` 必须保留，清理脚本靠它检测规则是否丢失；粘贴前备份 AGENTS.md、经用户同意合并，不整文件覆盖）：
 
-- 所有个人旁聊默认不写入 `~/MEMORY.md`、`~/memory/*.md`（daily）、topics、`~/USER.md`、proactivity 偏好或任何跨聊记忆（可选扩展层同样适用）；用户不必再逐个旁聊声明。
-- 唯一例外：用户在该旁聊（或主聊天针对具体内容）明确授权命名的范围；授权只覆盖命名内容，不跨旁聊、不延及后续内容；沉默/含糊不算授权。
-- 旁聊任务自身的工作文件（交付物、脚本、任务状态）可创建，但不是记忆，不得在其他聊天当作记住的事实读回。
-- 不在每个旁聊开头宣布此规则，静默执行，用户问起才确认。
-- 每日兜底：钩子 `side-chat-memory-daily-cleanup` 纯脚本扫描疑似未授权旁聊记忆，有候选才唤醒核实清理，报告只记数量与位置。
-- 停止条件：用户叫停时删除本节、停用/移除钩子、更新管理页面并确认。
+```markdown
+## Side chats: no memory by default + daily cleanup (side-chat-no-memory:v1)
+
+- All personal side chats are no-memory by default: do not write side-chat content into `~/MEMORY.md`, `~/memory/*.md` (daily), `~/memory/topics/`, `~/USER.md`, proactivity preferences, or any cross-chat memory (optional extension layers included). The user does not need to declare this in each side chat.
+- Sole exception: content the user explicitly authorizes by name in that side chat (or in the main chat for specific content). Authorization covers only the named scope; it does not cross side chats and does not extend to later content. Silence or ambiguity is not authorization.
+- A side chat task's own working files (deliverables, scripts, task state) may be created, but they are not memory and must not be read back in other chats as remembered facts.
+- Do not announce this rule at the start of each side chat; apply it silently and confirm only when asked.
+- Daily backstop: hook `side-chat-memory-daily-cleanup` scans by script only for suspected unauthorized side-chat memory and wakes Muse only when there are candidates; reports carry counts and file locations only, never the cleaned content.
+- Stop condition: when the user says stop, remove this section, disable/remove the hook, update the automation management page, and confirm.
+```
+
+### 2.4 主题文件模板（L2，来源 §1.4）
+
+仓库里没有单独的主题模板文件；唯一来源是 §1.4 规范，部署时复制下面骨架、按主题删节（五节按需省略），不要照抄别人的主题清单或内容：
+
+```markdown
+# <主题名>
+
+> 打开触发：<什么场景打开本文件>。最近整理：<YYYY-MM-DD>。索引：`~/MEMORY.md`「<分组>」路由到本文件。
+
+## 当前状态
+<只留最新版，整段替换；易变数据带核实日期>
+
+## 规则与偏好
+- <规则>（来源：<YYYY-MM-DD> 用户明确要求/实测）
+
+## 历史记录
+- <YYYY-MM-DD> <事件；纠正加更正说明，不删痕迹>
+
+## 文件与入口
+- <工作区文件/脚本/空间入口；行动前读最新文件，不凭本节快照>
+
+## 待核实
+- <未证实项，标明缺什么证据>
+```
+
+新建主题文件的同批动作：文件落 `~/memory/topics/<slug>.md` + MEMORY.md 加且只加一条路由行（§1.3）；从旧 MEMORY.md 迁出的原文逐字保留在该文件「原始完整记录」节。
 
 ## 3. 定时任务与脚本（原文）
 
@@ -237,6 +269,66 @@ Full design: `~/memory/topics/memory-architecture.md` — open it before changin
 
 快照钩子优先用 `~/workspace/memory-tools/` 的采集器/保留脚本，旧部署的 `~/workspace/ts-spaces/memory-manager/tools/` 副本仅作 fallback；老部署升级迁移：先把七脚本更新到 memory-tools 并实测，再删或同步 ts-spaces 旧副本——审计会校验 ts-spaces 副本哈希，漂移告警，不要留旧副本遮蔽新脚本。
 
+七脚本部署后逐个验证（安全命令，已实测；`--home` 指向临时空目录的命令不碰真实数据）：
+
+```bash
+python3 ~/workspace/memory-tools/memory_audit.py --help          # 退出 0；正式验收在 §5 最后一步跑无参版
+python3 ~/workspace/memory-tools/collect_memory_snapshot.py --help
+python3 ~/workspace/memory-tools/backup_retention.py --dry-run    # 只报告不删，输出一行 JSON
+printf '{"ops":[]}' > /tmp/ops-verify.json
+MEMORY_WRITE_QUEUE_TOKEN=verify-only python3 ~/workspace/memory-tools/apply_write_queue.py --batch verify --ops /tmp/ops-verify.json --dry-run --home /tmp/mm-verify-home
+python3 -m py_compile ~/workspace/memory-tools/find_duplicates.py # 注意：该脚本无 --help，直接运行即全量扫描，不要拿 --help 验证
+python3 ~/workspace/memory-tools/check_update.py --help
+python3 ~/workspace/memory-tools/evidence_log.py list             # 输出 JSON 文件清单
+```
+
+### 3.6 钩子注册表（5 个钩子的 id / 间隔 / 完整 prompt / dry-run）
+
+注册时每个钩子都要齐四样：`id`、脚本整文件复制到 `~/hooks/scripts/<id>.sh`、`poll_interval_secs`、下面对应的完整 prompt（唤醒后做什么全写在 prompt 里，payload 只带类型/文件/行号/哈希/计数，不带记忆原文）。下表间隔与超时取自现部署口径；prompt 按现行方案口径整理——旧部署里若残留引用已废止 action/旧 slug 的 prompt（如更新检查旧版的 `recordRepoUpdate`、「拉取更新」按钮），不要照抄，以本节为准。
+
+| id | poll_interval_secs | script_timeout_secs | 正式时刻（Asia/Shanghai） | 脚本原文 |
+|---|---|---|---|---|
+| `side-chat-memory-daily-cleanup` | 3600 | 300 | 每天 00:30 后首轮 | `space/hooks/side-chat-memory-daily-cleanup.sh` |
+| `memory-architecture-audit` | 3600 | 300 | 每天 01:10 后首轮 | `space/hooks/memory-architecture-audit.sh` |
+| `memory-pending-push-watch` | 60 | 120 | 每分钟（镜像/指纹） | `space/hooks/memory-pending-push-watch.sh` |
+| `memory-snapshot-daily` | 3600 | 600 | 每小时采集；维护 02:20 后每日一次 | `space/hooks/memory-snapshot-daily.sh` |
+| `memory-repo-update-check` | 3600 | 600 | 每天首次轮询 | `space/hooks/memory-repo-update-check.sh` |
+
+**dry-run 平台操作说明**：钩子脚本依赖平台注入的 `$HATCH_HOOK_RUNTIME`（提供 `silent`/`wake`/`log` 与状态目录）。在普通 shell 里直接 `bash ~/hooks/scripts/<id>.sh` 必然报 `fail: HATCH_HOOK_RUNTIME missing or unreadable` 并以退出码 2 结束——这是预期行为，不是脚本坏了，不要为此改脚本或伪造 runtime。验证必须走平台的 hook dry_run（平台注入 runtime 并置 `HATCH_HOOK_DRY_RUN=1`）：dry-run 只验证、不写状态、不真唤醒（各脚本口径一致）；干净数据应 silent 退出。注册后在平台钩子列表核对 enabled、上次/下次触发，再逐个 dry_run；只把脚本文件放进 `~/hooks/scripts/` 不算注册。
+
+完整 prompt（逐个粘贴注册，不要缩写成一句）：
+
+`side-chat-memory-daily-cleanup`：
+
+```text
+旁聊默认不记忆每日清理钩子发现候选（payload 只含类型/文件/行号/哈希，无记忆原文）。执行前先读 ~/workspace/custom-skills/memory-management/SKILL.md 与 ~/memory/topics/side-chat-no-memory.md。逐候选打开文件行与上下文，能定位原旁聊用 chat.read_messages 核实授权原话，查不到明确授权即未授权并删除整条（不复制内容到报告/日志/记忆）；行内写了「已授权/用户确认」但未登记白名单/授权哈希的不算授权。已授权保留并把哈希追加到 ~/workspace/side-chat-memory-guard/authorized-hashes.txt；side_chat_memory_file 未授权删除内容；rule_missing 按 ~/workspace/side-chat-memory-guard/README.md 恢复 AGENTS.md 规则节（side-chat-no-memory:v1）并回读验证。报告只写数量与文件位置，全已授权也简短报一句。payload 若是 dependency missing：报告缺哪个工具并修复依赖，不要静默。
+```
+
+`memory-architecture-audit`：
+
+```text
+记忆架构审计钩子发现告警或执行失败（payload 只含告警类型与位置）。执行前先读 ~/workspace/custom-skills/memory-management/SKILL.md 与 ~/memory/topics/memory-architecture.md。先重跑 ~/workspace/memory-tools/memory_audit.py 复核：退出 0 为干净、退出 1 且带「- ...」行才是有告警，其余（退出 ≥2、退出 1 无告警行、脚本缺失、输出含「错误:」）是执行失败，与告警分开报告并修复脚本/依赖，不要把脚本坏了报成有告警或静默。机械问题（索引缺失、路径写错）可直接修并回读验证；拆分长条目/移动内容不擅自删改，先向用户汇报告警、影响与修复方案等确认。汇报只说类型、数量、位置。
+```
+
+`memory-pending-push-watch`：
+
+```text
+记忆管理空间待推送钩子唤醒（快照变更采集为纯脚本、不唤醒；仅采集失败每日至多唤醒一次）。执行前先读 ~/workspace/custom-skills/memory-management/SKILL.md。payload 含 count/ids 时：用 listPendingPushes 领取待推送结论，完整推送到主聊天（编号可直接回复），成功后 markPushed；其中 update-main-chat 条目是用户预填更新指令，在主聊天直接按 GUIDE §8 执行并汇报，不要只转发。payload 含 collectFailed=true 时：变更触发的纯脚本采集失败，核查采集器并手动重跑验证快照文件更新，无法修复向用户报告；正常变更采集不唤醒、不会收到 memoryChanged 成功 payload。mirrorState 自愈（镜像缺失/损坏/超 24 小时）时：用 listPendingPushes 重新同步镜像并推送队列项。不要用 AI 定时轮询替代本钩子。
+```
+
+`memory-snapshot-daily`：
+
+```text
+记忆快照采集钩子失败（payload 只含日期与错误摘要；成功时本钩子静默、不会唤醒）。执行前先读 ~/workspace/custom-skills/memory-management/SKILL.md。核查采集脚本（优先 ~/workspace/memory-tools/collect_memory_snapshot.py）与 ~/workspace/memory-tools/memory-snapshot.json 状态，修复可修复的问题并手动重跑采集验证快照文件数 >0、权限 600；备份保留默认关只报告，payload 里的保留报告不要当成已删除。无法修复时向用户报告失败原因与影响，不要把空快照或旧快照说成成功。
+```
+
+`memory-repo-update-check`：
+
+```text
+记忆方案仓库 jarvis000000/muse-layered-memory 更新检查钩子唤醒（payload 含 local/remote SHA 或缺失状态）。只比对本地与远端是否不同：不同即有更新，向用户报告本地/远端版本并提示去空间「关于」点「去主聊天更新」或在主聊天确认更新；绝不自动拉取/合并/部署，用户确认后才按 GUIDE §8 在主聊天执行（备份本地改动、保留本地修改、不覆盖记忆数据、重写版本戳）。payload 为 deploy stamp missing 时：按 GUIDE §5 第 0 步补写版本戳，不要误报有更新。payload 为 check_update.py missing 或 dependency missing 时：重新部署缺失脚本/修复依赖并验证，不要每天重复报告。无法判定（无网络）时脚本本应静默记录，若被唤醒如实说明原因，不要报成有更新或已是最新。
+```
+
+
 ---
 
 ## 4. 「记忆管理」空间规格（最终版，含全部 UI 迭代结论）
@@ -247,7 +339,7 @@ Full design: `~/memory/topics/memory-architecture.md` — open it before changin
 
 - **空间运行时通常读不到 home 目录文件**。不要假设页面能直接读 `~/MEMORY.md`；实测第一版因此返回 0 个文件且误报刷新成功。
 - 正确模式：**Muse 推送快照**。Muse 采集真实数据（文件清单/内容/大小/修改时间、审计输出、钩子触发记录）经 `saveSnapshot` action 写入空间存储；页面读快照并显示快照时间。空数据快照必须被拒绝。
-- 刷新机制：钩子 `memory-snapshot-daily` 每小时纯脚本正式采集快照（维护每日 02:20 后）到 `~/workspace/memory-tools/memory-snapshot.json`（原子写；采集器不盘点该文件本身，避免递归）；空间 `refreshMemory`（页面「同步快照」`mode=manual`；`mode=auto` 预留给外部定时调用方——客户端与钩子默认都不调用它、没有内置每日定时器，被调用时强制检查写队列落盘；不要再设一个只重读快照的「刷新」按钮）优先零 AI 增量导入该文件（只传 contentHash 变化文件，打开着的页面原地热合并）。**导入失败不静默（P0-2）**：失败原因持久化为总览 `refreshError` 明示，且 `mode=auto` 与 `mode=manual` 都唤醒 Muse 采集推送兜底（已有采集任务在跑不重复唤醒），任务记录可见；旧口径「每日自动刷新失败静默、快照悄悄变旧」已废止。兜底采集优先用 26 小时内且非空的脚本快照文件，缺失/过期/为空才重跑采集器；`saveSnapshot` 返回失败不得声称刷新成功。**零 AI 导入已实现（特权通道）**：空间运行时本身是隔离沙箱、读不到真实 home 文件，但服务端特权通道 `readCollectedSnapshot` 只读白名单路径 `~/workspace/memory-tools/memory-snapshot.json`（realpath/大小/路径校验），按 contentHash 增量导入、只传变化文件，导入成功零 AI。导入失败不静默：失败原因持久化 `refreshError` 明示，`mode=auto` 与 `mode=manual` 都唤醒 Muse 采集推送兜底（任务记录可见）。快照里已不在盘点范围的条目（例如刚删除的自定义盘点条目）导入时过滤并计数报告，不整份拒绝；删除的自定义条目在空间校验侧保留 7 天窗口，存量快照不失效。成本：无变化零 AI；兜底唤醒为一轮短任务（读一个 JSON + 一次动作调用 + 汇总，量级约数万 token、数分钟内，随快照大小浮动，这是估算不是实测计费）。采集本身是每小时纯脚本零 AI。
+- 刷新机制（点击同步=主动采集真实数据）：待推送钩子每分钟指纹检测记忆文件，变化即纯脚本重采 `~/workspace/memory-tools/memory-snapshot.json`（不唤醒 AI）；快照钩子每小时兜底正式采集（维护每日 02:20 后）。所以指纹快照基本就是最新真实数据。空间 `refreshMemory`（页面「同步快照」`mode=manual`；`mode=auto` 预留给外部定时调用方——客户端与钩子默认都不调用它、没有内置每日定时器，被调用时强制检查写队列落盘）唤醒 Muse 核对指纹快照新鲜度：`capturedAt` 在 5 分钟内、files 非空且无更新的记忆文件时直接 `saveSnapshot` 映射导入；跟不上、超过 5 分钟、不存在或为空时当场运行采集器重采真实数据再导入。已有同步任务在跑不重复唤醒，任务记录可见（每条会话「查看详情」逐轮看输入/输出摘要/时间/状态）。同步进行中总览显示「正在同步最新记忆…」提示条，任务结束自动消失（成功短暂显示「同步完成」后关闭）；同步没能启动/失败时原因持久化为 `refreshError` 明示、可手动关闭，不静默。`saveSnapshot` 返回失败不得声称刷新成功。快照里已不在盘点范围的条目导入时过滤并计数报告，不整份拒绝；删除的自定义条目在空间校验侧保留 7 天窗口。成本：指纹采集纯脚本零 AI；点击同步一轮短任务（核对新鲜度+一次动作调用+汇总，量级约数万 token、数分钟内，随快照大小浮动，这是估算不是实测计费）。
 - 读取失败明确报错，**不得把空数据报告为刷新成功或审计无告警**。
 - 编辑保存与只读口径（统一口径，全文以此为准）：**记忆文本可编辑；执行类脚本只读展示、不可保存，修改走宿主机/运维通道**（脚本包括 .py/.sh/.js/.ts 等会被钩子、审计、采集或落盘实际执行的文件；system_prompt.md 等文本快照仍可编辑并标注可能被运行时恢复）。`saveFile` 先把内容存入空间快照并入**写队列**（见下），真实落盘前自动备份到 `~/workspace/memory-tools/backups/`（备份名保留 Unicode 原名 + 微秒后缀防同秒覆盖）；快照中标记 `readonly`（脚本）或 `truncated`（超大截断）的文件，`saveFile` 直接拒绝保存。
 - **路径白名单三层 + 静态盘点清单三边一致**（任一层拒绝即不落盘）：①服务端 `pathPolicy.ts`——只接受静态盘点清单内的路径，拒绝 `..`、绝对路径与密钥类路径（`~/.ssh`、`.env`、`*secret*`、`*.pem`/`*.key` 等读写都拦截）；②快照采集器 `collect_memory_snapshot.py`——镜像同一静态清单，只发出清单内路径（清单外条目导入时被过滤计数、不整份拒绝，采集器仍先过滤），密钥凭据永不进快照；③落盘执行脚本 `apply_write_queue.py`——同一清单 + 落盘前 realpath 校验（解析后仍须落在 home 管理范围内且与词法路径一致，防符号链接越界）。**路由盘点口径**：`MEMORY.md` 路由指向静态清单外的路径时，该文件不收录、不进快照、空间内不可见也不可写（不是报错、更不是自动扩清单）；要收录新类别必须同批改三边清单（pathPolicy / 采集器 / 落盘脚本）并补测试，三边不一致即视为 bug。因此「唯一不纳入的是密钥」是旧口径，现口径是：密钥凭据 + 静态清单外路径都不纳入，盘点范围面板逐条列明。
@@ -300,7 +392,7 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 | `checkUpdate` | 唤醒 Muse 运行 `check_update.py` 检查更新并回写；只检查，绝不拉取/合并/部署 |
 | `requestMainChatUpdate` | 「去主聊天更新」：把预填更新指令经待推送队列转交主聊天执行（§8），返回提示词供复制兜底；无更新/无法判定时拒绝 |
 | `saveUpdateCheckResult` | 更新检查回写（runId+sessionId+token 校验，12 分钟过期；规范字段 version/commit/deployedAt/source；无法判定时 updateAvailable 传 null 并写明原因） |
-| `refreshMemory` | 同步记忆快照：零 AI 增量导入每小时脚本采集；导入失败持久化 refreshError 并唤醒兜底（auto/manual 都不静默）；auto 预留外部定时调用方（客户端/钩子默认不调用、无内置每日定时器），被调用时强制检查写队列落盘，manual 只落滞留超 2 分钟的 |
+| `refreshMemory` | 同步快照（点击=主动采集真实数据）：唤醒 Muse 核对指纹快照新鲜度，跟得上直接映射导入、跟不上或超 5 分钟当场重采再导入；提示条随任务结束自动消失，失败持久化 refreshError 可手动关闭；auto 预留外部定时调用方（默认无调用方），被调用时强制检查写队列落盘，manual 只落滞留超 2 分钟的 |
 
 ### 4.2 管理范围（自动发现）
 
@@ -369,23 +461,50 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 - 5 个钩子各一张卡（旁聊清理、架构审计、待推送检查、快照采集、每日更新检查 memory-repo-update-check，见 §3.4）：启用状态、触发方式（每小时轮询+每天正式扫时间）、脚本路径、相关文件、上次自动触发时间、上次正式扫描时间与结果、下次预计正式扫描、最近约 30 条触发记录（区分自动轮询/正式扫描/手动 dry-run，实时读日志生成不写死，Asia/Shanghai 显示）。
 - 启停开关记录意愿并入写队列落盘到钩子定义（`setHookDesired`），生效前显示待生效，不假装已生效；「关于」卡片（本地/远端版本、「检查更新」与有更新时的「去主聊天更新」按钮）与定时任务同区呈现，空间只检查与转交指令、永不直接拉取（理由见 §3.4）。
 
+
+### 4.9 空间 slug、构建路径与 SDK（复刻必读）
+
+- **slug 必须就是 `memory-manager`**。源码里该 slug 在运行代码中共 49 处硬编码（`space/tools/collect_memory_snapshot.py` 18 处、`space/tools/apply_write_queue.py` 10 处、`space/server/src/pathPolicy.ts` 9 处、`space/server/src/privileged.ts` 6 处、`tools/memory_audit.py` 4 处、`space/server/src/actions.ts` 1 处、`space/hooks/memory-snapshot-daily.sh` 1 处），另有 `space/space.json` 的 `slug`、`space/package.json` 的包名与测试里的引用。它们大多是 `~/workspace/ts-spaces/memory-manager/tools/...` 形式的已部署空间路径：平台把空间源码部署到 `~/workspace/ts-spaces/<slug>/`，slug 不是 `memory-manager` 时这些路径全部指空，快照 fallback、盘点清单、审计哈希校验会一起失效。**不要**只改 `space.json` 就换 slug；真要换 slug 必须把上述全部硬编码 + 测试 + 本指南引用同批替换并重跑全部测试，那是改代码的工程，不是部署选项。skill 里的 `<your-space-slug>` 占位同理，部署定版值就是 `memory-manager`（替换时机见 §5）。
+- **构建路径只有平台流水线**：把 `space/` 源码交给 Muse 平台的空间构建/更新流水线（建造者按 `space/space.json`：`slug=memory-manager`、`runtime=typescript`、`platformVersion=33`、`entry=client/dist/index.html`），由平台装依赖、构建 client（`space/client/build.mjs` 只是转调 SDK 的 `buildClient()`，打包配置归 SDK 所有）并部署 server actions。**不要**把在本机 shell 里跑 `bun run build` 当部署步骤：`space/package.json` 里虽有 `build`/`build:client`/`build:server` 脚本定义，但 client 产物只能由平台流水线构建发布，本机手动 build 不会把空间上线，缺 SDK 时还会直接失败。本地可跑的只有检查类命令：`bun run typecheck`（client+server 类型检查）与 `bun run test` / `python3 -m unittest discover -s space/tests`（需先在宿主机装好依赖）。
+- **SDK 版本与来源**：`space/package.json` 依赖 `@hatch/space-sdk` 写的是宿主机绝对路径 `file:/opt/hatch/skills/spaces/ts-runtime/dist/space-sdk.tgz`，没有 semver 版本号；该 tarball 内的实际版本为 **0.21.1**（宿主机现行版，`space/bun.lock` 记录其 sha512 完整性哈希）。也就是说 SDK 只存在于 Muse 宿主机、版本随宿主机走，公开 CI 与他人机器装不上（CI 对 install/typecheck/build 容错跳过并打 warning，见文末「构建可复现」）。复刻时不要去 npm 找同名包替代；构建后把平台实际用的 SDK 版本记进部署记录，SDK 大版本变化时先跑 typecheck+测试再更新空间。
+
+### 4.10 token 用途绑定与平台鉴权假设
+
+空间里所有 token 都是**单用途、短时、绑定的回执凭据**，不是账号凭据、不能跨用途复用：
+
+| token | 绑定对象 | 用途 | 时效 |
+|---|---|---|---|
+| 任务回写 token（`saveTaskResult`/`saveSnapshot`/`saveUpdateCheckResult`） | 单个 runId（+sessionId） | 被唤醒的 Muse 把结果写回该次运行 | 12 分钟，超时/停止后清空，迟到回写拒绝 |
+| 写队列 token（`getWriteQueueBatch`/`saveWriteQueueResult`，经 `MEMORY_WRITE_QUEUE_TOKEN` 环境变量喂落盘脚本） | 单个 batchId | 取本批 ops + 逐项回执；脚本侧只要求非空、归属在服务端校验 | 12 分钟 |
+| 图片预览 token（`saveImagePreview`） | 单个图片 path 的待送记录 | 被唤醒的 Muse 送回该图字节 | 12 分钟 |
+
+平台鉴权假设（部署成立的前提，任一不成立都要停下来核对、不要绕）：①空间 action 只对空间 owner 与平台派发的被唤醒任务开放，`isOwner(ctx)` 判定的 viewer 身份由平台注入、客户端不可伪造；非 owner 调用 `saveSnapshot` 等写动作时还必须带一个正在运行的 run 的 token。②特权通道（`readCollectedSnapshot` 等 privileged handler）由平台以受限权限执行，只读白名单路径。③钩子 runtime（`$HATCH_HOOK_RUNTIME` 的 `wake`/`silent`）由平台注入，脚本本身没有唤醒权限。④能在本机以用户身份跑 shell 的人已在信任边界内（见 §4.1 威胁模型），token 防的是队列/回写通道的事故与伪造，不是防本机 shell 用户——所以 token 只走环境变量/派发消息、绝不进 argv、日志与记忆文件。
+
+### 4.11 密钥排除的确切口径（与实现一致）
+
+三边实现（`pathPolicy.ts` / `collect_memory_snapshot.py` / `apply_write_queue.py`）共用同一套密钥判定，逐路径段检查（大小写不敏感）：段名恰为 `.ssh`、`.aws`、`.gnupg`、`.netrc` 之一，或段名匹配正则 `(^\.env($|\.)|credentials?|secret|token|password|passwd|\.(pem|key)$|^id_(rsa|ed25519|ecdsa|dsa)($|\.))`。也就是说文件名/目录名任一段含 `token`、`password`、`passwd`、`secret`、`credential`/`credentials`，或为 `.env`/`.env.*`、`*.pem`/`*.key`、`id_rsa`/`id_ed25519`/`id_ecdsa`/`id_dsa`（含后缀变体），即命中——不采集、不可读、不可写、不可加入自定义盘点范围，静态清单与用户 added 范围都绕不过（判定在清单之前），密钥命名文件的备份也不进快照清单。例：`notes/api-token.md`、`config/db-password.yaml` 永不进快照。
+
+边界也要说清：判定只看路径名、不扫文件内容。名字普通的文件（如 `memory/topics/notes.md`）里若粘了 token/密码原文，仍会按记忆文本采集——秘密永不写入记忆文件（§1.5），部署验收时向用户明说，不要把文件名排除说成内容级脱敏。
+
+### 4.12 快照范围口径（快照到底含什么）
+
+快照 = 静态盘点清单（`pathPolicy.ts` 与采集器镜像一致）∩ 实际存在的文件，再叠加用户盘点范围（`inventory-scope.json` 的 added/removed，缺失或损坏时回落静态默认并在快照 `inventoryScope` 元数据里注明来源）。默认清单包括：L0/L1（`MEMORY.md`、IDENTITY/USER/SOUL/AGENTS/TOOLS、系统提示词快照）、`memory/topics|people|groups|materials/*.md`、每日流水与证据流水、`docs/**/*.md`、`dreams/**/*.md`、自定义技能/目标定义、5 个钩子的定义/日志与部分状态、七个工具脚本与 ts-spaces 工具副本（只读）、守卫 README/授权哈希、配置与状态类文件、Hermes 记忆（有才收）。快照同时带审计结果、钩子触发记录、备份清单与盘点范围元数据。**不含**：快照文件本身（防递归）、密钥判定命中的路径（§4.11）、静态清单外路径（哪怕 MEMORY.md 路由指向它）、自定义范围里被 removed 的默认项。单文件超内容上限（采集器 `CONTENT_CAP`）以 `truncated` 截断带入且不可编辑；整份快照上限 2000 文件/8MB（§4.1）。自定义 added 只能是 home 内 .md 文件/目录，通配符、隐藏段、脚本/守卫区、密钥路径一律拒绝。**收窄口径**：`config/`、钩子定义/日志/状态（`hooks/definitions|logs|state/`）、`workspace/cron.d/` 与 `user/voice_lifecycle.json` 只带元数据（路径/大小/hash/时间，content 为空、truncated 标记），全文不进快照——这些文件最容易粘 token/密码；超 90 天每日流水同样只带元数据；这两类文件的备份也只带元数据、密钥命名备份整条不列。钩子脚本与 memory-tools 脚本是规范代码、仍全文只读展示。
+
 ---
 
 ## 5. 给复用者 Muse 的建造指令（可直接粘贴）
 
-> **先说清一个实测坑：只建空间不算部署完成。** 本仓库的 skill、钩子脚本、审计程序都是文件和说明，没有任何自安装机制；用 `space/` 源码建出空间，不会自动安装 `memory-management` skill，不会自动注册/启用 5 个钩子（旁聊清理、架构审计、待推送检查、快照采集、每日更新检查），不会部署七个工具脚本，也不会把规则写进 `AGENTS.md`。如果用户只说「创建一个记忆空间」，得到的是一个空间壳子：唤醒整理引用的 skill 路径不存在、定时任务卡后面没有钩子、快照采集不会自己跑，却很容易误以为部署完了。部署必须走完下面第 0 步加四步，且以 §6 验收清单为完成门：skill 未装、钩子未注册启用并 dry-run 验证、审计未通过、规则未进 `AGENTS.md`，任何一项缺失都不许报告部署完成，只能报告「空间已建、方案未装完」并列出缺项。
+> **先说清一个实测坑：只建空间不算部署完成。** 本仓库的 skill、钩子脚本、审计程序都是文件和说明，没有任何自安装机制；用 `space/` 源码建出空间，不会自动安装 `memory-management` skill，不会自动注册/启用 5 个钩子（旁聊清理、架构审计、待推送检查、快照采集、每日更新检查），不会部署七个工具脚本，也不会把规则写进 `AGENTS.md`。如果用户只说「创建一个记忆空间」，得到的是一个空间壳子：唤醒整理引用的 skill 路径不存在、定时任务卡后面没有钩子、快照采集不会自己跑，却很容易误以为部署完了。部署必须走完下面第 0 步加五步，且以 §6 验收清单为完成门：skill 未装、钩子未注册启用并 dry-run 验证、审计未通过、规则未进 `AGENTS.md`，任何一项缺失都不许报告部署完成，只能报告「空间已建、方案未装完」并列出缺项。
 
 ```text
-请按附件《Muse 通用分层记忆方案》为我部署整套记忆系统，先做第 0 步再分四步，每步实测验证再汇报。方案是通用的，不要预设我的业务：主题划分按我实际的生活与工作来，可选层（人物页等）我没需求就不要建。
+请按附件《Muse 通用分层记忆方案》为我部署整套记忆系统，先做第 0 步再分五步，每步实测验证再汇报，审计验收放最后一步。方案是通用的，不要预设我的业务：主题划分按我实际的生活与工作来，可选层（人物页等）我没需求就不要建。空间 slug 必须用 memory-manager（源码 49 处硬编码，见 §4.9），不要自创 slug。
 
-0. 取得方案源码并写版本戳：从 https://github.com/jarvis000000/muse-layered-memory 下载归档（github.com/jarvis000000/muse-layered-memory 的 archive，无需 GitHub 账号、无需克隆；有克隆也可以）到临时目录校验完整；查远端 main SHA（git ls-remote 或 GitHub API）；把 memory-management skill 装到 ~/workspace/custom-skills/memory-management/SKILL.md；部署完成后原子写版本戳 ~/workspace/memory-tools/scheme-version.json，格式固定 {"version":1,"commit":"<远端 SHA>","deployedAt":"<当前 ISO8601 时间>","source":"archive"}（克隆部署写 "clone"）。旧格式版本戳（SHA 写在 version 字段等）能被兼容读取，下次部署/更新时按规范格式重写迁移。以后更新只比对本地与远端是否不同：不同则空间「关于」显示有更新，点「去主聊天更新」携带提示词到主聊天，由 Muse 拉取合并、保证本地修改不变（§8）。
-1. 整理记忆：盘点 MEMORY.md、memory/topics、每日流水、L0 文件与现有记忆相关任务；备份原 MEMORY.md；把正文按主题合并迁入主题文件（无归属的按我的实际主题新建），MEMORY.md 改成纯路由索引（只写什么场景打开哪个文件）；同步 AGENTS.md 核心规则、memory/topics/memory-architecture.md 规范；部署审计程序 memory_audit.py 并实跑通过；同时把七脚本部署到 ~/workspace/memory-tools/ 并逐个实测可运行：memory_audit.py（仓库 tools/memory_audit.py 整文件部署）、space/tools/collect_memory_snapshot.py、space/tools/backup_retention.py、space/tools/apply_write_queue.py（落盘三步链：getWriteQueueBatch 取 ops→mktemp 600 临时文件→MEMORY_WRITE_QUEUE_TOKEN 环境变量喂脚本 --ops→回执）、tools/find_duplicates.py、tools/check_update.py、tools/evidence_log.py。
-2. 部署守卫：创建旁聊默认不记忆规则（AGENTS.md 含 side-chat-no-memory:v1 标记与分层核心规则）、守卫 README 与授权哈希文件、5 个钩子（脚本整文件复制仓库 space/hooks/*.sh 到 ~/hooks/scripts/ 后注册启用：side-chat-memory-daily-cleanup 00:30 后正式扫、memory-architecture-audit 01:10 后正式扫、memory-pending-push-watch 每分钟、memory-snapshot-daily 每小时采集（维护 02:20 后每日一次）、memory-repo-update-check 每天首次轮询只比对不同且永不自动拉取）；逐个 dry-run 测试后启用，报告上次/下次触发。时刻均为 Asia/Shanghai。
-3. 创建「记忆管理」全栈空间：严格按方案 §4 规格——面板型文件管理、左侧独立卡导航（分类从我的 MEMORY.md 路由自动生成）、双搜索框同时过滤列表、详情子页与返回栈、编辑/预览互斥单按钮、唤醒弹窗对话（新建聊天/历史记录2行摘要/恢复对话/路径可点击跳转）、定时任务管理区（含每日更新检查）、「方案内置管理」的「关于」卡片（本地/远端版本、「检查更新」与有更新时「去主聊天更新」按钮）、容器内滚动、小圆角紧凑布局。数据层用 Muse 推送快照模式（空间运行时读不到 home 文件时），空数据拒绝、失败明确报错；每小时快照钩子 + 变更预推送 + 打开自动同步（零 AI 特权通道增量导入优先，失败唤醒推送兜底且不静默）。
-4. 证据规矩：此后一切记忆写入/修改/删除的汇报必须给证据——每个变更文件的完整路径+行号+所写关键原句，删除给复查结果；只说「记好了」不算完成（skill 的 Evidence rule 同口径）。证据展示：正文只留结论，证据经 `evidence_log.py append` 写进本对话证据流水，汇报附一张原生导航卡片直达该文件（见下「证据流水与导航卡片」），不以大段 Markdown 铺正文。验收：调用空间 getOverview 实测返回真实文件数与钩子记录（不要只听建造者自测）；实测打开文件、全文检索、保存备份；把空间入口发我，并请我亲自点击验证界面手感（探针非用户身份进不了页面）。
-
-**证据流水与导航卡片（强制，脚本化）**：证据不靠 LLM 手拼格式。汇报前运行 `python3 ~/workspace/memory-tools/evidence_log.py append --chat-id <本对话 id> --chat-title "<本会话标题>" --request "<用户请求原句>" --evidence "<完整路径:行号 — 关键原句>"`（多条重复 `--evidence`，删除给复查结果；`--chat-title` 必传），脚本把证据追加进本对话流水 `~/memory/evidence-<chat-id 前 8 位>.md`：两层标题——文件顶部一级标题「# 记忆证据 · <会话标题>」（每次 append 更新，会话改名自动同步；不传则保留已有标题，默认「# 记忆证据（本对话）」），最新节置顶，节标题「## YYYY-MM-DD HH:MM <请求第一句前 20 字>」，输出 JSON `{file, title, count}`。汇报正文只留结论，附一张原生导航卡片（`ui.create_navigation_widget`，target `memory.item`，path 为证据文件去掉 `~/`）：标题「记忆证据（N 条）」，副标题为节标题，点开直达本机证据文件（非空间快照、无同步落后；一对话一文件、历史逐节保留，不逐次生成新文件）。锚点/行号跳转客户端不支持（路径带 `#锚点` 甚至不渲染），故最新置顶、旧节往下翻。禁止旧方案：HTML iframe 折叠卡片（展开后高度不恢复、绝对定位被裁）、Markdown `<details>`/剧透（网页端不收起）。空间「关于」区证据开关控制是否附卡片：汇报前读 `~/workspace/memory-tools/evidence-card.json`，`enabled=true` 或文件缺失=附导航卡片，`enabled=false`=一行简版证据（仍经脚本 append）。清理：每日清理钩子纯脚本跑 `evidence_log.py cleanup --days 7` 删过期流水（零 AI）；会话已删的流水靠唤醒时 Muse 传 `--keep-chat-ids <现存会话 id 列表>` 对照删除（空 keep 列表与 `--days <1` 拒绝执行；孤儿删除需 mtime 满 1 天宽限、单次上限 50 个最旧优先并报告剩余，前缀碰撞保守保留并报告）。证据流水纳入盘点范围只读展示（`memory/evidence-*.md`「记忆证据流水」），单文件超 200KB 截断最旧节。
-
+0. 先查 SHA、再按 SHA 下载源码（顺序不能反，避免下载途中 main 移动导致版本戳与源码对不上）：先查远端 main 的完整 SHA——`git ls-remote https://github.com/jarvis000000/muse-layered-memory.git refs/heads/main`，无 git 时用 GitHub API `https://api.github.com/repos/jarvis000000/muse-layered-memory/commits/main` 取 sha 字段；记下这个 SHA。然后下载该 SHA 的归档（无需 GitHub 账号、无需克隆）：`curl -fL -o /tmp/muse-layered-memory-<SHA>.tar.gz https://github.com/jarvis000000/muse-layered-memory/archive/<SHA>.tar.gz`。校验：`tar -tzf` 能完整列出、顶层目录是 `muse-layered-memory-<SHA>/`、且 GUIDE.zh-CN.md、space/space.json、skills/memory-management/SKILL.md、space/hooks/ 五个 .sh、tools/ 与 space/tools/ 七脚本都在；任一缺失就停下报告，不要拿残缺源码继续。源码去向：解压到 ~/workspace/muse-layered-memory-<SHA 前 12 位>/ 作为本次部署的只读参考源码保留（更新比对与审计哈希校验都以它为准，不要解压进记忆目录、不要与记忆数据混放）；若我已有克隆 ~/workspace/muse-layered-memory，则以克隆 HEAD 为准并确认它与上面 SHA 的关系。最后在源码目录跑只读盘点 `python3 tools/bootstrap.py`，把已就位/待办清单发我确认再动手（它不改任何文件）。
+1. 整理记忆：盘点 MEMORY.md、memory/topics、每日流水、L0 文件与现有记忆相关任务；备份原 MEMORY.md；把正文按主题合并迁入主题文件（无归属的按我的实际主题新建，骨架用 §2.4）；MEMORY.md 改成纯路由索引（模板 §2.1，每文件只路由一次）；把 §2.2 核心规则与 §2.3 旁聊规则原文合并进 AGENTS.md（改前备份、经我同意，不整文件覆盖）；建 memory/topics/memory-architecture.md 规范与 side-chat-no-memory.md。此时不要跑审计验收——钩子与空间还没装，审计的部署健康检查必然告警；可以先跑一次看架构类告警作参考，但不以退出码判定成败。
+2. 部署七脚本到 ~/workspace/memory-tools/（memory_audit.py、find_duplicates.py、check_update.py、evidence_log.py 来自仓库 tools/；collect_memory_snapshot.py、backup_retention.py、apply_write_queue.py 来自 space/tools/，全部整文件复制），按 §3.5 的七条安全验证命令逐个实测（find_duplicates.py 无 --help、只做 py_compile，不要直接运行验证）。
+3. 部署守卫与钩子：建 ~/workspace/side-chat-memory-guard/README.md 与 authorized-hashes.txt；5 个钩子按 §3.6 注册表逐个注册启用——脚本整文件复制到 ~/hooks/scripts/<id>.sh、poll_interval_secs 与完整 prompt 照表粘贴；逐个走平台 hook dry_run 验证（普通 shell 直跑报 HATCH_HOOK_RUNTIME missing 是预期、不是故障，不要改脚本）；在平台钩子列表核对 enabled 与上次/下次触发。时刻均为 Asia/Shanghai。
+4. 创建「记忆管理」空间：slug 固定 memory-manager，经平台空间构建流水线用 space/ 源码构建（不要在本机跑 bun run build 当部署，client 只能平台构建，见 §4.9），规格严格按 §4。建好后做首次手动同步快照，确认空间显示真实文件数（点击同步主动采集真实数据：核对指纹快照新鲜度、跟不上当场重采，失败明示不静默）；把快照范围与密钥排除口径（§4.11/§4.12）向我说明，尤其密钥命名文件排除与「判定只看路径名不扫内容」这一条。
+5. 收尾与验收（顺序固定，审计最后）：空间建好、slug 确定为 memory-manager 之后，才把 skill 装到 ~/workspace/custom-skills/memory-management/SKILL.md 并把其中 <your-space-slug> 占位替换为 memory-manager（提前替换会与实际空间对不上；多处 slug 必须一致）；原子写版本戳 ~/workspace/memory-tools/scheme-version.json，格式 {"version":1,"commit":"<第 0 步查到的 SHA>","deployedAt":"<当前 ISO8601 时间>","source":"archive"}（克隆部署写 "clone"，commit 写克隆 HEAD）；再跑一次 `python3 tools/bootstrap.py` 对照待办清零；最后跑审计验收 `python3 ~/workspace/memory-tools/memory_audit.py` 要求退出码 0，并按 §6 清单逐项实测（getOverview 真实数据、落盘链一笔含 L0 文件工具兜底、关于卡片版本与版本戳一致）；把空间入口发我，请我亲自点击验证。证据规矩此后生效：记忆写入汇报给文件路径+行号+关键原句，经 evidence_log.py 入本对话流水并附导航卡片（见下）。
 ```
 
 建造空间时给建造者的补充数据要求：把真实文件清单（分组、路径、大小、修改时间）、5 个钩子的启用状态/脚本路径/上次自动触发/上次正式扫描与结果（读日志核实，Asia/Shanghai）写进建造要求，明确「以本机实时读取为准，不要编造」。
@@ -397,13 +516,13 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 - [ ] MEMORY.md 纯索引 <4000 字，审计脚本退出码 0，主题全部被路由。
 - [ ] AGENTS.md 含分层核心规则（逐层加载/不重复索引、证据规则、证据流水+导航卡片）与 side-chat-no-memory:v1 标记（`tools/bootstrap.py` 逐项盘点，缺项只报告、经同意备份后合并，不整文件覆盖）。
 - [ ] `memory-management` skill 已安装到 `~/workspace/custom-skills/memory-management/SKILL.md` 且能被加载（空间唤醒派发引用此路径，未装则整理/审计协议不存在）。只建空间、未装 skill = 未部署完成。
-- [ ] 全部钩子已注册并启用（旁聊清理、架构审计、每日更新检查，以及空间依赖的待推送检查、每日快照采集），dry-run 正常，日志有自动轮询与正式扫描记录，载荷不含记忆原文。钩子脚本文件存在于仓库不等于已注册启用，必须在平台钩子列表里实测到。
+- [ ] 全部钩子已按 §3.6 注册表注册并启用（id/间隔/完整 prompt 齐全），平台 dry_run 正常（shell 直跑报 HATCH_HOOK_RUNTIME missing 是预期，不算验证），日志有自动轮询与正式扫描记录，载荷不含记忆原文。钩子脚本文件存在于仓库不等于已注册启用，必须在平台钩子列表里实测到。空间 slug 为 `memory-manager`、经平台流水线构建（§4.9）；skill 的 slug 占位已在空间建好后替换为 `memory-manager`；bootstrap 待办清零；审计验收是最后跑的且退出码 0。
 - [ ] 空间 getOverview 返回真实数据（文件数、审计、钩子时间与日志一致），非空、非误报成功；分类与该用户实际层一致，无空分类、无业务预设。
 - [ ] 文件点击进详情、编辑保存回原文件且有备份、system_prompt 等记忆文本可编辑且标注可能被恢复、执行类脚本只读不可保存、密钥路径读写被拒；备份卡能列出真实备份，预览/恢复/删除/清空经确认后真实生效且列表刷新。
 - [ ] 双搜索框同时生效且真过滤列表；正文命中标记与详情高亮定位正常。
 - [ ] 弹窗对话：新建聊天、历史 2 行摘要、恢复对话、回复路径点击跳转、返回栈逐级返回；会话口径实测——同一对话框连发 3 次历史只 +1、统计按会话数、详情与恢复含全部 3 轮，新建聊天再发才再 +1；指代追问实测——先确立指代对象再发只含指代词的追问（含恢复旧会话后发送），回复应正确承接上文，证明派发带上下文而非只恢复 UI。
 - [ ] 滚动都在容器内；左侧卡片层级清楚；无方形激活外框；详情默认只有编辑按钮，脏退出有确认。
-- [ ] 每小时快照钩子与自动刷新存在且启用；手动同步后快照时间更新；模拟导入失败时总览显示 refreshError 且有兜底采集任务（auto/manual 都不静默）。
+- [ ] 每小时快照钩子与自动刷新存在且启用；手动同步后快照时间更新、提示条自动消失；模拟同步失败时总览显示 refreshError 且可手动关闭（auto/manual 都不静默）。
 - [ ] 七脚本已部署到 `~/workspace/memory-tools/` 且逐个可运行：`memory_audit.py`、`collect_memory_snapshot.py`、`backup_retention.py`、`apply_write_queue.py`、`find_duplicates.py`、`check_update.py`、`evidence_log.py`（ts-spaces 旧副本已删或同版，审计无漂移告警）。
 - [ ] 落盘链实测：保存一文件后离开空间，派发走 getWriteQueueBatch 取 ops→临时文件→`apply_write_queue.py --ops`→saveWriteQueueResult 回执，note 含 `backups/<name>.bak`；新建/恢复已删除文件 note 含「新建」；no-op 明说 no-op；滞留超 2 分钟的操作被轮询落盘、外部定时调用 refreshMemory(mode=auto) 时强制落盘（默认无此调用方）；超时口径 12 分钟；另测一笔 L0 受保护文件（如 TOOLS.md）保存落盘：脚本 permission 回执后文件工具兜底成功、真实文件已改、备份在 backups/、队列归零。
 - [ ] 5 个钩子全部注册启用并 dry-run 通过（清理 00:30/审计 01:10/待推送每分钟/快照每小时/更新检查每天首次轮询，Asia/Shanghai）；「关于」卡片 getAbout 显示本地/远端版本，checkUpdate 只比对不同并回写规范字段，有更新时显示「有更新」+「去主聊天更新」（转交预填指令、空间永不自动拉取）；check_update 的 inconclusive/needs_deploy_stamp 如实呈现、不误报更新。
@@ -428,7 +547,7 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 9. 授权正则否定词优先：`用户[^，。；]*授权` 会匹配「用户未授权」，否定词（未授权/没有授权/未经授权）必须最先检查并直接判未授权；状态文件字段进 Python 一律走 sys.argv 传参，禁止字符串拼接进 `python3 -c` 代码。
 10. 历史/统计按每次发送计数、恢复只恢复单条 → 以 session_id 为基准建模：发送是会话下的轮次，历史与统计按会话，恢复恢复整段会话。
 11. 落盘只靠离开事件 → 页面被杀/keepalive 丢失时队列永远滞留；滞留超 2 分钟轮询落盘兜底（refreshMemory mode=auto 预留外部定时调用、默认无调用方，被调用时强制落盘）。自动刷新导入失败静默 → 快照悄悄变旧；失败必须持久化显示并唤醒兜底。回执 note 不校验 → 假成功；note 契约（backups/<name>.bak / 新建标记 / no-op 文案）服务端校验，缺失按失败重试。恢复已删除文件用 sha256("") 当 base → 与空文件混淆被拒重建；base 必须是「不存在」（baseHash="" + 标记）。删重复行用「全文无此行」校验 → 副本语义下假失败/假成功；按出现次数回读计数。路由指向静态清单外还以为会收录 → 三边清单（pathPolicy/采集器/落盘脚本）不一致或清单外一律不收，扩清单三边同批改。check_update 读旧 origin/main、做祖先/分叉判定、或把 inconclusive/needs_deploy_stamp 报成有更新/已最新 → 都是误报；只比对不同，无法判定就明说。空间按钮直接 pull → 沙箱无凭据、绕过本地改动备份；按钮只转交预填指令到主聊天，按 §8 执行。L0 常驻文件（root 所有）指望落盘脚本写 → Operation not permitted、队列反复重试；脚本回执 errorCode=permission，派发改走文件工具直接落盘（备份+回读+note 契约不变），冲突 errorCode=conflict 永不强写。备份保留默认自动删 → 删用户备份成静默默认；默认关只报告，opt-in 显式启用才删。`*.tsbuildinfo` 已 gitignore 且本地未跟踪，但远端若已有旧副本，快照式推送不支持删除文件——远端删除需单独操作（有删除权限的凭据/网页端），不要以为本地 untrack 就等于远端没了。
-12. 只建空间就以为部署完成 → 仓库文件不会自安装：skill、钩子、审计脚本、AGENTS 规则都是独立部署步骤，空间建好只是第 0 步加四步之一；以 §6 清单为完成门，缺项只许报告「空间已建、方案未装完」。
+12. 只建空间就以为部署完成 → 仓库文件不会自安装：skill、钩子、审计脚本、AGENTS 规则都是独立部署步骤，空间建好只是第 0 步加五步之一；以 §6 清单为完成门，缺项只许报告「空间已建、方案未装完」。
 
 ---
 
@@ -440,7 +559,7 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 
 1. **复核**：运行 `python3 ~/workspace/memory-tools/check_update.py` 确认本地与远端仍不同并记下本地/远端 SHA；已相同只报告已是最新并结束；无法判定（无网络/远端不可达）如实报告停手。缺版本戳先按 §5 第 0 步补写再比对。
 2. **备份本地改动**：动手前完整备份——克隆的未提交改动另存 patch/拷贝、本地独有提交记 SHA 并建备份分支或 bundle；将被覆盖的已部署文件（`~/workspace/memory-tools/` 七脚本、钩子脚本、skill、空间源码）先备份到备份目录并列明位置。备份失败停手报告，绝不直接丢弃本地改动。
-3. **拉取并引入新内容、保证本地修改不变**：有本地克隆就 `fetch` 后 merge 远端 main（不用 rebase 改写本地历史，绝不 `reset --hard`/`checkout` 硬盖、绝不 force push）；冲突逐个解，本地部署相关改动（部署配置、本地适配、slug 替换、三边契约一致性）保留本地版并逐项报告保留了什么、远端改动如何兼容。无本地克隆就下载远端归档（https://github.com/jarvis000000/muse-layered-memory/archive/<远端SHA>.tar.gz）到临时目录校验完整后增量部署：被覆盖文件先备份、检测到的本地改动默认保留不覆盖并逐项报告。
+3. **拉取并引入新内容、保证本地修改不变**：有本地克隆就 `fetch` 后 merge 远端 main（不用 rebase 改写本地历史，绝不 `reset --hard`/`checkout` 硬盖、绝不 force push）；冲突逐个解，本地部署相关改动（部署配置、本地适配、slug 替换、三边契约一致性）保留本地版并逐项报告保留了什么、远端改动如何兼容。无本地克隆就按复核步已固定的远端 SHA 下载归档（`curl -fL -o /tmp/muse-layered-memory-<远端SHA>.tar.gz https://github.com/jarvis000000/muse-layered-memory/archive/<远端SHA>.tar.gz`，不要下载 `archive/main.tar.gz` 再事后查 SHA，竞态会让版本戳与源码对不上）到临时目录，`tar -tzf` 校验顶层目录 `muse-layered-memory-<远端SHA>/` 与关键文件齐全后增量部署，源码保留在 `~/workspace/muse-layered-memory-<SHA 前 12 位>/` 作参考：被覆盖文件先备份、检测到的本地改动默认保留不覆盖并逐项报告。
 4. **增量部署（只部署变更部分）**：工具脚本同步到 `~/workspace/memory-tools/`（ts-spaces 旧副本同批更新或删除，防遮蔽）；钩子脚本同步到 `~/hooks/scripts/` 并确认注册/启用状态不变（新钩子要注册启用 + dry-run）；skill 同步到 `~/workspace/custom-skills/memory-management/SKILL.md` 并保留本地 slug 替换；空间源码同步到已部署空间副本（保留本地 slug/名称替换）并按平台方式重建/更新空间；`AGENTS.md` 规则变更只合并规则段、不整文件覆盖用户自己的规则。未变更的部分不重装、不重启。
 5. **不覆盖记忆数据**：部署只动代码/脚本/钩子/skill/指南，绝不覆盖 `~/MEMORY.md`、`~/memory/**`、L0 文件、备份目录、白名单/授权哈希/基线、盘点范围与证据开关等用户数据与状态；指南模板与用户实际文件冲突时以用户文件为准、只报告差异。
 6. **更新版本戳**：部署成功后原子写 `~/workspace/memory-tools/scheme-version.json`，格式固定 `{"version":1,"commit":"<远端SHA>","deployedAt":"<当前 ISO8601 时间>","source":"clone 或 archive（按实际来源）"}`；旧格式版本戳就此迁移为规范格式。
@@ -450,14 +569,14 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 
 ### 空间源码与 skill 复用
 
-仓库 `space/` 为记忆管理空间脱敏源码（个人示例、称呼、日期已替换为通用占位；时区口径固定 Asia/Shanghai 展示/UTC 存储），`skills/memory-management/SKILL.md` 为配套 skill。复用步骤：1) 把 skill 复制到 `~/workspace/custom-skills/memory-management/SKILL.md`（空间 slug 在 skill 里是可配置占位，替换为自己空间的 slug）；2) 按本指南建分层文件与守则；3) 用 `space/` 源码建空间（替换为自己的 slug；钩子时刻与时区口径固定：Asia/Shanghai 墙钟、UTC 存储），或按 §4 规格让 Muse 重建；4) 部署 5 个钩子（仓库 `space/hooks/*.sh` 整文件复制、注册启用、逐个 dry-run）；5) 把七脚本部署到 `~/workspace/memory-tools/`：`memory_audit.py`（仓库 `tools/memory_audit.py`）、`collect_memory_snapshot.py`、`backup_retention.py`、`apply_write_queue.py`、`find_duplicates.py`、`check_update.py`、`evidence_log.py`，逐个实测可运行；6) 确认空间「方案内置管理」的「关于」卡片（本地/远端版本+「检查更新」/有更新时「去主聊天更新」按钮）与定时任务列表含每日更新检查，并按 §5 第 0 步写规范版本戳；7) 证据规矩生效：记忆写入汇报给文件路径+行号+关键原句。装好后任何聊天说整理/审计/记录/激活记忆都会先加载 skill 按协议执行。新用户先跑只读盘点 `python3 tools/bootstrap.py` 看已就位/待办（它不改任何文件）；空间建好后必须做**首次手动同步快照**（零 AI 特权通道增量导入优先、失败唤醒采集推送兜底，确认空间显示真实文件数才算通）；验收落盘链时专测一笔 L0 文件（如 TOOLS.md）走文件工具兜底。
+仓库 `space/` 为记忆管理空间脱敏源码（个人示例、称呼、日期已替换为通用占位；时区口径固定 Asia/Shanghai 展示/UTC 存储），`skills/memory-management/SKILL.md` 为配套 skill。复用步骤按 §5 步序走（先查 SHA 再下载归档、bootstrap 盘点、整理记忆、七脚本验证、§3.6 注册表注册钩子并平台 dry_run、平台流水线以 slug `memory-manager` 建空间、空间建好后才装 skill 并替换 slug 占位、写版本戳、审计验收放最后）；slug 不是可配置项，49 处硬编码见 §4.9，不要自创 slug。装好后任何聊天说整理/审计/记录/激活记忆都会先加载 skill 按协议执行。空间建好后必须做**首次手动同步快照**（点击同步主动采集真实数据、确认空间显示真实文件数才算通）；验收落盘链时专测一笔 L0 文件（如 TOOLS.md）走文件工具兜底。
 
 
 ## 构建可复现与工程化
 
 - 依赖锁定：`space/bun.lock` 已随仓库提交（在 Muse 宿主机上 `cd space && bun install --lockfile-only` 生成）；换机/更新依赖后重新生成并同批提交。注意 lockfile 里 `@hatch/space-sdk` 一条记录的是宿主机绝对路径（见下），其余依赖版本由 lockfile 锁定。
-- `@hatch/space-sdk` 绝对路径依赖：`space/package.json` 里是 `file:/opt/hatch/skills/spaces/ts-runtime/dist/space-sdk.tgz`，只在 Muse 宿主机上存在，公开 CI 与他人机器上装不上。替换办法（二选一，不要把大文件擅自 vendor 进仓库前先确认体积与授权）：①vendored——把 tarball 放到仓库内如 `space/vendor/space-sdk.tgz`，依赖改相对路径 `file:./vendor/space-sdk.tgz`，并在 CI 恢复真实 install/typecheck/build；②相对路径指向本机 SDK 拷贝——把 tarball 拷到克隆旁固定位置，依赖改 `file:../space-sdk.tgz` 之类相对路径。改完重跑 `bun install --lockfile-only` 更新 lockfile。
-- 常用脚本（`space/package.json`）：`bun run typecheck` = 对 client 与 server 两套 tsconfig 跑 `tsc --noEmit`（只查类型不产出）；`bun run build` = 构建 server actions + client；`bun run test` = `bun test tests/`（pathPolicy 行为单测 import 服务端模块，actions/client/privileged 以源码钉子覆盖）。
+- `@hatch/space-sdk` 绝对路径依赖：`space/package.json` 里是 `file:/opt/hatch/skills/spaces/ts-runtime/dist/space-sdk.tgz`（无 semver；tarball 内实际版本 0.21.1，lockfile 记其 sha512，见 §4.9），只在 Muse 宿主机上存在，公开 CI 与他人机器上装不上。替换办法（二选一，不要把大文件擅自 vendor 进仓库前先确认体积与授权）：①vendored——把 tarball 放到仓库内如 `space/vendor/space-sdk.tgz`，依赖改相对路径 `file:./vendor/space-sdk.tgz`，并在 CI 恢复真实 install/typecheck/build；②相对路径指向本机 SDK 拷贝——把 tarball 拷到克隆旁固定位置，依赖改 `file:../space-sdk.tgz` 之类相对路径。改完重跑 `bun install --lockfile-only` 更新 lockfile。
+- 常用脚本（`space/package.json`）：`bun run typecheck` = 对 client 与 server 两套 tsconfig 跑 `tsc --noEmit`（只查类型不产出）；`bun run test` = `bun test tests/`（pathPolicy 行为单测 import 服务端模块，actions/client/privileged 以源码钉子覆盖）。`build`/`build:client`/`build:server` 脚本定义虽在 package.json 里，但**不是部署命令**：client 只能由平台空间流水线构建发布（§4.9），本机跑 build 不上线、缺 SDK 还会失败，不要写进部署/更新步骤。
 - CI：`.github/workflows/ci.yml` 已在本地仓库存在，跑 Python unittest（`space/tests`，无 py 测试时跳过并明示）、shipped Python 工具语法检查、TS 单测；install/typecheck/build 在 SDK tarball 不可用的环境里容错跳过并打 warning（不是假绿），宿主机或 vendored 后自动真跑。注意：推送 `.github/workflows/` 下文件可能受 workflow 权限限制（token 无 workflow scope 时远端拒绝该文件），文件在本地存在不等于 CI 已在远端运行——推送后必须到远端 Actions 确认有真实 run 才能宣称 CI 生效；被拒时保留本地文件，改用有 workflow 权限的凭据或网页端提交，不要删文件假装没这回事。
 - 已提交的构建产物已取消跟踪：`.tsbuildinfo.*` 用 `git rm --cached` 只取消跟踪不删本地文件，根 `.gitignore` 覆盖 `node_modules/`、`.bun-cache/`、`dist/`、`*.tsbuildinfo`，tsbuildinfo 不跟踪（本地生成文件，勿提交）；`space/server/.generated/` 是构建生成物（可重建）已入 `.gitignore`，但存量文件仍被 git 跟踪，待构建流水线能在 CI 重建后再 `git rm --cached` 取消跟踪。
 - `space/client/src/App.tsx` 体量拆分评估（后置，不强拆）：单文件数千行，含面板/详情/备份/白名单/弹窗等全部视图与大量共享状态（导航栈、热合并、写队列补丁）。强拆需先抽共享 hooks 与类型、逐视图迁移并逐项回归移动端与热更新行为，风险与收益不成比例；结论是后置——待下一次大改 UI 时按视图分文件（panel/detail/backup/whitelist/dialog）顺带拆，本轮只做小改（flush 去重、只读口径文案）。
@@ -487,4 +606,4 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 
 - 系统提示词与安全分类：平台内部文件纳入扫描盘点只读，限制扫描覆盖。
 
-刷新策略（进空间即最新）：快照钩子每小时纯脚本正式采集（零 AI，备份保留/日志轮转仍每日 02:20 后）；待推送钩子每分钟指纹检测记忆文件变化，无变化静默零 AI，有变化且距上次预推送 >5 分钟才唤醒 Muse 采集推送（节流合并）；打开空间时快照超过 30 分钟自动同步（零 AI 特权通道导入优先、失败唤醒推送兜底，同窗口不重复触发），页面显示「正在同步最新记忆…」并原地热更新。成本：无变化零 AI，有变化才唤醒一次短任务。
+刷新策略（进空间即最新）：待推送钩子每分钟指纹检测，记忆变化即纯脚本重采快照文件（不唤醒 AI），指纹快照基本就是最新真实数据；快照钩子每小时兜底采集（备份保留/日志轮转每日 02:20 后）。点击「同步快照」=主动采集真实数据：核对指纹快照新鲜度，跟得上直接映射导入，跟不上或超过 5 分钟当场重采再导入；打开空间时快照超过 30 分钟自动同步（同窗口不重复触发）。同步提示条随任务结束自动消失（成功短暂显示后关闭、失败保留可手动关闭），页面原地热更新、不刷新。

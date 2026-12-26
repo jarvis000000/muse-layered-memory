@@ -26,12 +26,14 @@ done
 # missing/corrupt or >24h stale, wake the main agent at most once per
 # day to re-sync it from listPendingPushes (pushing anything queued).
 # A fresh empty mirror stays silent zero-AI as before.
-# Change-triggered snapshot pre-push: every minute also fingerprint
-# memory files (path+mtime+size, counts only in payload). No change =
-# silent zero AI. Changed and >5 minutes since the last pre-push wake
-# = wake Muse to collect+push the snapshot so the space is already
-# fresh when the owner opens it (open-time 30-minute check remains
-# the backstop). First run only baselines.
+# Change-triggered snapshot collect (zero-AI definition): every
+# minute also fingerprint memory files (path+mtime+size). No change
+# = no collect, silent. Changed = pure-script run the collector to
+# refresh ~/workspace/memory-tools/memory-snapshot.json (atomic,
+# chmod 600), NO AI wake; space sync then just maps/imports that
+# already-collected file. The hourly snapshot hook is the backstop
+# collect. First run only baselines. Collect failure retries next
+# minute and wakes at most once per day.
 
 MIRROR="$HOME/workspace/memory-tools/pending-push.json"
 STATE_DIR="${HATCH_HOOK_STATE_DIR:-$HOME/hooks/state/memory-pending-push-watch}"
@@ -39,7 +41,7 @@ mkdir -p "$STATE_DIR"
 LAST_WAKE_FILE="$STATE_DIR/last-wake.json"
 LAST_SELFHEAL_FILE="$STATE_DIR/last-selfheal-wake"
 FINGERPRINT_FILE="$STATE_DIR/memory-fingerprint"
-LAST_PREPUSH_FILE="$STATE_DIR/last-prepush-wake"
+LAST_COLLECT_WAKE_FILE="$STATE_DIR/last-collect-wake"
 DRY="${HATCH_HOOK_DRY_RUN:-0}"
 NOW_EPOCH="$(date +%s)"
 case "$NOW_EPOCH" in ''|*[!0-9]*) NOW_EPOCH=0 ;; esac
@@ -92,9 +94,10 @@ print(f"{h.hexdigest()} {n}")
 PYEOF
 }
 
-# Returns via wake/silent exit when a pre-push is due; otherwise returns.
+# Pure-script collect on change; never wakes AI on success.
+# Returns normally in all cases (pending-push logic continues).
 check_memory_changes() {
-  local fp count prev last
+  local fp count prev
   read -r fp count <<EOF
 $(memory_fingerprint)
 EOF
@@ -105,25 +108,55 @@ EOF
   fi
   prev="$(cat "$FINGERPRINT_FILE" 2>/dev/null || echo "")"
   [ "$prev" = "$fp" ] && return 0
-  last=0
-  [ -f "$LAST_PREPUSH_FILE" ] && last="$(cat "$LAST_PREPUSH_FILE" 2>/dev/null || echo 0)"
-  case "$last" in ''|*[!0-9]*) last=0 ;; esac
-  if [ $((NOW_EPOCH - last)) -lt 300 ]; then
+  local collector="$HOME/workspace/memory-tools/collect_memory_snapshot.py"
+  [ -f "$collector" ] || collector="$HOME/workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py"
+  local snapshot="$HOME/workspace/memory-tools/memory-snapshot.json"
+  mkdir -p "$HOME/workspace/memory-tools"
+  local tmp_snap tmp_err status err files_count
+  tmp_snap="$(mktemp "$HOME/workspace/memory-tools/.memory-snapshot.json.tmp-XXXXXX")"
+  tmp_err="$(mktemp "$HOME/workspace/memory-tools/.collector-err-XXXXXX")"
+  set +e
+  python3 "$collector" > "$tmp_snap" 2> "$tmp_err"
+  status=$?
+  err="$(cat "$tmp_err")"
+  set -e
+  files_count="$(jq -r 'if (.files | type) == "array" and (.memoryChars // 0) > 0 then (.files | length) else -1 end' "$tmp_snap" 2>/dev/null || echo -1)"
+  case "$files_count" in ''|*[!0-9-]*) files_count=-1 ;; esac
+  if [ "$status" -ne 0 ] || [ "$files_count" -le 0 ]; then
+    rm -f "$tmp_snap" "$tmp_err"
+    local payload today
+    today="$(TZ=Asia/Shanghai date +%F)"
+    payload="$(jq -cn --arg date "$today" --argjson files "${count:-0}" \
+      --arg error "collector exit $status files=$files_count: $(printf '%s' "$err" | head -c 300)" \
+      '{memoryChanged:true,files:$files,collectFailed:true,date:$date,error:$error}')"
+    log "memory change collect failed" "$payload"
+    # Fingerprint NOT updated: retry next minute. Wake at most
+    # once per day (record only after a successful wake).
+    if [ "$DRY" = "1" ]; then
+      wake "memory change collect failed" "$payload" || true
+    elif [ -f "$LAST_COLLECT_WAKE_FILE" ] && [ "$(cat "$LAST_COLLECT_WAKE_FILE")" = "$today" ]; then
+      log "memory change collect failed (already woken today, retrying)" "$payload"
+    elif wake "memory change collect failed" "$payload"; then
+      printf '%s' "$today" > "$LAST_COLLECT_WAKE_FILE"
+    fi
     return 0
   fi
-  local payload
-  payload="$(jq -cn --argjson files "${count:-0}" '{memoryChanged:true,files:$files,prePush:true}')"
-  log "memory files changed" "$payload"
-  if wake "memory files changed, pre-push snapshot" "$payload"; then
-    if [ "$DRY" != "1" ]; then
-      printf '%s' "$fp" > "$FINGERPRINT_FILE"
-      printf '%s' "$NOW_EPOCH" > "$LAST_PREPUSH_FILE"
-    fi
+  rm -f "$tmp_err"
+  if [ "$DRY" != "1" ]; then
+    chmod 600 "$tmp_snap"
+    mv "$tmp_snap" "$snapshot"
+    chmod 600 "$snapshot"
+    printf '%s' "$fp" > "$FINGERPRINT_FILE"
   else
-    log "memory change wake failed (will retry next poll)" "$payload" || true
+    rm -f "$tmp_snap"
   fi
-  exit 0
+  log "memory files changed, snapshot collected" \
+    "$(jq -cn --argjson files "${count:-0}" --argjson snapshotFiles "$files_count" \
+      '{memoryChanged:true,files:$files,snapshotFiles:$snapshotFiles,collected:true}')"
+  return 0
 }
+
+check_memory_changes
 
 if [ ! -f "$MIRROR" ]; then
   self_heal "missing"
@@ -172,7 +205,6 @@ if [ "$COUNT" -le 0 ]; then
   if [ "$MIRROR_EPOCH" -gt 0 ] && [ $((NOW_EPOCH - MIRROR_EPOCH)) -gt 86400 ]; then
     self_heal "stale"
   fi
-  check_memory_changes
   silent "no pending pushes" "$PARSED"
   exit 0
 fi

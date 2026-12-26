@@ -460,6 +460,24 @@ class CollectorContractTest(unittest.TestCase):
         self.assertEqual(collector.next_formal(2, 20, last_ms, now_ms),
                          "2026/12/27 02:20:00")
 
+    def test_next_formal_hourly_collect_is_next_poll(self):
+        # Snapshot collect is formal every hourly poll: even after
+        # collecting today, next formal is the next poll (~+1h),
+        # never tomorrow 02:20 (that gate is maintenance only).
+        import calendar
+        now_ms = calendar.timegm((2026, 12, 26, 7, 0, 0)) * 1000
+        last_ms = calendar.timegm((2026, 12, 26, 6, 0, 0)) * 1000
+        self.assertEqual(
+            collector.next_formal(2, 20, last_ms, now_ms,
+                                  poll_secs=3600, hourly=True),
+            "2026/12/26 16:00:00")
+        hook = next(h for h in collector.HOOKS
+                    if h["id"] == "memory-snapshot-daily")
+        self.assertIs(hook.get("hourlyCollect"), True)
+        privileged = (REPO / "space/server/src/privileged.ts") \
+            .read_text(encoding="utf8")
+        self.assertIn("hourlyCollect: true", privileged)
+
     def test_snapshot_trigger_desc_states_retention_opt_in(self):
         hook = next(h for h in collector.HOOKS
                     if h["id"] == "memory-snapshot-daily")
@@ -570,7 +588,7 @@ class CheckUpdateTest(unittest.TestCase):
         # update verdict, and no fetch/merge-base ever runs.
         def handler(args):
             if args[:2] == ["rev-parse", "HEAD"]:
-                return 0, "local1", ""
+                return 0, "a" * 40, ""
             raise AssertionError(f"must not run {args}")
         self.stub_git(handler)
         check_update.ls_remote_main = lambda: (None, "network unreachable")
@@ -585,10 +603,10 @@ class CheckUpdateTest(unittest.TestCase):
         # history) is simply "有更新": no ancestry verdict exists.
         def handler(args):
             if args[:2] == ["rev-parse", "HEAD"]:
-                return 0, "local1", ""
+                return 0, "a" * 40, ""
             raise AssertionError(f"must not run {args}")
         self.stub_git(handler)
-        check_update.ls_remote_main = lambda: ("remote1", "")
+        check_update.ls_remote_main = lambda: ("b" * 40, "")
         out = check_update.check(self.clone)
         self.assertEqual(out["mode"], "clone")
         self.assertEqual(out["status"], "update_available")
@@ -599,10 +617,10 @@ class CheckUpdateTest(unittest.TestCase):
     def test_clone_same_is_up_to_date(self):
         def handler(args):
             if args[:2] == ["rev-parse", "HEAD"]:
-                return 0, "same123", ""
+                return 0, "c" * 40, ""
             raise AssertionError(f"must not run {args}")
         self.stub_git(handler)
-        check_update.ls_remote_main = lambda: ("same123", "")
+        check_update.ls_remote_main = lambda: ("c" * 40, "")
         out = check_update.check(self.clone)
         self.assertEqual(out["status"], "up_to_date")
         self.assertFalse(out["update_available"])

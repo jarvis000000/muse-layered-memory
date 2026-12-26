@@ -418,19 +418,25 @@ async function realpathWithin(
   allowedRelDir?: string,
 ): Promise<string | null> {
   try {
-    const [homeReal, targetReal] = await Promise.all([
-      realpath(home),
-      realpath(abs),
-    ]);
+    const targetReal = await realpath(abs);
+    if (allowedRelDir) {
+      // Compare against the allowed directory's OWN real path, not
+      // homeReal + allowedRelDir: when workspace/ (or an intermediate
+      // dir) is a bind mount / symlink in the privileged runtime, the
+      // target's real path legitimately leaves homeReal while still
+      // being inside the allowed directory. Resolving the allowed dir
+      // itself keeps both sides in the same real namespace; a target
+      // symlinked OUT of the allowed dir still fails this check.
+      const allowedReal = await realpath(join(home, allowedRelDir));
+      const relWithin = relative(allowedReal, targetReal).split(sep).join("/");
+      if (!relWithin || relWithin === ".." || relWithin.startsWith("../")) {
+        return null;
+      }
+      return `${allowedRelDir}/${relWithin}`;
+    }
+    const homeReal = await realpath(home);
     const rel = relative(homeReal, targetReal).split(sep).join("/");
     if (!rel || rel === ".." || rel.startsWith("../")) return null;
-    if (
-      allowedRelDir &&
-      rel !== allowedRelDir &&
-      !rel.startsWith(`${allowedRelDir}/`)
-    ) {
-      return null;
-    }
     return rel;
   } catch {
     return null;
@@ -606,12 +612,16 @@ const HOOKS = [
     ],
     formalHour: 2,
     formalMinute: 20,
+    // Collection is formal on EVERY hourly poll (only the 02:20
+    // maintenance is daily): nextFormalAt is the next poll, never
+    // tomorrow 02:20 (mirror of hourlyCollect in the collector).
+    hourlyCollect: true,
   },
   {
     id: "memory-repo-update-check",
     kind: "daily",
     name: "每日仓库更新检查",
-    triggerDesc: "每小时纯脚本轮询 · 每天（Asia/Shanghai，UTC+8）首次轮询正式检查一次 · 跑 check_update.py 比对本地/远端版本，有新版本才唤醒 Muse 询问、永不自动拉取，无更新或无法判定静默零 AI",
+    triggerDesc: "每小时纯脚本轮询 · 每天（Asia/Shanghai，UTC+8）首次轮询正式检查一次 · 跑 check_update.py 只比对本地与远端是否不同（不同即有更新），有更新才唤醒 Muse 提示到空间「关于」点「去主聊天更新」、永不自动拉取，无更新或无法判定静默零 AI",
     scriptPath: "~/hooks/scripts/memory-repo-update-check.sh",
     extraPaths: [
       "~/workspace/memory-tools/check_update.py",
@@ -700,11 +710,11 @@ function classifyRecord(hookId: string, row: LogRow): { label: string; result: s
   } else if (hookId === "memory-repo-update-check") {
     // Same classification as collect_memory_snapshot.py classify().
     if (payload.clone_exists === false || payload.needs_clone === true) {
-      result = "本地无仓库克隆，已唤醒 Muse 提示克隆（只提醒一次）";
+      result = "本地无仓库克隆/缺版本戳，已唤醒 Muse 提示补版本戳（只提醒一次）";
     } else if (payload.diverged === true) {
-      result = "本地与远端已分叉，已唤醒 Muse 确认处理（不自动拉取）";
+      result = "本地与远端不同（分叉也只按不同计），已唤醒 Muse 提示到空间「关于」点「去主聊天更新」（不自动拉取）";
     } else if (payload.update_available === true) {
-      result = "远端有新版本，已唤醒 Muse 确认后再拉取";
+      result = "本地与远端不同、有更新，已唤醒 Muse 提示到空间「关于」点「去主聊天更新」（不自动拉取）";
     } else if (payload.inconclusive === true) {
       result = "远端检查无结论（网络/远端不可达），当天不再重试";
     } else if (typeof payload.error === "string" && payload.error) {
@@ -767,9 +777,9 @@ function classifyRecord(hookId: string, row: LogRow): { label: string; result: s
       "already checked today": "今天已正式查过，本轮跳过",
       "no update": "已是最新版本，无更新",
       "remote check inconclusive": "远端检查无结论（网络/远端不可达），当天不再重试",
-      "memory repo update available": "远端有新版本，已唤醒 Muse 确认后再拉取",
-      "memory repo diverged from remote": "本地与远端已分叉，已唤醒 Muse 确认处理（不自动拉取）",
-      "memory repo clone missing": "本地无仓库克隆，已唤醒 Muse 提示克隆（只提醒一次）",
+      "memory repo update available": "本地与远端不同、有更新，已唤醒 Muse 提示到空间「关于」点「去主聊天更新」（不自动拉取）",
+      "memory repo diverged from remote": "本地与远端不同（分叉也只按不同计），已唤醒 Muse 提示到空间「关于」点「去主聊天更新」（不自动拉取）",
+      "memory repo clone missing": "本地无仓库克隆/缺版本戳，已唤醒 Muse 提示补版本戳（只提醒一次）",
       "memory repo update check failed": "更新检查脚本缺失，已唤醒 Muse（只提醒一次）",
       "repo update already notified": "该新版本已提醒过，本轮静默",
     };
@@ -783,7 +793,7 @@ function nextFormalAt(
   hour: number,
   minute: number,
   lastFormalMs: number,
-  opts: { firstPoll?: boolean; pollSecs?: number } = {},
+  opts: { firstPoll?: boolean; pollSecs?: number; hourly?: boolean } = {},
 ): string {
   const OFFSET = 8 * 3600_000;
   const now = Date.now();
@@ -796,6 +806,12 @@ function nextFormalAt(
     lastSh.getUTCFullYear() === sh.getUTCFullYear() &&
     lastSh.getUTCMonth() === sh.getUTCMonth() &&
     lastSh.getUTCDate() === sh.getUTCDate();
+  if (opts.hourly) {
+    // Snapshot collect: formal on every hourly poll, so the next
+    // formal run is simply the next poll (maintenance keeps its
+    // own daily 02:20 gate inside the hook script).
+    return fmtShanghai(now + (opts.pollSecs ?? 3600) * 1000);
+  }
   if (opts.firstPoll) {
     // memory-repo-update-check has no time-of-day gate: the first
     // poll of the day is the formal run (collector next_formal
@@ -877,6 +893,7 @@ async function readHook(home: string, def: (typeof HOOKS)[number]): Promise<Hook
           : nextFormalAt(def.formalHour, def.formalMinute, lastFormal?.row.started_at_ms ?? 0, {
               firstPoll: "firstPollDaily" in def && def.firstPollDaily === true,
               pollSecs: pollIntervalSecs,
+              hourly: "hourlyCollect" in def && def.hourlyCollect === true,
             }),
     records: [...classified]
       .reverse()
@@ -1434,10 +1451,31 @@ export const handlers = definePrivilegedHandlers(Contracts, {
       }>,
       backupDir: BACKUP_DIR_DISPLAY, droppedEntries: 0, error: "",
     };
-    const home = await resolveHome();
+    // Prefer a home candidate that actually contains the collected
+    // snapshot: the privileged runtime may expose a sandbox copy of
+    // home (MEMORY.md + workspace/) without memory-tools, and picking
+    // it made every import fail the realpath check (file simply absent
+    // there, misreported as a path escape).
+    let home = await resolveHome();
+    for (const candidate of homeCandidates()) {
+      try {
+        await access(join(candidate, "workspace/memory-tools/memory-snapshot.json"));
+        home = candidate;
+        break;
+      } catch {
+        // keep looking
+      }
+    }
     let raw: string;
     try {
       const snapshotAbs = join(home, "workspace/memory-tools/memory-snapshot.json");
+      const lst = await lstat(snapshotAbs).catch(() => null);
+      if (!lst) {
+        return { ...empty, error: "脚本采集的快照文件不存在（~/workspace/memory-tools/memory-snapshot.json，特权通道看不到该文件或钩子尚未采集），已拒绝导入。" };
+      }
+      if (!lst.isFile() || lst.isSymbolicLink()) {
+        return { ...empty, error: "脚本采集的快照不是普通文件（或为符号链接），已拒绝导入。" };
+      }
       if (!(await realpathWithin(home, snapshotAbs, "workspace/memory-tools"))) {
         return { ...empty, error: "脚本采集的快照文件真实路径不在 ~/workspace/memory-tools/ 内，已拒绝导入。" };
       }

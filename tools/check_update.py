@@ -4,6 +4,9 @@
 简化模型（唯一口径）：只比对「本地与远端是否不同」，不同 = 有更新。
   - 有本地克隆：本地 HEAD 与远端 main SHA 比对；
   - 无本地克隆（普通用户默认）：版本戳 commit 与远端 main SHA 比对。
+  - .git 存在但坏了（空/损坏/HEAD 读不到）：不劫持模式，回退到
+    版本戳比对（有效版本戳不闲置），error 字段说明已忽略坏 .git；
+    无有效版本戳时仍是 needs_deploy_stamp/inconclusive 并说明两因。
 本地领先、已合并、分叉都不再单独判定——只要不同就报有更新，由用户
 在空间「关于」卡片点「去主聊天更新」，把预填提示词转交主聊天，由
 Muse 在主聊天拉取/合并并增量部署（备份本地改动、保证本地修改
@@ -158,6 +161,15 @@ def normalize_stamp(stamp):
     if not isinstance(stamp, dict):
         return None, "deploy stamp is not a JSON object"
     version = stamp.get("version")
+    # A numeric/bool version other than int 1 is rejected even on
+    # the legacy commitSha path below (which otherwise normalizes
+    # version to 1): {"version": 2, "commitSha": ...} and
+    # {"version": true, ...} are not legacy stamps. Legacy string
+    # versions ("1" or the SHA itself) still normalize. Mirrors
+    # tools/bootstrap.py normalize_stamp exactly.
+    if isinstance(version, bool) or isinstance(version, float) \
+            or (isinstance(version, int) and version != 1):
+        return None, "deploy stamp version is not 1"
     commit = stamp.get("commit")
     if not isinstance(commit, str) or not _SHA_RE.match(commit):
         # Legacy: commitSha field, or the SHA carried in version.
@@ -267,7 +279,7 @@ def _check_archive(stamp_path):
     return result
 
 
-def _check_clone(clone, stamp_path=None):
+def _check_clone(clone, stamp_path=None, local=None):
     """Clone mode: local HEAD vs fresh remote main SHA. Different
     means update available — local ahead / diverged included; the
     main-chat update flow merges and preserves local changes."""
@@ -275,12 +287,15 @@ def _check_clone(clone, stamp_path=None):
     if stamp_path is not None:
         stamp, _err = read_stamp(stamp_path)
         result["stamp"] = stamp
-    rc, local, err = git_run(["rev-parse", "HEAD"], cwd=clone, timeout=30)
-    if rc != 0 or not local:
-        result["inconclusive"] = True
-        result["status"] = "inconclusive"
-        result["error"] = f"cannot read local HEAD: {err or 'empty rev-parse'}"
-        return result
+    if local is None:
+        rc, local, err = git_run(["rev-parse", "HEAD"], cwd=clone,
+                                 timeout=30)
+        if rc != 0 or not _SHA_RE.match(local or ""):
+            result["inconclusive"] = True
+            result["status"] = "inconclusive"
+            result["error"] = (f"cannot read local HEAD: "
+                               f"{err or 'empty/invalid rev-parse'}")
+            return result
     result["local"] = local
     remote, remote_err = remote_main()
     result["remote"] = remote
@@ -297,11 +312,27 @@ def _check_clone(clone, stamp_path=None):
 
 
 def check(clone, stamp_path=None):
+    stamp_path = DEFAULT_STAMP if stamp_path is None else stamp_path
     if (clone / ".git").exists():
-        return _check_clone(
-            clone, DEFAULT_STAMP if stamp_path is None else stamp_path)
-    return _check_archive(
-        DEFAULT_STAMP if stamp_path is None else stamp_path)
+        rc, local, err = git_run(["rev-parse", "HEAD"], cwd=clone,
+                                 timeout=30)
+        if rc == 0 and _SHA_RE.match(local or ""):
+            return _check_clone(clone, stamp_path, local=local)
+        # A broken .git (empty/corrupt dir, garbage file, unborn
+        # HEAD, git missing) must not hijack the mode: a valid
+        # deploy stamp still decides, exactly as in no-clone mode.
+        # The fallback is explained in error (also on success, so
+        # the broken clone is visible instead of silently ignored);
+        # with no valid stamp the archive result already says
+        # needs_deploy_stamp/inconclusive, now with both causes.
+        result = _check_archive(stamp_path)
+        note = (f"ignored broken .git at {clone} (cannot read "
+                f"HEAD: {err or 'empty/invalid rev-parse'}); "
+                "fell back to deploy stamp")
+        result["error"] = note + (
+            f"; {result['error']}" if result["error"] else "")
+        return result
+    return _check_archive(stamp_path)
 
 
 def main(argv=None):

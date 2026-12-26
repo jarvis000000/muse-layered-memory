@@ -223,8 +223,14 @@ MANAGED_PATTERNS = [
 ]
 
 SECRET_SEGMENTS = {".ssh", ".aws", ".gnupg", ".netrc"}
+# Any path segment naming a credential is secret, wherever it sits:
+# token/password/secret/credential(s) substrings included, so e.g.
+# notes/api-token.md, config/db-password.yaml and a backups/ copy of
+# either are never collected or written. Keep collector/apply copies
+# identical (scope validation must agree on both sides).
 SECRET_NAME_RE = re.compile(
-    r"(^\.env($|\.)|credentials|secret|\.(pem|key)$|^id_(rsa|ed25519|ecdsa|dsa)($|\.))",
+    r"(^\.env($|\.)|credentials?|secret|token|password|passwd"
+    r"|\.(pem|key)$|^id_(rsa|ed25519|ecdsa|dsa)($|\.))",
     re.I,
 )
 # Backup names: Unicode letters/digits (via \w), dot, underscore, hyphen;
@@ -1666,16 +1672,39 @@ class Applier:
         if not script.is_file():
             return {"ran": False, "ok": None,
                     "warnings": ["审计脚本不存在（~/workspace/memory-tools/memory_audit.py），未运行审计"]}
-        env = dict(os.environ, HOME=str(self.home))
         try:
-            proc = subprocess.run([sys.executable, str(script)],
-                                  capture_output=True, text=True, timeout=60, env=env)
+            script_text = script.read_text(encoding="utf8",
+                                           errors="replace")
+        except OSError:
+            script_text = ""
+        if not script_text.strip():
+            # Empty audit script exits 0 silently; never ok=true.
+            return {"ran": False, "ok": False,
+                    "warnings": ["错误：审计脚本为空（~/workspace/memory-tools/memory_audit.py），未运行审计"]}
+        # Lock the audit to this home (explicit --home/--repo plus
+        # pinned env) so residual MEMORY_TOOLS_HOME/MEMORY_REPO_DIR
+        # in the caller's environment cannot redirect it.
+        repo_dir = self.home / "workspace/muse-layered-memory"
+        env = dict(os.environ, HOME=str(self.home),
+                   MEMORY_TOOLS_HOME=str(self.home),
+                   MEMORY_REPO_DIR=str(repo_dir))
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(script), "--home", str(self.home),
+                 "--repo", str(repo_dir)],
+                capture_output=True, text=True, timeout=60, env=env)
         except Exception as e:  # noqa: BLE001
             return {"ran": True, "ok": False, "warnings": [f"错误：审计运行失败：{e}"]}
         output = (proc.stdout + proc.stderr).strip()
         warnings = [l.strip()[2:] for l in output.split("\n") if l.strip().startswith("- ")]
-        if proc.returncode == 0:
+        if proc.returncode == 0 and not warnings and (
+                "\nOK:" in "\n" + output or "WARNING:" in output):
             return {"ran": True, "ok": True, "warnings": warnings}
+        if proc.returncode == 0:
+            tail = output.split("\n")[-1][:300] if output else "无输出"
+            return {"ran": True, "ok": False,
+                    "warnings": warnings + [
+                        f"错误：审计 exit 0 但无 OK/WARNING 结论（{tail}），未报通过"]}
         if proc.returncode == 1 and warnings:
             return {"ran": True, "ok": False, "warnings": warnings}
         tail = output.split("\n")[-1][:300] if output else f"exit {proc.returncode}"

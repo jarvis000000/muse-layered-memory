@@ -41,6 +41,14 @@ def normalize_stamp(stamp):
     if not isinstance(stamp, dict):
         return None, "not a JSON object"
     version = stamp.get("version")
+    # A numeric/bool version other than int 1 is rejected even on
+    # the legacy commitSha path below (which otherwise normalizes
+    # version to 1): {"version": 2, "commitSha": ...} and
+    # {"version": true, ...} are not legacy stamps. Legacy string
+    # versions ("1" or the SHA itself) still normalize.
+    if isinstance(version, bool) or isinstance(version, float) \
+            or (isinstance(version, int) and version != 1):
+        return None, "version is not 1"
     commit = stamp.get("commit")
     if not isinstance(commit, str) or not _SHA_RE.match(commit):
         commit = stamp.get("commitSha")
@@ -136,27 +144,84 @@ def inventory(home, repo):
     check("AGENTS.md 旁聊不记忆规则 (side-chat-no-memory:v1)",
           "side-chat-no-memory:v1" in agents_text,
           "按 GUIDE §2.3 粘贴规则节（改前备份）")
+    skill_path = (home / "workspace/custom-skills/memory-management"
+                  / "SKILL.md")
+    skill_text = ""
+    if skill_path.is_file():
+        try:
+            skill_text = skill_path.read_text(encoding="utf8",
+                                              errors="replace")
+        except OSError:
+            skill_text = ""
+    # Substantive check, not existence only: an installed skill that
+    # still carries the <your-space-slug> placeholder points at no
+    # real space, so it is a to-do, not done.
     check("memory-management skill 已安装",
-          (home / "workspace/custom-skills/memory-management/SKILL.md")
-          .is_file(),
+          bool(skill_text.strip())
+          and "<your-space-slug>" not in skill_text,
           "复制 skills/memory-management/SKILL.md 到 "
-          "~/workspace/custom-skills/memory-management/（替换 slug 占位）")
+          "~/workspace/custom-skills/memory-management/ 并把 "
+          "<your-space-slug> 占位替换为真实空间 slug"
+          + ("（当前文件仍含未替换占位）"
+             if "<your-space-slug>" in skill_text else ""))
     for tool in TOOLS:
-        check(f"工具脚本 {tool} 已部署",
-              (home / "workspace/memory-tools" / tool).is_file(),
-              f"从仓库部署到 ~/workspace/memory-tools/{tool} 并实测可运行")
+        tool_path = home / "workspace/memory-tools" / tool
+        # Substantive check: present, non-empty, executable and
+        # syntactically valid Python — an empty/truncated/syntax-
+        # broken deployment must not inventory as done. compile()
+        # only parses; nothing is executed or written (no pycache).
+        problem = ""
+        if not tool_path.is_file():
+            problem = "文件不存在"
+        else:
+            try:
+                source = tool_path.read_text(encoding="utf8")
+            except (OSError, UnicodeDecodeError) as exc:
+                source = ""
+                problem = f"读不到（{exc}）"
+            if not problem and not source.strip():
+                problem = "文件为空"
+            if not problem:
+                try:
+                    compile(source, str(tool_path), "exec")
+                except (SyntaxError, ValueError) as exc:
+                    problem = f"语法错误（{exc}）"
+            if not problem and not os.access(tool_path, os.X_OK):
+                problem = "不可执行（chmod +x）"
+        check(f"工具脚本 {tool} 已部署", not problem,
+              f"从仓库部署到 ~/workspace/memory-tools/{tool} 并实测可运行"
+              + (f"（当前：{problem}）" if problem else ""))
     for hook_id in HOOK_IDS:
         definition = home / "hooks" / "definitions" / f"{hook_id}.json"
         enabled = False
-        if definition.is_file():
+        problem = ""
+        if not definition.is_file():
+            problem = "定义文件不存在"
+        else:
             try:
-                enabled = json.loads(
-                    definition.read_text(encoding="utf8")).get(
-                        "enabled") is True
-            except ValueError:
-                enabled = False
+                parsed = json.loads(
+                    definition.read_text(encoding="utf8"))
+            except (ValueError, OSError) as exc:
+                parsed = None
+                problem = f"定义不可解析（{exc}）"
+            if not problem and not isinstance(parsed, dict):
+                # Valid JSON but not an object (list/str/number):
+                # report as a to-do, never crash on .get().
+                problem = "定义不是 JSON 对象"
+            elif not problem:
+                enabled = parsed.get("enabled") is True
+                if not enabled:
+                    problem = f"未启用（enabled={parsed.get('enabled')!r}）"
+        script = home / "hooks" / "scripts" / f"{hook_id}.sh"
+        if enabled and not script.is_file():
+            enabled = False
+            problem = "钩子脚本不存在"
+        elif enabled and not os.access(script, os.X_OK):
+            enabled = False
+            problem = "钩子脚本不可执行（chmod +x）"
         check(f"钩子 {hook_id} 已注册启用", enabled,
-              f"复制 space/hooks/{hook_id}.sh 注册启用并 dry-run 验证")
+              f"复制 space/hooks/{hook_id}.sh 注册启用并 dry-run 验证"
+              + (f"（当前：{problem}）" if problem else ""))
     check("快照文件存在（首次手动同步已做）",
           (home / "workspace/memory-tools/memory-snapshot.json").is_file(),
           "空间建好后首次手动同步快照：空间隔离读不到本机文件，"

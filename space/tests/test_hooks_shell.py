@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Shell hook tests — fake runtime/date, temp home only.
 
-Covers memory-snapshot-daily (retention opt-in payload honesty,
-memory-tools-over-ts-spaces tool resolution, wake-first last-wake),
+Covers memory-snapshot-daily (hourly formal collect every poll —
+legacy last-run-date never blocks, maintenance once daily after
+02:20, failure wake once per day while hourly retries continue —
+retention opt-in payload honesty, memory-tools-over-ts-spaces tool
+resolution, wake-first last-wake),
 memory-architecture-audit (wake-first last-wake/last-scan), and
 memory-repo-update-check (archive-mode once-per-SHA update wake,
 missing deploy stamp wakes once ever, no-network silent record).
@@ -168,6 +171,58 @@ class SnapshotHookTest(HookShellTest):
         payload = self.last_payload("silent", "snapshot collected")
         self.assertEqual(payload["files"], 9)
 
+    def test_collects_every_hourly_poll_same_day(self):
+        # Regression: the deployed hook once gated collection on
+        # last-run-date (once daily), so sync kept importing a stale
+        # snapshot all day. Every hourly poll must formally collect;
+        # only maintenance (retention/log rotation) is daily.
+        state = self.state / "memory-snapshot-daily"
+        state.mkdir(parents=True)
+        # Legacy daily-gate state from the old deployed script must
+        # not block collection.
+        (state / "last-run-date").write_text("2026-12-26")
+        self.run_hook("memory-snapshot-daily", COLLECT_FILES="1",
+                      FAKE_HM="1500")
+        snap = (self.home / "workspace/memory-tools"
+                / "memory-snapshot.json")
+        self.assertEqual(len(json.loads(snap.read_text())["files"]), 1)
+        payload = self.last_payload("silent", "snapshot collected")
+        self.assertIs(payload["maintenance"], True)
+        # Second poll the same day, collector output changed: must
+        # collect again (not "already collected today"), and
+        # maintenance must not rerun.
+        self.run_hook("memory-snapshot-daily", COLLECT_FILES="3",
+                      FAKE_HM="1600")
+        self.assertEqual(len(json.loads(snap.read_text())["files"]), 3)
+        payload = self.last_payload("silent", "snapshot collected")
+        self.assertEqual(payload["files"], 3)
+        self.assertIs(payload["maintenance"], False)
+        reasons = [r for _k, r, _p in self.events("silent")]
+        self.assertNotIn("already collected today", reasons)
+
+    def test_collects_before_maintenance_window(self):
+        # Before 02:20 collection still runs hourly; only the daily
+        # maintenance waits for the window.
+        self.run_hook("memory-snapshot-daily", COLLECT_FILES="2",
+                      FAKE_HM="0100")
+        payload = self.last_payload("silent", "snapshot collected")
+        self.assertEqual(payload["files"], 2)
+        self.assertIs(payload["maintenance"], False)
+        state = self.state / "memory-snapshot-daily"
+        self.assertFalse((state / "last-maintenance-date").exists())
+
+    def test_failure_wakes_once_per_day_retries_hourly(self):
+        self.run_hook("memory-snapshot-daily", COLLECT_FAIL="1",
+                      FAKE_HM="1500")
+        self.run_hook("memory-snapshot-daily", COLLECT_FAIL="1",
+                      FAKE_HM="1600")
+        self.assertEqual(len(self.events("wake")), 1)
+        self.last_payload("silent", "already woken today")
+        # Next day failure wakes again.
+        self.run_hook("memory-snapshot-daily", COLLECT_FAIL="1",
+                      FAKE_DAY="2026-12-27", FAKE_HM="1500")
+        self.assertEqual(len(self.events("wake")), 2)
+
     def test_failed_wake_does_not_record_last_wake(self):
         last_wake = self.state / "memory-snapshot-daily/last-wake-date"
         self.run_hook("memory-snapshot-daily",
@@ -320,24 +375,49 @@ class PendingPushChangeTest(HookShellTest):
             '{"count":0,"ids":[],"updatedAt":"2026-12-26T00:00:00Z"}')
         (self.home / "MEMORY.md").write_text("v1")
 
-    def test_baseline_then_change_wakes_then_throttles(self):
-        self.run_hook("memory-pending-push-watch")
+    def test_change_collects_pure_script_no_wake(self):
+        snap = (self.home / "workspace/memory-tools"
+                / "memory-snapshot.json")
+        # First run only baselines: no collect, no wake.
+        self.run_hook("memory-pending-push-watch", COLLECT_FILES="1")
         self.assertEqual(self.events("wake"), [])
+        self.assertFalse(snap.exists())
+        # Memory changed: pure-script collect updates the snapshot
+        # file, still zero AI (no wake).
         (self.home / "MEMORY.md").write_text("v2 longer")
-        self.run_hook("memory-pending-push-watch")
-        wakes = self.events("wake")
-        self.assertEqual(len(wakes), 1)
-        self.assertIn("pre-push", wakes[0][1])
-        # Same fingerprint again: silent. New change within 5 min of
-        # last pre-push wake: throttled silent.
+        self.run_hook("memory-pending-push-watch", COLLECT_FILES="3")
+        self.assertEqual(self.events("wake"), [])
+        self.assertEqual(len(json.loads(snap.read_text())["files"]), 3)
+        payload = self.last_payload("log", "snapshot collected")
+        self.assertIs(payload["collected"], True)
+        # No change: collector does not run again (snapshot keeps
+        # the previous file count even though env now says 9).
+        self.run_hook("memory-pending-push-watch", COLLECT_FILES="9")
+        self.assertEqual(len(json.loads(snap.read_text())["files"]), 3)
+        self.assertEqual(self.events("wake"), [])
+        # Next change collects again immediately (no 5-minute
+        # throttle, no wake).
         (self.home / "MEMORY.md").write_text("v3 even longer")
-        self.run_hook("memory-pending-push-watch",
-                      FAKE_EPOCH="1798260060")
+        self.run_hook("memory-pending-push-watch", COLLECT_FILES="9")
+        self.assertEqual(len(json.loads(snap.read_text())["files"]), 9)
+        self.assertEqual(self.events("wake"), [])
+
+    def test_collect_failure_wakes_once_per_day_retries(self):
+        self.run_hook("memory-pending-push-watch")
+        (self.home / "MEMORY.md").write_text("v2 longer")
+        self.run_hook("memory-pending-push-watch", COLLECT_FAIL="1")
         self.assertEqual(len(self.events("wake")), 1)
-        # After 5 minutes the pending change wakes again.
-        self.run_hook("memory-pending-push-watch",
-                      FAKE_EPOCH="1798260400")
-        self.assertEqual(len(self.events("wake")), 2)
+        self.assertIn("collect failed", self.events("wake")[0][1])
+        # Retry next minute: still failing, no second wake today.
+        self.run_hook("memory-pending-push-watch", COLLECT_FAIL="1")
+        self.assertEqual(len(self.events("wake")), 1)
+        # Collector recovers: fingerprint was not advanced, so the
+        # pending change collects now, silently.
+        snap = (self.home / "workspace/memory-tools"
+                / "memory-snapshot.json")
+        self.run_hook("memory-pending-push-watch", COLLECT_FILES="2")
+        self.assertEqual(len(json.loads(snap.read_text())["files"]), 2)
+        self.assertEqual(len(self.events("wake")), 1)
 
 
 if __name__ == "__main__":

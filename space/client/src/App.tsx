@@ -193,8 +193,8 @@ function isScriptGroup(group: string): boolean {
 
 /* 盘点分类（ 补齐）：VM 上可读的记忆相关文件逐类单独成组，
    记忆文本可编辑；执行类脚本只读展示、不可保存，修改走宿主机/运维通道。
-   系统/派生/后台生成类文件可能被运行时或后台任务自动恢复或覆盖——页面标注风险、保存前自动备份。唯一不纳入的
-   是密钥凭据文件。L0 含 ~/workspace/system/system_prompt.md（系统基础
+   系统/派生/后台生成类文件可能被运行时或后台任务自动恢复或覆盖——页面标注风险、保存前自动备份。密钥凭据
+   永不纳入，其余未收录项（后台转储、运营文件等）在盘点面板逐条列明原因。L0 含 ~/workspace/system/system_prompt.md（系统基础
    提示词快照）与 TOOLS.md；此前漏掉是因为白名单只收 MEMORY.md 路由里
    的 L0 四件套。 */
 const OVERWRITE_NOTE =
@@ -416,7 +416,7 @@ const TIP_HIDE_DELAY_MS = 500;
 const SCAN_TIP_TEXT =
   "逐行扫描全部记忆文件里的拒绝/限制话术，勾选删除或加入白名单；行内带「授权」字样不算确认。";
 const SYNC_TIP_TEXT =
-  "零 AI 优先：增量导入纯脚本钩子每小时采集的快照（Asia/Shanghai；备份维护才在 02:20 后每日一次）（只传变化文件），导入成功零 AI；导入失败不静默——失败原因显示在总览，手动同步（及外部定时调用的自动刷新，默认无此调用方）导入失败都会唤醒 Muse 采集兜底（任务记录可见）。打开空间时也会自动增量导入；外部定时调用自动刷新时还会强制检查写队列落盘。AI 编辑文件后推送的新快照会原地热合并进当前页面（不整页刷新、不改路由、保留滚动/搜索/编辑状态；正在编辑的文件被 AI 改动时提示冲突不覆盖）。所有时间均为 Asia/Shanghai。";
+  "点击同步=主动采集真实数据：唤醒 Muse 核对指纹快照新鲜度（待推送钩子每分钟指纹检测、记忆变化即纯脚本重采快照文件，它基本就是最新真实数据）；快照在 5 分钟内且无更新记忆文件时直接映射导入，跟不上或超过 5 分钟当场重采再导入。完成后原地热更新、不刷新页面，同步提示条随任务结束自动消失；同步失败原因显示在总览、可手动关闭。打开空间时快照超过 30 分钟也会自动同步。所有时间均为 Asia/Shanghai。";
 const BUILTIN_TIP_TEXT =
   "记忆方案结构自带、每套部署必有的分类：路由索引、常驻身份与守则（L0）、记忆系统本身、每日流水、常驻偏好与心跳、钩子与定时定义、记忆方案与采集工具等。点根节点收起/展开。";
 const OWN_TIP_TEXT =
@@ -1730,6 +1730,64 @@ function DetailBreadcrumb({
 
 /* ---------------- 顶部总览面板 ---------------- */
 
+/* Sync banner lifecycle: derived from the polled runs (the overview
+   cache's snapshotSyncing flag goes stale between overview loads, so
+   keying off it alone left the banner up forever). While a refresh
+   run is running -> progress. When it finishes ok -> brief success,
+   auto-dismiss. Failure (refreshError / failed run) -> stays until
+   the owner closes it manually. */
+function SyncBanner({ data }: { data: Overview }) {
+  const syncing = data.runs.some(
+    (r) => r.kind === "refresh" && r.status === "running",
+  );
+  const latestRefresh = data.runs.find((r) => r.kind === "refresh");
+  const [showDone, setShowDone] = useState(false);
+  const [dismissedError, setDismissedError] = useState("");
+  const prevSyncing = useRef(false);
+  useEffect(() => {
+    if (prevSyncing.current && !syncing) {
+      if (latestRefresh?.status === "done") {
+        setShowDone(true);
+        const timer = setTimeout(() => setShowDone(false), 4000);
+        prevSyncing.current = syncing;
+        return () => clearTimeout(timer);
+      }
+    }
+    prevSyncing.current = syncing;
+  }, [syncing, latestRefresh?.status]);
+  const error =
+    !syncing && data.refreshError && !data.refreshError.includes("正在同步最新记忆")
+      ? data.refreshError
+      : !syncing && latestRefresh?.status === "failed" && latestRefresh.summary
+        ? `同步失败：${latestRefresh.summary}`
+        : "";
+  if (syncing) {
+    return (
+      <p role="status" className="mt-2 rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5 text-sm text-[var(--dim)]">
+        {`正在同步最新记忆…${data.snapshotAt ? `当前快照 ${data.snapshotAt}，` : ""}完成后原地热更新、不刷新页面。`}
+      </p>
+    );
+  }
+  if (error && error !== dismissedError) {
+    return (
+      <p role="alert" className="mt-2 flex items-start gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5 text-sm text-[var(--accent)]">
+        <span className="min-w-0 flex-1">{error}</span>
+        <button type="button" aria-label="关闭同步提示" onClick={() => setDismissedError(error)} className="shrink-0 underline decoration-dotted underline-offset-2">
+          关闭
+        </button>
+      </p>
+    );
+  }
+  if (showDone) {
+    return (
+      <p role="status" className="mt-2 rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5 text-sm text-[var(--dim)]">
+        {`同步完成${data.snapshotAt ? `，快照 ${data.snapshotAt}` : ""}。`}
+      </p>
+    );
+  }
+  return null;
+}
+
 function OverviewPanel({
   data,
   onWake,
@@ -1925,16 +1983,7 @@ function OverviewPanel({
         </Tip>
       </div>
 
-      {(data.snapshotSyncing || data.refreshError) && (
-        <p
-          role="status"
-          className="mt-2 rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5 text-sm text-[var(--dim)]"
-        >
-          {data.snapshotSyncing
-            ? `正在同步最新记忆…${data.snapshotAt ? `当前快照 ${data.snapshotAt}，` : ""}完成后页面自动更新。`
-            : data.refreshError}
-        </p>
-      )}
+      <SyncBanner data={data} />
       {data.auditWarnings.length > 0 && (
         <ul className={`scroll-thin mt-2 max-h-20 list-disc md:max-h-16 overflow-y-auto overscroll-contain ${CARD} px-3 py-1.5 pl-8 text-sm text-[var(--accent)]`}>
           {data.auditWarnings.map((w) => (
@@ -2035,7 +2084,7 @@ function CategoryNav({
     {
       id: BACKUPS,
       label: "记忆备份",
-      tip: "编辑保存或 Muse 整理/修改记忆前自动备份的原文件。自动保留清理默认关闭（只报告不删，启用需 retention-config.json 显式开启；启用后每源留最近 5 份、超 30 天清理、最新一份永不删）；可预览、多选删除、清空全部，或恢复到原文件（恢复前当前文件会再备份一份，恢复本身可撤销）。",
+      tip: "编辑保存或 Muse 整理/修改记忆前自动备份的原文件。备份保留清理是 opt-in、默认关闭（只报告不删，启用需在 retention-config.json 显式开启；启用后每源留最近 5 份、超 30 天清理、最新一份永不删），不启用时只靠手动删除/清空；可预览、多选删除、清空全部，或恢复到原文件（恢复前当前文件会再备份一份，恢复本身可撤销）。",
       sub: `共 ${fmtSize(data.backupTotalBytes)}`,
       count: data.backups.length,
     },
@@ -2049,14 +2098,14 @@ function CategoryNav({
     {
       id: INVENTORY,
       label: "盘点范围",
-      tip: "VM 上可读、与记忆/身份/偏好/目标/技能/系统说明相关的文件逐类收录情况，以及未收录项和原因。全部收录文件可编辑，唯一不纳入的是密钥凭据。",
+      tip: "VM 上可读、与记忆/身份/偏好/目标/技能/系统说明相关的文件逐类收录情况，以及未收录项和原因。记忆文本可编辑、执行类脚本只读；密钥凭据永不纳入，其余未收录项（后台转储、运营文件等）逐条列明原因。范围可在面板内增删（添加自定义条目/删除默认条目，下次采集生效）。",
       sub: "",
       count: data.groupOrder.length,
     },
     {
       id: ABOUT,
       label: "关于",
-      tip: "记忆方案 muse-layered-memory 的版本与更新状态（普通模式版本戳/维护者模式本地克隆）、当前/远端版本、上次检查、每日更新检查钩子。拉取两步确认：普通模式下载归档增量部署，维护者模式先报告变更清单；永不自动拉取。",
+      tip: "记忆方案 muse-layered-memory 的版本与更新状态（普通模式版本戳/维护者模式本地克隆）、当前/远端版本、上次检查、每日更新检查钩子。更新只查本地与远端是否不同（不同即有更新）；有更新点「去主聊天更新」，由 Muse 在主聊天拉取/合并增量部署（保本地改动、不动记忆数据），空间内不拉取、永不自动拉取。",
       sub: "仓库版本与更新",
       count: 1,
     },
@@ -2531,9 +2580,10 @@ function MobileCategorySheet({
 
 /* ---------------- 盘点范围面板 ----------------
    回答「VM 上可读的记忆相关文件是不是都整理出来了」：收录分类与数量
-   按当前快照动态统计；未收录项逐条写明原因，不静默漏掉。全部收录
-   文件可编辑，系统/派生类标注可能被自动恢复/覆盖、改前自动备份；
-   唯一不纳入的是密钥凭据。 */
+   按当前快照动态统计；未收录项逐条写明原因，不静默漏掉。记忆文本
+   可编辑、执行类脚本只读，系统/派生类标注可能被自动恢复/覆盖、
+   改前自动备份；密钥凭据永不纳入。范围可在面板内增删（自定义条目/
+   删除默认条目），保存后下次采集生效。 */
 
 const EXCLUDED: Array<{ what: string; why: string }> = [
   {
@@ -2566,7 +2616,7 @@ const EXCLUDED: Array<{ what: string; why: string }> = [
   },
   {
     what: "旁聊独立记忆目录（~/side-chats/）",
-    why: "当前 VM 上不存在此目录；若以后出现，同步快照后需新增分类（旁聊默认不记忆规则不变）",
+    why: "当前 VM 上不存在此目录；若以后出现，可在「盘点范围管理」添加自定义条目或新增分类（旁聊默认不记忆规则不变）",
   },
 ];
 
@@ -2915,7 +2965,7 @@ function InventoryPanel({
       <div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1">
         <Tip
           label="盘点口径"
-          text={`VM 上可读、与记忆/身份/偏好/目标/技能/系统说明相关的文本文件逐类收录：记忆文本可编辑（包括 system_prompt.md）；执行类脚本只读展示、不可保存，修改走宿主机/运维通道；唯一不纳入的是密钥凭据。新增文件落在已收录目录与命名规则内，下次同步快照自动出现；规则外新目录需新增分类。\nsystem_prompt.md（~/workspace/system/system_prompt.md）是系统基础提示词快照、不是用户记忆正文，也不在 MEMORY.md 路由里；此前白名单只收路由 L0 四件套所以漏了，现已补进 L0，TOOLS.md 一并补齐。系统/派生/后台生成类文件${OVERWRITE_NOTE}单个文件超过 95 万字时快照只能带入部分内容，为免保存丢失其余部分，该文件需让 Muse 在本机直接修改（当前${truncatedCount > 0 ? `有 ${truncatedCount} 个此类文件` : "没有此类文件"}）。\nHermes：${HERMES_NOTE}${(counts.get(HERMES_GROUP) ?? 0) === 0 ? "当前这台 VM 上没有收录到 Hermes 记忆文件，分类列表里没有这一类是正常的。" : ""}\n未收录项及原因：\n${EXCLUDED.map((e) => `- ${e.what}：${e.why}`).join("\n")}`}
+          text={`VM 上可读、与记忆/身份/偏好/目标/技能/系统说明相关的文本文件逐类收录：记忆文本可编辑（包括 system_prompt.md）；执行类脚本只读展示、不可保存，修改走宿主机/运维通道；密钥凭据永不纳入，其余未收录项及原因见下方清单。新增文件落在已收录目录与命名规则内，下次同步快照自动出现；规则外文件/目录可在下方「盘点范围管理」添加自定义条目（.md 文件或目录），也可删除默认条目，保存后下次采集生效。\nsystem_prompt.md（~/workspace/system/system_prompt.md）是系统基础提示词快照、不是用户记忆正文，也不在 MEMORY.md 路由里；此前白名单只收路由 L0 四件套所以漏了，现已补进 L0，TOOLS.md 一并补齐。系统/派生/后台生成类文件${OVERWRITE_NOTE}单个文件超过 95 万字时快照只能带入部分内容，为免保存丢失其余部分，该文件需让 Muse 在本机直接修改（当前${truncatedCount > 0 ? `有 ${truncatedCount} 个此类文件` : "没有此类文件"}）。\nHermes：${HERMES_NOTE}${(counts.get(HERMES_GROUP) ?? 0) === 0 ? "当前这台 VM 上没有收录到 Hermes 记忆文件，分类列表里没有这一类是正常的。" : ""}\n未收录项及原因：\n${EXCLUDED.map((e) => `- ${e.what}：${e.why}`).join("\n")}`}
         >
           <h2 className="font-serif-cn text-base font-semibold">盘点范围</h2>
         </Tip>
@@ -4723,7 +4773,7 @@ function HookPanel({
   return (
     <section aria-label="定时任务" className="mt-2 flex min-h-0 flex-1 flex-col md:mt-0">
       <div className="flex shrink-0 flex-wrap items-baseline gap-x-2">
-        <Tip label="定时任务说明" text={"旁聊清理、架构审计与快照采集（每小时）每小时轮询一次（上次自动触发），到正式窗口才真正执行：00:30 / 01:10 / 02:20（Asia/Shanghai），下次预计是下一个正式窗口；每日仓库更新检查每天首次轮询正式检查一次，有新版本才唤醒询问、永不自动拉取。快照采集（每小时）是纯脚本零 AI：采集快照文件、执行备份保留检查（默认关闭只报告；启用后每源留最近 5 份、超 30 天清理、最新永不删）与钩子日志轮转（保留最近 500 行），成功静默、失败才唤醒；打开空间或手动同步时增量导入，只传变化文件，不需要 AI 定时任务（refreshMemory 的 auto 模式预留外部定时调用，默认无调用方）。\n待推送检查每分钟纯脚本只读待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数与 id、不含结论原文）：空静默零 AI、不耗性能，有待推送才唤醒主代理领取推送到主聊天，同一批 10 分钟内不重复唤醒；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底；镜像带时间戳，缺失/损坏/超过 24 小时未更新时钩子每天至多唤醒一次主代理自愈同步。\n启停在界面立即原地更新，钩子定义改动入写队列、离开空间时统一批量落盘并回读验证；顶部显示待落盘项数，落盘失败保留队列重试。\n旁聊清理与限制文案扫描共用同一白名单：白名单条目两边都排除，行内「授权」字样不算确认。"}>
+        <Tip label="定时任务说明" text={"旁聊清理、架构审计每小时轮询一次（上次自动触发），到正式窗口才真正执行：00:30 / 01:10（Asia/Shanghai），下次预计是下一个正式窗口；快照采集每小时轮询即正式采集一次（下次预计为下一轮轮询，备份维护才在 02:20 后每日一次）；每日仓库更新检查每天首次轮询正式检查一次，只比对本地与远端是否不同（不同即有更新），有更新才唤醒提示、到「关于」点「去主聊天更新」，空间内不拉取、永不自动拉取。快照采集（每小时）是纯脚本零 AI：采集快照文件、执行备份保留检查（opt-in、默认关闭只报告不删；用户在 retention-config.json 显式启用后才清理：每源留最近 5 份、超 30 天清理、最新永不删；不启用时备份只靠手动删除/清空）与钩子日志轮转（保留最近 500 行），成功静默、失败才唤醒；打开空间或手动同步时增量导入，只传变化文件，不需要 AI 定时任务（refreshMemory 的 auto 模式预留外部定时调用，默认无调用方）。\n待推送检查每分钟纯脚本只读待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数与 id、不含结论原文）：空静默零 AI、不耗性能，有待推送才唤醒主代理领取推送到主聊天，同一批 10 分钟内不重复唤醒；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底；镜像带时间戳，缺失/损坏/超过 24 小时未更新时钩子每天至多唤醒一次主代理自愈同步。\n启停在界面立即原地更新，钩子定义改动入写队列、离开空间时统一批量落盘并回读验证；顶部显示待落盘项数，落盘失败保留队列重试。\n旁聊清理与限制文案扫描共用同一白名单：白名单条目两边都排除，行内「授权」字样不算确认。"}>
           <h2 className="font-serif-cn text-base font-semibold">定时任务</h2>
         </Tip>
         <span className="min-w-0 md:truncate text-xs text-[var(--dim)]" role="status">
@@ -4984,9 +5034,10 @@ function HookDetail({
 
 /* ---------------- 记忆备份面板与详情 ----------------
    编辑保存 / 整理 / 修改记忆前，原文件自动备份到
-   ~/workspace/memory-tools/backups/。自动保留清理默认关闭
-   （只报告不删，显式启用后每源留最近 5 份、超 30 天清理、
-   最新一份永不删）；
+   ~/workspace/memory-tools/backups/。备份保留清理是 opt-in、
+   默认关闭（只报告不删，用户在 retention-config.json 显式启用后
+   才清理：每源留最近 5 份、超 30 天清理、最新一份永不删），
+   不启用时只靠手动删除/清空；
    在这里查看、恢复、删除或清空。恢复走 saveFile，当前文件会先再
    备份一份，所以恢复本身也可撤销。 */
 
@@ -5183,7 +5234,7 @@ function BackupsPanel({
       <div className="flex shrink-0 flex-wrap items-baseline gap-x-2">
         <Tip
           label="备份说明"
-          text={`每次在空间里编辑保存、或 Muse 整理/修改记忆前，原文件会自动备份到 ${data.backupDir}。自动保留清理默认关闭（只报告不删；显式启用后每源留最近 5 份、超 30 天清理、最新一份永不删）；也可以在这里手动删除或清空（删除不可恢复）。恢复把备份写回原文件，写回前当前文件会再备份一份，所以恢复本身可撤销。来源未识别的备份不能一键恢复。`}
+          text={`每次在空间里编辑保存、或 Muse 整理/修改记忆前，原文件会自动备份到 ${data.backupDir}。备份保留清理是 opt-in、默认关闭（只报告不删；用户在 retention-config.json 显式启用后才清理：每源留最近 5 份、超 30 天清理、最新一份永不删），不启用时不会自动删备份；在这里手动删除或清空（删除不可恢复）。恢复把备份写回原文件，写回前当前文件会再备份一份，所以恢复本身可撤销。来源未识别的备份不能一键恢复。`}
         >
           <h2 className="font-serif-cn text-base font-semibold">记忆备份</h2>
         </Tip>
@@ -6389,6 +6440,8 @@ function RunsPanel({
   // 按会话统计与展示：一个 session_id 一条，多次发送只是它的轮次。
   const sessions = useMemo(() => groupSessions(runs), [runs]);
   const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [detailSessionId, setDetailSessionId] = useState<string | null>(null);
+  const detailSession = sessions.find((x) => x.sessionId === detailSessionId) ?? null;
   const [notice, setNotice] = useState("");
   const counts = useMemo(() => {
     const c: Record<string, number> = { all: sessions.length, running: 0, done: 0, failed: 0, cancelled: 0 };
@@ -6520,6 +6573,14 @@ function RunsPanel({
                       停止
                     </button>
                   )}
+                  <button
+                    type="button"
+                    onClick={() => setDetailSessionId(session.sessionId)}
+                    aria-label={`查看任务详情：${session.first.input || session.kindLabel}（共 ${session.turns.length} 轮）`}
+                    className="rounded-md border border-[var(--border)] px-3 py-2 text-sm transition-colors hover:bg-[var(--surface-alt)] md:px-2.5 md:py-1 md:text-xs"
+                  >
+                    查看详情
+                  </button>
                   {wakeKinds.includes(session.kind as WakeKind) && (
                     <button
                       type="button"
@@ -6569,6 +6630,58 @@ function RunsPanel({
             );
           })}
         </ul>
+      )}
+      {detailSession && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 sm:items-center sm:p-4"
+          onClick={() => setDetailSessionId(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`任务详情 ${detailSession.kindLabel}`}
+            className="scroll-thin max-h-[85dvh] w-full max-w-lg overflow-y-auto overscroll-contain rounded-t-lg border border-[var(--border)] bg-[var(--bg)] px-4 py-4 shadow-xl sm:rounded-lg"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-base font-medium md:text-sm">{detailSession.kindLabel}</p>
+              <RunStatusChip status={detailSession.status} />
+              <span className="text-xs text-[var(--dim)]">共 {detailSession.turns.length} 轮 · 更新 {detailSession.updatedAt}</span>
+              <button
+                type="button"
+                onClick={() => setDetailSessionId(null)}
+                aria-label="关闭任务详情"
+                className="ml-auto rounded-md border border-[var(--border)] px-3 py-2 text-sm transition-colors hover:bg-[var(--surface-alt)] md:px-2.5 md:py-1 md:text-xs"
+              >
+                关闭
+              </button>
+            </div>
+            <div className="mt-3 space-y-3">
+              {detailSession.turns.map((turn, i) => (
+                <div key={turn.id} className={`${CARD} px-3 py-3`}>
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--dim)]">
+                    <span className="font-medium text-[var(--text)]">第 {i + 1} 轮</span>
+                    <RunStatusChip status={turn.status} />
+                    <span>发送 {turn.createdAt}</span>
+                    {turn.finishedAt && <span>完成 {turn.finishedAt}</span>}
+                  </div>
+                  {turn.input && (
+                    <>
+                      <p className="mt-2 text-xs font-medium text-[var(--dim)]">输入</p>
+                      <p className="mt-0.5 whitespace-pre-wrap break-words text-sm">{turn.input}</p>
+                    </>
+                  )}
+                  <p className="mt-2 text-xs font-medium text-[var(--dim)]">输出摘要</p>
+                  <p className="mt-0.5 whitespace-pre-wrap break-words text-sm">
+                    {turn.summary ? plainSummary(turn.summary) : turn.status === "running" ? "Muse 执行中…" : "（无摘要）"}
+                  </p>
+                  <PushReceipt run={turn} />
+                </div>
+              ))}
+            </div>
+            <div aria-hidden="true" className="pb-safe" />
+          </div>
+        </div>
       )}
     </section>
   );

@@ -12,18 +12,26 @@ Checks:
   files (memory/materials/*.md, memory/people/<page>.md,
   memory/groups/<page>.md; INDEX.md excepted) must not be routed
   from MEMORY.md directly, and no file may be routed twice.
-- Deployment health: the five hook definition files exist
-  (~/hooks/definitions/<id>.json); deployed scripts match the repo
-  copies by sha256 (repo path from $MEMORY_REPO_DIR, default
-  ~/workspace/muse-layered-memory; absent repo = skipped with a note,
-  never a false pass/fail); the ts-spaces fallback copies
+- Deployment health: the five hook definition files exist, parse as
+  JSON objects and are enabled; the seven deployed tools, the skill
+  and the five hook scripts exist whether or not a repo clone is
+  present (ordinary/no-clone mode included). Deployed scripts match
+  the repo copies by sha256 when a clone is available (repo path
+  from $MEMORY_REPO_DIR, default ~/workspace/muse-layered-memory);
+  with no clone the hash comparison is skipped and the conclusion is
+  downgraded with an explicit WARNING (existence-only, never a
+  health pass), and a clone that is missing canonical files warns
+  (exit 1) instead of silently skipping those comparisons;
+  the ts-spaces fallback copies
   (~/workspace/ts-spaces/memory-manager/tools/*.py), when present,
   are hash-checked against the repo too and drift warns (absent =
   note only: memory-tools is the primary deployment); snapshot
   freshness (~/workspace/memory-tools/memory-snapshot.json
-  capturedAt within 26 hours) and its permission bits (the snapshot
-  holds full memory contents, so group/other access warns — it must
-  be 600); the deployed skill is compared with the repo copy after
+  capturedAt within 26 hours and not in the future) and permission
+  bits (the snapshot holds full memory contents, so it must be 600;
+  ~/workspace/memory-tools, its backups/ subdir and the side-chat
+  guard dir, when present, must be 700 — group/other access
+  warns); the deployed skill is compared with the repo copy after
   slug normalization (the repo skill carries the <your-space-slug>
   placeholder, the deployed copy the real slug — either form, used
   consistently, passes; any other drift still warns); restriction-whitelist.json parses
@@ -39,7 +47,9 @@ Checks:
   routing checks themselves do not consult the inventory scope:
   MEMORY.md routing vs memory/topics/ is checked regardless of what
   the owner added/removed from the盘点范围.
-Exit 0 = clean, 1 = warnings found (one "- ..." line each).
+Exit 0 = no warnings (a no-clone run still prints the downgrade
+WARNING above and does not claim a health pass), 1 = warnings
+found (one "- ..." line each).
 Home override for tests: --home or $MEMORY_TOOLS_HOME.
 """
 import argparse
@@ -84,6 +94,14 @@ TS_SPACE_PAIRS = [
      "space/tools/apply_write_queue.py"),
 ]
 SNAPSHOT_MAX_AGE_HOURS = 26
+# Directories holding full memory contents / guard state: owner-only
+# (700), matching the snapshot file's 600. Checked when present;
+# absence is covered by the deployed-file/snapshot warnings.
+PRIVATE_DIRS = [
+    "workspace/memory-tools",
+    "workspace/memory-tools/backups",
+    "workspace/side-chat-memory-guard",
+]
 
 
 def sha256_file(path):
@@ -186,36 +204,68 @@ def audit(home, repo_dir, now=None):
                 "in their index file, not MEMORY.md)")
 
     # --- deployment health ---
+    # Hook definitions must exist, parse as a JSON object and be
+    # enabled — a present-but-disabled/unparseable definition means
+    # the hook silently never runs, which is not a clean audit.
     for hook_id in HOOK_IDS:
         definition = home / "hooks" / "definitions" / f"{hook_id}.json"
         if not definition.is_file():
             warnings.append(f"hook definition missing: "
                             f"~/hooks/definitions/{hook_id}.json")
-    if repo_dir is None or not repo_dir.is_dir():
-        notes.append("deployed-vs-repo hash check skipped: repo clone not "
-                     "found (set MEMORY_REPO_DIR)")
-    else:
-        for deployed_rel, repo_rel in DEPLOYED_PAIRS:
-            deployed = home / deployed_rel
-            canonical = repo_dir / repo_rel
-            if not canonical.is_file():
-                notes.append(f"hash check skipped, repo file absent: {repo_rel}")
-                continue
-            if not deployed.is_file():
-                warnings.append(f"deployed file missing: ~/{deployed_rel} "
-                                f"(repo: {repo_rel})")
-            elif repo_rel == "skills/memory-management/SKILL.md" and \
-                    skill_matches_repo(
-                        deployed.read_text(encoding="utf8",
-                                           errors="replace"),
-                        canonical.read_text(encoding="utf8",
-                                            errors="replace")):
-                notes.append("deployed skill matches repo "
-                             "(slug-normalized)")
-            elif sha256_file(deployed) != sha256_file(canonical):
-                warnings.append(f"deployed file differs from repo: "
-                                f"~/{deployed_rel} != {repo_rel} "
-                                "(redeploy or commit the change)")
+            continue
+        try:
+            parsed = json.loads(definition.read_text(encoding="utf8"))
+        except (ValueError, OSError) as e:
+            warnings.append(f"hook definition unparseable: "
+                            f"~/hooks/definitions/{hook_id}.json ({e})")
+            continue
+        if not isinstance(parsed, dict):
+            warnings.append(f"hook definition is not a JSON object: "
+                            f"~/hooks/definitions/{hook_id}.json")
+        elif parsed.get("enabled") is not True:
+            warnings.append(f"hook definition not enabled: "
+                            f"~/hooks/definitions/{hook_id}.json "
+                            f"(enabled={parsed.get('enabled')!r})")
+    # Existence of every deployed file (7 tools + skill + 5 hook
+    # scripts) is checked in every mode, clone or not: ordinary
+    # no-clone deployments must not pass clean with tools missing.
+    # The sha256 comparison additionally runs when a clone is
+    # present; without one it is skipped and the conclusion is
+    # downgraded (explicit WARNING note, no health-pass claim in
+    # main()) rather than reported as fully verified.
+    repo_present = repo_dir is not None and repo_dir.is_dir()
+    if not repo_present:
+        notes.append("WARNING: deployed-vs-repo hash check skipped: "
+                     "repo clone not found (set MEMORY_REPO_DIR); "
+                     "deployment verified for existence only, "
+                     "not a health pass")
+    for deployed_rel, repo_rel in DEPLOYED_PAIRS:
+        deployed = home / deployed_rel
+        if not deployed.is_file():
+            warnings.append(f"deployed file missing: ~/{deployed_rel} "
+                            f"(repo: {repo_rel})")
+            continue
+        if not repo_present:
+            continue
+        canonical = repo_dir / repo_rel
+        if not canonical.is_file():
+            # A clone missing a canonical file is itself broken;
+            # skipping silently would fake a clean comparison.
+            warnings.append(f"hash check skipped, repo file absent: "
+                            f"{repo_rel} (clone incomplete; "
+                            f"~/{deployed_rel} unverified)")
+        elif repo_rel == "skills/memory-management/SKILL.md" and \
+                skill_matches_repo(
+                    deployed.read_text(encoding="utf8",
+                                       errors="replace"),
+                    canonical.read_text(encoding="utf8",
+                                        errors="replace")):
+            notes.append("deployed skill matches repo "
+                         "(slug-normalized)")
+        elif sha256_file(deployed) != sha256_file(canonical):
+            warnings.append(f"deployed file differs from repo: "
+                            f"~/{deployed_rel} != {repo_rel} "
+                            "(redeploy or commit the change)")
     # ts-spaces fallback copies: checked whenever present, against
     # the repo canonical when available, else against the primary
     # memory-tools deployment of the same tool.
@@ -237,14 +287,34 @@ def audit(home, repo_dir, now=None):
                 canonical = primary
                 canonical_desc = f"~/workspace/memory-tools/{primary.name}"
         if canonical is None:
-            notes.append(f"ts-spaces hash check skipped, no canonical "
-                         f"to compare: ~/{deployed_rel}")
+            # Present fallback copy with nothing to compare against
+            # (no clone, primary deployment also missing): the copy
+            # is unverified, so warn instead of noting a skip.
+            warnings.append(f"ts-spaces hash check skipped, no "
+                            f"canonical to compare: ~/{deployed_rel} "
+                            "(fallback copy unverified)")
         elif sha256_file(deployed) != sha256_file(canonical):
             warnings.append(f"ts-spaces fallback copy differs from "
                             f"{canonical_desc}: ~/{deployed_rel} "
                             "(stale fallback would run old code; "
                             "redeploy or remove the copy)")
     tools_dir = home / "workspace" / "memory-tools"
+    # Private directories (700): they hold the snapshot, backups and
+    # guard state with full memory contents, so any group/other
+    # access is a leak even when the snapshot file itself is 600.
+    for rel in PRIVATE_DIRS:
+        directory = home / rel
+        if not directory.is_dir():
+            continue
+        try:
+            dir_mode = directory.stat().st_mode & 0o777
+        except OSError:
+            continue
+        if dir_mode & 0o077:
+            warnings.append(
+                f"directory permissions too open: ~/{rel} "
+                f"is {dir_mode:03o}, must be 700 "
+                "(it holds full memory contents; chmod 700 it)")
     snapshot = tools_dir / "memory-snapshot.json"
     if not snapshot.is_file():
         warnings.append("snapshot missing: "
@@ -277,6 +347,14 @@ def audit(home, repo_dir, now=None):
                          - captured_dt).total_seconds() / 3600
             notes.append(f"snapshot capturedAt {captured} "
                          f"({age_hours:.1f}h old)")
+            if age_hours < 0:
+                # A future capturedAt (clock skew, forged or stale
+                # copy from another machine) would otherwise look
+                # fresh forever and mask a dead snapshot hook.
+                warnings.append(f"snapshot capturedAt in the future: "
+                                f"{captured} is {-age_hours:.1f}h "
+                                "ahead of now (check clock / "
+                                "snapshot source)")
             if age_hours > SNAPSHOT_MAX_AGE_HOURS:
                 warnings.append(f"snapshot stale: capturedAt {captured} is "
                                 f"{age_hours:.1f}h old "
@@ -421,6 +499,14 @@ def main(argv=None):
         for w in warnings:
             print(" -", w)
         return 1
+    if any(note.startswith("WARNING:") for note in notes):
+        # Downgraded conclusion: some verification was skipped
+        # (e.g. no clone for the hash comparison), so this is not
+        # a clean health pass even though nothing warned.
+        print("\nWARNING: no warnings, but verification was "
+              "incomplete (see WARNING notes above); deployment "
+              "health is NOT fully verified")
+        return 0
     print("\nOK: memory structure conforms to architecture v3 "
           "(index-only MEMORY.md) and deployment health checks pass")
     return 0

@@ -91,6 +91,10 @@ HOOKS = [
         ],
         "formalHour": 2,
         "formalMinute": 20,
+        # Collection is formal on EVERY hourly poll (only the
+        # 02:20 maintenance is daily): nextFormalAt is the next
+        # poll, never tomorrow 02:20.
+        "hourlyCollect": True,
     },
     {
         "id": "memory-repo-update-check",
@@ -262,6 +266,12 @@ def is_inventoried(rel, scope=None):
     on the real home's scope file; collect_files/collect_backups load
     and pass the scope explicitly."""
     if not rel or ".." in rel:
+        return False
+    if is_secret_rel(rel):
+        # Hard exclusion ahead of the static inventory and any
+        # owner-added scope: a secret-named file (token/password/
+        # secret/credential in any segment) is never inventoried,
+        # even if a stale scope file or route names it.
         return False
     if scope:
         if rel != "MEMORY.md" and scope_matches(rel, scope["removed"]):
@@ -674,6 +684,32 @@ EXTRA_CATEGORIES = [
 # everything at or under it is fully editable.
 CONTENT_CAP = 950_000
 
+# Narrowed snapshot scope: config, hook definition/log/state and
+# cron definition files stay inventoried (pathPolicy lists them, so
+# the space shows they exist with size/hash/mtime), but their full
+# text is NOT collected — config values, hook commands/env, log
+# payloads and cron prompts are exactly where tokens/passwords get
+# pasted, and the snapshot is pushed into the space. Metadata-only
+# (empty content, truncated=true) like >90-day daily logs; secret-
+# named files are excluded entirely by is_secret_rel above. Hook
+# *scripts* and memory-tools scripts remain full-text readonly
+# display (canonical code, no per-user values), as do memory files.
+METADATA_ONLY_PREFIXES = (
+    "config/",
+    "hooks/definitions/",
+    "hooks/logs/",
+    "hooks/state/",
+    "workspace/cron.d/",
+)
+METADATA_ONLY_EXACT = {
+    "user/voice_lifecycle.json",
+}
+
+
+def is_metadata_only_rel(rel):
+    return rel in METADATA_ONLY_EXACT or rel.startswith(
+        METADATA_ONLY_PREFIXES)
+
 
 def fmt(epoch_ms):
     """Display time in Asia/Shanghai wall time, "YYYY/MM/DD HH:mm:ss"
@@ -690,8 +726,14 @@ def utc_now_iso():
 
 
 SECRET_SEGMENTS = {".ssh", ".aws", ".gnupg", ".netrc"}
+# Any path segment naming a credential is secret, wherever it sits:
+# token/password/secret/credential(s) substrings included, so e.g.
+# notes/api-token.md, config/db-password.yaml and a backups/ copy of
+# either are never collected or written. Keep collector/apply copies
+# identical (scope validation must agree on both sides).
 SECRET_NAME_RE = re.compile(
-    r"(^\.env($|\.)|credentials|secret|\.(pem|key)$|^id_(rsa|ed25519|ecdsa|dsa)($|\.))",
+    r"(^\.env($|\.)|credentials?|secret|token|password|passwd"
+    r"|\.(pem|key)$|^id_(rsa|ed25519|ecdsa|dsa)($|\.))",
     re.I,
 )
 
@@ -770,8 +812,10 @@ def file_info(rel, group, scene, readonly=False, with_content=True):
             raw = f.read()
     except OSError:
         return None
-    # Daily logs older than 90 days: metadata only (empty content).
-    metadata_only = (not with_content) or _daily_is_old(rel)
+    # Daily logs older than 90 days and config/hook/cron files
+    # (see METADATA_ONLY_PREFIXES): metadata only (empty content).
+    metadata_only = (not with_content) or _daily_is_old(rel) \
+        or is_metadata_only_rel(rel)
     truncated = metadata_only or len(raw) > CONTENT_CAP
     if metadata_only:
         content = ""
@@ -1054,6 +1098,11 @@ def collect_backups(managed_paths, content_budget=None, scope=None):
         if not re.match(r"^\.?[\w][\w.-]*$", name) or ".." in name \
                 or "/" in name or "\\" in name:
             continue
+        if is_secret_rel(name):
+            # Backup of a secret-named file (token/password/secret/
+            # credential in the encoded source name): not listed at
+            # all, so neither name nor content reaches the snapshot.
+            continue
         abs_path = os.path.join(backup_dir, name)
         if os.path.islink(abs_path):
             continue  # never follow a backup symlink out of the dir
@@ -1083,6 +1132,7 @@ def collect_backups(managed_paths, content_budget=None, scope=None):
             "sourcePath": matches[0] if len(matches) == 1 else "",
             "_mtime": st.st_mtime,
             "_abs": abs_path,
+            "_guessed": guessed,
         })
     entries.sort(key=lambda e: -e["_mtime"])
     budget = BACKUP_CONTENT_TOTAL if content_budget is None \
@@ -1091,6 +1141,21 @@ def collect_backups(managed_paths, content_budget=None, scope=None):
     for e in entries:
         content = ""
         truncated = False
+        # Same narrowing as collect_files: a backup whose source is
+        # config/hook/cron (metadata-only) or secret-named lists
+        # metadata only — its content must not ride into the
+        # snapshot through the backups side door.
+        if is_metadata_only_rel(e["_guessed"]) \
+                or is_secret_rel(e["_guessed"]):
+            backups.append({
+                "name": e["name"],
+                "sizeBytes": e["sizeBytes"],
+                "modifiedAt": e["modifiedAt"],
+                "sourcePath": e["sourcePath"],
+                "content": "",
+                "truncated": True,
+            })
+            continue
         try:
             with open(e["_abs"], encoding="utf8", errors="replace") as f:
                 raw = f.read()
@@ -1117,14 +1182,42 @@ def run_audit():
     if not os.path.isfile(script):
         return None, "审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）", []
     try:
+        with open(script, encoding="utf8", errors="replace") as f:
+            script_text = f.read()
+    except OSError as e:
+        return None, f"审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）：{e}", []
+    if not script_text.strip():
+        # An empty/whitespace-only audit script exits 0 silently;
+        # that must never read as auditOk=true.
+        msg = "错误：审计脚本为空（~/workspace/memory-tools/memory_audit.py），未运行审计"
+        return False, msg, [msg]
+    # Lock the audit to this collector's HOME: pass --home/--repo
+    # explicitly and pin HOME/MEMORY_TOOLS_HOME/MEMORY_REPO_DIR in
+    # the child env, so residual env vars from the caller's shell
+    # cannot redirect the audit at another home or clone.
+    repo_dir = os.path.join(HOME, "workspace/muse-layered-memory")
+    env = dict(os.environ, HOME=HOME, MEMORY_TOOLS_HOME=HOME,
+               MEMORY_REPO_DIR=repo_dir)
+    try:
         proc = subprocess.run(
-            [sys.executable, script], capture_output=True, text=True, timeout=30,
-            env=dict(os.environ, HOME=HOME),
+            [sys.executable, script, "--home", HOME,
+             "--repo", repo_dir],
+            capture_output=True, text=True, timeout=30, env=env,
         )
     except Exception as e:  # noqa: BLE001
         return None, f"审计脚本运行失败：{e}", []
     output = (proc.stdout + proc.stderr).strip()
     warnings = [l.strip()[2:] for l in output.split("\n") if l.strip().startswith("- ")]
+    if proc.returncode == 0 and warnings:
+        return False, output, warnings + [
+            "错误：审计 exit 0 但输出含告警行，结论不一致，未报通过"]
+    if proc.returncode == 0 and not (
+            "\nOK:" in "\n" + output or "WARNING:" in output):
+        # Exit 0 with no recognizable audit conclusion (empty or
+        # truncated script, wrong file deployed): not a pass.
+        tail = output.split("\n")[-1][:300] if output else "无输出"
+        return False, output, warnings + [
+            f"错误：审计 exit 0 但无 OK/WARNING 结论（{tail}），未报通过"]
     if proc.returncode not in (0, 1) or (proc.returncode == 1 and not warnings):
         tail = output.split("\n")[-1][:300] if output else f"exit {proc.returncode}"
         return False, output, warnings + [f"错误：审计执行失败（exit {proc.returncode}）：{tail}"]
@@ -1248,7 +1341,7 @@ def classify(hook_id, row):
 
 
 def next_formal(hour, minute, last_formal_ms, now_ms=None,
-                first_poll=False, poll_secs=3600):
+                first_poll=False, poll_secs=3600, hourly=False):
     # Formal windows in HOOKS are Asia/Shanghai wall time; the day
     # boundary and the rendered result are Shanghai too (privileged.ts
     # nextFormalAt does the same with a fixed +8 offset).
@@ -1259,6 +1352,12 @@ def next_formal(hour, minute, last_formal_ms, now_ms=None,
         last_formal_ms
         and datetime.fromtimestamp(last_formal_ms / 1000, SHANGHAI).date() == now.date()
     )
+    if hourly:
+        # Snapshot collect: formal on every hourly poll, so the
+        # next formal run is simply the next poll (maintenance
+        # keeps its own daily 02:20 gate inside the hook script).
+        return (now + timedelta(seconds=poll_secs)) \
+            .strftime("%Y/%m/%d %H:%M:%S")
     if first_poll:
         # memory-repo-update-check has no time-of-day gate: the
         # first poll of the day is the formal run. Not run yet
@@ -1327,6 +1426,7 @@ def collect_hook(defn):
                 last_formal["row"].get("started_at_ms", 0) if last_formal else 0,
                 first_poll=bool(defn.get("firstPollDaily")),
                 poll_secs=poll,
+                hourly=bool(defn.get("hourlyCollect")),
             )
         ),
         "records": [

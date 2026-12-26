@@ -29,10 +29,13 @@ point; the scheme itself lives in the files below, always open them first.
 - `~/AGENTS.md` memory section — core rules incl. duplicate/conflict gate.
 - Memory management space `<your-space-slug>` — inventory, edit, wake
   actions, restriction-copy scan + whitelist, backups, scheduled-task
-  records, About/update card. (Configurable placeholder: substitute your
-  own space slug everywhere it appears — skill, snapshot hook tool paths,
-  space config — on deployment; never ship a literal slug from another
-  deployment.)
+  records, About/update card. (Placeholder resolves to `memory-manager`
+  and only that: the slug is hard-coded in 49 places in running code,
+  mostly `~/workspace/ts-spaces/memory-manager/tools/...` deployed
+  paths, so any other slug breaks snapshot fallback/inventory/audit.
+  Substitute the placeholder only after the space exists and its slug
+  is confirmed `memory-manager`; renaming is a code change across all
+  occurrences plus tests, not a deployment option. Guide §4.9.)
 - Reuse guide / GitHub: `jarvis000000/muse-layered-memory`.
 
 ## Organize memory (整理记忆)
@@ -96,11 +99,26 @@ named authorization. This skill covers the memory scheme only.
 
 ## Deployment checklist (nothing self-installs — copy/register explicitly)
 
-Start with the read-only inventory `python3 tools/bootstrap.py`
-(prints what is in place and the to-do list; modifies nothing).
-Repo files do not install themselves. Building the space alone is not a
-deployment. All of the following must be done and verified; report any
-missing piece as "space built, scheme not fully installed".
+Deployment order (guide §5): look up remote main SHA first, then
+download that SHA's archive
+(`https://github.com/jarvis000000/muse-layered-memory/archive/<SHA>.tar.gz`,
+verify top-level dir + key files, keep source at
+`~/workspace/muse-layered-memory-<SHA first 12>/`) — never download
+`archive/main.tar.gz` and look the SHA up afterwards (race desyncs
+stamp and source). Then the read-only inventory
+`python3 tools/bootstrap.py` (prints what is in place and the to-do
+list; modifies nothing), organize memory, seven tools, hooks, space
+(platform pipeline only, slug `memory-manager` — local
+`bun run build` ships nothing, the client is platform-built;
+`@hatch/space-sdk` is the host tarball
+`file:/opt/hatch/skills/spaces/ts-runtime/dist/space-sdk.tgz`,
+actual version 0.21.1, host-only), skill install + slug substitution
+after the space exists, stamp, bootstrap again, and audit acceptance
+LAST (earlier audit runs are informational — deployment-health checks
+warn by design before hooks/space exist). Repo files do not install
+themselves. Building the space alone is not a deployment. All of the
+following must be done and verified; report any missing piece as
+"space built, scheme not fully installed".
 
 ### 1. Seven tools → `~/workspace/memory-tools/` (verify each runs)
 
@@ -151,8 +169,13 @@ both in incremental deploys.
 ### 2. Five hooks — copy whole from `space/hooks/*.sh`, register, enable
 
 Copy each script whole to `~/hooks/scripts/` (repo file is the source of
-truth, never assemble from guide excerpts), register it, enable it, and
-dry-run it. All times Asia/Shanghai (stored UTC, displayed
+truth, never assemble from guide excerpts), register it with the
+interval and full wake prompt from the guide §3.6 registry (EN guide
+§3), enable it, and dry-run it **through the platform hook dry_run**:
+a plain-shell run always reports `HATCH_HOOK_RUNTIME missing` and
+exits 2 — expected, not a fault; never patch scripts or fake a
+runtime. Intervals: cleanup/audit/snapshot/update-check 3600s,
+pending-push 60s. All times Asia/Shanghai (stored UTC, displayed
 Asia/Shanghai):
 
 - `side-chat-memory-daily-cleanup` — hourly poll, formal scan after
@@ -193,23 +216,46 @@ hook in the platform hook list (enabled, last/next trigger).
   navigation card) and the side-chat no-memory section with the literal marker
   `side-chat-no-memory:v1` (the cleanup hook checks for it; missing
   marker wakes as rule_missing).
-- Space slug placeholder `<your-space-slug>` substituted with the real
-  slug in the skill, hook tool paths, and space config.
+- Space slug is `memory-manager` (49 hard-coded occurrences, guide
+  §4.9); the skill's `<your-space-slug>` placeholder is substituted
+  with `memory-manager` only after the space exists. Hook tool paths
+  and space config already carry `memory-manager` — do not "configure"
+  a different slug.
+- Credential exclusion is the exact per-segment filename test
+  (`.ssh`/`.aws`/`.gnupg`/`.netrc`, `.env*`, any segment containing
+  `token`/`password`/`passwd`/`secret`/`credential(s)`, `*.pem`/`*.key`,
+  `id_rsa`/`id_ed25519`/`id_ecdsa`/`id_dsa`), applied ahead of the
+  inventory and owner-added scope; credential-named backups are not
+  listed. It reads path names, not contents — a secret pasted into an
+  ordinarily named memory file would still be collected, so secrets
+  never go into memory files. Snapshot scope is narrowed:
+  config/hook-definition-log-state/cron files and >90-day daily logs
+  are metadata-only in snapshots. Token purpose binding and
+  platform-auth assumptions: guide §4.10–§4.12 (EN §4).
 
 ### 4. Post-deployment acceptance (all must pass, with evidence)
 
 - Audit: `python3 ~/workspace/memory-tools/memory_audit.py` exits 0;
   `MEMORY.md` is a pure routing index, every topic routed.
-- Dry-runs: all five hooks dry-run OK (no state written, no wake on
-  clean data); `backup_retention.py --dry-run` and
-  `apply_write_queue.py --dry-run` validate without writing;
-  `check_update.py` prints one JSON line with a truthful verdict.
+- Dry-runs: all five hooks platform dry_run OK (no state written, no
+  wake on clean data; shell-direct `HATCH_HOOK_RUNTIME missing` is
+  expected and is not verification). Seven tools verified with the
+  safe commands in guide §3.5/EN §3 (`--help` where supported,
+  `backup_retention.py --dry-run`, `apply_write_queue.py --dry-run`
+  with a verify-only env token and empty ops, `evidence_log.py list`,
+  `find_duplicates.py` py_compile only — it has no --help and running
+  it starts a full scan); `check_update.py` prints one JSON line with
+  a truthful verdict. Audit acceptance runs last, after skill/stamp/
+  bootstrap re-check.
 - Snapshot: FIRST manual sync after building the space updates the
-  snapshot time with real file counts (`getOverview` matches logs) —
-  zero-AI import runs through the privileged channel (whitelisted
-  snapshot path, contentHash-incremental); simulated import failure
-  shows `refreshError` and a fallback collect task (auto and manual
-  modes are never silent).
+  snapshot time with real file counts (`getOverview` matches logs).
+  Clicking sync actively collects real data: check fingerprint-
+  snapshot freshness (per-minute fingerprint hook re-collects on
+  change, so it is basically the latest real data) — within
+  5 minutes and no newer memory file: direct saveSnapshot mapping;
+  otherwise re-run the collector on the spot, then import. The sync
+  banner auto-dismisses when the run finishes; a failed sync shows
+  `refreshError` (manually dismissible, never silent).
 - Write-queue chain: save a file, leave the space, and verify dispatch
   ran getWriteQueueBatch → temp file → `apply_write_queue.py --ops` →
   receipt whose note contains `backups/<name>.bak`; new or
@@ -232,4 +278,4 @@ changes go through the host/ops channel. Times are stored in UTC and
 displayed in Asia/Shanghai; hook formal times (00:30 / 01:10 / hourly snapshot collect
 with maintenance after 02:20 / first daily poll) are Asia/Shanghai wall clock.
 
-Freshness (latest on open): snapshot hook collects hourly (pure script, zero AI; retention/log rotation still daily after 02:20); pending-push watch fingerprints memory files every minute — no change stays silent zero-AI, a change >5 minutes after the last pre-push wakes Muse once to collect+push (throttled/coalesced); opening the space auto-syncs a snapshot older than 30 minutes (zero-AI privileged-channel import first, wake-push fallback on failure, no repeat within the window) with an in-page syncing notice and hot update. Cost: zero AI when nothing changed; one short wake per change burst.
+Freshness (latest on open): snapshot hook collects hourly (pure script, zero AI; retention/log rotation still daily after 02:20); pending-push watch fingerprints memory files every minute — no change means no collect, a change pure-script runs the collector to refresh the snapshot file (no AI wake); sync only maps/imports the already-collected file. Opening the space auto-syncs a snapshot older than 30 minutes (zero-AI privileged-channel import first, wake-push fallback on failure, no repeat within the window) with an in-page syncing notice and hot update. Cost: zero AI throughout; only collect failure wakes at most once daily.

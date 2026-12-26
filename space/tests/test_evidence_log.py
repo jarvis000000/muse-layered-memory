@@ -267,6 +267,37 @@ class EvidenceLogTest(unittest.TestCase):
         self.assertIn("请求29", text)       # newest kept
         self.assertNotIn("请求00", text)    # oldest dropped
 
+    def test_nonexistent_home_is_error_not_empty_success(self):
+        missing = self.home / "no-such-home"
+        with self.assertRaises(ValueError):
+            evidence_log.append_evidence(
+                missing, "5655aa1a-x", "请求", ["~/MEMORY.md:1 — x"])
+        self.assertFalse(missing.exists())  # no fake home created
+        with self.assertRaises(ValueError):
+            evidence_log.list_evidence(missing)
+        with self.assertRaises(ValueError):
+            evidence_log.cleanup_evidence(missing)
+        # A file as home is likewise refused.
+        not_dir = self.home / "a-file"
+        not_dir.write_text("x")
+        with self.assertRaises(ValueError):
+            evidence_log.list_evidence(not_dir)
+        # CLI: exit 1 with ok=false for every subcommand.
+        for argv in (["list"], ["cleanup"],
+                     ["append", "--chat-id", "5655aa1a-x",
+                      "--request", "请求",
+                      "--evidence", "~/MEMORY.md:1 — x"]):
+            out = subprocess.run(
+                [sys.executable, str(REPO / "tools" / "evidence_log.py"),
+                 "--home", str(missing), *argv],
+                capture_output=True, text=True)
+            self.assertEqual(out.returncode, 1, (argv, out.stdout))
+            self.assertFalse(json.loads(out.stdout)["ok"], argv)
+        self.assertFalse(missing.exists())
+        # Existing home without memory/ yet still lists cleanly.
+        self.assertEqual(evidence_log.list_evidence(self.home),
+                         {"files": []})
+
     def test_cli_append_and_list_json(self):
         env = dict(os.environ, MEMORY_TOOLS_HOME=str(self.home))
         out = subprocess.run(

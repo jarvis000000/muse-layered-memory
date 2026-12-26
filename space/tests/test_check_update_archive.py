@@ -212,6 +212,81 @@ class ArchiveCheckTest(unittest.TestCase):
         self.assertEqual(out["status"], "up_to_date")
 
 
+class BrokenGitFallbackTest(unittest.TestCase):
+    """A broken .git must not hijack the mode or idle a valid stamp."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.clone = root / "clone"
+        (self.clone / ".git").mkdir(parents=True)  # empty, corrupt
+        self.stamp = root / "memory-tools" / "scheme-version.json"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_check(self, remote=REMOTE_SHA):
+        def run(cmd, **kwargs):
+            if cmd[1:3] == ["rev-parse", "HEAD"]:
+                return FakeProc(128, "", "fatal: not a git repository")
+            if cmd[1] == "ls-remote":
+                return FakeProc(0, f"{remote}\trefs/heads/main\n")
+            raise AssertionError(cmd)
+        with mock.patch.object(check_update.subprocess, "run", run):
+            return check_update.check(self.clone, stamp_path=self.stamp)
+
+    def test_broken_git_falls_back_to_stamp_up_to_date(self):
+        write_stamp(self.stamp, commit=REMOTE_SHA)
+        out = self.run_check()
+        self.assertEqual(out["mode"], "archive")
+        self.assertEqual(out["status"], "up_to_date")
+        self.assertFalse(out["update_available"])
+        self.assertFalse(out["inconclusive"])
+        self.assertEqual(out["local"], REMOTE_SHA)
+        self.assertIn("broken .git", out["error"])
+        self.assertIn("fell back to deploy stamp", out["error"])
+
+    def test_broken_git_falls_back_to_stamp_update(self):
+        write_stamp(self.stamp, commit=LOCAL_SHA)
+        out = self.run_check()
+        self.assertEqual(out["mode"], "archive")
+        self.assertTrue(out["update_available"])
+        self.assertEqual(out["local"], LOCAL_SHA)
+        self.assertIn("broken .git", out["error"])
+
+    def test_broken_git_without_stamp_needs_stamp_explained(self):
+        out = self.run_check()
+        self.assertEqual(out["mode"], "archive")
+        self.assertTrue(out["needs_deploy_stamp"])
+        self.assertTrue(out["inconclusive"])
+        self.assertFalse(out["update_available"])
+        self.assertIn("broken .git", out["error"])
+        self.assertIn("deploy stamp missing", out["error"])
+
+    def test_garbage_head_output_falls_back(self):
+        write_stamp(self.stamp, commit=REMOTE_SHA)
+        def run(cmd, **kwargs):
+            if cmd[1:3] == ["rev-parse", "HEAD"]:
+                return FakeProc(0, "HEAD\n")  # unborn/garbage
+            return FakeProc(0, f"{REMOTE_SHA}\trefs/heads/main\n")
+        with mock.patch.object(check_update.subprocess, "run", run):
+            out = check_update.check(self.clone, stamp_path=self.stamp)
+        self.assertEqual(out["mode"], "archive")
+        self.assertEqual(out["status"], "up_to_date")
+
+    def test_version_not_1_rejected_even_legacy_commit_sha(self):
+        for version in (2, 0, True, False, 1.0):
+            for stamp in (
+                    {"version": version, "commit": LOCAL_SHA,
+                     "deployedAt": "2026-12-26T00:00:00+08:00",
+                     "source": "archive"},
+                    {"version": version, "commitSha": LOCAL_SHA,
+                     "deployedAt": "2026-12-26T00:00:00+08:00"}):
+                for mod in (check_update, bootstrap):
+                    normalized, _err = mod.normalize_stamp(dict(stamp))
+                    self.assertIsNone(normalized, (version, stamp, mod))
+
+
 class BootstrapStampTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -232,12 +307,19 @@ class BootstrapStampTest(unittest.TestCase):
         tools.mkdir(parents=True)
         for tool in bootstrap.TOOLS:
             (tools / tool).write_text("# tool\n", encoding="utf-8")
+            (tools / tool).chmod(0o755)
         (tools / "memory-snapshot.json").write_text("{}", encoding="utf-8")
         definitions = home / "hooks" / "definitions"
         definitions.mkdir(parents=True)
         for hook_id in bootstrap.HOOK_IDS:
             (definitions / f"{hook_id}.json").write_text(
                 json.dumps({"enabled": True}), encoding="utf-8")
+        scripts = home / "hooks" / "scripts"
+        scripts.mkdir(parents=True)
+        for hook_id in bootstrap.HOOK_IDS:
+            (scripts / f"{hook_id}.sh").write_text(
+                "#!/bin/sh\n", encoding="utf-8")
+            (scripts / f"{hook_id}.sh").chmod(0o755)
         self.absent_repo = Path(self.tmp.name) / "no-clone"
 
     def tearDown(self):
@@ -256,6 +338,59 @@ class BootstrapStampTest(unittest.TestCase):
         self.assertIn("scheme-version.json", todo[0])
         self.assertIn("needs_deploy_stamp", todo[0])
         self.assertFalse(any("克隆方案仓库" in item for item in todo))
+
+    def test_non_object_hook_definition_todo_not_crash(self):
+        write_stamp(self.home / bootstrap.STAMP_REL)
+        definition = (self.home
+                      / "hooks/definitions/memory-snapshot-daily.json")
+        for payload in ('["enabled"]', '"enabled"', "42", "null",
+                        "{broken"):
+            definition.write_text(payload, encoding="utf-8")
+            _done, todo = bootstrap.inventory(self.home,
+                                              self.absent_repo)
+            self.assertTrue(
+                any("memory-snapshot-daily" in item for item in todo),
+                (payload, todo))
+
+    def test_disabled_hook_and_missing_script_todo(self):
+        write_stamp(self.home / bootstrap.STAMP_REL)
+        definition = (self.home
+                      / "hooks/definitions/memory-snapshot-daily.json")
+        definition.write_text(json.dumps({"enabled": False}),
+                              encoding="utf-8")
+        _done, todo = bootstrap.inventory(self.home, self.absent_repo)
+        self.assertTrue(any("memory-snapshot-daily" in item
+                            and "未启用" in item for item in todo), todo)
+        definition.write_text(json.dumps({"enabled": True}),
+                              encoding="utf-8")
+        (self.home / "hooks/scripts/memory-snapshot-daily.sh").unlink()
+        _done, todo = bootstrap.inventory(self.home, self.absent_repo)
+        self.assertTrue(any("memory-snapshot-daily" in item
+                            for item in todo), todo)
+
+    def test_tool_syntax_empty_and_not_executable_todo(self):
+        write_stamp(self.home / bootstrap.STAMP_REL)
+        tool = self.home / "workspace/memory-tools/evidence_log.py"
+        for content, mode, needle in (
+                ("def broken(:\n", 0o755, "语法错误"),
+                ("", 0o755, "为空"),
+                ("# tool\n", 0o644, "不可执行")):
+            tool.write_text(content, encoding="utf-8")
+            tool.chmod(mode)
+            _done, todo = bootstrap.inventory(self.home,
+                                              self.absent_repo)
+            self.assertTrue(
+                any("evidence_log.py" in item and needle in item
+                    for item in todo), (content, mode, todo))
+
+    def test_skill_slug_placeholder_unreplaced_todo(self):
+        write_stamp(self.home / bootstrap.STAMP_REL)
+        skill = (self.home
+                 / "workspace/custom-skills/memory-management/SKILL.md")
+        skill.write_text("space `<your-space-slug>`\n", encoding="utf-8")
+        _done, todo = bootstrap.inventory(self.home, self.absent_repo)
+        self.assertTrue(any("skill" in item and "占位" in item
+                            for item in todo), todo)
 
     def test_clone_present_still_needs_stamp(self):
         repo = Path(self.tmp.name) / "clone"

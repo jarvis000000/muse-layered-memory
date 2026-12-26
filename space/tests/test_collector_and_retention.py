@@ -119,6 +119,120 @@ class CollectorTest(unittest.TestCase):
         self.assertLessEqual(total, 600)
 
 
+    def test_secret_named_files_excluded_everywhere(self):
+        for rel in ("notes/api-token.md", "notes/db-password.md",
+                    "notes/credential-rotation.md",
+                    "notes/my-secret.md", "config/token.yaml"):
+            self.assertTrue(collector.is_secret_rel(rel), rel)
+            self.assertIsNone(collector.safe_rel(rel), rel)
+            self.assertFalse(collector.is_inventoried(rel), rel)
+            with self.assertRaises(Exception, msg=rel):
+                collector.validate_scope_entry(rel)
+        (self.home / "MEMORY.md").write_text("# index\n")
+        (self.home / "memory/topics/api-token.md").write_text(
+            "TOKEN-VALUE-123")
+        (self.home / "memory/topics/ok.md").write_text("# ok\n")
+        files, *_rest = collector.collect_files("# index\n")
+        paths = [f["path"] for f in files]
+        self.assertIn("~/memory/topics/ok.md", paths)
+        self.assertNotIn("~/memory/topics/api-token.md", paths)
+        self.assertNotIn("TOKEN-VALUE-123", json.dumps(files))
+
+    def test_config_hook_cron_metadata_only(self):
+        (self.home / "MEMORY.md").write_text("# index\n")
+        (self.home / "config").mkdir()
+        (self.home / "config/home.yaml").write_text(
+            "api_key: CONFIG-SECRET-1\n")
+        (self.home / "hooks/definitions").mkdir(parents=True)
+        (self.home / "hooks/definitions/memory-snapshot-daily.json") \
+            .write_text('{"enabled": true, "env": "HOOK-SECRET-2"}')
+        (self.home / "hooks/logs").mkdir(parents=True)
+        (self.home / "hooks/logs/memory-snapshot-daily.jsonl") \
+            .write_text('{"payload": "LOG-SECRET-3"}\n')
+        cron = self.home / "workspace/cron.d/daily"
+        cron.mkdir(parents=True)
+        (cron / "memory-manager-daily.md").write_text(
+            "prompt CRON-SECRET-4\n")
+        files, *_rest = collector.collect_files("# index\n")
+        by_path = {f["path"]: f for f in files}
+        for rel in ("~/config/home.yaml",
+                    "~/hooks/definitions/memory-snapshot-daily.json",
+                    "~/hooks/logs/memory-snapshot-daily.jsonl",
+                    "~/workspace/cron.d/daily/memory-manager-daily.md"):
+            self.assertIn(rel, by_path)
+            self.assertEqual(by_path[rel]["content"], "", rel)
+            self.assertTrue(by_path[rel]["truncated"], rel)
+            self.assertGreater(by_path[rel]["sizeBytes"], 0, rel)
+        dumped = json.dumps(files)
+        for secret in ("CONFIG-SECRET-1", "HOOK-SECRET-2",
+                       "LOG-SECRET-3", "CRON-SECRET-4"):
+            self.assertNotIn(secret, dumped)
+
+    def test_backup_secret_excluded_and_config_content_suppressed(self):
+        backups = self.home / "workspace/memory-tools/backups"
+        (backups / "notes__api-token.md.20261226-000000-000001"
+         ".pre-edit.bak").write_text("TOKEN-VALUE-123")
+        (backups / "config__home.yaml.20261226-000000-000002"
+         ".pre-edit.bak").write_text("api_key: CONFIG-SECRET-1\n")
+        (backups / "MEMORY.md.20261226-000000-000003.pre-edit.bak") \
+            .write_text("# index backup\n")
+        entries = collector.collect_backups(
+            ["~/MEMORY.md", "~/config/home.yaml"])
+        by_name = {b["name"]: b for b in entries}
+        self.assertFalse(any("api-token" in n for n in by_name),
+                         by_name)
+        config_bak = [b for b in entries
+                      if b["name"].startswith("config__home")][0]
+        self.assertEqual(config_bak["content"], "")
+        self.assertTrue(config_bak["truncated"])
+        self.assertNotIn("CONFIG-SECRET-1", json.dumps(entries))
+        self.assertNotIn("TOKEN-VALUE-123", json.dumps(entries))
+
+    def test_run_audit_empty_and_silent_script_not_ok(self):
+        tools = self.home / "workspace/memory-tools"
+        tools.mkdir(parents=True, exist_ok=True)
+        script = tools / "memory_audit.py"
+        for content in ("", "  \n# only a comment\n",
+                        "import sys; sys.exit(0)\n"):
+            script.write_text(content)
+            ok, _output, warnings = collector.run_audit()
+            self.assertIs(ok, False, content)
+            self.assertTrue(warnings, content)
+
+    def test_run_audit_locks_home_against_residual_env(self):
+        tools = self.home / "workspace/memory-tools"
+        tools.mkdir(parents=True, exist_ok=True)
+        # The fake audit passes only when invoked for exactly this
+        # collector's HOME, via both argv and environment.
+        (tools / "memory_audit.py").write_text(
+            "import os, sys\n"
+            f"home = {str(self.home)!r}\n"
+            "ok = (sys.argv[1:] == ['--home', home, '--repo',\n"
+            "       home + '/workspace/muse-layered-memory']\n"
+            "      and os.environ.get('HOME') == home\n"
+            "      and os.environ.get('MEMORY_TOOLS_HOME') == home\n"
+            "      and os.environ.get('MEMORY_REPO_DIR')\n"
+            "          == home + '/workspace/muse-layered-memory')\n"
+            "print('OK: locked' if ok else 'wrong home')\n"
+            "sys.exit(0 if ok else 3)\n")
+        saved = {k: os.environ.get(k) for k in
+                 ("HOME", "MEMORY_TOOLS_HOME", "MEMORY_REPO_DIR")}
+        os.environ.update({
+            "HOME": "/nonexistent/residual",
+            "MEMORY_TOOLS_HOME": "/nonexistent/residual",
+            "MEMORY_REPO_DIR": "/nonexistent/residual-repo",
+        })
+        try:
+            ok, output, _warnings = collector.run_audit()
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+        self.assertIs(ok, True, output)
+
+
 class RetentionTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

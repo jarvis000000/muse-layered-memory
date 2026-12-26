@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """memory_audit.py deployment-health tests — temp home only."""
+import contextlib
 import importlib.util
+import io
 import json
 import tempfile
 import unittest
@@ -12,6 +14,17 @@ spec = importlib.util.spec_from_file_location(
     "memory_audit", REPO / "tools" / "memory_audit.py")
 audit_mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(audit_mod)
+
+
+def deploy_all(home):
+    """Every deployed file audit checks for existence (7 tools +
+    skill + 5 hook scripts), plus 700 on memory-tools."""
+    for deployed_rel, _repo_rel in audit_mod.DEPLOYED_PAIRS:
+        path = home / deployed_rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists():
+            path.write_text("# deployed\n")
+    (home / "workspace/memory-tools").chmod(0o700)
 
 
 class AuditHealthTest(unittest.TestCase):
@@ -39,14 +52,29 @@ class AuditHealthTest(unittest.TestCase):
         for hook_id in audit_mod.HOOK_IDS:
             (definitions / f"{hook_id}.json").write_text(
                 json.dumps({"id": hook_id, "enabled": True}))
+        deploy_all(self.home)
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_clean_without_repo_skips_hash_check(self):
+    def test_clean_without_repo_downgrades_hash_skip(self):
+        # No clone: existence is verified, hash comparison is
+        # skipped and the conclusion downgraded with an explicit
+        # WARNING — never a silent health pass.
         warnings, notes = audit_mod.audit(self.home, self.home / "no-repo")
         self.assertEqual(warnings, [])
-        self.assertTrue(any("skipped" in n for n in notes))
+        self.assertTrue(any(n.startswith("WARNING:")
+                            and "hash check skipped" in n
+                            and "not a health pass" in n
+                            for n in notes), notes)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = audit_mod.main(["--home", str(self.home),
+                                 "--repo", str(self.home / "no-repo")])
+        self.assertEqual(rc, 0)
+        self.assertIn("WARNING:", out.getvalue())
+        self.assertNotIn("deployment health checks pass",
+                         out.getvalue())
 
     def test_missing_hook_definition_warns(self):
         (self.home / "hooks/definitions/memory-snapshot-daily.json").unlink()
@@ -104,6 +132,76 @@ class AuditHealthTest(unittest.TestCase):
         warnings, _ = audit_mod.audit(self.home, self.home / "no-repo")
         self.assertTrue(any("whitelist" in w and "unparseable" in w
                             for w in warnings))
+
+    def test_missing_deployed_files_warn_without_repo(self):
+        # Ordinary no-clone mode still checks existence of the
+        # seven tools, the skill and the five hook scripts.
+        for rel in ("workspace/memory-tools/evidence_log.py",
+                    "workspace/custom-skills/memory-management/SKILL.md",
+                    "hooks/scripts/memory-snapshot-daily.sh"):
+            path = self.home / rel
+            saved = path.read_text()
+            path.unlink()
+            warnings, _ = audit_mod.audit(self.home,
+                                          self.home / "no-repo")
+            self.assertTrue(
+                any("deployed file missing" in w and rel in w
+                    for w in warnings), (rel, warnings))
+            path.write_text(saved)
+
+    def test_hook_definition_disabled_unparseable_non_object_warn(self):
+        definition = (self.home
+                      / "hooks/definitions/memory-snapshot-daily.json")
+        for payload, needle in (
+                (json.dumps({"id": "x", "enabled": False}),
+                 "not enabled"),
+                (json.dumps({"id": "x"}), "not enabled"),
+                ("{broken", "unparseable"),
+                ('["not", "an", "object"]', "not a JSON object"),
+                ('"just a string"', "not a JSON object")):
+            definition.write_text(payload)
+            warnings, _ = audit_mod.audit(self.home,
+                                          self.home / "no-repo")
+            self.assertTrue(
+                any("memory-snapshot-daily" in w and needle in w
+                    for w in warnings), (payload, warnings))
+
+    def test_future_snapshot_captured_at_warns(self):
+        snap = self.home / "workspace/memory-tools/memory-snapshot.json"
+        future = datetime.now(timezone.utc) + timedelta(hours=2)
+        snap.write_text(json.dumps(
+            {"capturedAt": future.isoformat().replace("+00:00", "Z"),
+             "files": []}))
+        snap.chmod(0o600)
+        warnings, _ = audit_mod.audit(self.home, self.home / "no-repo")
+        self.assertTrue(any("in the future" in w for w in warnings),
+                        warnings)
+
+    def test_private_directory_permissions_warn(self):
+        tools = self.home / "workspace/memory-tools"
+        backups = tools / "backups"
+        backups.mkdir()
+        backups.chmod(0o700)
+        warnings, _ = audit_mod.audit(self.home, self.home / "no-repo")
+        self.assertEqual(warnings, [])
+        for directory in (tools, backups):
+            directory.chmod(0o755)
+            warnings, _ = audit_mod.audit(self.home,
+                                          self.home / "no-repo")
+            self.assertTrue(
+                any("directory permissions too open" in w
+                    and "700" in w for w in warnings),
+                (directory, warnings))
+            directory.chmod(0o700)
+
+    def test_repo_missing_canonical_warns_not_skips_quietly(self):
+        repo = self.home / "repo"
+        (repo / "tools").mkdir(parents=True)
+        (repo / "tools/memory_audit.py").write_text("# deployed\n")
+        warnings, _ = audit_mod.audit(self.home, repo)
+        self.assertTrue(
+            any("hash check skipped, repo file absent" in w
+                for w in warnings), warnings)
 
     def test_ts_spaces_copy_drift_warns_absent_and_same_ok(self):
         repo = self.home / "repo"
@@ -172,6 +270,7 @@ class LayeredRoutingTest(unittest.TestCase):
         for hook_id in audit_mod.HOOK_IDS:
             (definitions / f"{hook_id}.json").write_text(
                 json.dumps({"id": hook_id, "enabled": True}))
+        deploy_all(self.home)
 
     def tearDown(self):
         self.tmp.cleanup()

@@ -32,6 +32,20 @@ import * as schema from "./schema";
 // writes results back through saveTaskResult and refreshes the snapshot
 // through saveSnapshot; the open page hot-merges that snapshot in place.
 
+/* Platform-auth assumption: isOwner trusts the space runtime's viewer
+   (isOwner flag, or a local session whose userId is the space owner).
+   Owner-only actions without a callback token (listPendingPushes /
+   markPushed, inventory-scope edits, wake/stop, ...) cannot be bound
+   to a run/kind beyond this check — the main agent acting as the
+   owner's delegate arrives as owner by design, and nothing here can
+   distinguish delegate from owner. If the platform viewer were
+   spoofable, every owner-only action would be exposed; that trust is
+   the platform's, not something a per-action token can add. Spawned
+   tasks instead carry per-run callback tokens, bound per action
+   below (saveTaskResult: runId+sessionId+token; saveUpdateCheckResult:
+   kind=update-check+runId+sessionId+token; write-queue batch:
+   batchId+token; saveImagePreview: path+token; saveSnapshot:
+   SNAPSHOT_PUSH_KINDS+runId+sessionId+token). */
 function isOwner(ctx: Ctx): boolean {
   const v = ctx.viewer;
   if (!v) return false;
@@ -586,10 +600,37 @@ const COLLECTOR =
 
 const COLLECTED_SNAPSHOT = "~/workspace/memory-tools/memory-snapshot.json";
 
-function snapshotPushInstruction(token: string): string {
+/* Token purpose binding for saveSnapshot: only runs whose dispatch
+   actually asks for a snapshot push may use their callback token
+   there — the wake kinds (organize/modify/search/audit/cleanup, via
+   wakeMessage) and the collect-fallback refresh. Other running runs'
+   tokens are for their own write-backs only and must not push a
+   snapshot: writeback (its token doubles as the write-queue batch
+   token), update-check (saveUpdateCheckResult only) and any legacy
+   kind. The token itself is per-run unguessable; the kind allowlist
+   plus the runId/sessionId the dispatch now passes bind it to that
+   one run and purpose. */
+const SNAPSHOT_PUSH_KINDS = new Set([
+  "organize",
+  "modify",
+  "search",
+  "audit",
+  "cleanup",
+  "refresh",
+]);
+
+function snapshotPushInstruction(
+  token: string,
+  runId?: number,
+  sessionId?: string,
+): string {
+  const binding =
+    runId !== undefined && sessionId
+      ? `、runId 传 ${runId}、sessionId 传 ${sessionId}（token 与本任务绑定，服务端校验三者一致）`
+      : "";
   return [
-    `最后刷新空间快照：优先用纯脚本钩子每小时采集的 ${COLLECTED_SNAPSHOT}（检查其 capturedAt 在 26 小时内且 files 非空即可直接用，不要重复采集）；该文件不存在/过期/为空时才运行 python3 ${COLLECTOR} > /tmp/memory-snapshot.json 重新采集（脚本读不到 ~/MEMORY.md 时会报错退出，不要推送空数据）。`,
-    `然后调用 saveSnapshot 动作，参数 stateBase64 传 {"$file": "<快照文件路径>"}、token 传 ${token}。服务端按 contentHash 增量合并：未变化文件保留已存内容；尚未落盘的写队列操作会叠加在快照上显示（不要重复执行队列里的写入），打开着的页面会原地热合并新快照、不刷新。`,
+    `最后刷新空间快照（点击同步=主动采集真实数据）：先核对指纹快照新鲜度——待推送钩子每分钟指纹检测、记忆变化即纯脚本重采 ${COLLECTED_SNAPSHOT}，所以它基本就是最新真实数据。核对方法：读该文件 capturedAt，且确认没有记忆文件比它新（find ~/memory -name '*.md' -newer ${COLLECTED_SNAPSHOT}，并比对 ~/MEMORY.md 等 L0 文件 mtime）。capturedAt 在 5 分钟内、files 非空、且无更新的记忆文件时，快照跟得上当前指纹，直接用它 saveSnapshot 映射导入，不要重复采集；跟不上（有更新文件）、超过 5 分钟、不存在或为空时，当场运行采集器重采真实数据：python3 ${COLLECTOR} > ${COLLECTED_SNAPSHOT}.tmp 后原子 mv 覆盖 ${COLLECTED_SNAPSHOT}（chmod 600），再用新文件导入（脚本读不到 ~/MEMORY.md 时会报错退出，不要推送空数据）。`,
+    `然后调用 saveSnapshot 动作，参数 stateBase64 传 {"$file": "<快照文件路径>"}、token 传 ${token}${binding}。服务端按 contentHash 增量合并：未变化文件保留已存内容；尚未落盘的写队列操作会叠加在快照上显示（不要重复执行队列里的写入），打开着的页面会原地热合并新快照、不刷新。`,
     "saveSnapshot 返回 ok=false 时不要声称刷新成功，在结果摘要里写明失败原因。",
   ].join("");
 }
@@ -1532,7 +1573,7 @@ async function startSnapshotRefresh(ctx: Ctx, reason: string) {
   if (!run) return { ok: false, runId: 0, deduped: false };
   const message = [
     "用户在「记忆管理」空间里要求同步记忆快照。空间运行时读不到用户 home 里的记忆文件，需要你把真实数据推送进空间。",
-    snapshotPushInstruction(token),
+    snapshotPushInstruction(token, run.id, sessionId),
     `推送成功后通过 saveTaskResult 写回结果（runId=${run.id}，sessionId=${sessionId}，token=${token}，summary 写清盘点文件总数与分类数（确认 L0 含 ~/workspace/system/system_prompt.md）、MEMORY.md 字数、主题/每日流水/人物页数量、审计结果、五个钩子的状态（旁聊清理/架构审计/快照采集（每小时）/每日更新检查上次正式扫描、待推送检查上次唤醒）），不要给用户发聊天消息。`,
     "遵守 ~/AGENTS.md 的 side-chat-no-memory:v1：只同步文件清单、内容与钩子记录，不复述被清理内容。",
   ].join("\n");
@@ -1599,8 +1640,9 @@ async function storeSnapshot(
 
 /**
  * Zero-AI incremental import of the snapshot file the pure-script
- * memory-snapshot-daily hook collects every day at 02:20
- * (Asia/Shanghai, UTC+8)
+ * memory-snapshot-daily hook collects every hour (only its
+ * backup/log maintenance runs once daily after 02:20
+ * Asia/Shanghai, UTC+8)
  * (~/workspace/memory-tools/memory-snapshot.json). Only files/backups
  * whose contentHash changed cross the privileged channel with content;
  * unchanged ones keep the content already stored. Returns ok=false
@@ -1754,16 +1796,25 @@ async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>>
           "打开空间自动同步（快照超过 30 分钟，唤醒 Muse 推送最新快照）",
         );
         snapshotSyncing = started.ok;
+        // "正在同步" is progress, not an error: snapshotSyncing drives
+        // the banner and it must disappear when the run finishes.
+        // Persisting it as refreshError left the banner stuck forever.
         await setRefreshError(
           ctx,
           started.ok
-            ? "正在同步最新记忆…空间与本机文件隔离，最新记忆由 Muse 推送进来，完成后页面自动更新；当前先显示上次快照。"
+            ? ""
             : "自动同步没能启动，当前显示上次快照；点「同步快照」可重试。",
         );
       }
     }
   }
-  const refreshError = await loadRefreshError(ctx);
+  let refreshError = await loadRefreshError(ctx);
+  // Legacy rows persisted the in-progress text as an error; once no
+  // refresh is running it is stale and must not keep the banner up.
+  if (!snapshotSyncing && refreshError.includes("正在同步最新记忆")) {
+    await setRefreshError(ctx, "");
+    refreshError = "";
+  }
   const whitelistCount = whitelistRows.length;
   const desired = new Map(desiredRows.map((r) => [r.hookId, r.desiredEnabled === 1]));
   const withDesired = (hooks: Snapshot["hooks"]) => {
@@ -1788,7 +1839,7 @@ async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>>
           : null,
         pollIntervalSecs: 3600,
         triggerDesc:
-          "每小时纯脚本轮询 · 每天（Asia/Shanghai）首次轮询正式检查一次 · 跑 check_update.py 比对本地/远端版本，有新版本才唤醒 Muse 询问、永不自动拉取，无更新或无法判定静默零 AI",
+          "每小时纯脚本轮询 · 每天（Asia/Shanghai）首次轮询正式检查一次 · 跑 check_update.py 只比对本地与远端是否不同（不同即有更新），有更新才唤醒 Muse 提示到空间「关于」点「去主聊天更新」、永不自动拉取，无更新或无法判定静默零 AI",
         scriptPath: "~/hooks/scripts/memory-repo-update-check.sh",
         extraPaths: [
           "~/workspace/memory-tools/check_update.py",
@@ -2065,7 +2116,7 @@ function wakeMessage(
           `你只需把结构化 summary 通过 saveTaskResult 写回空间：服务端会把结论（摘要 + 待决编号询问 + 会话 ${sessionId}）存入待推送队列，待推送镜像（只含条数与 id）写入入写队列统一落盘（用户在空间里时攒到离开空间落盘、不在空间时立即批量落盘），每分钟静默钩子发现后唤醒有发送能力的主代理领取、推送到主聊天并回写回执（markPushed）；待推送检查仅靠这个每分钟脚本钩子、无 AI 定时检查兜底，空间据此显示待推送/已推送/推送失败。推送口径：结论摘要只作开头，全部待决项原文（编号、冲突/过时内容、文件行号、每个选项）会完整推到主聊天，使用户看完即可回复编号决策、无需回空间查看。所以 summary 的「结论」节必须一句话讲清结论与关键计数，待决事项必须逐项写全原文要点、文件:行号、编号与每个选项（1A/1B…，没有待决就明确写「无待决事项」），不要只写「详见空间」之类省略——推送内容就是这份 summary 全文。空间内仍保留完整结构化回复与历史。`,
         ].join("\n")
       : "用户未勾选推送：不要给用户发聊天消息，只把结构化回复写回空间。",
-    snapshotPushInstruction(token),
+    snapshotPushInstruction(token, runId, sessionId),
   ];
   let instruction: string;
   switch (kind) {
@@ -3460,7 +3511,7 @@ async function enqueueMainChatUpdate(ctx: Ctx): Promise<{
 
 export const Actions = {
   getOverview: defineAction({
-    description: "返回记忆空间总览：VM 上全部可读的记忆相关文件盘点（L0 常驻含 system_prompt.md、路由主题、人物页、每日流水，以及系统文档/对齐综合/自我改进/技能/目标/钩子状态/配置/Hermes 等各自成类，普通文本可编辑、执行类脚本只读，密钥不纳入）、审计结果、五个记忆钩子（旁聊清理/架构审计/每分钟待推送检查/每小时纯脚本快照采集与每日维护/每日仓库更新检查）的触发记录、最近唤醒任务、写队列状态（待落盘/落盘中/落盘失败项数）与外部快照版本（仅用户可见）。数据以空间快照为准，快照上叠加尚未落盘的写队列操作；待落盘操作滞留超过 2 分钟会在打开/轮询时后台批量落盘，并显示最早入队时间与预计落盘方式；零 AI 快照导入失败原因在 refreshError 显示、不静默。",
+    description: "返回记忆空间总览：VM 上全部可读的记忆相关文件盘点（L0 常驻含 system_prompt.md、路由主题、人物页、每日流水，以及系统文档/对齐综合/自我改进/技能/目标/钩子状态/配置/Hermes 等各自成类，普通文本可编辑、执行类脚本只读，密钥不纳入）、审计结果、五个记忆钩子（旁聊清理/架构审计/每分钟待推送检查/每小时纯脚本快照采集与每日维护/每日仓库更新检查）的触发记录、最近唤醒任务、写队列状态（待落盘/落盘中/落盘失败项数）与外部快照版本（仅用户可见）。数据以空间快照为准，快照上叠加尚未落盘的写队列操作；待落盘操作滞留超过 2 分钟会在打开/轮询时后台批量落盘，并显示最早入队时间与预计落盘方式；同步失败原因在 refreshError 显示（可手动关闭）、不静默；同步进行中由 snapshotSyncing 显示提示条，任务结束自动消失。",
     request: z.object({}),
     response: overviewResponse,
     privileged: [Contracts.readMemoryState, Contracts.readCollectedSnapshot],
@@ -4573,7 +4624,7 @@ export const Actions = {
   }),
 
   readBackup: defineAction({
-    description: "打开一个记忆备份全文供只读查看（备份在 ~/workspace/memory-tools/backups/；保留策略：每源文件留最近 5 份、超 30 天由每日纯脚本钩子自动清理、最新一份永不删）。内容以空间快照为准。",
+    description: "打开一个记忆备份全文供只读查看（备份在 ~/workspace/memory-tools/backups/；备份保留清理是 opt-in、默认关闭只报告不删，用户在 retention-config.json 显式启用后每日纯脚本钩子才清理：每源文件留最近 5 份、超 30 天清理、最新一份永不删；不启用时只靠手动删除/清空）。内容以空间快照为准。",
     request: z.object({ name: z.string().min(1).max(255) }),
     response: z.object({
       name: z.string(),
@@ -4636,7 +4687,7 @@ export const Actions = {
   }),
 
   deleteBackups: defineAction({
-    description: "删除选中的记忆备份，或清空备份（all=true）：all 只表示入队时把当前快照里的全部备份名展开进 payload.names，落盘脚本只删这份展开清单、绝不重扫备份目录，入队后新建的备份不会被扫掉；删除前脚本全量预检，任一名字非法/是子目录/不存在则整批拒绝、不部分删除。立即从空间快照移除、列表原地更新不刷新，真实删除入写队列——用户离开空间/页面隐藏时统一批量唤醒 Muse 落盘（只删备份目录内文件）。另有自动保留策略（每源文件留最近 5 份、超 30 天清理、最新一份永不删），手动删除不可恢复。返回 writeQueue 供界面显示待落盘项数。",
+    description: "删除选中的记忆备份，或清空备份（all=true）：all 只表示入队时把当前快照里的全部备份名展开进 payload.names，落盘脚本只删这份展开清单、绝不重扫备份目录，入队后新建的备份不会被扫掉；删除前脚本全量预检，任一名字非法/是子目录/不存在则整批拒绝、不部分删除。立即从空间快照移除、列表原地更新不刷新，真实删除入写队列——用户离开空间/页面隐藏时统一批量唤醒 Muse 落盘（只删备份目录内文件）。另有备份保留清理（opt-in、默认关闭只报告不删，用户在 retention-config.json 显式启用后才清理：每源文件留最近 5 份、超 30 天清理、最新一份永不删；不启用时只靠这里手动删除/清空），手动删除不可恢复。返回 writeQueue 供界面显示待落盘项数。",
     request: z.object({
       names: z.array(z.string().min(1).max(255)).max(500).default([]),
       all: z.boolean().default(false),
@@ -4956,9 +5007,15 @@ export const Actions = {
   }),
 
   saveSnapshot: defineAction({
-    description: "保存 Muse 从本机采集的真实记忆快照（文件清单与内容、审计结果、钩子触发记录）供页面展示；空数据会被拒绝；按 contentHash 增量合并（未变化文件可不带内容、保留已存内容）；保存时把尚未落盘的写队列操作叠加在快照上（用户已入队的编辑不会被 AI 快照冲掉），并 bump 外部快照版本——打开着的页面会把新数据原地热合并（不整页刷新、不改路由、保留滚动/搜索/编辑状态，正在编辑的文件被 AI 改动时提示冲突不覆盖）。保存后自动清理失效白名单记录，白名单与待推送镜像的真实文件写入入写队列统一落盘。快照由纯脚本钩子每小时采集、打开空间时零 AI 增量导入，本动作是手动/兜底通道。",
+    description: "保存 Muse 从本机采集的真实记忆快照（文件清单与内容、审计结果、钩子触发记录）供页面展示；空数据会被拒绝；按 contentHash 增量合并（未变化文件可不带内容、保留已存内容）；保存时把尚未落盘的写队列操作叠加在快照上（用户已入队的编辑不会被 AI 快照冲掉），并 bump 外部快照版本——打开着的页面会把新数据原地热合并（不整页刷新、不改路由、保留滚动/搜索/编辑状态，正在编辑的文件被 AI 改动时提示冲突不覆盖）。保存后自动清理失效白名单记录，白名单与待推送镜像的真实文件写入入写队列统一落盘。快照由纯脚本钩子每小时采集、打开空间时零 AI 增量导入，本动作是手动/兜底通道。鉴权：用户本人（平台 viewer）可直接推送；被唤醒任务须带其派发 token 且绑定本任务（runId+sessionId 与 token 对应任务一致、任务在跑未超时），且只有派发里要求推送快照的任务类型（organize/modify/search/audit/cleanup/refresh）可用其 token 推送，writeback/update-check 等其他任务的 token 不能推送快照。",
     request: z.object({
       stateBase64: z.string().min(100).max(12_000_000),
+      // Run binding for spawned-task pushes (dispatch passes both);
+      // optional only so an in-flight pre-binding dispatch still
+      // works within its 12-minute window — it remains bound by the
+      // per-run token + SNAPSHOT_PUSH_KINDS allowlist.
+      runId: z.number().int().positive().optional(),
+      sessionId: z.string().trim().max(100).default(""),
       token: z.string().max(100).default(""),
     }),
     response: z.object({
@@ -4969,7 +5026,12 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      // Owner, or the spawned agent carrying a running run's token.
+      // Owner (platform viewer, see isOwner), or the spawned agent
+      // whose dispatch asked for a snapshot push: token must resolve
+      // to a running, unexpired run of a SNAPSHOT_PUSH_KINDS kind,
+      // and any runId/sessionId supplied must match that same run —
+      // a token minted for another purpose (writeback batch,
+      // update-check) or another run cannot push a snapshot.
       let authorized = isOwner(ctx);
       if (!authorized && args.token) {
         const [run] = await db
@@ -4986,10 +5048,16 @@ export const Actions = {
           await expireStaleRuns(ctx);
           return { ok: false, summary: "", error: "快照推送 token 已超时（12 分钟），已拒绝；任务已标记超时失败。", prunedWhitelist: 0 };
         }
-        authorized = !!run && run.status === "running";
+        authorized =
+          !!run &&
+          run.status === "running" &&
+          SNAPSHOT_PUSH_KINDS.has(run.kind) &&
+          (args.runId === undefined || args.runId === run.id) &&
+          (!args.sessionId ||
+            args.sessionId === (run.sessionId || `legacy-${run.id}`));
       }
       if (!authorized) {
-        return { ok: false, summary: "", error: "只有用户或被唤醒的 Muse 能推送快照。", prunedWhitelist: 0 };
+        return { ok: false, summary: "", error: "只有用户或被派发推送快照的 Muse 能推送快照（token 须与对应任务绑定）。", prunedWhitelist: 0 };
       }
       let parsed: Snapshot;
       try {
@@ -6042,46 +6110,34 @@ export const Actions = {
   }),
 
   refreshMemory: defineAction({
-    description: "同步记忆快照，零 AI 优先：先增量导入纯脚本钩子每小时采集的（Asia/Shanghai，UTC+8；备份维护才在 02:20 后每日一次） ~/workspace/memory-tools/memory-snapshot.json（只传 contentHash 变化的文件），导入成功零 AI、打开着的页面原地热合并、不刷新。导入失败不静默：失败原因持久化显示在总览（refreshError），且 mode=auto（预留给外部定时调用方：客户端与钩子默认都不调用它，没有内置每日定时器；被调用时强制检查写队列落盘）与 mode=manual（页面「同步快照」）都唤醒 Muse 采集推送兜底（已有采集任务在跑时不重复唤醒），任务记录可见。mode=auto 被外部定时调用方调用时还强制检查写队列落盘（不等滞留满 2 分钟）；mode=manual 检查滞留超过 2 分钟的待落盘。待推送镜像写入入写队列统一落盘，每分钟纯脚本钩子发现待推送后唤醒主代理领取推送（零 AI 检查）。",
+    description: "同步记忆快照（点击=主动采集真实数据）：唤醒 Muse 核对指纹快照新鲜度——待推送钩子每分钟指纹检测、记忆变化即纯脚本重采 ~/workspace/memory-tools/memory-snapshot.json，它基本就是最新真实数据；快照 capturedAt 在 5 分钟内且无更新记忆文件时直接 saveSnapshot 映射导入，跟不上或超过 5 分钟当场运行采集器重采再导入。已有同步任务在跑不重复唤醒，任务记录可见，完成后打开着的页面原地热更新、不刷新页面，同步提示条随任务结束自动消失。mode=auto 预留给外部定时调用方（客户端与钩子默认都不调用、没有内置每日定时器），被调用时强制检查写队列落盘；mode=manual（页面「同步快照」）只落滞留超过 2 分钟的待落盘。同步没能启动时失败原因持久化为总览 refreshError 明示（可手动关闭），不静默。",
     request: z.object({
       mode: z.enum(["auto", "manual"]).default("auto"),
     }),
     response: z.object({ ok: z.boolean(), snapshotAt: z.string(), summary: z.string() }),
-    privileged: [Contracts.readCollectedSnapshot],
     async handler(ctx, args) {
-      // Scheduled and post-submit runs arrive as the owner's delegate
-      // (isOwner true); a missing or non-owner viewer is never authorized.
       if (!isOwner(ctx)) {
         return { ok: false, snapshotAt: "", summary: "只有用户能刷新。" };
       }
-      // Zero-AI path first: import the script-collected snapshot file.
-      const imported = await importCollectedSnapshot(ctx);
       await enqueuePendingMirror(ctx);
-      // Daily (auto) refresh force-checks the write queue: stranded
-      // ops land now instead of waiting for a leave/poll. Manual sync
-      // only lands ops already stranded over 2 minutes.
       await maybeFlushStrandedWriteQueue(ctx, args.mode === "auto");
-      if (imported.ok) {
-        await setRefreshError(ctx, "");
-        return { ok: true, snapshotAt: imported.capturedAt, summary: imported.summary };
-      }
-      // Import failed (P0-2): record the reason for the overview and
-      // wake Muse to collect as fallback — in BOTH modes. The old
-      // auto path failed silently and the snapshot went stale.
-      await setRefreshError(
-        ctx,
-        "正在同步最新记忆…空间与本机文件隔离，最新记忆由 Muse 推送进来，完成后页面自动更新；当前先显示上次快照。",
-      );
       const snapshot = await loadSnapshot(ctx);
       const started = await startSnapshotRefresh(
         ctx,
-        `${args.mode === "auto" ? "自动刷新（外部定时调用）" : "手动同步快照"}（零 AI 导入失败：${imported.error}，唤醒 Muse 采集兜底）`,
+        args.mode === "auto"
+          ? "自动刷新（外部定时调用）：核对指纹快照新鲜度，跟得上直接映射导入，跟不上当场重采真实数据再导入"
+          : "手动同步快照：主动采集真实数据（核对指纹快照新鲜度，跟得上直接映射导入，跟不上或超过 5 分钟当场重采再导入）",
       );
+      if (!started.ok) {
+        await setRefreshError(ctx, "同步没能启动，快照未刷新；稍后再点「同步快照」重试，详情见任务记录。");
+      } else {
+        await setRefreshError(ctx, "");
+      }
       return {
         ok: started.ok,
         snapshotAt: snapshot?.capturedAt ?? "",
         summary: started.ok
-          ? `${started.deduped ? "正在同步最新记忆…已有同步任务在跑，不重复唤醒" : "正在同步最新记忆…已唤醒 Muse 推送最新快照"}${snapshot ? `（当前快照采集于 ${fmtCapturedAt(snapshot.capturedAt)} Asia/Shanghai）` : "（当前尚无快照）"}，完成后页面原地热更新、不刷新。`
+          ? `${started.deduped ? "正在同步最新记忆…已有同步任务在跑，不重复唤醒" : "正在同步最新记忆…已唤醒 Muse 主动采集真实数据"}${snapshot ? `（当前快照采集于 ${fmtCapturedAt(snapshot.capturedAt)} Asia/Shanghai）` : "（当前尚无快照）"}，完成后原地热更新、不刷新页面。`
           : "同步没能启动，快照未刷新；稍后再点「同步快照」重试，详情见任务记录。",
       };
     },

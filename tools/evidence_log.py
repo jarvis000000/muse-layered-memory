@@ -56,7 +56,8 @@ oldest sections. Cleanup also removes stale per-file lock files
 (.evidence-<prefix>.lock) whose evidence file is gone or whose mtime
 is older than the expiry window — a lock held by a live append is
 never touched (non-blocking flock probe first). Home override for tests: --home or
-$MEMORY_TOOLS_HOME.
+$MEMORY_TOOLS_HOME; a nonexistent home is an error (exit 1),
+never a successful empty result or a silently created tree.
 """
 import argparse
 import fcntl
@@ -91,6 +92,22 @@ def home_dir(args_home=None):
         return Path(args_home)
     env = os.environ.get("MEMORY_TOOLS_HOME")
     return Path(env) if env else Path.home()
+
+
+def require_home(home):
+    """Existing home directory or raise.
+
+    A nonexistent home (typo'd --home, stale MEMORY_TOOLS_HOME,
+    unmounted volume) must not report success: append would
+    silently create a fake home tree, list/cleanup would return a
+    clean empty result for a home that was never read. An existing
+    home without memory/ yet is fine (first append creates it)."""
+    home = Path(home)
+    if not home.is_dir():
+        raise ValueError(
+            f"home 不存在或不是目录：{home}，拒绝执行"
+            "（检查 --home / MEMORY_TOOLS_HOME）")
+    return home
 
 
 def clean_chat_id(chat_id):
@@ -174,6 +191,7 @@ def _atomic_write(path, text):
 
 def append_evidence(home, chat_id, request, evidence, now=None,
                     chat_title=None):
+    home = require_home(home)
     prefix = chat_prefix(chat_id)
     lines = []
     for item in evidence or []:
@@ -204,6 +222,7 @@ def append_evidence(home, chat_id, request, evidence, now=None,
 
 
 def list_evidence(home):
+    home = require_home(home)
     mem_dir = home / "memory"
     files = []
     if mem_dir.is_dir():
@@ -261,6 +280,7 @@ def cleanup_evidence(home, days=7, keep_chat_ids=None, dry_run=False,
     if isinstance(max_deletions, bool) \
             or not isinstance(max_deletions, int) or max_deletions < 1:
         raise ValueError(f"单次删除上限必须 ≥1（收到 {max_deletions!r}）")
+    home = require_home(home)
     keep = _normalize_keep(keep_chat_ids)
     keep_prefixes = {prefix for _, _, prefix in keep} if keep else set()
     now = now_ts if now_ts is not None else time.time()
