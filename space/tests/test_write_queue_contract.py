@@ -11,6 +11,7 @@ Temp homes only; no network (git is stubbed where needed).
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
@@ -40,6 +41,47 @@ check_update = load("check_update", REPO / "tools" / "check_update.py")
 
 def sha(text):
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def context_hash(prev_line, target, next_line):
+    """Independent delete-lines context framing (see apply script)."""
+    framed = b""
+    for part in (prev_line, target, next_line):
+        if part is None:
+            framed += b"-1:"
+        else:
+            raw = part.encode()
+            framed += str(len(raw)).encode() + b":" + raw
+    return hashlib.sha256(framed).hexdigest()
+
+
+def delete_stage(path, before, after, occurrences):
+    lines = before.split("\n")
+    items = []
+    for line_no, text in occurrences:
+        idx = line_no - 1
+        prev_line = lines[idx - 1] if idx > 0 else None
+        j = idx + 1
+        while j < len(lines) and re.match(
+                r"\s+(quote|claim|sources?|原文|来源)\s*[:：]",
+                lines[j], re.I):
+            j += 1
+        next_line = lines[j] if j < len(lines) else None
+        items.append({
+            "hash": "h", "path": path, "line": line_no, "text": text,
+            "contextHash": context_hash(prev_line, text.strip(),
+                                        next_line),
+        })
+    return {"path": path, "baseHash": sha(before),
+            "afterHash": sha(after), "items": items}
+
+
+def delete_lines_op(stages, op_id=1):
+    return {"opId": op_id, "kind": "delete-lines",
+            "payloadJson": {
+                "version": 2,
+                "items": [it for s in stages for it in s["items"]],
+                "stages": stages}}
 
 
 # --- actions.ts backupNoteOk replica ---
@@ -96,9 +138,10 @@ class ReceiptNoteContractTest(unittest.TestCase):
 
     def run_ops(self, ops, extra=()):
         proc = subprocess.run(
-            [sys.executable, str(APPLY), "--batch", "t1", "--token", "tok",
+            [sys.executable, str(APPLY), "--batch", "t1",
              "--home", str(self.home), *extra],
-            input=json.dumps(ops), capture_output=True, text=True)
+            input=json.dumps(ops), capture_output=True, text=True,
+            env={**os.environ, "MEMORY_WRITE_QUEUE_TOKEN": "tok"})
         receipt = json.loads(proc.stdout.strip().splitlines()[-1])
         return proc.returncode, receipt
 
@@ -136,11 +179,10 @@ class ReceiptNoteContractTest(unittest.TestCase):
         note = self.assert_note_ok("save-file", r)
         self.assertIn("已是目标内容", note)
 
-        # 3. delete-lines: names backups/<name>
-        code, r = self.run_ops([{"opId": 1, "kind": "delete-lines",
-                                 "payloadJson": {"items": [{
-                                     "path": "~/memory/topics/a.md",
-                                     "line": 3, "text": "- remove me"}]}}])
+        # 3. delete-lines (guarded): names backups/<name>
+        code, r = self.run_ops([delete_lines_op([delete_stage(
+            "~/memory/topics/a.md", "new\nkeep\n- remove me\n",
+            "new\nkeep\n", [(3, "- remove me")])])])
         self.assertEqual(code, 0, r)
         note = self.assert_note_ok("delete-lines", r)
         self.assertIn("backups/", note)
@@ -149,7 +191,8 @@ class ReceiptNoteContractTest(unittest.TestCase):
         # 4. delete-file: names backups/<name>
         code, r = self.run_ops([{"opId": 1, "kind": "delete-file",
                                  "payloadJson": {
-                                     "path": "~/memory/topics/a.md"}}])
+                                     "path": "~/memory/topics/a.md",
+                                     "baseHash": sha("new\nkeep\n")}}])
         self.assertEqual(code, 0, r)
         note = self.assert_note_ok("delete-file", r)
         self.assertIn("backups/", note)
@@ -179,21 +222,23 @@ class ReceiptNoteContractTest(unittest.TestCase):
                                      "path": "~/memory/topics/gone.md"}}])
         self.assertEqual(code, 0, r)
         self.assert_note_ok("delete-file", r)
-        # delete-lines with no matching line
-        (self.home / "memory/topics/a.md").write_text("keep\n")
-        code, r = self.run_ops([{"opId": 1, "kind": "delete-lines",
-                                 "payloadJson": {"items": [{
-                                     "path": "~/memory/topics/a.md",
-                                     "line": 1, "text": "- absent"}]}}])
+        # delete-lines already deleted (retry): afterHash state,
+        # explicit 已删除过/原文已不存在 no-op note
+        (self.home / "memory/topics/a.md").write_text("x\ny\n")
+        code, r = self.run_ops([delete_lines_op([delete_stage(
+            "~/memory/topics/a.md", "x\n- absent\ny\n", "x\ny\n",
+            [(2, "- absent")])])])
         self.assertEqual(code, 0, r)
         note = self.assert_note_ok("delete-lines", r)
+        self.assertIn("已删除过", note)
         self.assertIn("原文已不存在", note)
-        # delete-backups with only absent names / empty list
+        # delete-backups with an absent name: preflight rejects the
+        # whole op (no partial deletion); empty list is a no-op
         code, r = self.run_ops([{"opId": 1, "kind": "delete-backups",
                                  "payloadJson": {"names": [
                                      "a.md.20260101-000000-000001.pre-edit.bak"]}}])
-        self.assertEqual(code, 0, r)
-        self.assert_note_ok("delete-backups", r)
+        self.assertEqual(code, 1, r)
+        self.assertFalse(r["results"][0]["ok"])
         code, r = self.run_ops([{"opId": 1, "kind": "delete-backups",
                                  "payloadJson": {"names": []}}])
         self.assertEqual(code, 0, r)
@@ -201,11 +246,11 @@ class ReceiptNoteContractTest(unittest.TestCase):
 
     def test_delete_lines_duplicate_text_multiple_items(self):
         target = self.home / "memory/topics/a.md"
-        target.write_text("- dup\nkeep\n- dup\n- dup\n", encoding="utf8")
-        items = [{"path": "~/memory/topics/a.md", "line": n, "text": "- dup"}
-                 for n in (1, 3)]
-        code, r = self.run_ops([{"opId": 1, "kind": "delete-lines",
-                                 "payloadJson": {"items": items}}])
+        before = "- dup\nkeep\n- dup\n- dup\n"
+        target.write_text(before, encoding="utf8")
+        code, r = self.run_ops([delete_lines_op([delete_stage(
+            "~/memory/topics/a.md", before, "keep\n- dup\n",
+            [(1, "- dup"), (3, "- dup")])])])
         self.assertEqual(code, 0, r)
         self.assert_note_ok("delete-lines", r)
         # gone == requested count (2) is valid; one occurrence remains
@@ -214,14 +259,13 @@ class ReceiptNoteContractTest(unittest.TestCase):
     def test_delete_lines_long_line_prefix(self):
         target = self.home / "memory/topics/a.md"
         long_line = "- " + "x" * 2500 + " tail"
-        target.write_text(f"keep\n{long_line}\n", encoding="utf8")
-        # Server sends text truncated to 2000 chars; prefix match must
-        # delete the line and the readback must really verify it.
-        code, r = self.run_ops([{"opId": 1, "kind": "delete-lines",
-                                 "payloadJson": {"items": [{
-                                     "path": "~/memory/topics/a.md",
-                                     "line": 2,
-                                     "text": long_line[:2000]}]}}])
+        before = f"keep\n{long_line}\n"
+        target.write_text(before, encoding="utf8")
+        # Text truncated to 2000 chars; prefix match + context hash
+        # over the truncated text must delete exactly that line.
+        code, r = self.run_ops([delete_lines_op([delete_stage(
+            "~/memory/topics/a.md", before, "keep\n",
+            [(2, long_line[:2000])])])])
         self.assertEqual(code, 0, r)
         self.assert_note_ok("delete-lines", r)
         self.assertEqual(target.read_text(), "keep\n")
@@ -249,9 +293,10 @@ class ReceiptNoteContractTest(unittest.TestCase):
 
     def test_empty_stdin_and_ops_file_and_help(self):
         proc = subprocess.run(
-            [sys.executable, str(APPLY), "--batch", "t", "--token", "x",
+            [sys.executable, str(APPLY), "--batch", "t",
              "--home", str(self.home)],
-            input="", capture_output=True, text=True)
+            input="", capture_output=True, text=True,
+            env={**os.environ, "MEMORY_WRITE_QUEUE_TOKEN": "x"})
         self.assertEqual(proc.returncode, 2)
         receipt = json.loads(proc.stdout.strip())
         self.assertIn("stdin", receipt["summary"])
@@ -261,17 +306,70 @@ class ReceiptNoteContractTest(unittest.TestCase):
         ops_file.write_text(json.dumps([self.save_op(
             "~/memory/topics/via-file.md", "x\n")]), encoding="utf8")
         proc = subprocess.run(
-            [sys.executable, str(APPLY), "--batch", "t", "--token", "x",
+            [sys.executable, str(APPLY), "--batch", "t",
              "--home", str(self.home), "--ops", str(ops_file)],
-            input="", capture_output=True, text=True)
+            input="", capture_output=True, text=True,
+            env={**os.environ, "MEMORY_WRITE_QUEUE_TOKEN": "x"})
         self.assertEqual(proc.returncode, 0, proc.stdout)
         self.assertTrue((self.home / "memory/topics/via-file.md").exists())
 
         proc = subprocess.run([sys.executable, str(APPLY), "--help"],
                               capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0)
-        self.assertIn("validated server-side", proc.stdout)
-        self.assertIn("does not verify", proc.stdout)
+        flat = " ".join(proc.stdout.split())
+        self.assertIn("validated server-side", flat)
+        self.assertIn("does not verify", flat)
+        self.assertIn("never in argv", flat)
+
+
+class DeleteDataGuardsContractTest(unittest.TestCase):
+    """Delete-data P0 cross-side pins: context-hash framing vector
+    shared by actions.ts and apply_write_queue.py, guarded stage
+    generation on the server, names-only delete-backups."""
+
+    def test_context_hash_vectors(self):
+        # Same vectors pinned in space/tests/delete-data-guards.test.ts
+        # (TS mirror) — framing drift on either side fails here.
+        self.assertEqual(
+            apply_queue.delete_lines_context_hash(
+                "keep1", "- dup line", "keep3"),
+            "1bc1941e64934bb5de5c5a5a8fee95bc199a0026409dba5fffa70d8bd6c152c1")
+        self.assertEqual(
+            apply_queue.delete_lines_context_hash(None, "- 首行", "下一行"),
+            "3191b41d2e897fe7d070658251e4aafff8e1897da6534466f50e13675273b9a1")
+        self.assertEqual(
+            apply_queue.delete_lines_context_hash("上一行", "- 末行", None),
+            "68370df10c94fefe270a19c40ea7f127eb1017df8bdcf53019dd807631e437c2")
+        # Independent framing implementation agrees.
+        self.assertEqual(
+            context_hash("keep1", "- dup line", "keep3"),
+            apply_queue.delete_lines_context_hash(
+                "keep1", "- dup line", "keep3"))
+
+    def test_actions_generates_guarded_stages(self):
+        actions = (REPO / "space/server/src/actions.ts").read_text()
+        for marker in [
+            "deleteLinesContextHash",
+            "baseHash: await sha256Hex(draft.before)",
+            "afterHash: await sha256Hex(draft.after)",
+            "contextHash: await deleteLinesContextHashAt",
+            "payload: { version: 2, items, stages }",
+            # Truncated snapshot files reject instead of queueing
+            # unguarded deletions.
+            "truncatedPaths",
+        ]:
+            self.assertIn(marker, actions)
+
+    def test_delete_backups_names_only_both_sides(self):
+        actions = (REPO / "space/server/src/actions.ts").read_text()
+        # Pending-snapshot display must not sweep all backups on
+        # all=true; only the expanded names list is filtered out.
+        self.assertNotIn("snapshot.backups = []", actions)
+        apply_src = APPLY.read_text(encoding="utf8")
+        # Apply must never re-list the backup directory to expand
+        # all=true.
+        self.assertNotIn("os.listdir(backup_dir)", apply_src)
+        self.assertIn("delete-backups 预检未通过", apply_src)
 
 
 class GuardFilesReadonlyTest(unittest.TestCase):
@@ -299,9 +397,10 @@ class GuardFilesReadonlyTest(unittest.TestCase):
 
     def run_ops(self, ops):
         proc = subprocess.run(
-            [sys.executable, str(APPLY), "--batch", "t1", "--token", "tok",
+            [sys.executable, str(APPLY), "--batch", "t1",
              "--home", str(self.home)],
-            input=json.dumps(ops), capture_output=True, text=True)
+            input=json.dumps(ops), capture_output=True, text=True,
+            env={**os.environ, "MEMORY_WRITE_QUEUE_TOKEN": "tok"})
         return proc.returncode, json.loads(
             proc.stdout.strip().splitlines()[-1])
 
@@ -323,9 +422,10 @@ class GuardFilesReadonlyTest(unittest.TestCase):
                     "baseHash": sha(original), "newHash": sha("tampered\n")}},
                 {"opId": 2, "kind": "delete-file",
                  "payloadJson": {"path": path}},
-                {"opId": 3, "kind": "delete-lines", "payloadJson": {
-                    "items": [{"path": path, "line": 1,
-                               "text": original.splitlines()[0]}]}},
+                delete_lines_op([delete_stage(
+                    path, original,
+                    "\n".join(original.splitlines()[1:]) + "\n",
+                    [(1, original.splitlines()[0])])], op_id=3),
             ]
             for op in ops:
                 code, r = self.run_ops([op])
@@ -464,61 +564,48 @@ class CheckUpdateTest(unittest.TestCase):
         self.assertFalse(out["update_available"])
         self.assertEqual(out["remote"], "abc123")
 
-    def test_fetch_failure_never_reads_stale_origin_main(self):
+    def test_remote_unreachable_is_inconclusive_not_update(self):
+        # Simplified model: clone mode compares HEAD against a fresh
+        # ls-remote; unreachable remote is inconclusive, never an
+        # update verdict, and no fetch/merge-base ever runs.
         def handler(args):
             if args[:2] == ["rev-parse", "HEAD"]:
                 return 0, "local1", ""
-            if args[0] == "fetch":
-                return 1, "", "network unreachable"
-            raise AssertionError(f"must not run {args} after fetch failure")
+            raise AssertionError(f"must not run {args}")
         self.stub_git(handler)
         check_update.ls_remote_main = lambda: (None, "network unreachable")
         out = check_update.check(self.clone)
         self.assertTrue(out["inconclusive"])
         self.assertFalse(out["update_available"])
+        self.assertFalse(out["diverged"])
         self.assertIsNone(out["remote"])
 
-    def test_merge_base_error_is_inconclusive_not_update(self):
+    def test_clone_different_is_update_never_diverged(self):
+        # Any difference (remote ahead, local ahead, or diverged
+        # history) is simply "有更新": no ancestry verdict exists.
         def handler(args):
             if args[:2] == ["rev-parse", "HEAD"]:
                 return 0, "local1", ""
-            if args[0] == "fetch":
-                return 0, "", ""
-            if args[:2] == ["rev-parse", "origin/main"]:
-                return 0, "remote1", ""
-            if args[0] == "merge-base":
-                return 128, "", "fatal: bad object"
-            raise AssertionError(args)
+            raise AssertionError(f"must not run {args}")
         self.stub_git(handler)
-        out = check_update.check(self.clone)
-        self.assertTrue(out["inconclusive"])
-        self.assertFalse(out["update_available"])
-        self.assertFalse(out["diverged"])
-
-    def test_diverged_and_fast_forward(self):
-        def make(remote_ancestor, local_ancestor):
-            answers = iter([remote_ancestor, local_ancestor])
-            def handler(args):
-                if args[:2] == ["rev-parse", "HEAD"]:
-                    return 0, "local1", ""
-                if args[0] == "fetch":
-                    return 0, "", ""
-                if args[:2] == ["rev-parse", "origin/main"]:
-                    return 0, "remote1", ""
-                if args[0] == "merge-base":
-                    return (0 if next(answers) else 1), "", ""
-                raise AssertionError(args)
-            return handler
-        self.stub_git(make(False, False))
+        check_update.ls_remote_main = lambda: ("remote1", "")
         out = check_update.check(self.clone)
         self.assertEqual(out["mode"], "clone")
-        self.assertEqual(out["status"], "diverged")
-        self.assertTrue(out["update_available"])
-        self.assertTrue(out["diverged"])
-        self.stub_git(make(False, True))
-        out = check_update.check(self.clone)
+        self.assertEqual(out["status"], "update_available")
         self.assertTrue(out["update_available"])
         self.assertFalse(out["diverged"])
+        self.assertFalse(out["needs_clone"])
+
+    def test_clone_same_is_up_to_date(self):
+        def handler(args):
+            if args[:2] == ["rev-parse", "HEAD"]:
+                return 0, "same123", ""
+            raise AssertionError(f"must not run {args}")
+        self.stub_git(handler)
+        check_update.ls_remote_main = lambda: ("same123", "")
+        out = check_update.check(self.clone)
+        self.assertEqual(out["status"], "up_to_date")
+        self.assertFalse(out["update_available"])
 
     def test_default_clone_reads_memory_repo_dir_env(self):
         # DEFAULT_CLONE is read at import time, so load a fresh
@@ -719,11 +806,13 @@ class SettingOpsContractTest(unittest.TestCase):
 
     def run_ops(self, ops, dry_run=False):
         cmd = [sys.executable, str(APPLY), "--batch", "t1",
-               "--token", "tok", "--home", str(self.home)]
+               "--home", str(self.home)]
         if dry_run:
             cmd.append("--dry-run")
         proc = subprocess.run(cmd, input=json.dumps(ops),
-                              capture_output=True, text=True)
+                              capture_output=True, text=True,
+                              env={**os.environ,
+                                   "MEMORY_WRITE_QUEUE_TOKEN": "tok"})
         return proc.returncode, json.loads(
             proc.stdout.strip().splitlines()[-1])
 

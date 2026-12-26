@@ -416,7 +416,7 @@ const TIP_HIDE_DELAY_MS = 500;
 const SCAN_TIP_TEXT =
   "逐行扫描全部记忆文件里的拒绝/限制话术，勾选删除或加入白名单；行内带「授权」字样不算确认。";
 const SYNC_TIP_TEXT =
-  "零 AI 优先：增量导入纯脚本钩子每日 02:20（Asia/Shanghai）采集的快照（只传变化文件），导入成功零 AI；导入失败不静默——失败原因显示在总览，每日自动刷新与手动同步都会唤醒 Muse 采集兜底（任务记录可见）。打开空间时也会自动增量导入；每日刷新还会强制检查写队列落盘。AI 编辑文件后推送的新快照会原地热合并进当前页面（不整页刷新、不改路由、保留滚动/搜索/编辑状态；正在编辑的文件被 AI 改动时提示冲突不覆盖）。所有时间均为 Asia/Shanghai。";
+  "零 AI 优先：增量导入纯脚本钩子每小时采集的快照（Asia/Shanghai；备份维护才在 02:20 后每日一次）（只传变化文件），导入成功零 AI；导入失败不静默——失败原因显示在总览，手动同步（及外部定时调用的自动刷新，默认无此调用方）导入失败都会唤醒 Muse 采集兜底（任务记录可见）。打开空间时也会自动增量导入；外部定时调用自动刷新时还会强制检查写队列落盘。AI 编辑文件后推送的新快照会原地热合并进当前页面（不整页刷新、不改路由、保留滚动/搜索/编辑状态；正在编辑的文件被 AI 改动时提示冲突不覆盖）。所有时间均为 Asia/Shanghai。";
 const BUILTIN_TIP_TEXT =
   "记忆方案结构自带、每套部署必有的分类：路由索引、常驻身份与守则（L0）、记忆系统本身、每日流水、常驻偏好与心跳、钩子与定时定义、记忆方案与采集工具等。点根节点收起/展开。";
 const OWN_TIP_TEXT =
@@ -758,7 +758,7 @@ function WriteQueueStatus({ queue }: { queue: WriteQueue }) {
     <span className="inline-flex min-w-0 items-center gap-1.5" role="status">
       <Tip
         label="写队列"
-        text={`保存文件、删除文件/限制文案行、钩子启停、白名单与待推送镜像同步、删除备份等写真实文件的操作，先在空间里原地生效并入写队列；你离开空间或页面隐藏时，统一批量唤醒 Muse 一次落盘到真实文件并逐项回执，操作期间不刷新页面。滞留超过 2 分钟的待落盘会由轮询后台落盘，每日刷新强制检查落盘；落盘失败会保留在队列里重试。${queue.oldestPendingAt ? `当前最早入队 ${queue.oldestPendingAt}（Asia/Shanghai）。` : ""}${queue.expectedFlush ? `预计方式：${queue.expectedFlush}。` : ""}AI 编辑文件后推送的新快照会原地热合并进当前页面，不整页刷新。`}
+        text={`保存文件、删除文件/限制文案行、钩子启停、白名单与待推送镜像同步、删除备份等写真实文件的操作，先在空间里原地生效并入写队列；你离开空间或页面隐藏时，统一批量唤醒 Muse 一次落盘到真实文件并逐项回执，操作期间不刷新页面。滞留超过 2 分钟的待落盘会由轮询后台落盘（外部定时调用自动刷新时也会强制检查，默认无此调用方）；落盘失败会保留在队列里重试。${queue.oldestPendingAt ? `当前最早入队 ${queue.oldestPendingAt}（Asia/Shanghai）。` : ""}${queue.expectedFlush ? `预计方式：${queue.expectedFlush}。` : ""}AI 编辑文件后推送的新快照会原地热合并进当前页面，不整页刷新。`}
         mobileNote="none"
         bare
       >
@@ -1672,7 +1672,7 @@ function OverviewPanel({
           <Tip
             key={h.id}
             label={`${h.name}${h.kind === "push" ? "上次唤醒" : "上次正式扫描"}`}
-            text={h.kind === "push" ? "待推送检查每分钟纯脚本只读镜像文件（只含条数与 id）：空静默零 AI，有待推送才唤醒主代理推送到主聊天。这里是上次唤醒主代理的时间；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底。点开看脚本、触发记录与启停。" : "每日记忆钩子每小时轮询一次，到正式窗口才真正执行（旁聊清理 00:30、架构审计 01:10、每日快照采集与维护 02:20，均为 Asia/Shanghai；每日仓库更新检查每天首次轮询正式检查，全部纯脚本零 AI）。这里是上次真正执行的时间，不是每小时的轮询。点开看脚本、触发记录与启停。"}
+            text={h.kind === "push" ? "待推送检查每分钟纯脚本只读镜像文件（只含条数与 id）：空静默零 AI，有待推送才唤醒主代理推送到主聊天。这里是上次唤醒主代理的时间；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底。点开看脚本、触发记录与启停。" : "每日记忆钩子每小时轮询一次，到正式窗口才真正执行（旁聊清理 00:30、架构审计 01:10、快照每小时采集、维护 02:20 后每日一次，均为 Asia/Shanghai；每日仓库更新检查每天首次轮询正式检查，全部纯脚本零 AI）。这里是上次真正执行的时间，不是每小时的轮询。点开看脚本、触发记录与启停。"}
             mobileNote="none"
             bare
           >
@@ -1882,7 +1882,7 @@ function CategoryNav({
     {
       id: HOOKS,
       label: "定时任务",
-      tip: "五个记忆钩子的排班与状态：旁聊清理、架构审计、每日快照与每日仓库更新检查每小时轮询、到正式窗口才真正执行（00:30 / 01:10 / 02:20 Asia/Shanghai，更新检查每天首次轮询）；待推送检查每分钟纯脚本只读镜像、空静默零 AI、有待推送才唤醒主代理（仅脚本钩子检查，无 AI 定时检查兜底）。点开看上次触发、结果、下次预计和最近触发记录，可启停（界面立即原地更新，钩子定义改动入写队列、离开空间时统一落盘）。",
+      tip: "五个记忆钩子的排班与状态：旁聊清理、架构审计、快照钩子每小时正式采集一次（备份维护 02:20 后每日一次），旁聊清理/架构审计每小时轮询、到正式窗口才真正执行（00:30 / 01:10 Asia/Shanghai），更新检查每天首次轮询；待推送检查每分钟纯脚本只读镜像、空静默零 AI、有待推送才唤醒主代理（仅脚本钩子检查，无 AI 定时检查兜底）。点开看上次触发、结果、下次预计和最近触发记录，可启停（界面立即原地更新，钩子定义改动入写队列、离开空间时统一落盘）。",
       sub: "",
       count: data.hooks.length,
     },
@@ -2411,7 +2411,7 @@ const EXCLUDED: Array<{ what: string; why: string }> = [
   },
   {
     what: "非记忆钩子与定时任务（其他钩子定义、日志与 cron 定义）",
-    why: "归自动化管理空间；本空间只收五个记忆钩子（旁聊清理/架构审计/待推送检查/每日快照/每日更新检查）与记忆相关定时定义",
+    why: "归自动化管理空间；本空间只收五个记忆钩子（旁聊清理/架构审计/待推送检查/快照采集/每日更新检查）与记忆相关定时定义",
   },
   {
     what: "技能包内部文件（custom-skills 的 workflows/、templates/、assets/、state/）",
@@ -4189,9 +4189,11 @@ function FileDetail({
 
 
 /* ---------------- 关于：方案仓库版本与更新 ----------------
-   收在方案内置管理区。检查更新唤醒 Muse 跑 check_update.py 并
-   回写版本状态；拉取更新两步确认（先取待确认说明、界面再确认），
-   确认后也只让 Muse 报告变更清单等用户再次确认，永不自动拉取。 */
+   收在方案内置管理区。只比对本地与远端是否不同：检查更新唤醒
+   Muse 跑 check_update.py 回写状态；不同即显示有更新，点「去主
+   聊天更新」把预填提示词经待推送队列转交主聊天，由 Muse 在
+   主聊天拉取/合并增量部署（保本地改动、不动记忆数据）。空间内
+   不拉取、不两步确认派发。 */
 
 type About = ApiResponse<typeof api, "getAbout">;
 
@@ -4206,8 +4208,7 @@ function AboutPanel({
   const queryClient = useQueryClient();
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
-  const [confirmPull, setConfirmPull] = useState("");
-  const [confirmResolve, setConfirmResolve] = useState("");
+  const [updatePrompt, setUpdatePrompt] = useState("");
   const query = useQuery({
     queryKey: ["about"],
     queryFn: () => api.getAbout({}),
@@ -4215,12 +4216,7 @@ function AboutPanel({
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
     refetchInterval: (q) =>
-      q.state.data?.status === "checking" ||
-      q.state.data?.status === "reporting" ||
-      q.state.data?.status === "deploying" ||
-      q.state.data?.status === "resolving-divergence"
-        ? 6000
-        : false,
+      q.state.data?.status === "checking" ? 6000 : false,
   });
   const about: About | undefined = query.data;
 
@@ -4265,80 +4261,42 @@ function AboutPanel({
         r.alreadyRunning
           ? r.status
           : r.ok
-            ? "已唤醒 Muse 检查更新（普通模式比版本戳、维护者模式查本地克隆），结果回写后这里自动更新（任务记录同步可见）；只检查，不会拉取。"
+            ? "已唤醒 Muse 检查更新（只比对本地与远端是否不同），结果回写后这里自动更新；只检查，不会拉取。"
             : "",
       );
     },
     onError: (e) => setError(e instanceof Error ? e.message : "检查更新失败，请重试。"),
   });
-  const pullStep1 = useMutation({
-    mutationFn: () => api.pullUpdate({ confirmed: false }),
+  const goMainChat = useMutation({
+    mutationFn: () => api.requestMainChatUpdate({}),
     onSuccess: (r) => {
       applyAbout(r.about);
-      if (r.needsConfirm) setConfirmPull(r.summary);
-      else setError(r.error || "拉取更新未开始。");
+      if (r.prompt) setUpdatePrompt(r.prompt);
+      setError(r.ok ? "" : r.error || "转交主聊天失败。");
+      setNotice(
+        r.ok
+          ? r.alreadyQueued
+            ? "更新提示词已在待转交队列中（同一远端版本不重复排队）：切到主聊天，Muse 会在主聊天执行更新并汇报；提示词全文在下方，可复制兜底。"
+            : "已把预填更新提示词转交主聊天：切到主聊天，Muse 会在主聊天拉取/合并增量部署（备份并保留本地改动、不动记忆数据）并汇报；提示词全文在下方，可复制兜底。"
+          : "",
+      );
     },
-    onError: (e) => setError(e instanceof Error ? e.message : "拉取更新失败，请重试。"),
-  });
-  const pullStep2 = useMutation({
-    mutationFn: () => api.pullUpdate({ confirmed: true }),
-    onSuccess: (r) => {
-      setConfirmPull("");
-      applyAbout(r.about);
-      setError(r.ok ? "" : r.error || "拉取更新未开始。");
-      setNotice(r.summary);
-    },
-    onError: (e) => {
-      setConfirmPull("");
-      setError(e instanceof Error ? e.message : "拉取更新失败，请重试。");
-    },
-  });
-  const resolveStep1 = useMutation({
-    mutationFn: () => api.resolveDivergence({ confirmed: false }),
-    onSuccess: (r) => {
-      applyAbout(r.about);
-      if (r.needsConfirm) setConfirmResolve(r.summary);
-      else setError(r.error || "处理分叉未开始。");
-    },
-    onError: (e) => setError(e instanceof Error ? e.message : "处理分叉失败，请重试。"),
-  });
-  const resolveStep2 = useMutation({
-    mutationFn: () => api.resolveDivergence({ confirmed: true }),
-    onSuccess: (r) => {
-      setConfirmResolve("");
-      applyAbout(r.about);
-      setError(r.ok ? "" : r.error || "处理分叉未开始。");
-      setNotice(r.summary);
-    },
-    onError: (e) => {
-      setConfirmResolve("");
-      setError(e instanceof Error ? e.message : "处理分叉失败，请重试。");
-    },
+    onError: (e) =>
+      setError(e instanceof Error ? e.message : "转交主聊天失败，请重试。"),
   });
   const busy =
-    check.isPending ||
-    pullStep1.isPending ||
-    pullStep2.isPending ||
-    resolveStep1.isPending ||
-    resolveStep2.isPending ||
-    about?.status === "checking" ||
-    about?.status === "reporting" ||
-    about?.status === "deploying" ||
-    about?.status === "resolving-divergence";
-  // 双模式：普通模式（默认，无克隆+版本戳，归档增量部署，永不
-  // 分叉）/维护者模式（有克隆，git 流程，分叉入口仅此模式显示）。
-  // inconclusive（无网络/远端不可达）禁用拉取/处理分叉，检查保留重试。
+    check.isPending || goMainChat.isPending || about?.status === "checking";
   const maintainer = about?.mode === "maintainer";
   const inconclusive = about?.status === "inconclusive";
-  const diverged =
-    maintainer && (about?.diverged === true || about?.status === "diverged");
+  const hasUpdate =
+    about?.updateAvailable === true || about?.status === "update-available";
 
   return (
     <section aria-label="关于" className="mt-2 flex min-h-0 flex-1 flex-col md:mt-0">
       <div className="flex shrink-0 flex-wrap items-baseline gap-x-2 gap-y-1">
         <Tip
           label="关于说明"
-          text="本空间由记忆方案 muse-layered-memory 部署。普通模式（默认，无本地克隆）：当前版本记在版本戳 ~/workspace/memory-tools/scheme-version.json，检查比对远端，拉取两步确认后下载远端归档增量部署（备份被覆盖文件、检测本地改动并报告、不动记忆数据、更新版本戳、重建空间），永不出现分叉。维护者模式（有本地克隆）：git 流程，拉取先报告变更清单等再次确认，分叉时才有处理入口。无网络/查不到远端如实显示无法判定，永不自动拉取。"
+          text="本空间由记忆方案 muse-layered-memory 部署。更新只比对本地与远端是否不同：有本地克隆比 HEAD、无克隆（普通默认）比版本戳 ~/workspace/memory-tools/scheme-version.json 的 commit；不同即有更新。点「去主聊天更新」把预填提示词转交主聊天，由 Muse 在主聊天拉取/合并增量部署（备份并保留本地改动、不动记忆数据、更新版本戳、跑测试汇报）；空间内不拉取。无网络/查不到远端如实显示无法判定。"
         >
           <h2 className="font-serif-cn text-base font-semibold">关于</h2>
         </Tip>
@@ -4367,7 +4325,6 @@ function AboutPanel({
                       about.status === "up-to-date"
                         ? "var(--ok)"
                         : about.status === "update-available" ||
-                            about.status === "diverged" ||
                             about.status === "failed"
                           ? "var(--accent)"
                           : "var(--warn)",
@@ -4401,9 +4358,9 @@ function AboutPanel({
                     <div>
                       <dt className="inline text-[var(--dim)]">当前版本：</dt>
                       <dd className="inline">
-                        {about.schemeVersion || about.localVersion
-                          ? `${about.schemeVersion || "—"}${about.schemeCommitSha || about.localVersion ? `（${about.schemeCommitSha || about.localVersion}）` : ""}${about.schemeDeployedAt ? ` · 部署于 ${about.schemeDeployedAt}` : ""}`
-                          : "未知（无版本戳，检查更新后显示；拉取将部署远端并建立版本戳）"}
+                        {about.schemeCommit || about.localVersion
+                          ? `${about.schemeCommit || about.localVersion}${about.schemeDeployedAt ? ` · 部署于 ${about.schemeDeployedAt}` : ""}${about.schemeSource ? ` · 来源 ${about.schemeSource}` : ""}`
+                          : "未知（无版本戳，检查更新后显示；主聊天更新将部署远端并建立版本戳）"}
                       </dd>
                     </div>
                     <div>
@@ -4451,26 +4408,25 @@ function AboutPanel({
                   </div>
                 )}
               </dl>
-              {diverged && (
+              {hasUpdate && (
                 <div
                   role="alert"
                   className="mt-3 rounded-md border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-2 text-sm"
                 >
-                  <p className="font-medium">本地与远端已分叉</p>
+                  <p className="font-medium">有更新</p>
                   <p className="mt-1 leading-relaxed">
                     本地版本{" "}
                     <span className="font-path text-[13px]">{about.localVersion || "未知"}</span>
                     {" · "}远端版本{" "}
                     <span className="font-path text-[13px]">{about.remoteVersion || "未知"}</span>
-                    。两边互不为祖先，普通拉取无法快进。点「处理分叉」两步确认后，Muse
-                    会备份本地改动、merge 远端、冲突保留本地部署相关改动并报告、复跑
-                    check_update 确认不分叉；绝不 force push、绝不覆盖远端。
+                    。点「去主聊天更新」把预填提示词转交主聊天，Muse
+                    会在主聊天拉取新内容、备份并保留本地改动、增量部署且不动记忆数据。
                   </p>
                 </div>
               )}
               {inconclusive && (
                 <p className="mt-3 rounded-md border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-2 text-sm leading-relaxed">
-                  上次检查无法判定（无网络或远端不可达）：拉取更新{maintainer ? "与处理分叉" : ""}已禁用，不能带病操作；方案本体功能不受影响。联网后点「检查更新」重试判定。
+                  上次检查无法判定（无网络或远端不可达）：「去主聊天更新」已禁用，不能带病操作；方案本体功能不受影响。联网后点「检查更新」重试判定。
                 </p>
               )}
               <div className="mt-3 flex flex-wrap gap-1.5">
@@ -4485,43 +4441,41 @@ function AboutPanel({
                 </button>
                 <button
                   type="button"
-                  disabled={busy || inconclusive}
-                  onClick={() => pullStep1.mutate()}
-                  aria-label={maintainer ? "拉取更新（先报告变更清单）" : "拉取更新（下载归档增量部署）"}
+                  disabled={busy || inconclusive || !hasUpdate}
+                  onClick={() => goMainChat.mutate()}
+                  aria-label="去主聊天更新"
                   className={`${BTN_GHOST} flex-1 sm:flex-none disabled:opacity-50`}
                 >
-                  {about.status === "deploying"
-                    ? "增量部署中…"
-                    : about.status === "reporting" || pullStep1.isPending || pullStep2.isPending
-                      ? maintainer
-                        ? "整理清单中…"
-                        : "拉取中…"
-                      : maintainer
-                        ? "拉取更新（先报告清单）"
-                        : "拉取更新（归档增量部署）"}
+                  {goMainChat.isPending ? "转交中…" : "去主聊天更新"}
                 </button>
-                {maintainer && (diverged || about.status === "resolving-divergence") && (
-                  <button
-                    type="button"
-                    disabled={busy || inconclusive}
-                    onClick={() => resolveStep1.mutate()}
-                    aria-label="处理分叉（两步确认）"
-                    className={`${BTN_GHOST} flex-1 sm:flex-none disabled:opacity-50`}
-                  >
-                    {about.status === "resolving-divergence" ||
-                    resolveStep1.isPending ||
-                    resolveStep2.isPending
-                      ? "处理分叉中…"
-                      : "处理分叉"}
-                  </button>
-                )}
               </div>
               <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
-                {maintainer
-                  ? "拉取更新需两步确认；确认后也只先报告变更清单等你再次确认，永不自动拉取、合并或部署，不覆盖本地改动与记忆数据。分叉时「处理分叉」同样两步确认，绝不 force push。"
-                  : "拉取更新需两步确认；确认后下载远端归档增量部署：备份被覆盖文件、检测本地改动并报告（默认保留）、不动记忆数据、更新版本戳、重建空间。普通模式永不出现分叉。"}
-                检查与拉取结果同步记录在「任务记录」。
+                检查只比对本地与远端是否不同；有更新时点「去主聊天更新」，预填提示词经待推送队列转交主聊天（空间无直接跳转主聊天的 API），Muse
+                在主聊天执行拉取/合并与增量部署：备份本地改动、保证本地修改不变地引入新内容、不覆盖记忆数据、更新版本戳并跑测试汇报。检查结果同步记录在「任务记录」。
               </p>
+              {updatePrompt && (
+                <div className="mt-2 rounded-md border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-medium">已转交主聊天的更新提示词</span>
+                    <button
+                      type="button"
+                      className={`${BTN_GHOST} ml-auto`}
+                      aria-label="复制更新提示词"
+                      onClick={() => {
+                        void navigator.clipboard
+                          ?.writeText(updatePrompt)
+                          .then(() => setNotice("更新提示词已复制，可粘贴到主聊天发送。"))
+                          .catch(() => setError("复制失败，请长按/选中下方提示词手动复制。"));
+                      }}
+                    >
+                      复制提示词
+                    </button>
+                  </div>
+                  <pre className="mt-2 max-h-48 overflow-y-auto whitespace-pre-wrap break-words text-xs leading-relaxed">
+                    {updatePrompt}
+                  </pre>
+                </div>
+              )}
             </>
           )}
         </div>
@@ -4583,26 +4537,6 @@ function AboutPanel({
           </p>
         )}
       </div>
-      {confirmPull && (
-        <ConfirmDialog
-          title="确认拉取更新？"
-          body={confirmPull}
-          confirmLabel="确认，先报告变更清单"
-          busy={pullStep2.isPending}
-          onCancel={() => setConfirmPull("")}
-          onConfirm={() => pullStep2.mutate()}
-        />
-      )}
-      {confirmResolve && (
-        <ConfirmDialog
-          title="确认处理分叉？"
-          body={confirmResolve}
-          confirmLabel="确认，备份后 merge 远端"
-          busy={resolveStep2.isPending}
-          onCancel={() => setConfirmResolve("")}
-          onConfirm={() => resolveStep2.mutate()}
-        />
-      )}
     </section>
   );
 }
@@ -4650,7 +4584,7 @@ function HookPanel({
   return (
     <section aria-label="定时任务" className="mt-2 flex min-h-0 flex-1 flex-col md:mt-0">
       <div className="flex shrink-0 flex-wrap items-baseline gap-x-2">
-        <Tip label="定时任务说明" text={"旁聊清理、架构审计与每日快照采集每小时轮询一次（上次自动触发），到正式窗口才真正执行：00:30 / 01:10 / 02:20（Asia/Shanghai），下次预计是下一个正式窗口；每日仓库更新检查每天首次轮询正式检查一次，有新版本才唤醒询问、永不自动拉取。每日快照采集是纯脚本零 AI：采集快照文件、执行备份保留检查（默认关闭只报告；启用后每源留最近 5 份、超 30 天清理、最新永不删）与钩子日志轮转（保留最近 500 行），成功静默、失败才唤醒；打开空间或手动同步时增量导入，只传变化文件，每日刷新不需要 AI 定时任务。\n待推送检查每分钟纯脚本只读待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数与 id、不含结论原文）：空静默零 AI、不耗性能，有待推送才唤醒主代理领取推送到主聊天，同一批 10 分钟内不重复唤醒；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底；镜像带时间戳，缺失/损坏/超过 24 小时未更新时钩子每天至多唤醒一次主代理自愈同步。\n启停在界面立即原地更新，钩子定义改动入写队列、离开空间时统一批量落盘并回读验证；顶部显示待落盘项数，落盘失败保留队列重试。\n旁聊清理与限制文案扫描共用同一白名单：白名单条目两边都排除，行内「授权」字样不算确认。"}>
+        <Tip label="定时任务说明" text={"旁聊清理、架构审计与快照采集（每小时）每小时轮询一次（上次自动触发），到正式窗口才真正执行：00:30 / 01:10 / 02:20（Asia/Shanghai），下次预计是下一个正式窗口；每日仓库更新检查每天首次轮询正式检查一次，有新版本才唤醒询问、永不自动拉取。快照采集（每小时）是纯脚本零 AI：采集快照文件、执行备份保留检查（默认关闭只报告；启用后每源留最近 5 份、超 30 天清理、最新永不删）与钩子日志轮转（保留最近 500 行），成功静默、失败才唤醒；打开空间或手动同步时增量导入，只传变化文件，不需要 AI 定时任务（refreshMemory 的 auto 模式预留外部定时调用，默认无调用方）。\n待推送检查每分钟纯脚本只读待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数与 id、不含结论原文）：空静默零 AI、不耗性能，有待推送才唤醒主代理领取推送到主聊天，同一批 10 分钟内不重复唤醒；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底；镜像带时间戳，缺失/损坏/超过 24 小时未更新时钩子每天至多唤醒一次主代理自愈同步。\n启停在界面立即原地更新，钩子定义改动入写队列、离开空间时统一批量落盘并回读验证；顶部显示待落盘项数，落盘失败保留队列重试。\n旁聊清理与限制文案扫描共用同一白名单：白名单条目两边都排除，行内「授权」字样不算确认。"}>
           <h2 className="font-serif-cn text-base font-semibold">定时任务</h2>
         </Tip>
         <span className="min-w-0 md:truncate text-xs text-[var(--dim)]" role="status">

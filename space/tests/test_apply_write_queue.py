@@ -2,6 +2,8 @@
 """apply_write_queue tests — temp home only, never real memory files."""
 import hashlib
 import json
+import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -13,6 +15,49 @@ SCRIPT = Path(__file__).resolve().parent.parent / "tools" / "apply_write_queue.p
 
 def sha(text):
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def context_hash(prev_line, target, next_line):
+    """Independent reimplementation of the delete-lines context
+    framing (length-prefixed parts, -1: for null)."""
+    framed = b""
+    for part in (prev_line, target, next_line):
+        if part is None:
+            framed += b"-1:"
+        else:
+            raw = part.encode()
+            framed += str(len(raw)).encode() + b":" + raw
+    return hashlib.sha256(framed).hexdigest()
+
+
+def delete_stage(path, before, after, occurrences):
+    """One guarded stage; occurrences = [(line_no, text)] naming the
+    exact occurrence in `before` (context derived from its
+    neighbours, skipping subordinate quote/claim/sources lines)."""
+    lines = before.split("\n")
+    items = []
+    for line_no, text in occurrences:
+        idx = line_no - 1
+        prev_line = lines[idx - 1] if idx > 0 else None
+        j = idx + 1
+        while j < len(lines) and re.match(
+                r"\s+(quote|claim|sources?|原文|来源)\s*[:：]",
+                lines[j], re.I):
+            j += 1
+        next_line = lines[j] if j < len(lines) else None
+        items.append({
+            "hash": "h", "path": path, "line": line_no, "text": text,
+            "contextHash": context_hash(prev_line, text.strip(), next_line),
+        })
+    return {"path": path, "baseHash": sha(before),
+            "afterHash": sha(after), "items": items}
+
+
+def delete_lines_op(stages, op_id=1):
+    items = [it for s in stages for it in s["items"]]
+    return {"opId": op_id, "kind": "delete-lines",
+            "payloadJson": {"version": 2, "items": items,
+                            "stages": stages}}
 
 
 class ApplyWriteQueueTest(unittest.TestCase):
@@ -27,12 +72,14 @@ class ApplyWriteQueueTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def run_ops(self, ops, dry_run=False):
-        cmd = [sys.executable, str(SCRIPT), "--batch", "t1", "--token", "tok",
+        cmd = [sys.executable, str(SCRIPT), "--batch", "t1",
                "--home", str(self.home)]
         if dry_run:
             cmd.append("--dry-run")
         proc = subprocess.run(cmd, input=json.dumps(ops), capture_output=True,
-                              text=True)
+                              text=True,
+                              env={**os.environ,
+                                   "MEMORY_WRITE_QUEUE_TOKEN": "tok"})
         receipt = json.loads(proc.stdout.strip().splitlines()[-1])
         return proc.returncode, receipt
 
@@ -75,28 +122,120 @@ class ApplyWriteQueueTest(unittest.TestCase):
         self.assertEqual(target.read_text(), "old\n")
         # delete also aborts
         code, r = self.run_ops([{"opId": 2, "kind": "delete-file",
-                                 "payloadJson": {"path": "~/memory/topics/a.md"}}])
+                                 "payloadJson": {
+                                     "path": "~/memory/topics/a.md",
+                                     "baseHash": sha("old\n")}}])
         self.assertEqual(code, 1, r)
         self.assertTrue(target.exists())
 
     def test_delete_lines_exact_duplicate_and_sub_lines(self):
         target = self.home / "memory/topics/a.md"
-        target.write_text(
-            "keep1\n- dup line\n  quote: first\nkeep2\n- dup line\n"
-            "  claim: second\n  sources: x\nkeep3\n", encoding="utf8")
-        ops = [{"opId": 1, "kind": "delete-lines", "payloadJson": {"items": [
-            {"path": "~/memory/topics/a.md", "line": 5, "text": "- dup line"}]}}]
-        code, r = self.run_ops(ops)
+        before = ("keep1\n- dup line\n  quote: first\nkeep2\n"
+                  "- dup line\n  claim: second\n  sources: x\nkeep3\n")
+        after = "keep1\n- dup line\n  quote: first\nkeep2\nkeep3\n"
+        target.write_text(before, encoding="utf8")
+        # Guarded payload: baseHash/afterHash + context of the line-5
+        # occurrence (prev keep2, next keep3 after subordinate lines).
+        op = delete_lines_op([delete_stage(
+            "~/memory/topics/a.md", before, after, [(5, "- dup line")])])
+        code, r = self.run_ops([op])
         self.assertEqual(code, 0, r)
-        # nearest occurrence (line 5) plus its subordinate lines removed
-        self.assertEqual(target.read_text(),
-                         "keep1\n- dup line\n  quote: first\nkeep2\nkeep3\n")
+        self.assertEqual(target.read_text(), after)
         self.assertEqual(len(self.backups()), 1)
-        # retry: remaining occurrence is a different line; deleting a
-        # now-absent text succeeds (idempotent)
-        ops[0]["payloadJson"]["items"][0]["text"] = "- gone line"
-        code, r = self.run_ops(ops)
+        # Retry of the same op: already-deleted evidence (afterHash /
+        # keep2-keep3 adjacency) -> success, the remaining identical
+        # line is NOT deleted, no second backup.
+        code, r = self.run_ops([op])
         self.assertEqual(code, 0, r)
+        self.assertIn("已删除过", r["results"][0]["note"])
+        self.assertEqual(target.read_text(), after)
+        self.assertEqual(len(self.backups()), 1)
+        # Retry after an unrelated later edit: deleted-state context
+        # still adjacent, target occurrence context gone -> still
+        # already-deleted success, duplicate still untouched.
+        target.write_text(after + "later\n", encoding="utf8")
+        code, r = self.run_ops([op])
+        self.assertEqual(code, 0, r)
+        self.assertEqual(target.read_text(), after + "later\n")
+
+    def test_delete_lines_changed_file_conflict_untouched(self):
+        target = self.home / "memory/topics/a.md"
+        before = "keep1\n- dup line\nkeep2\n- dup line\nkeep3\n"
+        after = "keep1\n- dup line\nkeep2\nkeep3\n"
+        op = delete_lines_op([delete_stage(
+            "~/memory/topics/a.md", before, after, [(4, "- dup line")])])
+        # File changed after enqueue (baseHash mismatch, target still
+        # present with its context): conflict, nothing deleted.
+        changed = "keep1\n- dup line\nkeep2\n- dup line\nkeep3\nextra\n"
+        target.write_text(changed, encoding="utf8")
+        code, r = self.run_ops([op])
+        self.assertEqual(code, 1, r)
+        self.assertFalse(r["results"][0]["ok"])
+        self.assertEqual(r["results"][0].get("errorCode"), "conflict")
+        self.assertEqual(target.read_text(), changed)
+        self.assertEqual(self.backups(), [])
+
+    def test_delete_lines_unguarded_and_bad_context_rejected(self):
+        target = self.home / "memory/topics/a.md"
+        before = "keep\n- remove me\n"
+        target.write_text(before, encoding="utf8")
+        # Legacy payload without baseHash/contextHash: refused.
+        code, r = self.run_ops([{"opId": 1, "kind": "delete-lines",
+                                 "payloadJson": {"items": [{
+                                     "path": "~/memory/topics/a.md",
+                                     "line": 2, "text": "- remove me"}]}}])
+        self.assertEqual(code, 1, r)
+        self.assertEqual(target.read_text(), before)
+        # Guarded hashes but wrong context hash: refused.
+        stage = delete_stage("~/memory/topics/a.md", before, "keep\n",
+                             [(2, "- remove me")])
+        stage["items"][0]["contextHash"] = "0" * 64
+        code, r = self.run_ops([delete_lines_op([stage])])
+        self.assertEqual(code, 1, r)
+        self.assertEqual(target.read_text(), before)
+        self.assertEqual(self.backups(), [])
+
+    def test_delete_lines_multi_stage_chain_and_retry(self):
+        target = self.home / "memory/topics/a.md"
+        v0 = "a\n- first\nb\n- second\nc\n"
+        v1 = "a\nb\n- second\nc\n"
+        v2 = "a\nb\nc\n"
+        target.write_text(v0, encoding="utf8")
+        # Second stage was selected against v1 (optimistic content
+        # after stage 1): baseHash chains onto stage 1 afterHash.
+        op = delete_lines_op([
+            delete_stage("~/memory/topics/a.md", v0, v1,
+                         [(2, "- first")]),
+            delete_stage("~/memory/topics/a.md", v1, v2,
+                         [(3, "- second")]),
+        ])
+        code, r = self.run_ops([op])
+        self.assertEqual(code, 0, r)
+        self.assertEqual(target.read_text(), v2)
+        self.assertEqual(len(self.backups()), 1)  # one backup per file
+        code, r = self.run_ops([op])
+        self.assertEqual(code, 0, r)
+        self.assertEqual(target.read_text(), v2)
+        self.assertEqual(len(self.backups()), 1)
+
+    def test_delete_lines_multi_file_conflict_no_partial(self):
+        a = self.home / "memory/topics/a.md"
+        b = self.home / "memory/topics/b.md"
+        a.write_text("keep\n- gone a\n", encoding="utf8")
+        b.write_text("keep\n- gone b\nchanged\n", encoding="utf8")
+        op = delete_lines_op([
+            delete_stage("~/memory/topics/a.md", "keep\n- gone a\n",
+                         "keep\n", [(2, "- gone a")]),
+            delete_stage("~/memory/topics/b.md", "keep\n- gone b\n",
+                         "keep\n", [(2, "- gone b")]),
+        ])
+        code, r = self.run_ops([op])
+        self.assertEqual(code, 1, r)
+        # Planned-then-committed: the valid file was not written
+        # either, and no backup was taken.
+        self.assertEqual(a.read_text(), "keep\n- gone a\n")
+        self.assertEqual(b.read_text(), "keep\n- gone b\nchanged\n")
+        self.assertEqual(self.backups(), [])
 
     def test_path_whitelist_rejects(self):
         for bad in ["../etc/passwd", "~/../etc/passwd", "~/.ssh/id_ed25519",
@@ -198,19 +337,62 @@ class ApplyWriteQueueTest(unittest.TestCase):
         target.write_text("old\n", encoding="utf8")
         backup_dir = self.home / "workspace/memory-tools/backups"
         backup_dir.mkdir(parents=True)
-        (backup_dir / "memory__topics__a.md.20260101-000000-000001.pre-edit.bak").write_text("older")
-        (backup_dir / "中文主题.md.20260101-000000-000002.pre-edit.bak").write_text("unicode")
+        older = "memory__topics__a.md.20260101-000000-000001.pre-edit.bak"
+        unicode_name = "中文主题.md.20260101-000000-000002.pre-edit.bak"
+        # Created after the delete was enqueued (not in names):
+        # all=true must not sweep it.
+        late = "memory__topics__b.md.20260102-000000-000003.pre-edit.bak"
+        for name in (older, unicode_name, late):
+            (backup_dir / name).write_text("x")
         ops = [self.save_op("~/memory/topics/a.md", "new\n", sha("old\n")),
-               {"opId": 2, "kind": "delete-backups", "payloadJson": {"all": True}}]
+               {"opId": 2, "kind": "delete-backups",
+                "payloadJson": {"all": True,
+                                "names": [older, unicode_name]}}]
         code, r = self.run_ops(ops)
         self.assertEqual(code, 0, r)
         remaining = self.backups()
-        self.assertEqual(len(remaining), 1)  # only this batch's new backup
-        self.assertIn("pre-edit", remaining[0])
-        # illegal names rejected
-        code, r = self.run_ops([{"opId": 3, "kind": "delete-backups",
-                                 "payloadJson": {"names": ["../MEMORY.md"]}}])
+        # Late backup + this batch's new backup survive; only the
+        # expanded names list was deleted.
+        self.assertIn(late, remaining)
+        self.assertEqual(len(remaining), 2)
+
+    def test_delete_backups_preflight_no_partial(self):
+        backup_dir = self.home / "workspace/memory-tools/backups"
+        backup_dir.mkdir(parents=True)
+        valid = "a.md.20260101-000000-000001.pre-edit.bak"
+        (backup_dir / valid).write_text("x")
+        (backup_dir / "subdir.pre-edit.bak").mkdir()
+        missing = "gone.md.20260101-000000-000002.pre-edit.bak"
+        code, r = self.run_ops([{"opId": 1, "kind": "delete-backups",
+                                 "payloadJson": {"names": [
+                                     valid, missing,
+                                     "subdir.pre-edit.bak",
+                                     "../MEMORY.md"]}}])
         self.assertEqual(code, 1, r)
+        error = r["results"][0]["error"]
+        # Every problem named, valid file NOT partially deleted.
+        self.assertIn(missing, error)
+        self.assertIn("子目录", error)
+        self.assertIn("../MEMORY.md", error)
+        self.assertTrue((backup_dir / valid).is_file())
+        self.assertTrue((backup_dir / "subdir.pre-edit.bak").is_dir())
+
+    def test_delete_backups_all_without_names_rejected(self):
+        backup_dir = self.home / "workspace/memory-tools/backups"
+        backup_dir.mkdir(parents=True)
+        name = "a.md.20260101-000000-000001.pre-edit.bak"
+        (backup_dir / name).write_text("x")
+        # all=true with no expanded names list: never list the dir.
+        code, r = self.run_ops([{"opId": 1, "kind": "delete-backups",
+                                 "payloadJson": {"all": True}}])
+        self.assertEqual(code, 1, r)
+        self.assertTrue((backup_dir / name).is_file())
+        # Empty expanded list is an honest no-op.
+        code, r = self.run_ops([{"opId": 2, "kind": "delete-backups",
+                                 "payloadJson": {"all": True,
+                                                 "names": []}}])
+        self.assertEqual(code, 0, r)
+        self.assertTrue((backup_dir / name).is_file())
 
     def test_hook_toggle_whitelist(self):
         defs = self.home / "hooks/definitions"
@@ -243,9 +425,10 @@ class ApplyWriteQueueTest(unittest.TestCase):
 
     def test_bad_ops_exit_2(self):
         proc = subprocess.run(
-            [sys.executable, str(SCRIPT), "--batch", "t", "--token", "x",
+            [sys.executable, str(SCRIPT), "--batch", "t",
              "--home", str(self.home)],
-            input="not json", capture_output=True, text=True)
+            input="not json", capture_output=True, text=True,
+            env={**os.environ, "MEMORY_WRITE_QUEUE_TOKEN": "x"})
         self.assertEqual(proc.returncode, 2)
 
 

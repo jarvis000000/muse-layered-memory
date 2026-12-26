@@ -20,10 +20,17 @@
  * else outside the static lists is not. A path routed from MEMORY.md
  * but outside that union is NOT collected into snapshots, NOT
  * displayed, and NOT writable through the queue; routing alone never
- * expands the inventory. removedDefaults only shrink COLLECTION on
- * the next run — they never shrink validation here, so a snapshot
- * still carrying a just-removed default file imports cleanly (the
- * file simply disappears from the next collection). To manage a new
+ * expands the inventory. removedDefaults shrink COLLECTION on the
+ * next run and WRITABILITY immediately (isRemovedDefaultPath: the
+ * server refuses save/delete for a removed default exactly like
+ * apply_write_queue.py does, MEMORY.md excepted), but they never
+ * shrink snapshot-import validation, so a snapshot still carrying
+ * a just-removed default file imports cleanly (the file simply
+ * disappears from the next collection). Deleting a CUSTOM entry
+ * likewise never invalidates a whole snapshot: the entry stays in
+ * the validation scope for a grace window (retiredCustom in
+ * actions.ts) and import filters any remaining out-of-scope
+ * entries instead of rejecting the snapshot. To manage a new
  * location permanently, add it to the static lists/patterns on all
  * three sides in the same change. (Chosen over "routed =
  * inventoried": a routing-table edit must not silently authorize
@@ -216,7 +223,12 @@ function isCustomScopeMd(
   if (
     rel
       .split("/")
-      .some((seg) => SECRET_SEGMENTS.has(seg) || SECRET_NAME_RE.test(seg))
+      .some(
+        (seg) =>
+          seg.startsWith(".") ||
+          SECRET_SEGMENTS.has(seg) ||
+          SECRET_NAME_RE.test(seg),
+      )
   ) {
     return false;
   }
@@ -512,6 +524,18 @@ const SECRET_SEGMENTS = new Set([".ssh", ".aws", ".gnupg", ".netrc"]);
 const SECRET_NAME_RE =
   /(^\.env($|\.)|credentials|secret|\.(pem|key)$|^id_(rsa|ed25519|ecdsa|dsa)($|\.))/i;
 
+/** Script/guard read-only directory zones (mirrors
+    SCOPE_FORBIDDEN_DIRS in collect_memory_snapshot.py /
+    apply_write_queue.py): a custom entry inside one, equal to one,
+    or a directory that would swallow one is rejected on all three
+    sides — including the ts-spaces tools copy and its ancestors. */
+export const SCOPE_FORBIDDEN_DIRS = [
+  "hooks/scripts",
+  "workspace/side-chat-memory-guard",
+  "workspace/memory-tools",
+  "workspace/ts-spaces/memory-manager/tools",
+];
+
 /** Directories whose .md files the default scope already fully covers. */
 const DEFAULT_COVERED_DIRS = [
   "docs",
@@ -570,6 +594,10 @@ export function validateCustomScopeEntry(
     return fail("脚本/守卫只读区不能加入自定义范围（已在默认范围只读展示）。");
   for (const script of SCRIPT_EXTRA) {
     if (isUnderOrEqual(rel, script) || (kind === "dir" && isUnderOrEqual(script, rel)))
+      return fail("脚本/守卫只读区不能加入自定义范围（已在默认范围只读展示）。");
+  }
+  for (const dir of SCOPE_FORBIDDEN_DIRS) {
+    if (isUnderOrEqual(rel, dir) || isUnderOrEqual(dir, rel))
       return fail("脚本/守卫只读区不能加入自定义范围（已在默认范围只读展示）。");
   }
   if (kind === "file" && isInventoried(rel))
@@ -656,4 +684,89 @@ export function effectiveInventoryScope(
       readonly: false,
     })),
   ];
+}
+
+/** Glob (default-scope pattern) to RegExp: double-star crosses
+    directories (double-star-slash also matches zero directories),
+    single star and question mark stay within one segment.
+    Mirrors _scope_glob_re in the Python sides. */
+export function scopeGlobRegExp(pattern: string): RegExp {
+  let out = "";
+  let i = 0;
+  while (i < pattern.length) {
+    if (pattern.startsWith("**/", i)) {
+      out += "(?:.*/)?";
+      i += 3;
+    } else if (pattern.startsWith("**", i)) {
+      out += ".*";
+      i += 2;
+    } else if (pattern[i] === "*") {
+      out += "[^/]*";
+      i += 1;
+    } else if (pattern[i] === "?") {
+      out += "[^/]";
+      i += 1;
+    } else {
+      out += pattern[i]!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      i += 1;
+    }
+  }
+  return new RegExp(`^${out}$`);
+}
+
+/** Is `rel` covered by a removed default-scope entry? Removed
+    defaults stop being collected (collector) and stop being
+    writable (apply script) — the server refuses writes for them
+    too, so both sides agree. MEMORY.md is always excepted (the
+    routing index is never actually dropped). Snapshot IMPORT is
+    not affected: a just-removed file still imports, then
+    disappears from the next collection. */
+export function isRemovedDefaultPath(
+  input: string,
+  removedDefaultIds: readonly string[],
+): boolean {
+  const rel = input.startsWith("~/") ? input.slice(2) : input;
+  if (!rel || rel === "MEMORY.md" || removedDefaultIds.length === 0)
+    return false;
+  const removed = new Set(removedDefaultIds);
+  for (const entry of DEFAULT_INVENTORY_SCOPE) {
+    if (!removed.has(entry.id)) continue;
+    if (entry.kind === "pattern") {
+      if (scopeGlobRegExp(entry.path).test(rel)) return true;
+    } else if (rel === entry.path) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Partition snapshot entries into in-inventory (kept) and
+    out-of-inventory (dropped). Import uses this instead of
+    rejecting the whole snapshot when one entry falls out of
+    scope (e.g. its custom盘点 entry was just deleted and the
+    grace window has passed): the rest of the snapshot still
+    imports, and the dropped count is reported, never silent. */
+export function partitionSnapshotEntries<
+  F extends { path: string },
+  B extends { name: string; sourcePath: string },
+>(
+  files: readonly F[],
+  backups: readonly B[],
+  scopeEntries?: readonly EffectiveScopeEntry[],
+): { files: F[]; backups: B[]; droppedFiles: string[]; droppedBackups: string[] } {
+  const keptFiles: F[] = [];
+  const droppedFiles: string[] = [];
+  for (const f of files) {
+    if (normalizeManagedPath(f.path, scopeEntries) === f.path)
+      keptFiles.push(f);
+    else droppedFiles.push(f.path);
+  }
+  const keptBackups: B[] = [];
+  const droppedBackups: string[] = [];
+  for (const b of backups) {
+    if (isAllowedSnapshotBackup(b.name, b.sourcePath, scopeEntries))
+      keptBackups.push(b);
+    else droppedBackups.push(b.name);
+  }
+  return { files: keptFiles, backups: keptBackups, droppedFiles, droppedBackups };
 }

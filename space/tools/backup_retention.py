@@ -23,7 +23,15 @@ Policy when enabled:
     are never touched.
 
 Usage: backup_retention.py [--dry-run] [--enable] [--keep N]
-       [--max-age-days D]
+       [--max-age-days D] [--dir DIR]
+Floors are validated, never silently clamped: keep >= 1 and
+maxAgeDays >= 1 (CLI and config alike; booleans are not numbers) —
+an invalid value refuses the run with a JSON error and deletes
+nothing, instead of a keep=0/maxAgeDays=0 quietly sweeping every
+non-newest backup. --dir, when given, must resolve inside
+~/workspace/memory-tools/backups/ (the backup directory itself or a
+subdirectory); pointing retention at any other directory is refused
+so a stray flag can never delete files elsewhere.
 Prints one JSON line: {"kept":N,"deleted":M,"deletedNames":[...],
 "dryRun":bool,"enabled":bool}. When disabled, "deleted" counts what
 WOULD be deleted and nothing is removed. Exit non-zero only on
@@ -79,8 +87,23 @@ def main():
     ap.add_argument("--home", default="")
     args = ap.parse_args()
     home = os.path.expanduser(args.home) if args.home else HOME
+    backup_root = os.path.realpath(
+        os.path.join(home, "workspace/memory-tools/backups"))
     if not args.dir:
-        args.dir = os.path.join(home, "workspace/memory-tools/backups")
+        args.dir = backup_root
+    else:
+        resolved = os.path.realpath(os.path.expanduser(args.dir))
+        if resolved != backup_root and not resolved.startswith(
+                backup_root + os.sep):
+            print(json.dumps(
+                {"kept": 0, "deleted": 0, "deletedNames": [],
+                 "dryRun": True, "enabled": False,
+                 "error": "--dir 必须在备份目录 "
+                          "~/workspace/memory-tools/backups/ 内，"
+                          f"拒绝在 {args.dir} 上运行保留清理"},
+                ensure_ascii=False))
+            return 2
+        args.dir = resolved
     # Opt-in resolution: CLI --enable > env > config file > disabled.
     config = {}
     config_path = os.path.join(
@@ -95,13 +118,45 @@ def main():
     enabled = bool(args.enable
                    or os.environ.get("MEMORY_RETENTION_ENABLED") == "1"
                    or config.get("enabled") is True)
-    if not args.keep:
-        args.keep = config.get("keep") if isinstance(
-            config.get("keep"), int) else 5
-    if not args.max_age_days:
-        args.max_age_days = config.get("maxAgeDays") if isinstance(
-            config.get("maxAgeDays"), (int, float)) else 30
-    args.keep = max(1, args.keep)
+    # Floors: explicit CLI/config values below the floor (or of the
+    # wrong type, bool included) refuse the run — silently clamping
+    # keep=0 to 1 or treating maxAgeDays=0 as "everything is old"
+    # would delete backups the owner never agreed to lose. Absent
+    # values keep the documented defaults (keep 5, maxAgeDays 30).
+    def refuse(msg):
+        print(json.dumps(
+            {"kept": 0, "deleted": 0, "deletedNames": [],
+             "dryRun": True, "enabled": False, "error": msg},
+            ensure_ascii=False))
+        return 2
+    if args.keep:
+        keep = args.keep
+    elif "keep" in config:
+        keep = config.get("keep")
+        if not isinstance(keep, int) or isinstance(keep, bool):
+            return refuse("retention-config.json keep 须为整数 ≥1，"
+                          f"收到 {keep!r}，拒绝运行（未删除任何备份）")
+    else:
+        keep = 5
+    if keep < 1:
+        return refuse(f"keep 须 ≥1，收到 {keep}，拒绝运行"
+                      "（未删除任何备份）")
+    args.keep = keep
+    if args.max_age_days:
+        max_age_days = args.max_age_days
+    elif "maxAgeDays" in config:
+        max_age_days = config.get("maxAgeDays")
+        if not isinstance(max_age_days, (int, float)) \
+                or isinstance(max_age_days, bool):
+            return refuse("retention-config.json maxAgeDays 须为数字 "
+                          f"≥1，收到 {max_age_days!r}，拒绝运行"
+                          "（未删除任何备份）")
+    else:
+        max_age_days = 30
+    if max_age_days < 1:
+        return refuse(f"maxAgeDays 须 ≥1，收到 {max_age_days}，"
+                      "拒绝运行（未删除任何备份）")
+    args.max_age_days = max_age_days
     effective_dry_run = args.dry_run or not enabled
 
     try:

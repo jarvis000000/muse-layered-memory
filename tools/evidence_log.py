@@ -28,17 +28,34 @@ Subcommands (all print one JSON object):
           "title": "YYYY-MM-DD HH:MM <...>", "count": N}
   cleanup [--days 7] [--keep-chat-ids id1,id2] [--dry-run]
       Delete evidence-*.md whose mtime is older than --days, plus
-      (when --keep-chat-ids is given) any whose chat prefix is not
-      in the keep list — the daily cleanup hook runs the expiry
+      (when --keep-chat-ids is given) orphans whose chat prefix is
+      not in the keep list — the daily cleanup hook runs the expiry
       half script-only; chat-existence comparison is done by Muse
-      passing the live chat ids. -> {"deleted": [...], "kept": N,
-      "days": D, "dryRun": bool}
+      passing the live chat ids. Safety rails (delete-data P0):
+      --days must be >= 1; an explicitly empty --keep-chat-ids is
+      refused (it would orphan everything); orphan deletion needs
+      an mtime at least 1 day old (grace period, so a just-deleted
+      or just-created chat's log is never swept in the same run);
+      at most 50 files are deleted per run, oldest first, the rest
+      reported as remaining/deferred; a filename prefix that only
+      partially overlaps a keep id's normalized prefix (prefix
+      collision, e.g. a short/legacy prefix) is conservatively
+      kept and reported in collisions instead of orphan-deleted.
+      Expiry (--days) is unaffected by keep/grace/collision.
+      -> {"deleted": [...], "kept": N, "days": D, "dryRun": bool,
+          "remaining": N, "deferred": [...], "graceKept": [...],
+          "collisionKept": [...], "collisions": [...],
+          "maxDeletions": 50, "locksDeleted": [...]}
   list -> {"files": [{"file", "chatPrefix", "sizeBytes",
                       "modifiedAt"}...]}
 
-Writes are atomic (tmp + rename + fsync) under a per-file flock so
+Writes are atomic (tmp + rename + fsync, preserving the original
+file's permission bits; new files are 600) under a per-file flock so
 concurrent appends cannot interleave; a file over 200KB drops its
-oldest sections. Home override for tests: --home or
+oldest sections. Cleanup also removes stale per-file lock files
+(.evidence-<prefix>.lock) whose evidence file is gone or whose mtime
+is older than the expiry window — a lock held by a live append is
+never touched (non-blocking flock probe first). Home override for tests: --home or
 $MEMORY_TOOLS_HOME.
 """
 import argparse
@@ -63,6 +80,10 @@ _HEADER_RE = re.compile(r"^# 记忆证据(?:（本对话）| · .*)\n\n?")
 MAX_BYTES = 200 * 1024
 EVIDENCE_RE = re.compile(r"^evidence-([A-Za-z0-9_-]+)\.md$")
 _SENTENCE_END = re.compile(r"[。！？.!?\n]")
+# Orphan (chat gone) deletion grace: mtime must be at least this old.
+ORPHAN_GRACE_SECONDS = 86400
+# Hard cap on files deleted by one cleanup run (oldest first).
+MAX_CLEANUP_DELETIONS = 50
 
 
 def home_dir(args_home=None):
@@ -72,8 +93,14 @@ def home_dir(args_home=None):
     return Path(env) if env else Path.home()
 
 
+def clean_chat_id(chat_id):
+    """Full chat id normalized the same way append derives the file
+    prefix: strip every char outside [A-Za-z0-9_-]."""
+    return re.sub(r"[^A-Za-z0-9_-]", "", str(chat_id or ""))
+
+
 def chat_prefix(chat_id):
-    cleaned = re.sub(r"[^A-Za-z0-9_-]", "", str(chat_id or ""))
+    cleaned = clean_chat_id(chat_id)
     if not cleaned:
         raise ValueError("chat-id 为空或不合法")
     return cleaned[:8]
@@ -122,11 +149,18 @@ def _render(sections, header=HEADER):
 def _atomic_write(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.tmp-{os.getpid()}-{secrets.token_hex(6)}"
+    # Preserve original permission bits (600 stays 600); new = 600.
     try:
-        with open(tmp, "w", encoding="utf8") as f:
+        mode = path.stat().st_mode & 0o7777
+    except OSError:
+        mode = 0o600
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf8") as f:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
+        os.chmod(tmp, mode)
         os.rename(tmp, path)
         dir_fd = os.open(path.parent, os.O_RDONLY)
         try:
@@ -189,29 +223,155 @@ def list_evidence(home):
     return {"files": files}
 
 
+def _normalize_keep(keep_chat_ids):
+    """Keep list -> [(raw, cleaned_full_id, canonical_prefix)].
+
+    None means "no keep list" (expiry only). Anything else must be a
+    non-empty list of non-empty, valid chat ids: an empty string /
+    empty list / blank entry is refused outright, because treating
+    it as "keep nothing" would orphan-delete every evidence file.
+    """
+    if keep_chat_ids is None:
+        return None
+    if isinstance(keep_chat_ids, str):
+        keep_chat_ids = [keep_chat_ids]
+    entries = list(keep_chat_ids)
+    if not entries:
+        raise ValueError(
+            "--keep-chat-ids 为空，拒绝执行 cleanup"
+            "（空 keep 列表会把全部证据文件当孤儿删除；"
+            "只做过期清理时不要传 --keep-chat-ids）")
+    keep = []
+    for raw in entries:
+        text = str(raw).strip()
+        cleaned = clean_chat_id(text)
+        if not text or not cleaned:
+            raise ValueError(
+                f"--keep-chat-ids 含空或不合法的 chat-id：{raw!r}，"
+                "拒绝执行 cleanup")
+        keep.append((text, cleaned, cleaned[:8]))
+    return keep
+
+
 def cleanup_evidence(home, days=7, keep_chat_ids=None, dry_run=False,
-                     now_ts=None):
+                     now_ts=None, max_deletions=MAX_CLEANUP_DELETIONS):
+    if isinstance(days, bool) or not isinstance(days, int) or days < 1:
+        raise ValueError(
+            f"--days 必须 ≥1（收到 {days!r}），拒绝执行 cleanup")
+    if isinstance(max_deletions, bool) \
+            or not isinstance(max_deletions, int) or max_deletions < 1:
+        raise ValueError(f"单次删除上限必须 ≥1（收到 {max_deletions!r}）")
+    keep = _normalize_keep(keep_chat_ids)
+    keep_prefixes = {prefix for _, _, prefix in keep} if keep else set()
+    now = now_ts if now_ts is not None else time.time()
+    cutoff = now - days * 86400
+    grace_cutoff = now - ORPHAN_GRACE_SECONDS
     mem_dir = home / "memory"
-    cutoff = (now_ts if now_ts is not None else time.time()) - days * 86400
-    keep = None
-    if keep_chat_ids is not None:
-        keep = {chat_prefix(c) for c in keep_chat_ids if str(c).strip()}
-    deleted, kept = [], 0
+    candidates = []  # (mtime, name, path) eligible for deletion
+    grace_kept, collision_kept, collisions = [], [], []
+    total = 0
     if mem_dir.is_dir():
         for path in sorted(mem_dir.glob("evidence-*.md")):
             m = EVIDENCE_RE.match(path.name)
             if not m or not path.is_file():
                 continue
-            expired = path.stat().st_mtime < cutoff
-            orphaned = keep is not None and m.group(1) not in keep
-            if expired or orphaned:
-                deleted.append(f"~/memory/{path.name}")
-                if not dry_run:
-                    path.unlink()
-            else:
-                kept += 1
-    return {"deleted": deleted, "kept": kept, "days": days,
-            "dryRun": bool(dry_run)}
+            total += 1
+            prefix = m.group(1)
+            mtime = path.stat().st_mtime
+            if mtime < cutoff:
+                # Expiry is independent of keep/grace/collision.
+                candidates.append((mtime, path.name, path))
+                continue
+            if keep is None or prefix in keep_prefixes:
+                continue
+            # Orphan candidate. Prefix-collision guard: the filename
+            # prefix is not the canonical 8-char prefix of any keep
+            # id, but partially overlaps one (short/legacy filename
+            # prefix inside a keep id, or an over-long filename
+            # prefix starting with a keep prefix). Ownership is
+            # ambiguous, so keep the file and report it instead of
+            # orphan-deleting a possibly-live chat's evidence.
+            colliding = [
+                (raw, cleaned, canon) for raw, cleaned, canon in keep
+                if prefix.startswith(canon) or canon.startswith(prefix)
+                or cleaned.startswith(prefix) or prefix.startswith(cleaned)
+            ]
+            if colliding:
+                collision_kept.append(f"~/memory/{path.name}")
+                collisions.append({
+                    "file": f"~/memory/{path.name}",
+                    "chatPrefix": prefix,
+                    "keepChatIds": [raw for raw, _, _ in colliding],
+                    "keepPrefixes": sorted(
+                        {canon for _, _, canon in colliding}),
+                })
+                continue
+            if mtime > grace_cutoff:
+                # Grace period: orphan mtime must be >= 1 day old.
+                grace_kept.append(f"~/memory/{path.name}")
+                continue
+            candidates.append((mtime, path.name, path))
+    # Single-run cap: oldest first; the rest stay for the next run.
+    candidates.sort(key=lambda c: (c[0], c[1]))
+    to_delete = candidates[:max_deletions]
+    deferred = candidates[max_deletions:]
+    deleted = []
+    for _, name, path in to_delete:
+        if not dry_run:
+            path.unlink()
+        deleted.append(f"~/memory/{name}")
+    # Stale lock files: .evidence-<prefix>.lock left behind by every
+    # append. Remove one only when its evidence file is gone (or was
+    # just deleted above / would be in dry-run) or the lock itself is
+    # older than the expiry window, and only when no live append
+    # holds it (non-blocking flock probe). Fresh locks of live
+    # evidence files stay.
+    locks_deleted = []
+    if mem_dir.is_dir():
+        deleted_names = {name for _, name, _ in to_delete}
+        for lock in sorted(mem_dir.glob(".evidence-*.lock")):
+            m = re.match(r"^\.evidence-([A-Za-z0-9_-]+)\.lock$",
+                         lock.name)
+            if not m or not lock.is_file() or lock.is_symlink():
+                continue
+            evidence_name = f"evidence-{m.group(1)}.md"
+            evidence_gone = evidence_name in deleted_names or not (
+                mem_dir / evidence_name).is_file()
+            try:
+                lock_old = lock.stat().st_mtime < cutoff
+            except OSError:
+                continue
+            if not (evidence_gone or lock_old):
+                continue
+            if dry_run:
+                locks_deleted.append(f"~/memory/{lock.name}")
+                continue
+            try:
+                with open(lock, "a+") as fh:
+                    try:
+                        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except OSError:
+                        continue  # a live append holds it; keep
+                    try:
+                        lock.unlink()
+                    finally:
+                        fcntl.flock(fh, fcntl.LOCK_UN)
+            except OSError:
+                continue
+            locks_deleted.append(f"~/memory/{lock.name}")
+    return {
+        "deleted": deleted,
+        "kept": total - len(deleted),
+        "days": days,
+        "dryRun": bool(dry_run),
+        "remaining": len(deferred),
+        "deferred": [f"~/memory/{name}" for _, name, _ in deferred],
+        "graceKept": grace_kept,
+        "collisionKept": collision_kept,
+        "collisions": collisions,
+        "maxDeletions": max_deletions,
+        "locksDeleted": locks_deleted,
+    }
 
 
 def main(argv=None):
@@ -227,10 +387,13 @@ def main(argv=None):
     p_append.add_argument("--request", required=True)
     p_append.add_argument("--evidence", action="append", required=True)
     p_cleanup = sub.add_parser("cleanup")
-    p_cleanup.add_argument("--days", type=int, default=7)
+    p_cleanup.add_argument("--days", type=int, default=7,
+                           help="expiry age in days, must be >= 1")
     p_cleanup.add_argument("--keep-chat-ids", default=None,
-                           help="comma-separated live chat ids; evidence "
-                                "files outside this list are deleted")
+                           help="comma-separated live chat ids; orphan "
+                                "evidence files outside this list are "
+                                "deleted after a 1-day grace period "
+                                "(empty value is refused)")
     p_cleanup.add_argument("--dry-run", action="store_true")
     sub.add_parser("list")
     args = parser.parse_args(argv)

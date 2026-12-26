@@ -312,10 +312,6 @@ class UpdateHookTest(HookShellTest):
         self.last_payload("silent", "already checked today")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class PendingPushChangeTest(HookShellTest):
     def setUp(self):
         super().setUp()
@@ -342,3 +338,7 @@ class PendingPushChangeTest(HookShellTest):
         self.run_hook("memory-pending-push-watch",
                       FAKE_EPOCH="1798260400")
         self.assertEqual(len(self.events("wake")), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

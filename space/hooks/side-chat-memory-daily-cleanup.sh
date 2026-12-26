@@ -34,6 +34,11 @@ done
 # prefix with a whitelisted line is still a candidate.
 # Excluded whitelist hits are counted as excluded_whitelist in every
 # log payload.
+# Evidence logs (~/memory/evidence-*.md) are never scanned: they are
+# script-written流水 quoting past reports (which legitimately mention
+# side chats), not memory entries — scanning them would wake the
+# owner over his own evidence trail. They are also excluded from the
+# baseline, so no stale hashes linger.
 
 TODAY="$(TZ=Asia/Shanghai date +%F)"
 NOW_HM="$(TZ=Asia/Shanghai date +%H%M)"
@@ -242,6 +247,8 @@ def main(argv):
         if not f.exists() or not contained(f):
             continue
         rel = str(f.relative_to(home))
+        if re.match(r"memory/evidence-[\w-]+\.md$", rel):
+            continue  # evidence流水: never a cleanup candidate
         for i, line in enumerate(f.read_text(errors="ignore").splitlines(), 1):
             if re.match(r"\s+- (quote|claim|sources|supersedes):", line):
                 continue  # metadata sub-line; the entry line itself is judged

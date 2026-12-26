@@ -31,15 +31,34 @@ import {
 // Secrets/credentials are never listed. Keep the inventory in sync with
 // tools/collect_memory_snapshot.py. The owner's custom 盘点范围
 // additions live in app_state (actions side); the effective scope
-// travels with readMemoryFile / readCollectedSnapshot requests so
-// custom-added .md paths validate here exactly as in actions —
-// without it the incremental import would reject the whole collected
-// snapshot over a custom path. removedDefaults never shrink
-// validation (pathPolicy only consults custom entries).
+// travels with readMemoryState / readMemoryFile /
+// readCollectedSnapshot / searchMemoryFiles requests so custom-added
+// .md paths list and validate here exactly as in actions (the live
+// listing includes custom entries and memory/materials, like the
+// collector). Out-of-inventory snapshot entries are filtered and
+// counted (droppedEntries), never whole-snapshot rejection.
+// removedDefaults never shrink validation (pathPolicy only consults
+// custom entries).
 
 export const Contracts = definePrivilegedContracts({
   readMemoryState: {
-    request: z.object({}),
+    request: z.object({
+      // Effective inventory scope (actions side); custom entries make
+      // the live listing include custom盘点 files + materials parity
+      // with the collector. Inline literal (contract extraction).
+      scopeEntries: z
+        .array(
+          z.object({
+            path: z.string().max(300),
+            kind: z.enum(["file", "dir", "pattern"]),
+            source: z.enum(["default", "custom"]),
+            label: z.string().max(100),
+            readonly: z.boolean(),
+          }),
+        )
+        .max(300)
+        .default([]),
+    }),
     response: z.object({
       files: z.array(z.object({
         path: z.string(),
@@ -152,8 +171,8 @@ export const Contracts = definePrivilegedContracts({
     }),
   },
   // Incremental import of ~/workspace/memory-tools/memory-snapshot.json
-  // (written daily by the pure-script memory-snapshot-daily hook, zero
-  // AI). The server sends the hashes it already stores; only new/changed
+  // (written hourly by the pure-script memory-snapshot-daily hook,
+  // zero AI; only backup maintenance runs once daily after 02:20). The server sends the hashes it already stores; only new/changed
   // files (and backups) come back with content, unchanged ones are
   // metadata-only. capturedAt not newer than `sinceCapturedAt` returns
   // unchanged=true with no file payload at all.
@@ -223,11 +242,28 @@ export const Contracts = definePrivilegedContracts({
         content: z.string(), changed: z.boolean(),
       })),
       backupDir: z.string(),
+      // Out-of-inventory entries filtered out instead of rejecting
+      // the whole snapshot (e.g. custom盘点 entry just deleted).
+      droppedEntries: z.number(),
       error: z.string(),
     }),
   },
   searchMemoryFiles: {
-    request: z.object({ keyword: z.string().min(1).max(100) }),
+    request: z.object({
+      keyword: z.string().min(1).max(100),
+      scopeEntries: z
+        .array(
+          z.object({
+            path: z.string().max(300),
+            kind: z.enum(["file", "dir", "pattern"]),
+            source: z.enum(["default", "custom"]),
+            label: z.string().max(100),
+            readonly: z.boolean(),
+          }),
+        )
+        .max(300)
+        .default([]),
+    }),
     response: z.object({
       hits: z.array(
         z.object({ path: z.string(), line: z.number(), snippet: z.string() }),
@@ -426,12 +462,13 @@ async function fileInfo(
   group: string,
   scene: string,
   readonly?: boolean,
+  scopeEntries?: readonly EffectiveScopeEntry[],
 ): Promise<FileOut | null> {
   try {
     const abs = join(home, rel);
     const s = await stat(abs);
     if (!s.isFile()) return null;
-    const raw = await readInventoriedText(home, rel);
+    const raw = await readInventoriedText(home, rel, scopeEntries);
     if (raw === null) return null;
     return {
       path: `~/${rel}`,
@@ -559,7 +596,7 @@ const HOOKS = [
   {
     id: "memory-snapshot-daily",
     kind: "daily",
-    name: "每日快照采集与维护（纯脚本）",
+    name: "快照采集（每小时）与每日维护（纯脚本）",
     triggerDesc: "每小时纯脚本正式采集一次快照（Asia/Shanghai）到 ~/workspace/memory-tools/memory-snapshot.json（零 AI；打开空间时快照超过 30 分钟自动同步），备份保留检查与日志轮转仍每天 02:20 后跑一次：备份保留检查（opt-in、默认关闭只报告将删除数、不真删；用户在 retention-config.json 启用后才真删：每源文件留最近 5 份、超 30 天清理、最新一份永不删）与记忆钩子日志轮转（保留最近 500 行）；成功静默，失败才唤醒 Muse",
     scriptPath: "~/hooks/scripts/memory-snapshot-daily.sh",
     extraPaths: [
@@ -658,7 +695,7 @@ function classifyRecord(hookId: string, row: LogRow): { label: string; result: s
             : `备份保留将删除 ${retentionCount} 个（保留策略默认关闭，未删除）`;
       result = `已采集快照 ${payload.files} 个文件 · ${retentionText} · 日志轮转 ${typeof payload.logsRotated === "number" ? payload.logsRotated : 0} 个（纯脚本零 AI）`;
     } else if (typeof payload.error === "string" && payload.error) {
-      result = `每日采集/维护失败，已唤醒 Muse：${payload.error}`;
+      result = `快照采集/维护失败，已唤醒 Muse：${payload.error}`;
     }
   } else if (hookId === "memory-repo-update-check") {
     // Same classification as collect_memory_snapshot.py classify().
@@ -725,7 +762,7 @@ function classifyRecord(hookId: string, row: LogRow): { label: string; result: s
       "daily snapshot failed": "快照采集失败，已唤醒 Muse",
       "snapshot collect failed": "快照采集失败，已唤醒 Muse",
       "already collected today": "今天已采集过，本轮跳过",
-      "before daily snapshot window": "未到每日采集时间，本轮跳过",
+      "before daily snapshot window": "未到维护时间，本轮跳过维护",
       "pending pushes already woken within 10 minutes": "同一批待推送 10 分钟内已唤醒过，本轮静默不重复唤醒",
       "already checked today": "今天已正式查过，本轮跳过",
       "no update": "已是最新版本，无更新",
@@ -853,7 +890,10 @@ async function readHook(home: string, def: (typeof HOOKS)[number]): Promise<Hook
   };
 }
 
-async function listManagedFiles(home: string) {
+async function listManagedFiles(
+  home: string,
+  scopeEntries: readonly EffectiveScopeEntry[] = [],
+) {
   const memoryText = (await readInventoriedText(home, "MEMORY.md")) ?? "";
   const { routes, groupOrder } = parseRouting(memoryText);
   const files: Array<FileOut> = [];
@@ -867,9 +907,9 @@ async function listManagedFiles(home: string) {
     // or writable. Routing alone never expands the inventory;
     // adding a managed location means adding it to the static
     // lists on all three sides.
-    if (!isInventoried(rel)) return;
+    if (!isInventoried(rel, scopeEntries)) return;
     seen.add(rel);
-    const info = await fileInfo(home, rel, group, scene);
+    const info = await fileInfo(home, rel, group, scene, undefined, scopeEntries);
     if (info) files.push(info);
   }
 
@@ -915,6 +955,30 @@ async function listManagedFiles(home: string) {
     await add(`memory/people/${name}`, "人物页", "已联系人物（一人一页）");
   }
 
+  let groups: string[] = [];
+  try {
+    groups = (await readdir(join(home, "memory/groups"))).filter((f) => f.endsWith(".md")).sort();
+  } catch {
+    groups = [];
+  }
+  for (const name of groups) {
+    if (name === "INDEX.md") continue;
+    await add(`memory/groups/${name}`, "群组页", "群组（一组一页）");
+  }
+
+  // 素材详情: collector parity (memory/materials/*.md, INDEX is the
+  // routed index and already added above when present).
+  let materials: string[] = [];
+  try {
+    materials = (await readdir(join(home, "memory/materials"))).filter((f) => f.endsWith(".md")).sort();
+  } catch {
+    materials = [];
+  }
+  for (const name of materials) {
+    if (name === "INDEX.md") continue;
+    await add(`memory/materials/${name}`, "素材详情", "提示词素材详情（一材一页）");
+  }
+
   let daily: string[] = [];
   try {
     daily = (await readdir(join(home, "memory")))
@@ -958,9 +1022,10 @@ async function listManagedFiles(home: string) {
         return;
       }
       for (const e of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+        if (e.name.startsWith(".")) continue;
         const rel = `${dir}/${e.name}`;
         if (e.isDirectory()) await rec(rel);
-        else if (e.isFile() && e.name.endsWith(".md")) out.push(rel);
+        else if (e.isFile() && e.name.toLowerCase().endsWith(".md")) out.push(rel);
       }
     }
     await rec(relDir);
@@ -1114,9 +1179,29 @@ async function listManagedFiles(home: string) {
     }
   }
 
+  // Custom盘点范围 (owner additions via effective scope): file
+  // entries directly, dir entries walked for .md/.MD with hidden
+  // segments pruned — same collection rules as the collector.
+  // add() re-checks isInventoried(rel, scopeEntries), so anything
+  // outside the custom scope still never lists.
+  let customCount = 0;
+  for (const entry of scopeEntries) {
+    if (entry.source !== "custom" || customCount >= 500) continue;
+    if (entry.kind === "file") {
+      await add(entry.path, "自定义盘点范围", "用户自定义盘点范围（文件）");
+      customCount += 1;
+    } else if (entry.kind === "dir") {
+      for (const rel of await walkMd(entry.path)) {
+        if (customCount >= 500) break;
+        await add(rel, "自定义盘点范围", "用户自定义盘点范围（目录）");
+        customCount += 1;
+      }
+    }
+  }
+
   const order = [
-    "路由索引", ...groupOrder, "人物页", "每日流水", "记忆证据流水", "未路由主题（审计会告警）",
-    ...extraCategories.map((c) => c.group),
+    "路由索引", ...groupOrder, "人物页", "群组页", "素材详情", "每日流水", "记忆证据流水", "未路由主题（审计会告警）",
+    ...extraCategories.map((c) => c.group), "自定义盘点范围",
   ];
   const presentGroups = order.filter((g) => files.some((f) => f.group === g));
   for (const f of files) {
@@ -1148,10 +1233,10 @@ function parseCapturedAtMs(value: string): number {
 }
 
 export const handlers = definePrivilegedHandlers(Contracts, {
-  readMemoryState: async () => {
+  readMemoryState: async ({ scopeEntries }) => {
     const home = await resolveHome();
     try {
-      const listed = await listManagedFiles(home);
+      const listed = await listManagedFiles(home, scopeEntries);
       const [audit, hooks, backups] = await Promise.all([
         runAudit(home),
         Promise.all(HOOKS.map((h) => readHook(home, h))),
@@ -1347,38 +1432,38 @@ export const handlers = definePrivilegedHandlers(Contracts, {
         name: string; sizeBytes: number; modifiedAt: string;
         sourcePath: string; truncated: boolean; content: string; changed: boolean;
       }>,
-      backupDir: BACKUP_DIR_DISPLAY, error: "",
+      backupDir: BACKUP_DIR_DISPLAY, droppedEntries: 0, error: "",
     };
     const home = await resolveHome();
     let raw: string;
     try {
       const snapshotAbs = join(home, "workspace/memory-tools/memory-snapshot.json");
       if (!(await realpathWithin(home, snapshotAbs, "workspace/memory-tools"))) {
-        return { ...empty, error: "每日脚本采集的快照文件真实路径不在 ~/workspace/memory-tools/ 内，已拒绝导入。" };
+        return { ...empty, error: "脚本采集的快照文件真实路径不在 ~/workspace/memory-tools/ 内，已拒绝导入。" };
       }
       const s = await stat(snapshotAbs);
       // Collector caps its output at 8 MB; anything far beyond that is
       // not a snapshot we should pull across the channel.
       if (s.size > 16 * 1024 * 1024) {
-        return { ...empty, error: `每日脚本采集的快照文件过大（${(s.size / 1024 / 1024).toFixed(1)} MB），已拒绝导入。` };
+        return { ...empty, error: `脚本采集的快照文件过大（${(s.size / 1024 / 1024).toFixed(1)} MB），已拒绝导入。` };
       }
       raw = await readFile(snapshotAbs, "utf8");
     } catch (e) {
-      return { ...empty, error: `读不到每日脚本采集的快照文件：${e instanceof Error ? e.message : String(e)}` };
+      return { ...empty, error: `读不到脚本采集的快照文件：${e instanceof Error ? e.message : String(e)}` };
     }
     let data: Record<string, unknown>;
     try {
       data = JSON.parse(raw) as Record<string, unknown>;
     } catch {
-      return { ...empty, error: "每日脚本采集的快照文件不是合法 JSON，已拒绝导入。" };
+      return { ...empty, error: "脚本采集的快照文件不是合法 JSON，已拒绝导入。" };
     }
     const capturedAt = typeof data.capturedAt === "string" ? data.capturedAt : "";
     const filesIn = Array.isArray(data.files) ? data.files : [];
     if (!capturedAt || filesIn.length === 0 || typeof data.memoryChars !== "number" || data.memoryChars <= 0) {
-      return { ...empty, error: "每日脚本采集的快照为空或不完整，已拒绝导入。" };
+      return { ...empty, error: "脚本采集的快照为空或不完整，已拒绝导入。" };
     }
     if (filesIn.length > 2000) {
-      return { ...empty, error: `每日脚本采集的快照文件数 ${filesIn.length} 超过上限 2000，已拒绝导入。` };
+      return { ...empty, error: `脚本采集的快照文件数 ${filesIn.length} 超过上限 2000，已拒绝导入。` };
     }
     // Same or older capture than the server already stores: transfer
     // nothing. Compare as instants (UTC ISO8601 Z), not raw strings, so
@@ -1399,17 +1484,20 @@ export const handlers = definePrivilegedHandlers(Contracts, {
     const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
     const files: typeof empty.files = [];
     let responseChars = 0;
+    let droppedEntries = 0;
     for (const f of filesIn) {
       if (!f || typeof f !== "object") {
-        return { ...empty, error: "每日脚本采集的快照含非法文件条目，已整份拒绝导入。" };
+        droppedEntries += 1;
+        continue;
       }
       const r = f as Record<string, unknown>;
       const path = str(r.path);
-      // Any path outside the managed inventory (static + custom-added
-      // .md from the effective scope) rejects the whole snapshot,
-      // naming the offending path (1.2).
+      // Out-of-inventory entries (e.g. their custom盘点 entry was
+      // just deleted and the grace window passed) are FILTERED and
+      // counted, never whole-snapshot rejection.
       if (!path || normalizeManagedPath(path, scopeEntries) !== path) {
-        return { ...empty, error: `每日脚本采集的快照含管理范围外路径 ${path || "(空)"}，已整份拒绝导入。` };
+        droppedEntries += 1;
+        continue;
       }
       const contentHash = str(r.contentHash);
       const changed = !contentHash || known.get(path) !== contentHash;
@@ -1428,18 +1516,20 @@ export const handlers = definePrivilegedHandlers(Contracts, {
     }
     const backupsIn = Array.isArray(data.backups) ? data.backups : [];
     if (backupsIn.length > 1000) {
-      return { ...empty, error: `每日脚本采集的快照备份数 ${backupsIn.length} 超过上限 1000，已拒绝导入。` };
+      return { ...empty, error: `脚本采集的快照备份数 ${backupsIn.length} 超过上限 1000，已拒绝导入。` };
     }
     const backups: typeof empty.backups = [];
     for (const b of backupsIn) {
       if (!b || typeof b !== "object") {
-        return { ...empty, error: "每日脚本采集的快照含非法备份条目，已整份拒绝导入。" };
+        droppedEntries += 1;
+        continue;
       }
       const r = b as Record<string, unknown>;
       const name = str(r.name);
       const sourcePath = str(r.sourcePath);
       if (!isAllowedSnapshotBackup(name, sourcePath, scopeEntries)) {
-        return { ...empty, error: `每日脚本采集的快照含非法备份条目 ${name || "(空)"}（源路径 ${sourcePath || "(空)"}），已整份拒绝导入。` };
+        droppedEntries += 1;
+        continue;
       }
       const changed = !knownBackupSet.has(name);
       const content = changed ? str(r.content) : "";
@@ -1454,7 +1544,7 @@ export const handlers = definePrivilegedHandlers(Contracts, {
     // Response size cap: changed content crossing the channel stays
     // bounded even if the collector file itself was within limits.
     if (responseChars > 8_000_000) {
-      return { ...empty, error: `每日脚本采集的快照变化内容过大（约 ${(responseChars / 1024 / 1024).toFixed(1)} MB），已拒绝导入。` };
+      return { ...empty, error: `脚本采集的快照变化内容过大（约 ${(responseChars / 1024 / 1024).toFixed(1)} MB），已拒绝导入。` };
     }
     const hooksIn = Array.isArray(data.hooks) ? data.hooks : [];
     const hooks = hooksIn.flatMap((h) => {
@@ -1488,20 +1578,21 @@ export const handlers = definePrivilegedHandlers(Contracts, {
       auditWarnings: Array.isArray(data.auditWarnings) ? data.auditWarnings.map(str) : [],
       hooks, files, backups,
       backupDir: str(data.backupDir) || BACKUP_DIR_DISPLAY,
-      error: "",
+      droppedEntries,
+      error: files.length === 0 ? "脚本采集的快照文件全部不在管理范围内，已拒绝导入。" : "",
     };
   },
 
-  searchMemoryFiles: async ({ keyword }) => {
+  searchMemoryFiles: async ({ keyword, scopeEntries }) => {
     const home = await resolveHome();
     try {
-      const { files } = await listManagedFiles(home);
+      const { files } = await listManagedFiles(home, scopeEntries);
       const needle = keyword.toLowerCase();
       const hits: Array<{ path: string; line: number; snippet: string }> = [];
       let total = 0;
       for (const f of files) {
         const rel = f.path.replace(/^~\//, "");
-        const text = await readInventoriedText(home, rel);
+        const text = await readInventoriedText(home, rel, scopeEntries);
         if (text === null) continue;
         const lines = text.split("\n");
         for (let i = 0; i < lines.length; i++) {

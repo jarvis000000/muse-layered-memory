@@ -29,6 +29,7 @@ class AuditHealthTest(unittest.TestCase):
         (tools / "memory-snapshot.json").write_text(json.dumps(
             {"capturedAt": now.isoformat().replace("+00:00", "Z"),
              "files": []}))
+        (tools / "memory-snapshot.json").chmod(0o600)
         (tools / "restriction-whitelist.json").write_text(
             json.dumps({"count": 0, "hashes": []}))
         (tools / "pending-push.json").write_text(
@@ -165,6 +166,7 @@ class LayeredRoutingTest(unittest.TestCase):
         (tools / "memory-snapshot.json").write_text(json.dumps(
             {"capturedAt": now.isoformat().replace("+00:00", "Z"),
              "files": []}))
+        (tools / "memory-snapshot.json").chmod(0o600)
         definitions = self.home / "hooks/definitions"
         definitions.mkdir(parents=True)
         for hook_id in audit_mod.HOOK_IDS:

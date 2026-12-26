@@ -16,18 +16,18 @@ done
 
 # Daily check whether the muse-layered-memory scheme has a new
 # version (tools/check_update.py, deployed to
-# ~/workspace/memory-tools/). Ordinary users have no local clone:
-# check_update.py runs in archive mode, comparing the deploy stamp
-# (scheme-version.json) against remote main via git ls-remote, or
-# the GitHub API when git is absent (so git is NOT a hook
-# dependency). A clone, when present, is maintainer mode (git
-# ancestry verdict, diverged possible).
+# ~/workspace/memory-tools/). Simplified model: only "local differs
+# from remote" is checked — clone HEAD vs remote main, or (no
+# clone, the ordinary default) deploy-stamp commit
+# (scheme-version.json) vs remote main, via git ls-remote or the
+# GitHub API when git is absent (so git is NOT a hook dependency).
 # Pure script, zero AI: hourly poll, one formal check per
-# Asia/Shanghai day (first poll after 00:00). Silent when up to date;
+# Asia/Shanghai day (first poll after 00:00). Silent when identical;
 # wakes the main agent once per new remote SHA (either mode) so it
-# can ask the owner before deploying (never auto-deploys, never
-# overwrites memory data). Diverged (clone mode) is an explicit
-# wake. A missing deploy stamp (needs_deploy_stamp) wakes once ever
+# can report "有更新" in the main chat (never auto-deploys, never
+# overwrites memory data; the actual update runs in the main chat
+# after the owner clicks 去主聊天更新 in the space or confirms
+# there). A missing deploy stamp (needs_deploy_stamp) wakes once ever
 # until a stamp appears, not daily. An inconclusive check (no
 # network / remote unreachable) is silently recorded in state so it
 # is not retried every hour — one formal check per day. A missing

@@ -2,21 +2,36 @@
 """Apply a batch of queued memory-management write ops (zero AI).
 
 Interface:
-    apply_write_queue.py --batch <id> --token <token> [--ops file]
-                         [--dry-run] [--home DIR]
+    MEMORY_WRITE_QUEUE_TOKEN=<token> apply_write_queue.py --batch <id>
+                         [--ops file] [--dry-run] [--home DIR]
+    (the flush token travels in the environment, never in argv,
+    where any local process could read it from the process list)
 Ops come from --ops file or stdin: a JSON list
     [{"opId": ..., "kind": ..., "summary": ..., "payloadJson": ...}]
 (payloadJson may be a JSON string or an inline object; a top-level
 {"ops": [...]} wrapper is also accepted.)
 
---batch/--token semantics: this script does NOT verify that the batch
+--batch/token semantics: this script does NOT verify that the batch
 or token belongs to a real flush, and it never contacts the server.
 Ownership is validated server-side: getWriteQueueBatch checks
 batchId+token (12-minute expiry) before handing out the ops, and the
 receipt action re-checks them before marking ops done. Here --batch
-is only echoed into the receipt summary and --token only has to be
+is only echoed into the receipt summary and the token (environment
+variable MEMORY_WRITE_QUEUE_TOKEN, never argv) only has to be
 non-empty, so the dispatch shape stays explicit and a missing token
 fails fast instead of silently applying an unauthenticated batch.
+The ops file handed over by the dispatcher must be created with
+mktemp and chmod 600 (it can contain full file contents) and deleted
+right after the run.
+
+Threat model: anyone who can already run shell commands as the owner
+on this machine is inside the trust boundary — they can read/write
+the memory files directly, so this script's path/backup/receipt
+guards are accident- and forgery-resistance for the queue channel,
+not a defense against a local shell user. The token only binds a
+receipt to its flush batch server-side; it is not a credential
+against local processes, which is exactly why it must not sit in
+argv or in a world-readable ops file.
 Prints exactly one JSON receipt line:
     {"ok": bool, "summary": str,
      "results": [{"opId": ..., "ok": bool, "error": str, "note": str}],
@@ -40,8 +55,34 @@ Safety contract (shared with the space server):
     <rel path with "/"->"__">.<YYYYMMDD-HHMMSS-ffffff>.<kind>.bak;
     a failed backup aborts that op without touching the original.
   - All writes are tmp-in-same-dir (random suffix) -> fsync -> rename
-    -> readback verification. Ops are idempotent where possible
+    -> readback verification, preserving the original file's
+    permission bits (a 600 file stays 600; new files are created
+    600). Ops are idempotent where possible
     (already-saved content, already-deleted file/lines succeed).
+  - Version check: save-file over an existing file requires a
+    baseHash equal to the current content hash — a missing/empty/
+    malformed baseHash is refused, never a blind overwrite (the
+    empty base only means "file does not exist" for recreate).
+    delete-file likewise requires baseHash matching the file being
+    deleted; a changed file conflicts and is kept.
+  - delete-backups deletes ONLY payload.names — all=true means the
+    names list the server expanded from its snapshot at enqueue
+    time, never a fresh directory listing (backups created after
+    enqueue are not swept). The whole list is preflighted before
+    any deletion: one illegal name / subdirectory / symlink /
+    missing file rejects the op with every problem named and
+    nothing deleted (no partial deletion). Backups created by
+    this same batch are still kept, never deleted.
+  - delete-lines payloads must carry per-stage baseHash/afterHash
+    plus a per-item contextHash (see delete_lines_context_hash).
+    A file whose current hash is neither baseHash nor the
+    already-deleted state (afterHash, or target gone with its
+    prev/next context now adjacent) is a conflict and is refused
+    untouched — a retry after a successful delete therefore
+    reports already-deleted instead of deleting a second identical
+    line. Unguarded (legacy) payloads are refused; rescan to
+    regenerate. All files/stages are planned and verified in
+    memory before any file is backed up or written.
   - Receipt note contract (server backupNoteOk): an ok save-file /
     delete-file / delete-lines note names its backup as
     ~/workspace/memory-tools/backups/<legal backup name> (parenthesized
@@ -51,6 +92,14 @@ Safety contract (shared with the space server):
     created file has no original to back up: its note carries the
     新建 marker and states the file did not exist before
     (原文件已不存在), which is the truthful no-backup evidence.
+    The mirror/setting ops carry verifiable evidence too:
+    whitelist-sync names restriction-whitelist.json + entries=<N>
+    (plus the old file's backup name, or the 新建 marker when there
+    was no old file), pending-mirror names pending-push.json +
+    count=<N> + ids=<N>, hook-toggle names
+    hooks/definitions/<id>.json + <id> + enabled=true|false — all
+    cross-checked server-side against the payload, so a forged
+    bare ok=true receipt is rejected and the op stays queued.
   - Protected-file fallback: L0 standing files (AGENTS/MEMORY/TOOLS/
     IDENTITY/USER/SOUL) may be root-owned; this script then fails that
     op with errorCode="permission" (never a fake success) and the
@@ -203,6 +252,91 @@ def is_backup_name(name) -> bool:
     )
 
 
+# --- delete-lines guards (baseHash + per-item context hash) ---
+# Payload (generated by actions.ts deleteRestrictionLines):
+#   {"version": 2, "items": [flat items, compat],
+#    "stages": [{"path", "baseHash", "afterHash",
+#                "items": [{"hash","path","line","text",
+#                           "contextHash"}]}]}
+# One stage per (file, enqueue batch): merging a second deletion
+# batch for the same file appends a stage whose baseHash is the
+# optimistic content after the first stage, so stages apply (and
+# verify) sequentially against the evolving simulated content.
+# contextHash = sha256 over length-framed parts
+#   [prev raw line | null, trimmed target text,
+#    next non-subordinate raw line | null]
+# framed as b"-1:" for null, else b"<utf8 byte len>:" + utf8 bytes.
+# The same framing is implemented in actions.ts
+# (deleteLinesContextHash); a contract test pins a shared vector.
+# After the target (and its subordinate lines) are deleted, prev
+# and next become adjacent, so the deleted state is verifiable by
+# re-framing [prev, target, next] over adjacent line pairs.
+SUBORDINATE_LINE_RE = re.compile(
+    r"\s+(quote|claim|sources?|原文|来源)\s*[:：]", re.I)
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def delete_lines_context_hash(prev_line, target_text, next_line) -> str:
+    framed = b""
+    for part in (prev_line, target_text, next_line):
+        if part is None:
+            framed += b"-1:"
+        else:
+            raw = str(part).encode("utf8")
+            framed += str(len(raw)).encode("ascii") + b":" + raw
+    return sha256_hex(framed)
+
+
+def _next_context_index(lines, idx) -> int:
+    """Index of the first line after idx that is not a subordinate
+    quote/claim/sources line of the entry at idx (may be len)."""
+    j = idx + 1
+    while j < len(lines) and SUBORDINATE_LINE_RE.match(lines[j]):
+        j += 1
+    return j
+
+
+def _delete_line_matches(line, target) -> bool:
+    stripped = line.strip()
+    return stripped == target or (
+        len(target) >= 2000 and stripped[:len(target)] == target)
+
+
+def _context_hash_at(lines, idx, target) -> str:
+    prev_line = lines[idx - 1] if idx > 0 else None
+    nxt = _next_context_index(lines, idx)
+    next_line = lines[nxt] if nxt < len(lines) else None
+    return delete_lines_context_hash(prev_line, target, next_line)
+
+
+def _context_occurrence_present(lines, target, context_hash,
+                                exclude=frozenset()) -> bool:
+    """Target still present at a position whose surrounding context
+    hashes to context_hash."""
+    for i, line in enumerate(lines):
+        if i in exclude:
+            continue
+        if _delete_line_matches(line, target) \
+                and _context_hash_at(lines, i, target) == context_hash:
+            return True
+    return False
+
+
+def _deleted_context_present(lines, target, context_hash) -> bool:
+    """Already-deleted evidence: prev/next context lines are now
+    adjacent (or at the file edge) exactly as deleting the target
+    between them would leave them."""
+    pairs = [(None, lines[0] if lines else None)]
+    pairs += [(lines[j], lines[j + 1]) for j in range(len(lines) - 1)]
+    if lines:
+        pairs.append((lines[-1], None))
+    if lines in ([], [""]):
+        pairs.append((None, None))
+    return any(
+        delete_lines_context_hash(prev, target, nxt) == context_hash
+        for prev, nxt in pairs)
+
+
 def is_script_rel(rel: str) -> bool:
     if rel in SCRIPT_EXTRA:
         return True
@@ -269,7 +403,7 @@ def safe_rel(raw):
 # and named in the receipt note, but contribute no removed path.
 # Custom added entries stay strict: home-relative .md file or
 # directory, never wildcards/scripts/guard/secret paths.
-SCOPE_REL =SCOPE_REL = "workspace/memory-tools/inventory-scope.json"
+SCOPE_REL = "workspace/memory-tools/inventory-scope.json"
 EVIDENCE_CARD_REL = "workspace/memory-tools/evidence-card.json"
 # Directories that may never enter/leave the scope: executable scripts
 # and their guard files stay read-only display, always inventoried.
@@ -371,7 +505,21 @@ DEFAULT_SCOPE_PATHS = frozenset(DEFAULT_SCOPE_ID_TO_PATH.values())
 SCOPE_MAX_EFFECTIVE_ENTRIES = 500
 
 
-def validate_scope_entry(raw):
+DEFAULT_COVERED_DIRS = (
+    "docs", "dreams", "memory/topics", "memory/people",
+    "memory/groups", "memory/materials",
+)
+
+
+def _is_static_inventoried(rel):
+    if rel in MANAGED_ROOT or rel in EXTRA_EXACT \
+            or rel in SCRIPT_EXTRA:
+        return True
+    return any(p.match(rel)
+               for p in MANAGED_PATTERNS + EXTRA_PATTERNS)
+
+
+def validate_scope_entry(raw, _for_removed=False):
     """Normalize one *added* (custom) scope entry or raise.
 
     Custom entries are home-relative .md files or directories, never
@@ -386,6 +534,8 @@ def validate_scope_entry(raw):
         raise OpError(f"自定义盘点范围不支持通配符：~/{rel}")
     if is_secret_rel(rel):
         raise OpError(f"盘点范围路径指向密钥/凭据范围，拒绝：~/{rel}")
+    if any(seg.startswith(".") for seg in rel.split("/")):
+        raise OpError(f"隐藏文件/目录（. 开头）不纳入自定义范围：~/{rel}")
     if is_script_rel(rel) or rel.endswith((".sh", ".py")):
         raise OpError(f"执行类脚本/守卫文件不可增删盘点范围：~/{rel}")
     for forbidden in SCOPE_FORBIDDEN_DIRS:
@@ -398,11 +548,24 @@ def validate_scope_entry(raw):
             raise OpError(
                 f"执行类脚本/守卫文件不可增删盘点范围：~/{rel}")
     base = rel.rsplit("/", 1)[-1]
-    if base == ".md" or ("." in base and not base.endswith(".md")
+    if base.lower() == ".md" or ("." in base
+                         and not base.lower().endswith(".md")
                          and "." + base.rsplit(".", 1)[-1].lower()
                          in SCOPE_FILE_EXTS):
         raise OpError(
             f"盘点范围条目须为 .md 文件或目录：~/{rel}")
+    # Default-covered paths need no custom entry (mirrors
+    # validateCustomScopeEntry in pathPolicy.ts): a .md file already
+    # in the static inventory, or a directory at/under a fully
+    # default-covered directory.
+    if _for_removed:
+        pass
+    elif rel.lower().endswith(".md"):
+        if _is_static_inventoried(rel):
+            raise OpError(f"该文件已在默认盘点范围内，无需重复添加：~/{rel}")
+    elif any(rel == d or rel.startswith(d + "/")
+             for d in DEFAULT_COVERED_DIRS):
+        raise OpError(f"该目录已在默认盘点范围内，无需重复添加：~/{rel}")
     return rel
 
 
@@ -424,7 +587,7 @@ def validate_removed_entry(raw):
         raise OpError(f"盘点范围路径指向密钥/凭据范围，拒绝：~/{rel}")
     if rel in DEFAULT_SCOPE_PATHS:
         return rel
-    return validate_scope_entry(raw)
+    return validate_scope_entry(raw, _for_removed=True)
 
 
 def validate_scope_entries(added_raw, removed_raw):
@@ -493,7 +656,7 @@ def scope_matches(rel, entries):
             if _scope_glob_re(entry).match(rel):
                 return True
             continue
-        if rel.startswith(entry + "/") and rel.endswith(".md"):
+        if rel.startswith(entry + "/") and rel.lower().endswith(".md"):
             return True
     return False
 
@@ -694,7 +857,9 @@ def is_writable_rel(rel: str, home: Path) -> bool:
         return True
     if any(p.match(rel) for p in MANAGED_PATTERNS + EXTRA_PATTERNS):
         return True
-    return rel.endswith(".md") and scope_matches(rel, scope["added"])
+    return rel.lower().endswith(".md") \
+        and not any(seg.startswith(".") for seg in rel.split("/")) \
+        and scope_matches(rel, scope["added"])
 
 
 class OpError(Exception):
@@ -752,11 +917,20 @@ class Applier:
                 and abs_path.parent != self.home:
             raise OpError("目标目录经符号链接指向别处，拒绝写入")
         tmp = abs_path.parent / f".{abs_path.name}.tmp-{os.getpid()}-{secrets.token_hex(6)}"
+        # Preserve the original permission bits across the rename (a
+        # 600 memory file must not come back 644 under a loose umask);
+        # a brand-new file starts owner-only (600).
         try:
-            with open(tmp, "wb") as f:
+            mode = abs_path.stat().st_mode & 0o7777
+        except OSError:
+            mode = 0o600
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as f:
                 f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
+            os.chmod(tmp, mode)
             os.rename(tmp, abs_path)
             dir_fd = os.open(abs_path.parent, os.O_RDONLY)
             try:
@@ -845,8 +1019,9 @@ class Applier:
                 "疑似空间 DB 空导出覆盖，已拒绝落盘、旧文件未动；"
                 "确要清空请在界面用「清空全部」（payload all=true）")
         if self.dry_run:
-            return f"dry-run：将同步白名单 {len(entries)} 条"
-        backup_note = ""
+            return (f"dry-run：将同步 restriction-whitelist.json "
+                    f"entries={len(entries)}（no-op，未写入）")
+        backup_note = "（新建文件，原文件已不存在，无原文件可备份）"
         if old_bytes:
             backup_name = self.backup(
                 "workspace/memory-tools/restriction-whitelist.json",
@@ -857,7 +1032,9 @@ class Applier:
         if back.get("count") != len(entries) or back.get("hashes") != payload["hashes"] \
                 or len(back.get("entries", [])) != len(entries):
             raise OpError("白名单文件回读验证不一致")
-        return f"白名单已同步 {len(entries)} 条{backup_note}"
+        return (f"白名单已同步 restriction-whitelist.json "
+                f"entries={len(entries)} count={len(entries)}"
+                f"{backup_note}")
 
     def op_pending_mirror(self, p):
         ids = p.get("ids", [])
@@ -870,13 +1047,15 @@ class Applier:
             count = len(ids)
         payload = {"count": count, "ids": ids, "updatedAt": utc_now_iso()}
         if self.dry_run:
-            return f"dry-run：将写待推送镜像 count={count}"
+            return (f"dry-run：将写 pending-push.json count={count} "
+                    f"ids={len(ids)}（no-op，未写入）")
         target = self.home / "workspace/memory-tools/pending-push.json"
         self.atomic_write(target, (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode())
         back = json.loads(target.read_text(encoding="utf8"))
         if back.get("count") != count or back.get("ids") != ids:
             raise OpError("待推送镜像回读验证不一致")
-        return f"待推送镜像已写 count={count}"
+        return (f"待推送镜像已写 pending-push.json count={count} "
+                f"ids={len(ids)}")
 
     # ---------- setting ops (deterministic mirror channel) ----------
     @staticmethod
@@ -1026,12 +1205,24 @@ class Applier:
         new_hash = p.get("newHash") or p.get("contentHash") or sha256_hex(new_bytes)
         if new_hash != sha256_hex(new_bytes):
             raise OpError("newHash 与 content 的 sha256 不一致，拒绝保存")
-        base_hash = p.get("baseHash") or ""
+        base_hash = p.get("baseHash")
+        if not isinstance(base_hash, str):
+            base_hash = ""
         current = abs_path.read_bytes() if abs_path.is_file() else None
         if current is not None and sha256_hex(current) == new_hash:
             return f"~/{rel} 已是目标内容，无需保存（no-op）"
-        if current is not None and base_hash and sha256_hex(current) != base_hash:
-            raise OpError("冲突：文件已被其他修改（当前 hash 既非 baseHash 也非 newHash），未覆盖", code="conflict")
+        if current is not None:
+            # Overwriting an existing file without a verifiable base
+            # version is a blind overwrite: refuse. The empty base
+            # only ever means "base = file does not exist" (recreate
+            # after delete), never "overwrite whatever is there".
+            if not SHA256_HEX_RE.match(base_hash):
+                raise OpError(
+                    "冲突：save-file 缺少合法 baseHash 而目标文件已存在，"
+                    "拒绝无版本核对覆盖（请重新同步快照后重试）",
+                    code="conflict")
+            if sha256_hex(current) != base_hash:
+                raise OpError("冲突：文件已被其他修改（当前 hash 既非 baseHash 也非 newHash），未覆盖", code="conflict")
         # Restore-after-delete: the file is gone on disk but the payload
         # says recreating it is intended — explicit createIfMissing, an
         # absent/empty base, or a base that was the empty recreated
@@ -1076,6 +1267,20 @@ class Applier:
         if not abs_path.is_file():
             raise OpError("目标不是文件，未删除")
         original = abs_path.read_bytes()
+        # Version check: only delete the exact version the owner saw
+        # in the space. A missing/malformed baseHash, or a file that
+        # changed after enqueue, conflicts and the file is kept
+        # (never delete a newer version sight unseen).
+        base_hash = p.get("baseHash")
+        if not isinstance(base_hash, str) \
+                or not SHA256_HEX_RE.match(base_hash):
+            raise OpError(
+                "冲突：delete-file 缺少合法 baseHash，拒绝无版本核对"
+                "删除（请重新同步快照后重试）", code="conflict")
+        if sha256_hex(original) != base_hash:
+            raise OpError(
+                "冲突：文件已被其他修改（当前 hash 与 baseHash 不符），"
+                "未删除", code="conflict")
         if self.dry_run:
             return f"dry-run：将删除 ~/{rel}（no-op，未写入）"
         name = self.backup(rel, original, "pre-delete")
@@ -1088,100 +1293,252 @@ class Applier:
         self.memory_changed = True
         return f"已删除 ~/{rel}（备份 ~/{BACKUP_DIR_REL}/{name}）"
 
-    def op_delete_lines(self, p):
-        items = p.get("items")
-        if not isinstance(items, list) or not items:
-            raise OpError("delete-lines 需要非空 items 数组")
-        by_path = {}
-        for it in items:
-            if not isinstance(it, dict) or not isinstance(it.get("text"), str) or not it["text"]:
-                raise OpError("delete-lines 条目缺少 text")
-            path = it.get("path") or p.get("path") or ""
-            by_path.setdefault(path, []).append(it)
-        total_deleted = total_not_found = 0
-        notes = []
-        for path, file_items in by_path.items():
-            rel, abs_path = self.resolve(path)
-            if not abs_path.is_file():
-                total_not_found += len(file_items)
-                notes.append(f"~/{rel} 不存在，{len(file_items)} 条未找到")
-                continue
-            original = abs_path.read_bytes()
-            text = original.decode("utf8", errors="replace")
-            lines = text.split("\n")
-            remove = set()
-            deleted = not_found = 0
-            for it in file_items:
-                target = it["text"].strip()
-                want_line = it.get("line") if isinstance(it.get("line"), int) else 0
-                best, best_dist = -1, None
-                for i, line in enumerate(lines):
-                    if i in remove:
-                        continue
-                    stripped = line.strip()
-                    match = stripped == target or (
-                        len(target) >= 2000 and stripped[:len(target)] == target)
-                    if not match:
-                        continue
-                    dist = abs(i + 1 - want_line) if want_line else i
-                    if best_dist is None or dist < best_dist:
-                        best, best_dist = i, dist
-                if best < 0:
-                    not_found += 1
-                    continue
-                remove.add(best)
-                deleted += 1
-                for j in range(best + 1, len(lines)):
-                    if re.match(r"\s+(quote|claim|sources?|原文|来源)\s*[:：]",
-                                lines[j], re.I):
-                        remove.add(j)
-                    else:
-                        break
-            total_deleted += deleted
-            total_not_found += not_found
-            if deleted == 0:
-                notes.append(f"~/{rel} 无匹配行，原文已不存在")
-                continue
-            if self.dry_run:
-                notes.append(f"dry-run：~/{rel} 将删 {deleted} 条（no-op，未写入）")
-                continue
-            name = self.backup(rel, original, "pre-delete-lines")
-            kept = [l for i, l in enumerate(lines) if i not in remove]
-            self.atomic_write(abs_path, "\n".join(kept).encode("utf8"))
-            back_lines = abs_path.read_text(encoding="utf8", errors="replace").split("\n")
+    def _delete_lines_stages(self, p):
+        """Validate + normalize the guarded delete-lines payload.
 
-            def matches(line, target):
-                # Same predicate as the deletion match above, so the
-                # readback really verifies long-line (>=2000 chars)
-                # prefix deletions instead of counting exact lines.
-                stripped = line.strip()
-                return stripped == target or (
-                    len(target) >= 2000 and stripped[:len(target)] == target)
-
-            # Per distinct target text: the number of matching lines
-            # that disappeared must equal the number of matching lines
-            # actually removed (duplicate identical items may remove
-            # several occurrences, so gone can equal the request count;
-            # subordinate quote/claim lines removed with an entry are
-            # counted in `remove` and therefore in the expectation).
-            for target in {it["text"].strip() for it in file_items}:
-                before = sum(1 for l in lines if matches(l, target))
-                after = sum(1 for l in back_lines if matches(l, target))
-                expected_gone = sum(
-                    1 for i in remove if matches(lines[i], target))
-                if before - after != expected_gone:
+        Accepted shapes (all must carry baseHash/afterHash per file
+        stage and contextHash per item; anything else is refused so
+        a legacy/unguarded payload can never delete by text alone):
+          {"stages": [{path, baseHash, afterHash, items: [...]}]}
+          {"files": [{path, baseHash, afterHash}], "items": [...]}
+          {"path", "baseHash", "afterHash", "items": [...]}
+        """
+        raw_stages = p.get("stages")
+        if raw_stages is None and isinstance(p.get("files"), list) \
+                and p["files"] and isinstance(p.get("items"), list):
+            raw_stages = []
+            for entry in p["files"]:
+                if not isinstance(entry, dict):
+                    raise OpError("delete-lines files 条目不合法",
+                                  code="conflict")
+                raw_stages.append({
+                    **entry,
+                    "items": [
+                        it for it in p["items"]
+                        if isinstance(it, dict)
+                        and (it.get("path") or p.get("path"))
+                        == entry.get("path")],
+                })
+        if raw_stages is None and p.get("baseHash") \
+                and isinstance(p.get("items"), list) and p["items"]:
+            first = p["items"][0] if isinstance(p["items"][0], dict) \
+                else {}
+            raw_stages = [{
+                "path": p.get("path") or first.get("path"),
+                "baseHash": p.get("baseHash"),
+                "afterHash": p.get("afterHash"),
+                "items": p["items"],
+            }]
+        if not isinstance(raw_stages, list) or not raw_stages:
+            raise OpError(
+                "delete-lines 缺少 baseHash/上下文哈希（stages），"
+                "拒绝按文本盲删，请重新扫描后重试", code="conflict")
+        stages = []
+        for stage in raw_stages:
+            if not isinstance(stage, dict):
+                raise OpError("delete-lines stage 不合法", code="conflict")
+            path = stage.get("path") or p.get("path") or ""
+            base_hash = stage.get("baseHash")
+            after_hash = stage.get("afterHash")
+            items = stage.get("items")
+            if not isinstance(path, str) or not path:
+                raise OpError("delete-lines stage 缺少 path",
+                              code="conflict")
+            if not (isinstance(base_hash, str)
+                    and SHA256_HEX_RE.match(base_hash)) \
+                    or not (isinstance(after_hash, str)
+                            and SHA256_HEX_RE.match(after_hash)):
+                raise OpError(
+                    f"delete-lines stage 缺少合法 baseHash/afterHash："
+                    f"{path}，拒绝删行，请重新扫描后重试",
+                    code="conflict")
+            if not isinstance(items, list) or not items:
+                raise OpError(
+                    f"delete-lines stage 需要非空 items：{path}",
+                    code="conflict")
+            norm_items = []
+            for it in items:
+                if not isinstance(it, dict) \
+                        or not isinstance(it.get("text"), str) \
+                        or not it["text"].strip():
+                    raise OpError("delete-lines 条目缺少 text",
+                                  code="conflict")
+                if it.get("path") and it["path"] != path:
                     raise OpError(
-                        f"~/{rel} 删行回读计数异常：目标行应减少 "
-                        f"{expected_gone} 条，实际减少 {before - after} 条"
-                        f"（备份 ~/{BACKUP_DIR_REL}/{name}）")
+                        "delete-lines 条目 path 与 stage path 不一致："
+                        f"{it['path']} != {path}", code="conflict")
+                context_hash = it.get("contextHash")
+                if not (isinstance(context_hash, str)
+                        and SHA256_HEX_RE.match(context_hash)):
+                    raise OpError(
+                        f"delete-lines 条目缺少合法上下文哈希：{path}"
+                        f" 第 {it.get('line')} 行，拒绝删行，"
+                        "请重新扫描后重试", code="conflict")
+                line = it.get("line")
+                if isinstance(line, bool) or not isinstance(line, int) \
+                        or line < 0:
+                    line = 0
+                norm_items.append({
+                    "text": it["text"].strip(),
+                    "line": line,
+                    "contextHash": context_hash,
+                })
+            stages.append({"path": path, "baseHash": base_hash,
+                           "afterHash": after_hash, "items": norm_items})
+        flat = p.get("items")
+        if isinstance(flat, list) and flat:
+            staged = sum(len(s["items"]) for s in stages)
+            if len(flat) != staged:
+                raise OpError(
+                    "delete-lines payload items 与 stages 条数不一致"
+                    f"（{len(flat)} != {staged}），拒绝删行",
+                    code="conflict")
+        return stages
+
+    def _plan_delete_lines_stage(self, plan, stage):
+        """Verify one stage against the plan's simulated content and
+        advance it. Returns (deleted, already_deleted). Raises
+        OpError(conflict) without touching disk on any mismatch."""
+        rel = plan["rel"]
+        text = plan["text"]
+        lines = text.split("\n")
+        current_hash = sha256_hex(text.encode("utf8"))
+        items = stage["items"]
+        if current_hash != stage["baseHash"]:
+            # Retry / already-applied check FIRST: exact afterHash,
+            # or every target occurrence with its context is gone
+            # while prev/next context lines sit adjacent as the
+            # deletion left them. Only then is this a success
+            # no-op; a second identical line elsewhere (different
+            # context) is never deleted on retry.
+            exact_after = current_hash == stage["afterHash"]
+            already = all(
+                _deleted_context_present(
+                    lines, it["text"], it["contextHash"])
+                and (exact_after or not _context_occurrence_present(
+                    lines, it["text"], it["contextHash"]))
+                for it in items)
+            if already:
+                return 0, len(items)
+            raise OpError(
+                f"冲突：~/{rel} 已变化（当前 hash 与 delete-lines "
+                "baseHash 不符，且无已删证据），未删行，"
+                "请重新扫描后重试", code="conflict")
+        # Pristine base: locate each occurrence by text + context
+        # hash (nearest recorded line breaks ties), never by text
+        # alone, so duplicate identical lines delete the intended
+        # occurrence only.
+        remove = set()
+        for it in items:
+            target = it["text"]
+            candidates = [
+                i for i, line in enumerate(lines)
+                if i not in remove
+                and _delete_line_matches(line, target)
+                and _context_hash_at(lines, i, target)
+                == it["contextHash"]]
+            if not candidates:
+                raise OpError(
+                    f"冲突：~/{rel} 第 {it['line']} 行目标的上下文"
+                    "哈希无匹配，未删行，请重新扫描后重试",
+                    code="conflict")
+            want = it["line"]
+            best = min(candidates,
+                       key=lambda i: (abs(i + 1 - want) if want else i, i))
+            remove.add(best)
+            for j in range(best + 1, len(lines)):
+                if SUBORDINATE_LINE_RE.match(lines[j]):
+                    remove.add(j)
+                else:
+                    break
+        new_text = "\n".join(
+            line for i, line in enumerate(lines) if i not in remove)
+        if sha256_hex(new_text.encode("utf8")) != stage["afterHash"]:
+            raise OpError(
+                f"冲突：~/{rel} 删行结果 hash 与 afterHash 不符，"
+                "未删行，请重新扫描后重试", code="conflict")
+        plan["text"] = new_text
+        return len(items), 0
+
+    def op_delete_lines(self, p):
+        stages = self._delete_lines_stages(p)
+        # Plan every file/stage in memory first: any conflict
+        # rejects the whole op before a single backup or write, so
+        # a multi-file delete-lines never half-lands.
+        plans = {}
+        order = []
+        total_deleted = total_already = 0
+        for stage in stages:
+            rel, abs_path = self.resolve(stage["path"])
+            plan = plans.get(rel)
+            if plan is None:
+                if not abs_path.is_file():
+                    raise OpError(
+                        f"冲突：~/{rel} 文件已不存在，无法核对 "
+                        "baseHash/上下文哈希，未删行，"
+                        "请重新扫描后重试", code="conflict")
+                original = abs_path.read_bytes()
+                plan = {
+                    "rel": rel,
+                    "abs_path": abs_path,
+                    "original": original,
+                    "original_text": original.decode(
+                        "utf8", errors="replace"),
+                    "deleted": 0,
+                    "already": 0,
+                }
+                plan["text"] = plan["original_text"]
+                plans[rel] = plan
+                order.append(plan)
+            deleted, already = self._plan_delete_lines_stage(plan, stage)
+            plan["deleted"] += deleted
+            plan["already"] += already
+            total_deleted += deleted
+            total_already += already
+        writes = [plan for plan in order
+                  if plan["text"] != plan["original_text"]]
+        backup_names = {}
+        if writes and not self.dry_run:
+            # Back up every file to be written before writing any:
+            # a backup failure aborts with all originals untouched.
+            for plan in writes:
+                backup_names[plan["rel"]] = self.backup(
+                    plan["rel"], plan["original"], "pre-delete-lines")
+            for plan in writes:
+                data = plan["text"].encode("utf8")
+                self.atomic_write(plan["abs_path"], data)
+                if plan["abs_path"].read_bytes() != data:
+                    raise OpError(
+                        f"~/{plan['rel']} 删行回读不一致"
+                        f"（备份 ~/{BACKUP_DIR_REL}/"
+                        f"{backup_names[plan['rel']]}）")
             self.memory_changed = True
-            notes.append(
-                f"~/{rel} 已删 {deleted} 条"
-                f"（备份 ~/{BACKUP_DIR_REL}/{name}）")
+        notes = []
+        for plan in order:
+            rel = plan["rel"]
+            if plan["deleted"] and self.dry_run:
+                notes.append(
+                    f"dry-run：~/{rel} 将删 {plan['deleted']} 条"
+                    "（no-op，未写入）")
+            elif plan["deleted"]:
+                note = (f"~/{rel} 已删 {plan['deleted']} 条"
+                        f"（备份 ~/{BACKUP_DIR_REL}/"
+                        f"{backup_names[rel]}）")
+                if plan["already"]:
+                    note += f"，另 {plan['already']} 条已删除过"
+                notes.append(note)
+            else:
+                notes.append(
+                    f"~/{rel} 已删除过 {plan['already']} 条，"
+                    "原文已不存在（no-op）")
         if total_deleted == 0 and not self.dry_run:
-            return (f"删行 0 条，未找到 {total_not_found} 条，"
-                    f"原文已不存在（no-op）；" + "；".join(notes))
-        return f"删行 {total_deleted} 条，未找到 {total_not_found} 条；" + "；".join(notes)
+            return (f"删行 0 条，已删除过 {total_already} 条，"
+                    "原文已不存在（no-op）；" + "；".join(notes))
+        note = (f"删行 {total_deleted} 条，"
+                f"已删除过 {total_already} 条；" + "；".join(notes))
+        if self.dry_run and "dry-run" not in note:
+            note += "（dry-run，未写入）"
+        return note
 
     def op_hook_toggle(self, p):
         hook_id = p.get("hookId") or p.get("id") or ""
@@ -1200,42 +1557,85 @@ class Applier:
             raise OpError(f"钩子定义不是合法 JSON，未改动：{e}")
         if not isinstance(raw, dict) or (raw.get("id") not in (None, hook_id)):
             raise OpError("钩子定义 id 不匹配，未改动")
+        enabled_str = "true" if enabled else "false"
         if self.dry_run:
-            return f"dry-run：将{'启用' if enabled else '停用'} {hook_id}"
+            return (f"dry-run：将{'启用' if enabled else '停用'} "
+                    f"{hook_id} hooks/definitions/{hook_id}.json "
+                    f"enabled={enabled_str}（no-op，未写入）")
         raw["enabled"] = enabled
         raw["updated_at_ms"] = int(datetime.now(timezone.utc).timestamp() * 1000)
         self.atomic_write(abs_path, (json.dumps(raw, ensure_ascii=False, indent=2) + "\n").encode())
         back = json.loads(abs_path.read_text(encoding="utf8"))
         if back.get("enabled") != enabled or back.get("updated_at_ms") != raw["updated_at_ms"]:
             raise OpError("钩子定义回读验证不一致")
-        return f"{hook_id} 已{'启用' if enabled else '停用'}"
+        return (f"{hook_id} 已{'启用' if enabled else '停用'} "
+                f"hooks/definitions/{hook_id}.json "
+                f"enabled={enabled_str}")
 
     def op_delete_backups(self, p):
-        backup_dir = self.home / BACKUP_DIR_REL
-        if p.get("all") is True:
-            names = sorted(os.listdir(backup_dir)) if backup_dir.is_dir() else []
-            names = [n for n in names if is_backup_name(n)]
-        else:
-            names = p.get("names")
-            if not isinstance(names, list):
-                raise OpError("delete-backups 需要 names 数组或 all=true")
-            for n in names:
-                if not is_backup_name(n):
-                    raise OpError(f"备份名不合法：{n!r}")
-        deleted, skipped_new, absent = [], [], []
+        # ONLY payload.names are ever deleted. all=true is just the
+        # server's marker that names was expanded from its snapshot
+        # at enqueue time ("clear all" then); the backup directory
+        # is never re-listed here, so backups created after enqueue
+        # (by this batch or anyone else) are not swept.
+        names = p.get("names")
+        if not isinstance(names, list):
+            raise OpError(
+                "delete-backups 需要 names 数组（all=true 时也只删 "
+                "names 展开清单，不扫描备份目录）")
+        seen = set()
+        unique_names = []
         for name in names:
-            if name in self.batch_backups:
-                skipped_new.append(name)
+            key = name if isinstance(name, str) else repr(name)
+            if key in seen:
+                continue
+            seen.add(key)
+            unique_names.append(name)
+        backup_dir = self.home / BACKUP_DIR_REL
+        # Full preflight before deleting anything: one illegal name,
+        # subdirectory, symlink, non-file or missing target rejects
+        # the whole op with every problem named — no partial
+        # deletion of the valid prefix of the list.
+        problems = []
+        if backup_dir.is_symlink() or (
+                backup_dir.exists()
+                and Path(os.path.realpath(backup_dir))
+                != self.home_real / BACKUP_DIR_REL):
+            problems.append("备份目录经符号链接指向别处")
+        targets, skipped_new = [], []
+        for name in unique_names:
+            if not is_backup_name(name):
+                problems.append(f"备份名不合法：{name!r}")
                 continue
             target = backup_dir / name
-            if not target.exists() and not target.is_symlink():
-                absent.append(name)
-                continue
-            if target.is_symlink() or not target.is_file() \
-                    or Path(os.path.realpath(target)).parent != self.home_real / BACKUP_DIR_REL:
-                raise OpError(f"备份目标异常（符号链接/非文件），未删：{name}")
+            if target.is_symlink():
+                problems.append(f"备份目标是符号链接：{name}")
+            elif not target.exists():
+                problems.append(f"备份文件不存在：{name}")
+            elif target.is_dir():
+                problems.append(f"备份目标是子目录：{name}")
+            elif not target.is_file():
+                problems.append(f"备份目标不是普通文件：{name}")
+            elif Path(os.path.realpath(target)).parent \
+                    != self.home_real / BACKUP_DIR_REL:
+                problems.append(f"备份目标指向备份目录外：{name}")
+            elif name in self.batch_backups:
+                # Created by this very batch: always kept.
+                skipped_new.append(name)
+            else:
+                targets.append(name)
+        if problems:
+            raise OpError(
+                "delete-backups 预检未通过，未删除任何备份："
+                + "；".join(problems))
+        deleted = []
+        for name in targets:
             if not self.dry_run:
-                target.unlink()
+                target = backup_dir / name
+                try:
+                    target.unlink()
+                except PermissionError as e:
+                    raise permission_op_error(f"删除备份 {name}", e)
                 if target.exists():
                     raise OpError(f"删除备份后回读仍在：{name}")
             deleted.append(name)
@@ -1253,9 +1653,10 @@ class Applier:
         else:
             note = "已删备份 0 个（no-op，无备份可删）"
         if skipped_new:
-            note += f"；保留本批新备份 {len(skipped_new)} 个： {name_list(skipped_new)}"
-        if absent:
-            note += f"；目标备份文件已不存在 {len(absent)} 个： {name_list(absent)}"
+            note += (f"；保留本批新备份 {len(skipped_new)} 个： "
+                     f"{name_list(skipped_new)}")
+        if self.dry_run and "dry-run" not in note:
+            note += "（dry-run，未写入）"
         return note
 
     def run_audit(self):
@@ -1307,16 +1708,17 @@ class Applier:
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Apply one queued write batch and print a JSON receipt. "
-                    "--batch/--token ownership is validated server-side "
-                    "(getWriteQueueBatch / receipt action, 12-minute expiry); "
-                    "this script does not verify the token against the "
-                    "server, it only requires both to be present.")
+                    "--batch + MEMORY_WRITE_QUEUE_TOKEN ownership is "
+                    "validated server-side (getWriteQueueBatch / receipt "
+                    "action, 12-minute expiry); this script does not "
+                    "verify the token against the server, it only "
+                    "requires both to be present. The token travels in "
+                    "the environment, never in argv.")
     ap.add_argument("--batch", required=True,
                     help="batch id from the dispatch (echoed in the receipt "
                          "summary; validated by the server, not here)")
-    ap.add_argument("--token", required=True,
-                    help="flush token from the dispatch (must be non-empty; "
-                         "validated by the server, not here)")
+    # No --token argument on purpose: argv is world-readable via the
+    # process list. The flush token arrives in the environment.
     ap.add_argument("--ops", default="",
                     help="ops JSON file (default: read ops JSON from stdin)")
     ap.add_argument("--dry-run", action="store_true",
@@ -1324,8 +1726,12 @@ def main(argv=None):
     ap.add_argument("--home", default=os.environ.get("MEMORY_TOOLS_HOME", ""),
                     help="home override for tests (default: real home)")
     args = ap.parse_args(argv)
-    if not args.batch or not args.token:
-        print(json.dumps({"ok": False, "summary": "缺少 --batch/--token",
+    token = os.environ.get("MEMORY_WRITE_QUEUE_TOKEN", "")
+    if not args.batch or not token:
+        print(json.dumps({"ok": False,
+                          "summary": "缺少 --batch 或环境变量 "
+                                     "MEMORY_WRITE_QUEUE_TOKEN（token "
+                                     "不进 argv，见脚本说明）",
                           "results": [], "audit": {"ran": False, "ok": None, "warnings": []}},
                          ensure_ascii=False))
         return 2

@@ -10,14 +10,19 @@ performed by the agent with the owner's consent, per GUIDE §5/§6.
 Usage: python3 tools/bootstrap.py [--home DIR] [--repo DIR]
 Exit 0 always (inventory only); missing items are listed, not errors.
 
-Update model: ordinary users have NO local clone by default. The
-deployed version is tracked by the deploy stamp
-~/workspace/memory-tools/scheme-version.json
+Update model (simplified): only "local differs from remote" is
+checked — clone HEAD vs remote main, or (no clone, the ordinary
+default) deploy-stamp commit vs remote main. The stamp is
+~/workspace/memory-tools/scheme-version.json, canonical schema
   {"version": 1, "commit": "<remote main SHA deployed from>",
    "deployedAt": "<ISO8601 time>", "source": "archive" | "clone"}
-written at deploy time (and refreshed on every update deploy);
-check_update.py compares it against remote main. A clone is
-optional (maintainer mode) and its absence is never a to-do.
+(version is the int 1; bool true is rejected). Legacy stamps
+({"version": "<SHA>", "mode": "maintainer"|"normal", ...} or
+{"commitSha": "<SHA>", ...}) are read compatibly and normalized;
+the next deploy/update rewrites the file canonically — that
+rewrite is the migration. A clone is optional and its absence is
+never a to-do. Updating happens in the main chat (space About
+card hands over a prefilled prompt), never inside the space.
 """
 import argparse
 import json
@@ -29,10 +34,43 @@ STAMP_REL = Path("workspace/memory-tools/scheme-version.json")
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
 
+def normalize_stamp(stamp):
+    """Canonical {version:1, commit, deployedAt, source} or
+    (None, why-not). Mirrors tools/check_update.py normalize_stamp
+    exactly — keep the two in sync (contract test pins both)."""
+    if not isinstance(stamp, dict):
+        return None, "not a JSON object"
+    version = stamp.get("version")
+    commit = stamp.get("commit")
+    if not isinstance(commit, str) or not _SHA_RE.match(commit):
+        commit = stamp.get("commitSha")
+        if not isinstance(commit, str) or not _SHA_RE.match(commit):
+            commit = version if isinstance(version, str) else None
+        if not isinstance(commit, str) or not _SHA_RE.match(commit):
+            return None, "commit is not a valid SHA"
+        version = 1
+    if type(version) is not int or version != 1:
+        return None, "version is not 1"
+    source = stamp.get("source")
+    if source not in ("archive", "clone"):
+        mode = stamp.get("mode")
+        if mode == "maintainer":
+            source = "clone"
+        elif mode in ("normal", "archive") or "commitSha" in stamp \
+                or isinstance(stamp.get("version"), str):
+            source = "archive"
+        else:
+            return None, 'source is not "archive"/"clone"'
+    deployed_at = stamp.get("deployedAt")
+    if not isinstance(deployed_at, str) or not deployed_at.strip():
+        return None, "deployedAt is missing"
+    return {"version": 1, "commit": commit,
+            "deployedAt": deployed_at, "source": source}, ""
+
+
 def read_stamp(home):
-    """(stamp dict, "") when home's deploy stamp is present and in
-    the documented format, else (None, why-not). Extra fields are
-    tolerated; mirrors tools/check_update.py read_stamp."""
+    """(normalized stamp dict, "") when home's deploy stamp is
+    present and in a known format, else (None, why-not)."""
     path = home / STAMP_REL
     try:
         text = path.read_text(encoding="utf-8")
@@ -44,17 +82,8 @@ def read_stamp(home):
         stamp = json.loads(text)
     except ValueError:
         return None, "not valid JSON"
-    if not isinstance(stamp, dict) or stamp.get("version") != 1:
-        return None, "version is not 1"
-    commit = stamp.get("commit")
-    if not isinstance(commit, str) or not _SHA_RE.match(commit):
-        return None, "commit is not a valid SHA"
-    if stamp.get("source") not in ("archive", "clone"):
-        return None, 'source is not "archive"/"clone"'
-    deployed_at = stamp.get("deployedAt")
-    if not isinstance(deployed_at, str) or not deployed_at.strip():
-        return None, "deployedAt is missing"
-    return stamp, ""
+    return normalize_stamp(stamp)
+
 
 HOOK_IDS = [
     "side-chat-memory-daily-cleanup",
@@ -84,6 +113,26 @@ def inventory(home, repo):
           "layered memory" in agents_text.lower()
           or "分层记忆" in agents_text,
           "按 GUIDE §2.2 粘贴核心规则（改前备份）")
+    # Template/deployment alignment (GUIDE §2.2): the three rules a
+    # deployed AGENTS.md most often misses are checked by name —
+    # layered loading, the evidence rule, and the navigation-card
+    # presentation. Missing = reported as a to-do, never auto-edited
+    # (AGENTS.md is the owner's file; merge with consent + backup).
+    agents_lower = agents_text.lower()
+    check("AGENTS.md 逐层加载规则 (layered loading)",
+          "layered loading" in agents_lower
+          or "逐层加载" in agents_text,
+          "按 GUIDE §2.2 补逐层加载/不重复索引条目（改前备份、经同意合并）")
+    check("AGENTS.md 证据规则 (evidence rule)",
+          "evidence" in agents_lower and "记好了" in agents_text
+          or "证据规矩" in agents_text or "证据规则" in agents_text,
+          "按 GUIDE §2.2 补证据规则（路径+行号+关键原句，删除给复查）")
+    check("AGENTS.md 证据导航卡片 (navigation card)",
+          "navigation card" in agents_lower
+          or "导航卡片" in agents_text,
+          "按 GUIDE §2.2 补证据流水+原生导航卡片条目"
+          "（evidence_log.py append + memory.item 卡片，开关读 "
+          "evidence-card.json）")
     check("AGENTS.md 旁聊不记忆规则 (side-chat-no-memory:v1)",
           "side-chat-no-memory:v1" in agents_text,
           "按 GUIDE §2.3 粘贴规则节（改前备份）")
@@ -129,9 +178,9 @@ def inventory(home, repo):
             "（从克隆部署则 source 为 \"clone\"）；"
             "无版本戳时更新检查只能报 needs_deploy_stamp")
     if repo is not None and (repo / ".git").exists():
-        done.append("仓库克隆存在（可选，维护者模式：更新检查走 git 祖先判定）")
+        done.append("仓库克隆存在（可选：更新检查比对本地 HEAD 与远端，不同即有更新）")
     else:
-        done.append("无本地克隆（普通用户默认：更新检查走版本戳比对，不算待办）")
+        done.append("无本地克隆（普通用户默认：更新检查比对版本戳 commit 与远端，不同即有更新，不算待办）")
     return done, todo
 
 

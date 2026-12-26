@@ -124,8 +124,10 @@ class RetentionTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name) / "home"
         self.home.mkdir()
-        self.dir = Path(self.tmp.name) / "backups"
-        self.dir.mkdir()
+        # --dir is confined to the backup directory (batch 3), so the
+        # fixture lives at the real deployed location under home.
+        self.dir = self.home / "workspace/memory-tools/backups"
+        self.dir.mkdir(parents=True)
 
     def tearDown(self):
         self.tmp.cleanup()

@@ -71,8 +71,8 @@ for deletions, show the re-check result proving no residue. Saying
 Presentation (navigation-card scheme, scripted): keep the main reply
 to the conclusion; evidence goes through the script, never
 hand-formatted. Run
-`python3 ~/workspace/memory-tools/evidence_log.py append --chat-id <this chat id> --chat-title "<this chat's title>" --request "<user's request verbatim>" --evidence "<full path:line — key sentence>"` (repeat `--evidence` per item; deletions give the re-check result; always pass `--chat-title`). It appends to the per-chat log `~/memory/evidence-<chat-id first 8>.md` with two-level titles: the file's top heading is `# 记忆证据 · <chat title>` (updated on every append, so a renamed chat syncs; omitted title keeps the existing heading, default `# 记忆证据（本对话）`), newest section on top, section title `YYYY-MM-DD HH:MM <first sentence of the request, first 20 chars>`, and prints JSON `{file, title, count}`. Then attach ONE native navigation card (`ui.create_navigation_widget`, target `memory.item`, params path = the evidence file without `~/`): title `记忆证据（N 条）`, subtitle = the section title. The card jumps straight to the real local evidence file — no snapshot lag, no new file per report (one log per chat, history kept section by section). Anchors/line jumps into a memory file are NOT supported by the client (a `#anchor` path does not even render), which is why the newest section sits on top. Do NOT use an HTML iframe foldable card (its height never shrinks back after expanding) or Markdown `<details>` (does not collapse in the Muse web client, tested). The card can be toggled in the memory space About section; before reporting evidence read `~/workspace/memory-tools/evidence-card.json` — `enabled=true` (or file missing) means append + navigation card, `enabled=false` means one-line brief evidence in the reply (still append via the script). Cleanup: the daily cleanup hook runs `evidence_log.py cleanup --days 7` script-only (expired logs deleted, zero AI); when woken for cleanup candidates, also run `evidence_log.py cleanup --keep-chat-ids <live chat ids>` so a deleted chat's evidence log is removed too. Evidence logs are inventoried read-only (`memory/evidence-*.md`, 记忆证据流水）.
-Inventory scope is editable in the space and syncs to `~/workspace/memory-tools/inventory-scope.json` (collector applies it next run). Diverged local/remote is handled from the About card (bottom of page): back up local changes, merge remote, keep local deployment changes on conflict and report, re-run check_update, write back state; never force-push or overwrite remote. GitHub updates are optional: no GitHub/clone/git still means the full scheme works (space builds from local source), only automatic update checks are off and About buttons disable with a reason; upgrades are manual downloads per GUIDE §8. Default update model is clone-less: deployment writes `~/workspace/memory-tools/scheme-version.json` (remote commit + time), update check compares it with remote main (public read-only, no account/clone), pull downloads the remote archive and incrementally deploys (back up overwritten files, report local edits first, never touch memory data, update the stamp, rebuild space) — normal users never see divergence; git flow and divergence handling are maintainer-mode only (local clone present).
+`python3 ~/workspace/memory-tools/evidence_log.py append --chat-id <this chat id> --chat-title "<this chat's title>" --request "<user's request verbatim>" --evidence "<full path:line — key sentence>"` (repeat `--evidence` per item; deletions give the re-check result; always pass `--chat-title`). It appends to the per-chat log `~/memory/evidence-<chat-id first 8>.md` with two-level titles: the file's top heading is `# 记忆证据 · <chat title>` (updated on every append, so a renamed chat syncs; omitted title keeps the existing heading, default `# 记忆证据（本对话）`), newest section on top, section title `YYYY-MM-DD HH:MM <first sentence of the request, first 20 chars>`, and prints JSON `{file, title, count}`. Then attach ONE native navigation card (`ui.create_navigation_widget`, target `memory.item`, params path = the evidence file without `~/`): title `记忆证据（N 条）`, subtitle = the section title. The card jumps straight to the real local evidence file — no snapshot lag, no new file per report (one log per chat, history kept section by section). Anchors/line jumps into a memory file are NOT supported by the client (a `#anchor` path does not even render), which is why the newest section sits on top. Do NOT use an HTML iframe foldable card (its height never shrinks back after expanding) or Markdown `<details>` (does not collapse in the Muse web client, tested). The card can be toggled in the memory space About section; before reporting evidence read `~/workspace/memory-tools/evidence-card.json` — `enabled=true` (or file missing) means append + navigation card, `enabled=false` means one-line brief evidence in the reply (still append via the script). Cleanup: the daily cleanup hook runs `evidence_log.py cleanup --days 7` script-only (expired logs deleted, zero AI); when woken for cleanup candidates, also run `evidence_log.py cleanup --keep-chat-ids <live chat ids>` so a deleted chat's evidence log is removed too. Evidence logs are inventoried read-only (`memory/evidence-*.md`, 记忆证据流水）, excluded from the side-chat cleanup scan and the restriction-copy scan; cleanup also removes stale `.evidence-*.lock` files.
+Inventory scope is editable in the space and syncs to `~/workspace/memory-tools/inventory-scope.json` (collector applies it next run; deleting a custom entry keeps a 7-day validation grace window and import filters out-of-scope entries instead of rejecting the whole snapshot; removed defaults stop being collected and stop being writable in the space, MEMORY.md excepted). **Update model (simplified, differ-only):** checks only compare whether local differs from remote — clone `HEAD`, else deploy-stamp `commit` — against remote `main` of https://github.com/jarvis000000/muse-layered-memory. Different → the About card (bottom of page) shows "update available" with local/remote versions and an "Update in main chat" button that hands a prefilled prompt to the main chat via the pending-push queue (copyable fallback). That `update-main-chat` pending-push entry is the owner's instruction: **execute it in the main chat** (re-check, back up local changes, merge or archive incremental-deploy preserving local modifications, sync deployed copies, never overwrite memory data, atomic canonical stamp rewrite, tests/audit/re-check, rollback on failure, report; no self-push — GUIDE §8), then `markPushed`; never relay it verbatim and wait. Deploy stamp canonical format: `{"version":1,"commit":"<SHA>","deployedAt":"<ISO8601>","source":"archive"|"clone"}` (strict integer version; legacy SHA-in-version / commitSha stamps read compatibly and migrate on rewrite). GitHub updates are optional: no GitHub/clone/git still means the full scheme works (space builds from local source), only automatic update checks are off; upgrades are manual downloads per GUIDE §8.
 
 ## Record / activate gate
 
@@ -121,9 +121,13 @@ missing piece as "space built, scheme not fully installed".
   keep newest 5, delete over 30 days, newest never deleted).
 - `space/tools/apply_write_queue.py` →
   `~/workspace/memory-tools/apply_write_queue.py` (write-queue flush
-  executor; dispatch chain is getWriteQueueBatch → ops to temp file →
-  `apply_write_queue.py --ops <temp file>` → saveWriteQueueResult
-  receipt. Exception: ops failing with `errorCode="permission"`
+  executor; dispatch chain is getWriteQueueBatch → ops to an mktemp
+  temp file chmod 600 → `MEMORY_WRITE_QUEUE_TOKEN=<token>
+  apply_write_queue.py --batch <id> --ops <temp file>` (token via
+  environment, never argv) → saveWriteQueueResult receipt, temp file
+  deleted after. Threat model: anyone who can run shell as the
+  owner is inside the trust boundary; queue guards stop accidents
+  and forged receipts, not a local shell user. Exception: ops failing with `errorCode="permission"`
   (root-owned L0 standing files the script cannot write) are landed
   directly with the Muse file tools — verify baseHash, back up to
   `~/workspace/memory-tools/backups/`, write, read back, receipt note
@@ -132,9 +136,9 @@ missing piece as "space built, scheme not fully installed".
 - `tools/find_duplicates.py` → `~/workspace/memory-tools/find_duplicates.py`
   (duplicate-candidate scan, script-only).
 - `tools/check_update.py` → `~/workspace/memory-tools/check_update.py`
-  (ancestor-based update verdict; always one JSON line;
-  inconclusive/needs_clone/diverged are never reported as update or
-  up-to-date; never auto-pulls).
+  (differ-only update verdict: clone HEAD or deploy-stamp commit vs
+  remote main; always one JSON line; inconclusive/needs_deploy_stamp
+  are never reported as update or up-to-date; never auto-pulls).
 - `tools/evidence_log.py` → `~/workspace/memory-tools/evidence_log.py`
   (per-chat evidence log: append newest-on-top / cleanup expired +
   deleted-chat logs / list; see Evidence rule).
@@ -163,15 +167,16 @@ Asia/Shanghai):
   warnings.
 - `memory-pending-push-watch` — every minute, reads only the
   pending-push mirror (count/ids); empty is silent zero-AI.
-- `memory-snapshot-daily` — hourly poll, formal run after 02:20:
-  collect snapshot, backup retention, hook-log rotation.
+- `memory-snapshot-daily` — hourly snapshot collect (pure script,
+  zero AI); backup retention + hook-log rotation maintenance once
+  daily after 02:20.
 - `memory-repo-update-check` — hourly poll, formal check on the first
-  poll each day; silent when up to date/inconclusive, wakes once per new
-  version to report and ask, never auto-pulls. Space About card:
-  `getAbout` read-only, `checkUpdate` check-only wake, `pullUpdate`
-  two-step confirmed and even then only wakes a change-list report —
-  pulling/merging/deploying happens only after the owner confirms the
-  list, per the guide runbook, never overwriting memory data.
+  poll each day; silent when identical/inconclusive, wakes once per new
+  remote SHA to report "update available", never auto-pulls. Space
+  About card: `getAbout` read-only, `checkUpdate` check-only wake,
+  `requestMainChatUpdate` hands the prefilled update prompt to the
+  main chat — pulling/merging/deploying happens there per GUIDE §8,
+  preserving local modifications, never overwriting memory data.
 
 A hook script file existing in the repo is not registration: verify each
 hook in the platform hook list (enabled, last/next trigger).
@@ -183,8 +188,9 @@ hook in the platform hook list (enabled, last/next trigger).
   (guard explanation + authorized hashes; cleanup reports carry counts
   and locations only, never cleaned content).
 - `~/AGENTS.md` carries the layered-memory core rules (index-only
-  `MEMORY.md`, topic-first writes, duplicate/conflict gate, evidence
-  rule) and the side-chat no-memory section with the literal marker
+  `MEMORY.md`, layered loading/no duplicate indexing, topic-first
+  writes, duplicate/conflict gate, evidence rule + evidence-log
+  navigation card) and the side-chat no-memory section with the literal marker
   `side-chat-no-memory:v1` (the cleanup hook checks for it; missing
   marker wakes as rule_missing).
 - Space slug placeholder `<your-space-slug>` substituted with the real
@@ -200,17 +206,18 @@ hook in the platform hook list (enabled, last/next trigger).
   `check_update.py` prints one JSON line with a truthful verdict.
 - Snapshot: FIRST manual sync after building the space updates the
   snapshot time with real file counts (`getOverview` matches logs) —
-  the space sandbox cannot read home, so zero-AI import is currently
-  infeasible and the daily wake-to-push fallback is the expected path
-  (one short task/day); simulated import failure shows `refreshError`
-  and a fallback collect task (auto and manual modes are never
-  silent).
+  zero-AI import runs through the privileged channel (whitelisted
+  snapshot path, contentHash-incremental); simulated import failure
+  shows `refreshError` and a fallback collect task (auto and manual
+  modes are never silent).
 - Write-queue chain: save a file, leave the space, and verify dispatch
   ran getWriteQueueBatch → temp file → `apply_write_queue.py --ops` →
   receipt whose note contains `backups/<name>.bak`; new or
   restored-deleted files carry the 新建 marker (base = does not exist);
   no-ops say so explicitly; ops stranded over 2 minutes flush from
-  polling and daily auto refresh force-flushes; timeouts are uniformly
+  polling (refreshMemory mode=auto force-flushes only when an
+  external scheduled caller invokes it — none by default); timeouts
+  are uniformly
   12 minutes. Also land one L0 protected file (e.g. `~/TOOLS.md`)
   through the file-tool fallback and verify the real file changed,
   the backup exists, and the queue returned to zero.
@@ -222,7 +229,7 @@ hook in the platform hook list (enabled, last/next trigger).
 Editable scope, everywhere: memory text is editable; executable scripts
 are read-only display in the space and cannot be saved there — script
 changes go through the host/ops channel. Times are stored in UTC and
-displayed in Asia/Shanghai; hook formal times (00:30 / 01:10 / 02:20 /
-first daily poll) are Asia/Shanghai wall clock.
+displayed in Asia/Shanghai; hook formal times (00:30 / 01:10 / hourly snapshot collect
+with maintenance after 02:20 / first daily poll) are Asia/Shanghai wall clock.
 
-Freshness (latest on open): snapshot hook collects hourly (pure script, zero AI; retention/log rotation still daily after 02:20); pending-push watch fingerprints memory files every minute — no change stays silent zero-AI, a change >5 minutes after the last pre-push wakes Muse once to collect+push (throttled/coalesced); opening the space auto-syncs a snapshot older than 30 minutes (zero-AI import first, wake-push fallback under isolation, no repeat within the window) with an in-page syncing notice and hot update. Cost: zero AI when nothing changed; one short wake per change burst.
+Freshness (latest on open): snapshot hook collects hourly (pure script, zero AI; retention/log rotation still daily after 02:20); pending-push watch fingerprints memory files every minute — no change stays silent zero-AI, a change >5 minutes after the last pre-push wakes Muse once to collect+push (throttled/coalesced); opening the space auto-syncs a snapshot older than 30 minutes (zero-AI privileged-channel import first, wake-push fallback on failure, no repeat within the window) with an in-page syncing notice and hot update. Cost: zero AI when nothing changed; one short wake per change burst.

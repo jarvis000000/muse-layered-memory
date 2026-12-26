@@ -197,12 +197,12 @@ class ArchiveCheckTest(unittest.TestCase):
         clone = Path(self.tmp.name) / "clone"
         (clone / ".git").mkdir(parents=True)
         def run(cmd, **kwargs):
+            # Simplified model: HEAD vs fresh ls-remote, no fetch,
+            # no ancestry check.
             if cmd[1:3] == ["rev-parse", "HEAD"]:
                 return FakeProc(0, LOCAL_SHA + "\n")
-            if cmd[1] == "fetch":
-                return FakeProc(0)
-            if cmd[1:3] == ["rev-parse", "origin/main"]:
-                return FakeProc(0, LOCAL_SHA + "\n")
+            if cmd[1] == "ls-remote":
+                return FakeProc(0, LOCAL_SHA + "\trefs/heads/main\n")
             raise AssertionError(cmd)
         with mock.patch.object(check_update.subprocess, "run", run):
             out = check_update.check(clone, stamp_path=self.stamp)
@@ -220,7 +220,10 @@ class BootstrapStampTest(unittest.TestCase):
         (home / "memory" / "topics").mkdir(parents=True)
         (home / "MEMORY.md").write_text("# index\n", encoding="utf-8")
         (home / "AGENTS.md").write_text(
-            "layered memory 分层记忆\nside-chat-no-memory:v1\n",
+            "layered memory 分层记忆\nLayered loading\n"
+            "reports must give evidence 记好了\n"
+            "attach a navigation card\n"
+            "side-chat-no-memory:v1\n",
             encoding="utf-8")
         skill = home / "workspace/custom-skills/memory-management"
         skill.mkdir(parents=True)
@@ -260,7 +263,7 @@ class BootstrapStampTest(unittest.TestCase):
         done, todo = bootstrap.inventory(self.home, repo)
         self.assertEqual(len(todo), 1, todo)
         self.assertIn("scheme-version.json", todo[0])
-        self.assertTrue(any("维护者模式" in item for item in done), done)
+        self.assertTrue(any("仓库克隆存在" in item for item in done), done)
 
 
 if __name__ == "__main__":

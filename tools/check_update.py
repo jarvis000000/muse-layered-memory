@@ -1,49 +1,42 @@
 #!/usr/bin/env python3
 """检查 muse-layered-memory 方案是否有新版本。纯脚本零 AI。
 
-普通用户默认无本地克隆（archive 模式）：部署时在
-~/workspace/memory-tools/scheme-version.json 写版本戳
+简化模型（唯一口径）：只比对「本地与远端是否不同」，不同 = 有更新。
+  - 有本地克隆：本地 HEAD 与远端 main SHA 比对；
+  - 无本地克隆（普通用户默认）：版本戳 commit 与远端 main SHA 比对。
+本地领先、已合并、分叉都不再单独判定——只要不同就报有更新，由用户
+在空间「关于」卡片点「去主聊天更新」，把预填提示词转交主聊天，由
+Muse 在主聊天拉取/合并并增量部署（备份本地改动、保证本地修改
+不变地引入新内容、不覆盖记忆数据）。本脚本绝不拉取/部署。
+
+版本戳（跨端唯一 schema，脚本/空间派发/指南同字段）：
+~/workspace/memory-tools/scheme-version.json
   {"version": 1, "commit": "<部署来源的远端 main SHA>",
    "deployedAt": "<ISO8601 时间>", "source": "archive" | "clone"}
-本脚本读版本戳 commit 与远端 main SHA 比对：相等无更新、不等
-update_available（普通模式永不 diverged——没有本地历史可分叉，
-不等一律按「有新版可部署」处理，由调用方唤醒用户确认后按 GUIDE
-增量部署，绝不自动覆盖）。远端 SHA 用 git ls-remote 查；无 git 时
+version 必须是整数 1（布尔 true 不是 1，严格拒绝）。旧格式兼容读取：
+{"version": "<SHA>", "deployedAt": ..., "mode": "maintainer"|"normal"}
+与 {"repo": ..., "version": ..., "commitSha": "<SHA>", ...} 都会被
+归一化为上表（mode=maintainer -> source="clone"，其余 "archive"）；
+下一次部署/更新时按新 schema 原子重写即完成迁移，无需手动改。
+无版本戳且无克隆：needs_deploy_stamp=true 的明确状态（部署漏写戳），
+不误报更新、也不要求克隆。远端 SHA 用 git ls-remote 查；无 git 时
 退到 GitHub API https 只读查询（公开仓库无需账号）。
-无版本戳且无克隆：inconclusive=true + needs_deploy_stamp=true 的
-明确状态（部署时漏写版本戳），不误报 update、也不要求克隆。
-
-维护者模式（clone）：本地克隆存在时走 git 祖先判定——fetch 后看
-远端 main 是否已是本地 HEAD 的祖先，是则无更新（本地领先/已合并
-远端都不算更新，避免连接器推送后本地克隆未同步的误报）；远端
-不是祖先才报 update_available。本地与远端互不为祖先时
-diverged=true（且 update_available=true，由调用方唤醒确认，绝不
-自动 pull）。推送后必须同步本地克隆（fetch+merge origin/main）
-并复跑本脚本确认无误报。
 
 用法: check_update.py [本地克隆路径]
 未给路径时默认克隆路径读环境变量 MEMORY_REPO_DIR,
-未设置则 ~/workspace/muse-layered-memory（不存在即 archive 模式）。
+未设置则 ~/workspace/muse-layered-memory（不存在即无克隆模式）。
 版本戳路径默认 ~/workspace/memory-tools/scheme-version.json,
 可用环境变量 MEMORY_SCHEME_VERSION_FILE 覆盖（测试/特殊部署）。
 输出单行 JSON: {local, remote, update_available, diverged,
   clone_exists, needs_clone, needs_deploy_stamp, inconclusive,
-  mode, status, error}
-  mode: "archive"（无克隆，版本戳比对）| "clone"（维护者）
-  status: "up_to_date" | "update_available" | "diverged" |
+  mode, status, stamp, error}
+  mode: "archive"（无克隆，版本戳比对）| "clone"（有克隆，HEAD 比对）
+  status: "up_to_date" | "update_available" |
           "needs_deploy_stamp" | "inconclusive"
-  needs_clone: 兼容旧调用方保留，恒 false（普通用户无需克隆）。
-健壮性口径:
-  - git 缺失/超时/网络失败/任何异常都不 traceback, 输出
-    inconclusive=true 的 JSON 且 update_available=false;
-  - clone 模式 fetch 失败时不读可能过期的 origin/main 误判: 只用
-    ls-remote 的新鲜远端 SHA 与本地比对, 相同才算无更新,
-    不同/拿不到都 inconclusive;
-  - merge-base --is-ancestor 返回 1 才是"非祖先", 其它返回码/异常是
-    检查错误 -> inconclusive, 不报 update;
-  - 版本戳缺失/损坏/字段不合格式 -> needs_deploy_stamp, 不猜版本。
-拉取/部署更新不在本脚本内自动执行: 由 Muse 在用户确认后按 GUIDE
-增量部署(备份本地改动, 不覆盖用户记忆数据), 部署完成更新版本戳。
+  stamp: 归一化版本戳 {version,commit,deployedAt,source} 或 null
+  diverged / needs_clone: 兼容旧调用方保留，恒 false。
+健壮性: git 缺失/超时/网络失败/任何异常都不 traceback，输出
+inconclusive=true 的 JSON 且 update_available=false。
 """
 import json
 import os
@@ -153,9 +146,52 @@ def remote_main():
     return None, err
 
 
+def normalize_stamp(stamp):
+    """Canonical stamp {version:1, commit, deployedAt, source} from a
+    parsed stamp dict, or (None, error). Legacy shapes are read
+    compatibly and normalized (the next deploy rewrites the file in
+    canonical form — that rewrite is the migration):
+      {"version": "<SHA>", "deployedAt": ..., "mode": "maintainer"}
+      {"repo": ..., "version": ..., "commitSha": "<SHA>", ...}
+    Canonical version must be the int 1: bool True == 1 in Python,
+    so a plain != check would wave {"version": true} through."""
+    if not isinstance(stamp, dict):
+        return None, "deploy stamp is not a JSON object"
+    version = stamp.get("version")
+    commit = stamp.get("commit")
+    if not isinstance(commit, str) or not _SHA_RE.match(commit):
+        # Legacy: commitSha field, or the SHA carried in version.
+        commit = stamp.get("commitSha")
+        if not isinstance(commit, str) or not _SHA_RE.match(commit):
+            commit = version if isinstance(version, str) else None
+        if not isinstance(commit, str) or not _SHA_RE.match(commit):
+            return None, "deploy stamp commit is not a valid SHA"
+        # Legacy stamps carry no schema version; canonical ones must
+        # be exactly int 1 (checked below when commit came from the
+        # canonical field).
+        version = 1
+    if type(version) is not int or version != 1:
+        return None, "deploy stamp version is not 1"
+    source = stamp.get("source")
+    if source not in ("archive", "clone"):
+        mode = stamp.get("mode")
+        if mode == "maintainer":
+            source = "clone"
+        elif mode in ("normal", "archive") or "commitSha" in stamp \
+                or isinstance(stamp.get("version"), str):
+            source = "archive"
+        else:
+            return None, 'deploy stamp source is not "archive"/"clone"'
+    deployed_at = stamp.get("deployedAt")
+    if not isinstance(deployed_at, str) or not deployed_at.strip():
+        return None, "deploy stamp deployedAt is missing"
+    return {"version": 1, "commit": commit,
+            "deployedAt": deployed_at, "source": source}, ""
+
+
 def read_stamp(stamp_path):
-    """Parsed deploy stamp dict, or (None, error) when missing or
-    not in the documented format. Extra fields are tolerated."""
+    """Normalized deploy stamp dict, or (None, error) when missing
+    or not in a known format. Extra fields are tolerated."""
     try:
         text = stamp_path.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -166,19 +202,7 @@ def read_stamp(stamp_path):
         stamp = json.loads(text)
     except ValueError:
         return None, f"deploy stamp is not valid JSON: {stamp_path}"
-    if not isinstance(stamp, dict):
-        return None, "deploy stamp is not a JSON object"
-    if stamp.get("version") != 1:
-        return None, "deploy stamp version is not 1"
-    commit = stamp.get("commit")
-    if not isinstance(commit, str) or not _SHA_RE.match(commit):
-        return None, "deploy stamp commit is not a valid SHA"
-    if stamp.get("source") not in ("archive", "clone"):
-        return None, 'deploy stamp source is not "archive"/"clone"'
-    deployed_at = stamp.get("deployedAt")
-    if not isinstance(deployed_at, str) or not deployed_at.strip():
-        return None, "deploy stamp deployedAt is missing"
-    return stamp, ""
+    return normalize_stamp(stamp)
 
 
 def sha_equal(a, b):
@@ -189,19 +213,6 @@ def sha_equal(a, b):
         return True
     short, long = (a, b) if len(a) < len(b) else (b, a)
     return len(short) >= 7 and long.startswith(short)
-
-
-def is_ancestor(a, b, cwd):
-    """True/False for ancestor relation, None when the check itself
-    failed (merge-base exit 1 = not an ancestor; anything else is an
-    error, e.g. a missing object, and must not be read as a verdict)."""
-    rc, _out, _err = git_run(
-        ["merge-base", "--is-ancestor", a, b], cwd=cwd, timeout=30)
-    if rc == 0:
-        return True
-    if rc == 1:
-        return False
-    return None
 
 
 def _base_result(mode):
@@ -217,6 +228,7 @@ def _base_result(mode):
         "inconclusive": False,
         "mode": mode,
         "status": "up_to_date",
+        "stamp": None,
         "error": "",
     }
 
@@ -241,6 +253,7 @@ def _check_archive(stamp_path):
             "(see check_update.py docstring)")
         return result
     result["local"] = stamp["commit"]
+    result["stamp"] = stamp
     if remote is None:
         result["inconclusive"] = True
         result["status"] = "inconclusive"
@@ -250,13 +263,18 @@ def _check_archive(stamp_path):
         return result
     result["update_available"] = True
     result["status"] = "update_available"
-    # diverged stays False: no local history in archive mode.
+    # diverged stays False: difference is the only verdict.
     return result
 
 
-def _check_clone(clone):
-    """Maintainer mode: existing git ancestry verdict."""
+def _check_clone(clone, stamp_path=None):
+    """Clone mode: local HEAD vs fresh remote main SHA. Different
+    means update available — local ahead / diverged included; the
+    main-chat update flow merges and preserves local changes."""
     result = _base_result("clone")
+    if stamp_path is not None:
+        stamp, _err = read_stamp(stamp_path)
+        result["stamp"] = stamp
     rc, local, err = git_run(["rev-parse", "HEAD"], cwd=clone, timeout=30)
     if rc != 0 or not local:
         result["inconclusive"] = True
@@ -264,62 +282,24 @@ def _check_clone(clone):
         result["error"] = f"cannot read local HEAD: {err or 'empty rev-parse'}"
         return result
     result["local"] = local
-
-    rc, _out, err = git_run(["fetch", "--quiet", "origin", "main"],
-                            cwd=clone, timeout=60)
-    if rc != 0:
-        # Do not trust a stale origin/main after a failed fetch. The
-        # only conclusive verdict available is a fresh ls-remote SHA
-        # equal to local HEAD; anything else is inconclusive today.
-        remote, ls_err = ls_remote_main()
-        result["remote"] = remote
-        if remote is not None and remote == local:
-            return result
-        result["inconclusive"] = True
-        result["status"] = "inconclusive"
-        result["error"] = (
-            f"git fetch failed ({err or 'unknown error'}); "
-            + (f"ls-remote also failed ({ls_err})" if remote is None
-               else "remote differs from local but ancestry is unverifiable")
-        )
-        return result
-
-    rc, remote, err = git_run(["rev-parse", "origin/main"], cwd=clone,
-                              timeout=30)
-    if rc != 0 or not remote:
-        result["inconclusive"] = True
-        result["status"] = "inconclusive"
-        result["error"] = f"cannot read origin/main after fetch: {err}"
-        return result
+    remote, remote_err = remote_main()
     result["remote"] = remote
-    if local == remote:
-        return result
-
-    remote_is_ancestor = is_ancestor(remote, local, clone)
-    if remote_is_ancestor is None:
+    if remote is None:
         result["inconclusive"] = True
         result["status"] = "inconclusive"
-        result["error"] = "merge-base --is-ancestor (remote, local) failed"
+        result["error"] = f"cannot reach remote main: {remote_err}"
         return result
-    if remote_is_ancestor:
-        return result  # local is ahead / already merged: no update
-
-    local_is_ancestor = is_ancestor(local, remote, clone)
-    if local_is_ancestor is None:
-        result["inconclusive"] = True
-        result["status"] = "inconclusive"
-        result["error"] = "merge-base --is-ancestor (local, remote) failed"
+    if sha_equal(local, remote):
         return result
     result["update_available"] = True
-    result["diverged"] = not local_is_ancestor
-    result["status"] = "diverged" if result["diverged"] \
-        else "update_available"
+    result["status"] = "update_available"
     return result
 
 
 def check(clone, stamp_path=None):
     if (clone / ".git").exists():
-        return _check_clone(clone)
+        return _check_clone(
+            clone, DEFAULT_STAMP if stamp_path is None else stamp_path)
     return _check_archive(
         DEFAULT_STAMP if stamp_path is None else stamp_path)
 

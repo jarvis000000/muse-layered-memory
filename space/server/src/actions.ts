@@ -6,10 +6,11 @@ import {
   effectiveInventoryScope,
   hasTimestampedBackupNote,
   isAllowedBackupName,
-  isAllowedSnapshotBackup,
   isL0Path,
   isReadonlyScriptPath,
+  isRemovedDefaultPath,
   normalizeManagedPath,
+  partitionSnapshotEntries,
   validateInventoryScopeEdit,
   type CustomScopeEntry,
   type EffectiveScopeEntry,
@@ -126,8 +127,7 @@ const KIND_LABELS: Record<string, string> = {
   repush: "补推主聊天",
   writeback: "统一落盘（写队列）",
   "update-check": "检查方案更新",
-  "update-pull": "拉取更新（先报告清单）",
-  "update-resolve-divergence": "处理仓库分叉",
+  "update-main-chat": "去主聊天更新",
 };
 
 function fmtTime(d: Date | null): string {
@@ -327,41 +327,72 @@ const EMPTY_OVERVIEW: z.infer<typeof overviewResponse> = {
   error: "",
 };
 
+/** Grace window for a just-deleted custom盘点 entry: it stays in
+    the VALIDATION scope this long so the stored snapshot and any
+    in-flight collector snapshot carrying its files keep importing
+    and displaying, instead of the whole snapshot going invalid the
+    moment the owner deletes the entry. It is NOT synced to the
+    collector (collection drops the files on the next run) and
+    after the window import simply filters the entries out. */
+const RETIRED_CUSTOM_WINDOW_MS = 7 * 24 * 3600_000;
+
 /** Effective inventory scope from app_state (inventory_scope):
-    defaults minus removedDefaults plus the owner's custom additions.
+    defaults minus removedDefaults plus the owner's custom additions
+    (plus retired customs inside the grace window, validation only).
     Every path validation below (snapshot import, incremental import,
     backup sourcePath, readFile/saveFile/…) passes this list to
     pathPolicy so custom-added .md paths the collector now emits are
     accepted instead of rejecting the whole snapshot; removedDefaults
-    never shrink validation (a just-removed default file still
-    imports, then disappears from the next collection). */
+    never shrink import validation (a just-removed default file still
+    imports, then disappears from the next collection) but DO shrink
+    writability (removedDefaultWriteError, matching apply script). */
 async function loadEffectiveScopeEntries(
   ctx: Ctx,
 ): Promise<EffectiveScopeEntry[]> {
   const state = await loadInventoryScopeState(ctx);
-  return effectiveInventoryScope(state.added, state.removedDefaults);
+  const entries = effectiveInventoryScope(state.added, state.removedDefaults);
+  const now = Date.now();
+  const addedKeys = new Set(state.added.map((e) => `${e.kind}:${e.path}`));
+  for (const r of state.retiredCustom) {
+    if (now - r.removedAtMs > RETIRED_CUSTOM_WINDOW_MS) continue;
+    if (addedKeys.has(`${r.kind}:${r.path}`)) continue;
+    entries.push({
+      path: r.path,
+      kind: r.kind,
+      source: "custom",
+      label: "自定义（删除保留窗口）",
+      readonly: false,
+    });
+  }
+  return entries;
 }
 
-/** Snapshot schema for one effective scope. File paths must be
-    canonical "~/<rel>" inside the managed inventory (pathPolicy:
-    static list + custom-added .md files/dirs from `scopeEntries`),
-    and backup sourcePaths likewise. Anything else rejects the whole
-    snapshot and names the offending path — presence in a snapshot
-    never makes an out-of-inventory path acceptable (1.2). */
-function makeSnapshotSchema(scopeEntries: EffectiveScopeEntry[]) {
-  const managedPathSchema = z.string().superRefine((path, ctx) => {
-    if (normalizeManagedPath(path, scopeEntries) !== path) {
-      ctx.addIssue({
-        code: "custom",
-        message: `非法快照文件路径（不在记忆管理范围内）：${path}`,
-      });
-    }
-  });
+/** Writability gate for removed defaults: collection (collector)
+    and queue-apply (apply_write_queue.py) both drop removed
+    defaults, so the server refuses save/delete/delete-lines for
+    them too — both sides agree instead of queueing an edit the
+    apply script will reject. MEMORY.md is always excepted. */
+async function removedDefaultWriteError(
+  ctx: Ctx,
+  path: string,
+): Promise<string> {
+  const state = await loadInventoryScopeState(ctx);
+  return isRemovedDefaultPath(path, state.removedDefaults)
+    ? `该文件已从盘点范围移除（默认范围删除），不再采集也不可在空间编辑：${path}；如需编辑，先在「盘点范围」恢复该默认条目。`
+    : "";
+}
+
+/** Snapshot schema (structural). Path inventory is NOT enforced
+    here: validateSnapshotData filters out-of-inventory entries
+    instead of rejecting the whole snapshot, so deleting a custom
+    盘点 entry (or a stale collector file) can never invalidate
+    everything else. Structural damage still rejects. */
+function makeSnapshotSchema() {
   return z.object({
   files: z
     .array(
       fileOut.extend({
-        path: managedPathSchema,
+        path: z.string().min(1).max(300),
         content: z.string().max(1_000_000),
       }),
     )
@@ -379,24 +410,7 @@ function makeSnapshotSchema(scopeEntries: EffectiveScopeEntry[]) {
   // Older snapshots predate backup management; default keeps them valid
   // until the next sync pushes the real backup list.
   backups: z
-    .array(
-      backupOut
-        .extend({ content: z.string().max(400_000) })
-        .superRefine((backup, ctx) => {
-          if (
-            !isAllowedSnapshotBackup(
-              backup.name,
-              backup.sourcePath,
-              scopeEntries,
-            )
-          ) {
-            ctx.addIssue({
-              code: "custom",
-              message: `非法快照备份条目：${backup.name}（源路径 ${backup.sourcePath || "(空)"}）`,
-            });
-          }
-        }),
-    )
+    .array(backupOut.extend({ content: z.string().max(400_000) }))
     .max(1000)
     .default([]),
   backupDir: z.string().max(200).default(BACKUP_DIR),
@@ -404,6 +418,41 @@ function makeSnapshotSchema(scopeEntries: EffectiveScopeEntry[]) {
   });
 }
 type Snapshot = z.infer<ReturnType<typeof makeSnapshotSchema>>;
+
+/** Parse + inventory-filter a snapshot candidate. Out-of-scope
+    files/backups are dropped and counted (reported by callers,
+    never silent); the snapshot is rejected only when it is
+    structurally invalid or nothing inventoried remains. */
+function validateSnapshotData(
+  data: unknown,
+  scopeEntries: EffectiveScopeEntry[],
+): { ok: true; snapshot: Snapshot; dropped: number } | { ok: false; error: string } {
+  const parsed = makeSnapshotSchema().safeParse(data);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      error: parsed.error.issues[0]?.message ?? "格式错误",
+    };
+  }
+  const part = partitionSnapshotEntries(
+    parsed.data.files,
+    parsed.data.backups,
+    scopeEntries,
+  );
+  if (part.files.length === 0) {
+    return { ok: false, error: "快照文件全部不在记忆管理范围内" };
+  }
+  parsed.data.files = part.files;
+  parsed.data.backups = part.backups;
+  for (const f of parsed.data.files) {
+    if (isReadonlyScriptPath(f.path)) f.readonly = true;
+  }
+  return {
+    ok: true,
+    snapshot: parsed.data,
+    dropped: part.droppedFiles.length + part.droppedBackups.length,
+  };
+}
 
 async function loadSnapshotRow(
   ctx: Ctx,
@@ -420,16 +469,12 @@ async function loadSnapshotRow(
     // snapshot carrying custom-added files must stay loadable, and
     // removedDefaults must not make it unloadable either.
     const scopeEntries = await loadEffectiveScopeEntries(ctx);
-    const parsed = makeSnapshotSchema(scopeEntries).safeParse(
+    const validated = validateSnapshotData(
       JSON.parse(row.stateJson),
+      scopeEntries,
     );
-    if (!parsed.success) return { snapshot: null, stateJson: row.stateJson };
-    // Execution-class scripts are readonly regardless of what an older
-    // snapshot/collector recorded (1.3 A).
-    for (const f of parsed.data.files) {
-      if (isReadonlyScriptPath(f.path)) f.readonly = true;
-    }
-    return { snapshot: parsed.data, stateJson: row.stateJson };
+    if (!validated.ok) return { snapshot: null, stateJson: row.stateJson };
+    return { snapshot: validated.snapshot, stateJson: row.stateJson };
   } catch {
     return { snapshot: null, stateJson: row.stateJson };
   }
@@ -543,7 +588,7 @@ const COLLECTED_SNAPSHOT = "~/workspace/memory-tools/memory-snapshot.json";
 
 function snapshotPushInstruction(token: string): string {
   return [
-    `最后刷新空间快照：优先用纯脚本钩子每日采集的 ${COLLECTED_SNAPSHOT}（检查其 capturedAt 在 26 小时内且 files 非空即可直接用，不要重复采集）；该文件不存在/过期/为空时才运行 python3 ${COLLECTOR} > /tmp/memory-snapshot.json 重新采集（脚本读不到 ~/MEMORY.md 时会报错退出，不要推送空数据）。`,
+    `最后刷新空间快照：优先用纯脚本钩子每小时采集的 ${COLLECTED_SNAPSHOT}（检查其 capturedAt 在 26 小时内且 files 非空即可直接用，不要重复采集）；该文件不存在/过期/为空时才运行 python3 ${COLLECTOR} > /tmp/memory-snapshot.json 重新采集（脚本读不到 ~/MEMORY.md 时会报错退出，不要推送空数据）。`,
     `然后调用 saveSnapshot 动作，参数 stateBase64 传 {"$file": "<快照文件路径>"}、token 传 ${token}。服务端按 contentHash 增量合并：未变化文件保留已存内容；尚未落盘的写队列操作会叠加在快照上显示（不要重复执行队列里的写入），打开着的页面会原地热合并新快照、不刷新。`,
     "saveSnapshot 返回 ok=false 时不要声称刷新成功，在结果摘要里写明失败原因。",
   ].join("");
@@ -593,6 +638,73 @@ const PAGE_ACTIVE_MS = 90_000;
 async function sha256Hex(text: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   return [...new Uint8Array(digest)].map((n) => n.toString(16).padStart(2, "0")).join("");
+}
+
+/* delete-lines guards (delete-data P0): every queued stage carries
+   baseHash (sha256 of the file content the selection was made
+   against) + afterHash (content after this stage's deletions), and
+   every item a contextHash over [prev raw line, trimmed target,
+   next non-subordinate raw line]. apply_write_queue.py verifies
+   all three before deleting, so a changed file is a conflict and
+   a retry after a successful delete recognizes the already-deleted
+   state (prev/next now adjacent) instead of deleting a second
+   identical line. Framing must stay byte-identical with
+   delete_lines_context_hash in apply_write_queue.py: null -> "-1:",
+   else "<utf8 byte length>:" + utf8 bytes, parts concatenated. */
+type DeleteLinesStageItem = {
+  hash: string;
+  path: string;
+  line: number;
+  text: string;
+  contextHash: string;
+};
+type DeleteLinesStage = {
+  path: string;
+  baseHash: string;
+  afterHash: string;
+  items: DeleteLinesStageItem[];
+};
+
+const SUBORDINATE_LINE_RE = /^\s+(quote|claim|sources?|原文|来源)\s*[:：]/i;
+
+async function deleteLinesContextHash(
+  prevLine: string | null,
+  targetText: string,
+  nextLine: string | null,
+): Promise<string> {
+  const encoder = new TextEncoder();
+  const chunks: Uint8Array[] = [];
+  for (const part of [prevLine, targetText, nextLine]) {
+    if (part === null) {
+      chunks.push(encoder.encode("-1:"));
+    } else {
+      const raw = encoder.encode(part);
+      chunks.push(encoder.encode(`${raw.length}:`), raw);
+    }
+  }
+  const framed = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+  let offset = 0;
+  for (const chunk of chunks) {
+    framed.set(chunk, offset);
+    offset += chunk.length;
+  }
+  const digest = await crypto.subtle.digest("SHA-256", framed);
+  return [...new Uint8Array(digest)].map((n) => n.toString(16).padStart(2, "0")).join("");
+}
+
+/** Context hash of the occurrence at lines[idx]: prev raw line,
+    trimmed target text, next line that is not a subordinate
+    quote/claim/sources line of this entry. */
+async function deleteLinesContextHashAt(
+  lines: string[],
+  idx: number,
+  targetText: string,
+): Promise<string> {
+  const prevLine = idx > 0 ? (lines[idx - 1] ?? "") : null;
+  let j = idx + 1;
+  while (j < lines.length && SUBORDINATE_LINE_RE.test(lines[j] ?? "")) j += 1;
+  const nextLine = j < lines.length ? (lines[j] ?? "") : null;
+  return deleteLinesContextHash(prevLine, targetText.trim(), nextLine);
 }
 
 async function appStateGet(ctx: Ctx, key: string): Promise<string> {
@@ -888,8 +1000,9 @@ function writeFlushMessage(
   // JSON receipt. The script does NOT fetch ops itself (it has no
   // space access); batch/token ownership is validated server-side by
   // getWriteQueueBatch / saveWriteQueueResult — the script's
-  // --batch/--token arguments are only receipt identifiers echoed
-  // into its summary. Per-op judgment (backup, conflict checks,
+  // --batch argument and MEMORY_WRITE_QUEUE_TOKEN environment
+  // variable (never argv: the process list is world-readable) are
+  // only receipt identifiers. Per-op judgment (backup, conflict checks,
   // atomic writes, audit) lives in the script. Sole exception: ops
   // the script fails with errorCode="permission" (EPERM/EACCES on
   // root-owned L0 standing files such as ~/TOOLS.md, which only the
@@ -900,10 +1013,10 @@ function writeFlushMessage(
   return [
     `「记忆管理」空间有 ${ops.length} 项写操作需要落盘到用户真实 home。不要给用户发聊天消息，不要询问用户。严格按三步机械执行，不要逐条判断内容：`,
     `第一步（取数）：调用 getWriteQueueBatch 动作，参数 batchId=${batchId}、token=${token}，取回本批 ops 数组（opId/kind/summary/payloadJson）。归属校验在服务端：batchId+token 必须与本批 flushing 操作匹配且未超 12 分钟，否则服务端拒绝取数。`,
-    `第二步（喂脚本落盘）：把第一步返回的 ops JSON 原样写入临时文件 /tmp/memory-write-queue-${batchId}.json（内容为 {"ops": [...]} 或 ops 数组本身），再运行：python3 ~/workspace/memory-tools/apply_write_queue.py --batch ${batchId} --token ${token} --ops /tmp/memory-write-queue-${batchId}.json。脚本不自己取数，只读 --ops 文件；--batch/--token 只是回执标识（写进脚本 summary），不做归属校验。不要自行解析/增删 ops，不要逐条手动执行。临时文件用完必须删除：脚本运行结束（无论成功、失败还是走第二步半兜底）后立即 rm -f /tmp/memory-write-queue-${batchId}.json，不要把 ops 内容（可能含文件全文）留在 /tmp；删除失败要在回执 summary 里如实说明。`,
-    "第二步半（受保护文件兜底，仅限权限失败项）：脚本回执中 ok=false 且 errorCode=\"permission\"（或 error 含 Operation not permitted / EPERM / EACCES）的 save-file/delete-lines/delete-file 项，是 L0 常驻等受保护文件（AGENTS/MEMORY/TOOLS/IDENTITY/USER/SOUL 等 root 所有、脚本写不进去）——这类直接用你的文件工具（muse.write/muse.edit/muse.read 等）落盘，不要绕：①先核对当前文件 hash 与该 op 的 baseHash 一致（或当前内容已是目标内容则按 no-op 回执），不一致即冲突、不得强写、保持失败回执；②把原文件备份到 ~/workspace/memory-tools/backups/，备份名用「<相对路径，/ 换成 __>.<YYYYMMDD-HHMMSS-ffffff>.pre-edit.bak」（delete-file 用 .pre-delete.bak；cp 可读即可，备份失败就不要写）；③用文件工具写目标内容（save-file 写 payload 的 content；delete-lines 只删 items 指定处数；delete-file 删除文件）；④回读验证内容/hash 与目标一致；⑤该项回执改 ok=true，note 必须含 backups/<相对路径，/ 换成 __>.<YYYYMMDD-HHMMSS-ffffff>.pre-edit.bak（delete-file 用 .pre-delete.bak；服务端对 L0 文件强制校验该时间戳备份名格式与源文件对应，写 backups/随便一个名字.bak 会被标失败保留重试；新建文件无原文件可备份时 note 含「新建」并说明原文件已不存在，no-op 时明说已是目标内容/文件已不存在/无匹配行）。errorCode=\"conflict\" 或其他失败一律不兜底、保持失败。兜底改动了记忆文件时补跑 python3 ~/workspace/memory-tools/memory_audit.py 并把结果并入回执 audit。",
+    `第二步（喂脚本落盘）：先用 mktemp 建临时文件并 chmod 600（ops 可能含文件全文，绝不写进可预测路径或宽权限文件）：OPS_FILE=$(mktemp /tmp/memory-write-queue-XXXXXX.json) && chmod 600 "$OPS_FILE"，把第一步返回的 ops JSON 原样写入 "$OPS_FILE"（内容为 {"ops": [...]} 或 ops 数组本身），再运行：MEMORY_WRITE_QUEUE_TOKEN=${token} python3 ~/workspace/memory-tools/apply_write_queue.py --batch ${batchId} --ops "$OPS_FILE"（token 只走环境变量、绝不进 argv，进程列表任何人可读；脚本不自己取数，只读 --ops 文件；--batch 与 token 只是回执标识，不做归属校验）。不要自行解析/增删 ops，不要逐条手动执行。临时文件用完必须删除：脚本运行结束（无论成功、失败还是走第二步半兜底）后立即 rm -f "$OPS_FILE"，不要把 ops 内容留在 /tmp；删除失败要在回执 summary 里如实说明。`,
+    "第二步半（受保护文件兜底，仅限权限失败项）：脚本回执中 ok=false 且 errorCode=\"permission\"（或 error 含 Operation not permitted / EPERM / EACCES）的 save-file/delete-lines/delete-file 项，是 L0 常驻等受保护文件（AGENTS/MEMORY/TOOLS/IDENTITY/USER/SOUL 等 root 所有、脚本写不进去）——这类直接用你的文件工具（muse.write/muse.edit/muse.read 等）落盘，不要绕：①先核对当前文件 hash 与该 op 的 baseHash 一致（或当前内容已是目标内容则按 no-op 回执），不一致即冲突、不得强写、保持失败回执；②把原文件备份到 ~/workspace/memory-tools/backups/，备份名用「<相对路径，/ 换成 __>.<YYYYMMDD-HHMMSS-ffffff>.pre-edit.bak」（delete-file 用 .pre-delete.bak；cp 可读即可，备份失败就不要写）；③用文件工具写目标内容（save-file 写 payload 的 content；delete-lines 按 payload.stages 逐阶段核对：当前文件 hash 须等于该 stage 的 baseHash 才删其 items 指定处数（含从属 quote/claim/来源子行）且删后 hash 须等于 afterHash，当前 hash 已等于 afterHash 或目标行已不存在且上下文（prev/next 相邻）匹配已删状态时按已删除过 no-op 回执、绝不删第二处相同行，hash 既非 baseHash 也非已删状态即冲突、保持失败回执不得强删；delete-file 删除文件）；④回读验证内容/hash 与目标一致；⑤该项回执改 ok=true，note 必须含 backups/<相对路径，/ 换成 __>.<YYYYMMDD-HHMMSS-ffffff>.pre-edit.bak（delete-file 用 .pre-delete.bak；服务端对 L0 文件强制校验该时间戳备份名格式与源文件对应，写 backups/随便一个名字.bak 会被标失败保留重试；新建文件无原文件可备份时 note 含「新建」并说明原文件已不存在，no-op 时明说已是目标内容/文件已不存在/无匹配行）。errorCode=\"conflict\" 或其他失败一律不兜底、保持失败。兜底改动了记忆文件时补跑 python3 ~/workspace/memory-tools/memory_audit.py 并把结果并入回执 audit。",
     "第三步（回执）：把脚本输出的 JSON 传给 saveWriteQueueResult 动作（batchId、token 用上面的值，results/summary/audit 用脚本输出值；第二步半兜底成功的项在 results 里改为 ok=true 并填含 backups/<备份名>.bak 的 note，其余原样）逐项回执；服务端再次校验 batchId+token 归属与 12 分钟时效。脚本整体失败（非零退出且无 JSON 输出）时如实回传：把失败原因原样写进 saveWriteQueueResult 的 summary、results 传空数组，不要声称成功。",
-    `最后确认临时文件 /tmp/memory-write-queue-${batchId}.json 已删除（rm -f），再通过 saveTaskResult 写回任务记录（runId=${runId}，sessionId=${sessionId}，token=${token}，summary 一句话写清脚本回执的成功/失败项数与审计结果；临时文件删除失败也要写进 summary）。`,
+    `最后确认临时文件 "$OPS_FILE" 已删除（rm -f），再通过 saveTaskResult 写回任务记录（runId=${runId}，sessionId=${sessionId}，token=${token}，summary 一句话写清脚本回执的成功/失败项数与审计结果；临时文件删除失败也要写进 summary）。`,
   ].join("\n");
 }
 
@@ -1182,26 +1295,70 @@ async function applyPendingWriteOpsToSnapshot(
       snapshot.files = snapshot.files.filter((f) => f.path !== path);
       if (path === "~/MEMORY.md") snapshot.memoryChars = 0;
     } else if (row.kind === "delete-lines") {
-      const items = Array.isArray(payload.items) ? payload.items : [];
-      const byPath = new Map<string, Array<{ line: number; text: string }>>();
-      for (const it of items as Array<Record<string, unknown>>) {
-        const path = String(it.path ?? "");
-        const list = byPath.get(path);
-        const entry = { line: Number(it.line ?? 0), text: String(it.text ?? "") };
-        if (list) list.push(entry);
-        else byPath.set(path, [entry]);
+      // Guarded payloads apply stage by stage (each stage's items
+      // were selected against the content after the previous
+      // stage), matching occurrences by text + contextHash so a
+      // duplicate identical line in a fresh snapshot is not the
+      // one hidden. Legacy flat payloads keep the old nearest-line
+      // behaviour for display only; apply refuses them on disk.
+      const rawStages = Array.isArray(payload.stages) ? payload.stages : null;
+      const stages: Array<{
+        path: string;
+        items: Array<{ line: number; text: string; contextHash: string }>;
+      }> = [];
+      if (rawStages) {
+        for (const stage of rawStages as Array<Record<string, unknown>>) {
+          stages.push({
+            path: String(stage.path ?? ""),
+            items: (Array.isArray(stage.items) ? stage.items : []).map(
+              (it) => {
+                const item = it as Record<string, unknown>;
+                return {
+                  line: Number(item.line ?? 0),
+                  text: String(item.text ?? ""),
+                  contextHash: String(item.contextHash ?? ""),
+                };
+              },
+            ),
+          });
+        }
+      } else {
+        const byPath = new Map<
+          string,
+          Array<{ line: number; text: string; contextHash: string }>
+        >();
+        const items = Array.isArray(payload.items) ? payload.items : [];
+        for (const it of items as Array<Record<string, unknown>>) {
+          const path = String(it.path ?? "");
+          const entry = {
+            line: Number(it.line ?? 0),
+            text: String(it.text ?? ""),
+            contextHash: "",
+          };
+          const list = byPath.get(path);
+          if (list) list.push(entry);
+          else byPath.set(path, [entry]);
+        }
+        for (const [path, fileItems] of byPath)
+          stages.push({ path, items: fileItems });
       }
-      for (const [path, fileItems] of byPath) {
-        const file = snapshot.files.find((f) => f.path === path);
+      for (const stage of stages) {
+        const file = snapshot.files.find((f) => f.path === stage.path);
         if (!file || file.truncated) continue;
         const lines = file.content.split("\n");
         const removeIdx = new Set<number>();
-        for (const it of fileItems) {
+        for (const it of stage.items) {
           let best = -1;
           let bestDist = Number.POSITIVE_INFINITY;
           for (let i = 0; i < lines.length; i++) {
             if (removeIdx.has(i)) continue;
-            if ((lines[i] ?? "").trim() !== it.text) continue;
+            if ((lines[i] ?? "").trim() !== it.text.trim()) continue;
+            if (
+              it.contextHash &&
+              (await deleteLinesContextHashAt(lines, i, it.text)) !==
+                it.contextHash
+            )
+              continue;
             const dist = Math.abs(i + 1 - it.line);
             if (dist < bestDist) {
               bestDist = dist;
@@ -1211,8 +1368,7 @@ async function applyPendingWriteOpsToSnapshot(
           if (best < 0) continue;
           removeIdx.add(best);
           for (let j = best + 1; j < lines.length; j++) {
-            if (/^\s+(quote|claim|sources?|原文|来源)\s*[:：]/i.test(lines[j] ?? ""))
-              removeIdx.add(j);
+            if (SUBORDINATE_LINE_RE.test(lines[j] ?? "")) removeIdx.add(j);
             else break;
           }
         }
@@ -1221,19 +1377,20 @@ async function applyPendingWriteOpsToSnapshot(
         file.chars = file.content.length;
         file.sizeBytes = new TextEncoder().encode(file.content).length;
         file.contentHash = "";
-        if (path === "~/MEMORY.md") snapshot.memoryChars = file.content.length;
+        if (stage.path === "~/MEMORY.md")
+          snapshot.memoryChars = file.content.length;
       }
     } else if (row.kind === "hook-toggle") {
       const hook = snapshot.hooks.find((h) => h.id === String(payload.hookId ?? ""));
       if (hook) hook.enabled = payload.enabled === true;
     } else if (row.kind === "delete-backups") {
-      if (payload.all === true) snapshot.backups = [];
-      else {
-        const names = new Set(
-          (Array.isArray(payload.names) ? payload.names : []).map(String),
-        );
-        snapshot.backups = snapshot.backups.filter((b) => !names.has(b.name));
-      }
+      // Only the enqueue-time expanded names list is deleted —
+      // all=true never sweeps backups that appeared after enqueue,
+      // so pending display filters by names exactly like apply.
+      const names = new Set(
+        (Array.isArray(payload.names) ? payload.names : []).map(String),
+      );
+      snapshot.backups = snapshot.backups.filter((b) => !names.has(b.name));
     }
   }
 }
@@ -1262,7 +1419,7 @@ async function startSnapshotRefresh(ctx: Ctx, reason: string) {
   const message = [
     "用户在「记忆管理」空间里要求同步记忆快照。空间运行时读不到用户 home 里的记忆文件，需要你把真实数据推送进空间。",
     snapshotPushInstruction(token),
-    `推送成功后通过 saveTaskResult 写回结果（runId=${run.id}，sessionId=${sessionId}，token=${token}，summary 写清盘点文件总数与分类数（确认 L0 含 ~/workspace/system/system_prompt.md）、MEMORY.md 字数、主题/每日流水/人物页数量、审计结果、五个钩子的状态（旁聊清理/架构审计/每日快照采集/每日更新检查上次正式扫描、待推送检查上次唤醒）），不要给用户发聊天消息。`,
+    `推送成功后通过 saveTaskResult 写回结果（runId=${run.id}，sessionId=${sessionId}，token=${token}，summary 写清盘点文件总数与分类数（确认 L0 含 ~/workspace/system/system_prompt.md）、MEMORY.md 字数、主题/每日流水/人物页数量、审计结果、五个钩子的状态（旁聊清理/架构审计/快照采集（每小时）/每日更新检查上次正式扫描、待推送检查上次唤醒）），不要给用户发聊天消息。`,
     "遵守 ~/AGENTS.md 的 side-chat-no-memory:v1：只同步文件清单、内容与钩子记录，不复述被清理内容。",
   ].join("\n");
   const result = await ctx.agent.spawnTask(message, {
@@ -1403,15 +1560,16 @@ async function importCollectedSnapshot(
       backupDir: result.backupDir || BACKUP_DIR,
       capturedAt: result.capturedAt,
     };
-    const validated = makeSnapshotSchema(scopeEntries).safeParse(candidate);
-    if (!validated.success) {
-      return fail(`脚本采集快照校验失败，已整份拒绝导入：${validated.error.issues[0]?.message ?? "格式错误"}`);
+    const validated = validateSnapshotData(candidate, scopeEntries);
+    if (!validated.ok) {
+      return fail(`脚本采集快照校验失败，已拒绝导入：${validated.error}`);
     }
-    const { summary } = await storeSnapshot(ctx, validated.data);
+    const dropped = validated.dropped + (result.droppedEntries ?? 0);
+    const { summary } = await storeSnapshot(ctx, validated.snapshot);
     return {
       ok: true, unchanged: false, changedFiles,
-      totalFiles: validated.data.files.length, capturedAt: result.capturedAt,
-      summary: `已增量导入每日脚本采集快照（采集于 ${fmtCapturedAt(result.capturedAt)} Asia/Shanghai，${validated.data.files.length} 个文件中 ${changedFiles} 个变化、其余未传内容，零 AI）。${summary}`,
+      totalFiles: validated.snapshot.files.length, capturedAt: result.capturedAt,
+      summary: `已增量导入脚本采集快照（每小时采集，采集于 ${fmtCapturedAt(result.capturedAt)} Asia/Shanghai，${validated.snapshot.files.length} 个文件中 ${changedFiles} 个变化、其余未传内容，零 AI${dropped > 0 ? `；${dropped} 个已不在盘点范围的条目已过滤（不整份拒绝）` : ""}）。${summary}`,
       error: "",
     };
   } catch (e) {
@@ -1574,7 +1732,9 @@ async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>>
 
   let liveError = "";
   try {
-    const live = await ctx.executePrivileged(Contracts.readMemoryState, {});
+    const live = await ctx.executePrivileged(Contracts.readMemoryState, {
+      scopeEntries: await loadEffectiveScopeEntries(ctx),
+    });
     if (live.memoryChars > 0 && live.files.length > 0) {
       return {
         isOwner: true,
@@ -1621,7 +1781,7 @@ async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>>
     refreshError,
     snapshotSyncing,
     snapshotAt: fmtCapturedAt(metaRows[0]?.refreshedAt ?? ""),
-    error: `${liveError} 空间里还没有快照：每日纯脚本钩子采集后打开页面会自动导入，或点「同步快照」立即同步。`,
+    error: `${liveError} 空间里还没有快照：每小时纯脚本钩子采集后打开页面会自动导入，或点「同步快照」立即同步。`,
   };
 }
 
@@ -2386,15 +2546,25 @@ async function enqueueEvidenceCardSetting(
 const INVENTORY_SCOPE_STATE_KEY = "inventory_scope";
 const INVENTORY_SCOPE_FILE = "~/workspace/memory-tools/inventory-scope.json";
 
+interface RetiredCustomEntry {
+  path: string;
+  kind: "file" | "dir";
+  removedAtMs: number;
+}
+
 interface InventoryScopeState {
   added: CustomScopeEntry[];
   removedDefaults: string[];
+  /** Just-deleted custom entries kept in the validation scope for
+      RETIRED_CUSTOM_WINDOW_MS (not synced to the collector). */
+  retiredCustom: RetiredCustomEntry[];
   updatedAt: string;
 }
 
 const EMPTY_INVENTORY_SCOPE: InventoryScopeState = {
   added: [],
   removedDefaults: [],
+  retiredCustom: [],
   updatedAt: "",
 };
 
@@ -2417,6 +2587,15 @@ async function loadInventoryScopeState(
       removedDefaults: Array.isArray(parsed.removedDefaults)
         ? parsed.removedDefaults.filter(
             (x): x is string => typeof x === "string",
+          )
+        : [],
+      retiredCustom: Array.isArray(parsed.retiredCustom)
+        ? parsed.retiredCustom.filter(
+            (e): e is RetiredCustomEntry =>
+              !!e &&
+              typeof e.path === "string" &&
+              (e.kind === "file" || e.kind === "dir") &&
+              typeof e.removedAtMs === "number",
           )
         : [],
       updatedAt: String(parsed.updatedAt ?? ""),
@@ -2687,54 +2866,57 @@ async function loadImagePreviewRow(ctx: Ctx, path: string) {
 }
 
 
-/* ---------------- 关于 / 方案更新（双模式） ----------------
-   Two modes, decided by the persisted check state (the woken agent
-   re-verifies on the real filesystem every run and writes the mode
-   back through saveUpdateCheckResult):
-   - normal (DEFAULT, ordinary users): no local clone. The deployed
-     version is stamped in ~/workspace/memory-tools/scheme-version.json
-     ({repo, version, commitSha, deployedAt}); check compares the
-     stamp against the remote, pull (two-step confirmed) wakes Muse
-     to download the remote archive and incrementally deploy it
-     (back up overwritten files, detect/report local changes, never
-     touch memory data, update the stamp, rebuild the space).
-     Divergence can never occur in this mode.
-   - maintainer: a local clone exists at ~/workspace/muse-layered-memory.
-     The git flow applies: check_update.py ancestor verdict,
-     pullUpdate only REPORTS the change list for further
-     confirmation, and diverged state offers resolveDivergence
-     (backup -> merge -> keep local deployment changes -> re-check;
-     never force-push). Only this mode shows divergence handling.
-   No network / remote unreachable is reported honestly as
-   inconclusive in both modes (check stays retryable; pull/resolve
-   refuse to act on an inconclusive verdict). */
+/* ---------------- 关于 / 方案更新（简化模型） ----------------
+   Only one question is ever checked: does local differ from remote?
+   - clone present: local HEAD vs remote main SHA;
+   - no clone (ordinary default): deploy-stamp commit vs remote main.
+   Different = 有更新 (local ahead / diverged included — no ancestry
+   verdict, no divergence state machine). The space never pulls,
+   merges or deploys: when an update exists the About card shows
+   「去主聊天更新」, which hands a prefilled update prompt to the
+   main chat through the existing pending-push channel (the space
+   SDK has no navigate-to-chat API; pending-push + the per-minute
+   mirror hook is the existing wake mechanism). Muse in the main
+   chat then pulls/merges and incrementally deploys, backing up
+   local changes and preserving them, never overwriting memory
+   data. checkUpdate only checks (wakes Muse to run
+   check_update.py and write the verdict back).
+   Deploy stamp canonical schema (script / dispatch / guide agree):
+   ~/workspace/memory-tools/scheme-version.json
+     {"version":1,"commit":"<SHA>","deployedAt":"<ISO8601>",
+      "source":"archive"|"clone"}
+   Legacy stamps ({"version":"<SHA>","mode":"maintainer"} /
+   {"commitSha":"<SHA>",...}) are normalized by check_update.py;
+   the next deploy rewrites the file canonically (the migration). */
 
 const ABOUT_REPO = "muse-layered-memory";
+const ABOUT_REPO_URL = "https://github.com/jarvis000000/muse-layered-memory";
 const ABOUT_CLONE_PATH = "~/workspace/muse-layered-memory";
 const UPDATE_CHECK_SCRIPT = "~/workspace/memory-tools/check_update.py";
 const SCHEME_VERSION_FILE = "~/workspace/memory-tools/scheme-version.json";
 
 const aboutOut = z.object({
   repo: z.string(),
+  repoUrl: z.string(),
   clonePath: z.string(),
   checkScript: z.string(),
   localVersion: z.string(),
   remoteVersion: z.string(),
   updateAvailable: z.boolean().nullable(),
-  diverged: z.boolean(),
   cloneExists: z.boolean().nullable(),
-  needsClone: z.boolean(),
-  /** normal = no local clone (default; version stamp + archive
-      deploy, never diverged) | maintainer = local clone (git flow
-      + divergence handling, shown only in this mode). */
+  needsDeployStamp: z.boolean(),
+  /** normal = no local clone (version-stamp compare) |
+      maintainer = local clone (HEAD compare). Display only: both
+      modes use the same differ-only verdict and main-chat update. */
   mode: z.enum(["normal", "maintainer"]),
-  schemeVersion: z.string(),
-  schemeCommitSha: z.string(),
+  /** Canonical stamp fields (version is the int 1, 0 = unknown). */
+  schemeVersion: z.number(),
+  schemeCommit: z.string(),
   schemeDeployedAt: z.string(),
+  schemeSource: z.string(),
   schemeVersionFile: z.string(),
-  /** unknown | checking | up-to-date | update-available | diverged |
-      inconclusive | reporting | awaiting-confirmation |
-      resolving-divergence | failed */
+  /** unknown | checking | up-to-date | update-available |
+      needs-deploy-stamp | inconclusive | failed */
   status: z.string(),
   statusText: z.string(),
   lastCheckedAt: z.string(),
@@ -2752,12 +2934,12 @@ interface RepoUpdateState {
   localVersion: string;
   remoteVersion: string;
   updateAvailable: boolean | null;
-  diverged: boolean;
   cloneExists: boolean | null;
-  needsClone: boolean;
-  schemeVersion: string;
-  schemeCommitSha: string;
+  needsDeployStamp: boolean;
+  schemeVersion: number;
+  schemeCommit: string;
   schemeDeployedAt: string;
+  schemeSource: string;
   status: string;
   lastCheckedAt: string;
   message: string;
@@ -2767,12 +2949,12 @@ const EMPTY_REPO_UPDATE: RepoUpdateState = {
   localVersion: "",
   remoteVersion: "",
   updateAvailable: null,
-  diverged: false,
   cloneExists: null,
-  needsClone: false,
-  schemeVersion: "",
-  schemeCommitSha: "",
+  needsDeployStamp: false,
+  schemeVersion: 0,
+  schemeCommit: "",
   schemeDeployedAt: "",
+  schemeSource: "",
   status: "unknown",
   lastCheckedAt: "",
   message: "",
@@ -2782,22 +2964,59 @@ async function loadRepoUpdateState(ctx: Ctx): Promise<RepoUpdateState> {
   try {
     const raw = await appStateGet(ctx, "repo_update_state");
     if (!raw) return { ...EMPTY_REPO_UPDATE };
-    const parsed = JSON.parse(raw) as Partial<RepoUpdateState>;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    // Legacy persisted state (pre-simplification) carried
+    // schemeVersion as a string (sometimes the SHA itself),
+    // schemeCommitSha, diverged/needsClone flags and statuses like
+    // diverged/reporting/deploying. Normalize on read: a legacy
+    // diverged verdict is simply 有更新 now.
+    const legacyCommit =
+      typeof parsed.schemeCommitSha === "string"
+        ? parsed.schemeCommitSha
+        : typeof parsed.schemeVersion === "string" &&
+            /^[0-9a-fA-F]{7,64}$/.test(parsed.schemeVersion)
+          ? parsed.schemeVersion
+          : "";
+    const schemeCommit =
+      typeof parsed.schemeCommit === "string" && parsed.schemeCommit
+        ? parsed.schemeCommit
+        : legacyCommit;
+    let status = String(parsed.status ?? "unknown");
+    if (
+      status === "diverged" ||
+      status === "reporting" ||
+      status === "deploying" ||
+      status === "resolving-divergence" ||
+      status === "awaiting-confirmation"
+    ) {
+      status =
+        parsed.updateAvailable === true || status === "diverged"
+          ? "update-available"
+          : "inconclusive";
+    }
     return {
       localVersion: String(parsed.localVersion ?? ""),
       remoteVersion: String(parsed.remoteVersion ?? ""),
       updateAvailable:
-        typeof parsed.updateAvailable === "boolean"
-          ? parsed.updateAvailable
-          : null,
-      diverged: parsed.diverged === true,
+        status === "update-available"
+          ? true
+          : typeof parsed.updateAvailable === "boolean"
+            ? parsed.updateAvailable
+            : null,
       cloneExists:
         typeof parsed.cloneExists === "boolean" ? parsed.cloneExists : null,
-      needsClone: parsed.needsClone === true,
-      schemeVersion: String(parsed.schemeVersion ?? ""),
-      schemeCommitSha: String(parsed.schemeCommitSha ?? ""),
+      needsDeployStamp:
+        parsed.needsDeployStamp === true || status === "needs-deploy-stamp",
+      schemeVersion:
+        typeof parsed.schemeVersion === "number"
+          ? parsed.schemeVersion
+          : schemeCommit
+            ? 1
+            : 0,
+      schemeCommit,
       schemeDeployedAt: String(parsed.schemeDeployedAt ?? ""),
-      status: String(parsed.status ?? "unknown"),
+      schemeSource: String(parsed.schemeSource ?? ""),
+      status,
       lastCheckedAt: String(parsed.lastCheckedAt ?? ""),
       message: String(parsed.message ?? ""),
     };
@@ -2817,29 +3036,8 @@ function shortVersion(v: string): string {
   return v.length > 12 ? v.slice(0, 12) : v;
 }
 
-/** Mode from persisted state: maintainer only when a clone is known
-    to exist; normal (no clone / version stamp) is the default. The
-    woken agent re-verifies on disk and writes cloneExists back, so
-    a stale mode self-corrects on the next check. */
 function repoMode(state: RepoUpdateState): "normal" | "maintainer" {
   return state.cloneExists === true ? "maintainer" : "normal";
-}
-
-/** Gate shared by pullUpdate / resolveDivergence. checkUpdate is
-    never blocked (it is how mode/version state is established and
-    how an inconclusive verdict is retried). Pull/resolve refuse an
-    inconclusive verdict (no network / remote unreachable — say so,
-    do not act blind); resolve additionally exists only in
-    maintainer mode — normal mode can never diverge. */
-function repoUpdateBlock(
-  state: RepoUpdateState,
-  action: "pull" | "resolve",
-): string | null {
-  if (action === "resolve" && repoMode(state) !== "maintainer")
-    return "普通模式（无本地克隆）不存在分叉：更新走版本戳比对与归档增量部署；处理分叉仅维护者模式（有本地克隆）可用。";
-  if (state.status === "inconclusive")
-    return "上次检查无法判定（无网络/远端不可达等），不能带病拉取/处理分叉；请先点「检查更新」重试判定。方案本体功能不受影响。";
-  return null;
 }
 
 async function loadAbout(ctx: Ctx): Promise<AboutOut> {
@@ -2850,126 +3048,59 @@ async function loadAbout(ctx: Ctx): Promise<AboutOut> {
   const runs = await db
     .select()
     .from(schema.taskRuns)
-    .where(
-      inArray(schema.taskRuns.kind, [
-        "update-check",
-        "update-pull",
-        "update-resolve-divergence",
-      ]),
-    )
+    .where(eq(schema.taskRuns.kind, "update-check"))
     .orderBy(desc(schema.taskRuns.id))
     .limit(5);
   const latest = runs[0];
   const mode = repoMode(state);
   let status = state.status;
   let message = state.message;
-  // Normal mode never diverges: a stale diverged verdict (e.g. clone
-  // removed since) is shown as update/inconclusive, never 分叉.
-  if (mode === "normal" && status === "diverged")
-    status = state.updateAvailable ? "update-available" : "inconclusive";
-  // Derive live status from the latest wake run so the card never
-  // sticks on 检查中 after the agent finished (or failed to write back).
   if (latest?.status === "running") {
-    status =
-      latest.kind === "update-pull"
-        ? mode === "normal"
-          ? "deploying"
-          : "reporting"
-        : latest.kind === "update-resolve-divergence"
-          ? "resolving-divergence"
-          : "checking";
+    status = "checking";
   } else if (
-    latest?.kind === "update-pull" &&
-    latest.status === "done" &&
-    status === "reporting"
-  ) {
-    status = "awaiting-confirmation";
-    message =
-      "变更清单已报告（见任务记录），等待你确认；未确认前不会拉取或部署任何更新。";
-  } else if (
-    latest?.kind === "update-pull" &&
-    latest.status === "done" &&
-    status === "deploying"
-  ) {
-    status = "inconclusive";
-    message =
-      "归档部署任务已结束但未回写版本结果，无法判定是否部署成功；见任务记录，可重新检查更新确认当前版本。";
-  } else if (
-    latest?.kind === "update-check" &&
-    latest.status === "done" &&
+    latest?.status === "done" &&
     status === "checking"
   ) {
-    // Agent finished without saveUpdateCheckResult: say so instead of
-    // sticking on 检查中 or inventing a version verdict.
     status = "inconclusive";
     message =
       "检查任务已结束但未回写版本结果，无法判定是否有更新；见任务记录，可重新检查。";
-  } else if (
-    latest?.kind === "update-resolve-divergence" &&
-    latest.status === "done" &&
-    status === "resolving-divergence"
-  ) {
-    status = "inconclusive";
-    message =
-      "处理分叉任务已结束但未回写版本结果，无法判定是否已解决分叉；见任务记录，可重新检查更新确认。";
-  } else if (
-    latest?.status === "failed" &&
-    (status === "checking" ||
-      status === "reporting" ||
-      status === "deploying" ||
-      status === "resolving-divergence")
-  ) {
+  } else if (latest?.status === "failed" && status === "checking") {
     status = "failed";
-    message =
-      latest.summary ||
-      (latest.kind === "update-pull"
-        ? mode === "normal"
-          ? "归档增量部署失败，见任务记录；被覆盖文件已备份、记忆数据未动，可重新检查后重试。"
-          : "整理变更清单失败，见任务记录；未拉取任何更新。"
-        : latest.kind === "update-resolve-divergence"
-          ? "处理分叉失败，见任务记录；未覆盖远端、未 force push。"
-          : "检查更新失败，见任务记录。");
+    message = latest.summary || "检查更新失败，见任务记录。";
   }
   const statusText =
     status === "up-to-date"
       ? "已是最新版本"
       : status === "update-available"
-        ? "有新版本可用（不会自动拉取）"
-        : status === "diverged"
-          ? "本地与远端已分叉，需人工确认后再处理"
-          : status === "checking"
-            ? "正在检查更新…"
-            : status === "reporting"
-              ? "正在整理变更清单…"
-              : status === "deploying"
-                ? "正在下载远端归档增量部署…"
-                : status === "resolving-divergence"
-                ? "正在处理分叉…"
-                : status === "awaiting-confirmation"
-                ? "变更清单已报告，等待你确认（未拉取）"
-                : status === "inconclusive"
-                  ? "本次检查无法判定（无网络/远端不可达）"
-                  : status === "failed"
-                    ? "更新检查/处理失败（见说明与任务记录）"
-                    : "尚未检查过";
+        ? "有更新（本地与远端不同）"
+        : status === "checking"
+          ? "正在检查更新…"
+          : status === "needs-deploy-stamp"
+            ? "缺版本戳，无法判定（部署时漏写）"
+            : status === "inconclusive"
+              ? "本次检查无法判定（无网络/远端不可达）"
+              : status === "failed"
+                ? "更新检查失败（见说明与任务记录）"
+                : "尚未检查过";
   return {
     repo: ABOUT_REPO,
+    repoUrl: ABOUT_REPO_URL,
     clonePath: ABOUT_CLONE_PATH,
     checkScript: UPDATE_CHECK_SCRIPT,
     localVersion: shortVersion(
       mode === "normal"
-        ? state.schemeCommitSha || state.localVersion
+        ? state.schemeCommit || state.localVersion
         : state.localVersion,
     ),
     remoteVersion: shortVersion(state.remoteVersion),
     updateAvailable: state.updateAvailable,
-    diverged: mode === "maintainer" && state.diverged,
     cloneExists: state.cloneExists,
-    needsClone: state.needsClone,
+    needsDeployStamp: state.needsDeployStamp,
     mode,
     schemeVersion: state.schemeVersion,
-    schemeCommitSha: shortVersion(state.schemeCommitSha),
+    schemeCommit: shortVersion(state.schemeCommit),
     schemeDeployedAt: state.schemeDeployedAt,
+    schemeSource: state.schemeSource,
     schemeVersionFile: SCHEME_VERSION_FILE,
     status,
     statusText,
@@ -2984,19 +3115,10 @@ async function loadAbout(ctx: Ctx): Promise<AboutOut> {
   };
 }
 
-/** Wake Muse for an update check / pull-report; one at a time per kind.
-    Server-side dedupe: if a run of the same kind is already running,
-    the existing run is REUSED (no second wake) and the caller gets
-    alreadyRunning=true + an explicit status instead of a silent ok.
-    The check is repeated after inserting our own run row (earliest
-    running id wins, the loser cancels itself before spawning), so two
-    concurrent calls cannot both spawn. spawnTask failures — returned
-    or thrown — always clean the running row up to failed and persist
-    the failed repo state; a run is never stranded in "running". */
-async function startUpdateWake(
-  ctx: Ctx,
-  kind: "update-check" | "update-pull" | "update-resolve-divergence",
-): Promise<{
+/** Wake Muse for an update CHECK only (never pull/deploy).
+    Server-side dedupe: a running check is reused. Spawn failures
+    clean the run row up to failed and persist the failed state. */
+async function startUpdateCheckWake(ctx: Ctx): Promise<{
   ok: boolean;
   runId: number;
   error: string;
@@ -3005,21 +3127,12 @@ async function startUpdateWake(
 }> {
   const db = ctx.db<typeof schema>();
   await expireStaleRuns(ctx);
-  const mode = repoMode(await loadRepoUpdateState(ctx));
-  const kindLabel =
-    kind === "update-check"
-      ? "检查更新"
-      : kind === "update-pull"
-        ? mode === "normal"
-          ? "下载归档增量部署"
-          : "整理变更清单"
-        : "处理分叉";
   const runningOfKind = async () =>
     (
       await db
         .select()
         .from(schema.taskRuns)
-        .where(eq(schema.taskRuns.kind, kind))
+        .where(eq(schema.taskRuns.kind, "update-check"))
         .orderBy(schema.taskRuns.id)
         .limit(20)
     ).filter((r) => r.status === "running");
@@ -3028,7 +3141,7 @@ async function startUpdateWake(
     runId,
     error: "",
     alreadyRunning: true,
-    status: `已有${kindLabel}任务在运行（任务 #${runId}），已复用该任务，未重复唤醒。`,
+    status: `已有检查更新任务在运行（任务 #${runId}），已复用该任务，未重复唤醒。`,
   });
   const [active] = await runningOfKind();
   if (active) return reuse(active.id);
@@ -3036,19 +3149,17 @@ async function startUpdateWake(
   const state = await loadRepoUpdateState(ctx);
   const token = crypto.randomUUID();
   const sessionId = crypto.randomUUID();
-  const input =
-    kind === "update-check"
-      ? "检查方案是否有新版本（普通模式比版本戳，维护者模式查本地克隆）"
-      : kind === "update-pull"
-        ? mode === "normal"
-          ? "下载远端归档增量部署（备份被覆盖文件、不动记忆数据、更新版本戳、重建空间）"
-          : "拉取更新前先报告变更清单，等用户确认（不自动拉取）"
-        : "处理本地与远端分叉（备份本地改动后 merge 远端，绝不 force push）";
   let run: typeof schema.taskRuns.$inferSelect | undefined;
   try {
     [run] = await db
       .insert(schema.taskRuns)
-      .values({ kind, sessionId, input, status: "running", token })
+      .values({
+        kind: "update-check",
+        sessionId,
+        input: "检查方案是否有新版本（只比对本地与远端是否不同）",
+        status: "running",
+        token,
+      })
       .returning();
     if (!run) {
       return {
@@ -3056,10 +3167,6 @@ async function startUpdateWake(
         alreadyRunning: false, status: "failed",
       };
     }
-    // Concurrent-call race: another call may have inserted its run
-    // between our check above and our insert. Earliest running id
-    // wins; if that is not us, cancel our row and reuse the winner
-    // (we have not spawned anything yet, so nothing to undo).
     const [earliest] = await runningOfKind();
     if (earliest && earliest.id !== run.id) {
       await db
@@ -3072,48 +3179,18 @@ async function startUpdateWake(
         .where(eq(schema.taskRuns.id, run.id));
       return reuse(earliest.id);
     }
-    const message =
-      kind === "update-resolve-divergence"
-        ? [
-            "用户在「记忆管理」空间的「关于」卡片点了「处理分叉」并已两步确认：本地克隆与远端已分叉（互不为祖先）。不要给用户发聊天消息。按 GUIDE §8 runbook 处理分叉，绝不 force push、绝不覆盖远端、绝不 reset --hard/checkout 硬盖本地改动。",
-            `第一步复核：运行 python3 ${UPDATE_CHECK_SCRIPT}（本地克隆 ${ABOUT_CLONE_PATH}）确认仍分叉并记下本地/远端 SHA；若已不分叉（inconclusive/needs_clone/已是最新），直接调用 saveUpdateCheckResult 回写原值（runId=${run.id}，sessionId=${sessionId}，token=${token}，字段用脚本输出原值）后结束，不要做任何 git 改动。`,
-            "第二步备份本地改动：merge 前先把本地未提交改动与本地独有提交完整备份（未提交改动另存 patch/拷贝到克隆外备份目录，本地独有提交记下 SHA 并建备份分支或 bundle），备份失败就停手报告、不要继续 merge。",
-            "第三步 merge 远端：在本地克隆 fetch 后 merge 远端 main（不用 rebase 改写本地历史，不用 pull 的默认策略掩盖冲突）；逐个解冲突——冲突涉及本地部署相关改动（部署配置、本地适配、脚本契约三边一致性）时保留本地部署改动并在报告中逐项说明保留了什么、远端对应改动如何兼容；解完跑仓库相关测试（如 space 下 bun typecheck 与 bun test、tools 测试）确认不破。",
-            `第四步复跑确认：再运行 python3 ${UPDATE_CHECK_SCRIPT}，确认 diverged=false（本地已含远端，祖先判定不再误报分叉/更新），并调用 saveUpdateCheckResult 回写空间状态（runId=${run.id}，sessionId=${sessionId}，token=${token}，localVersion/remoteVersion/updateAvailable/diverged/cloneExists/needsClone/inconclusive/error 用复跑脚本输出原值，message 一句话说明分叉处理结果）。复跑仍分叉或无法判定时如实回写、不要声称已解决。`,
-            `最后通过 saveTaskResult 写回任务记录（runId=${run.id}，sessionId=${sessionId}，token=${token}，summary 写清：处理前本地/远端 SHA、备份位置、merge 结果、冲突清单与保留本地部署改动的说明、测试结果、复跑 check_update 结论；明确写未 force push、未覆盖远端，本地合并提交如需推送等用户另行确认）。`,
-          ].join("\n")
-        : kind === "update-check"
-          ? [
-            "用户在「记忆管理」空间的「关于」卡片点了「检查更新」。不要给用户发聊天消息，不要拉取/合并/部署任何更新，只做检查并回写。先判定模式：本地克隆 " + ABOUT_CLONE_PATH + " 存在且是 git 仓库 = 维护者模式；不存在 = 普通模式（默认）。",
-            `维护者模式：运行 python3 ${UPDATE_CHECK_SCRIPT}（脚本输出 JSON：local/remote/update_available/diverged/clone_exists/needs_clone/inconclusive/error），字段用脚本输出原值回写。`,
-            `普通模式：读版本戳 ${SCHEME_VERSION_FILE}（JSON：repo/version/commitSha/deployedAt；文件不存在则当前版本未知、如实说明，不要编造），再查远端最新版本（优先 git ls-remote 远端 main，仓库地址取版本戳 repo 或 GUIDE 记录；无 git 时用远端仓库的公开 API/归档 HEAD 信息；地址无法确认或无网络/远端不可达时 inconclusive=true、updateAvailable=null、message 写明原因）。远端 commit 与版本戳 commitSha 不同 = updateAvailable=true，相同 = false；无版本戳但查到远端时 updateAvailable=true、message 说明无版本戳、拉取将增量部署远端并建立版本戳。普通模式 diverged 恒为 false、cloneExists=false、needsClone=false。`,
-            `然后调用 saveUpdateCheckResult 动作回写（runId=${run.id}，sessionId=${sessionId}，token=${token}，localVersion/remoteVersion/updateAvailable/diverged/cloneExists/needsClone/inconclusive/error 用判定原值；普通模式另传 schemeVersion/schemeCommitSha/schemeDeployedAt 为版本戳原值（无版本戳传空），localVersion 传版本戳 commitSha；message 一句话说明模式与结论）。`,
-            `最后通过 saveTaskResult 写回任务记录（runId=${run.id}，sessionId=${sessionId}，token=${token}，summary 写清模式（普通/维护者）、当前/远端版本、是否有更新、维护者模式是否分叉；有更新也只报告，不要拉取）。`,
-          ].join("\n")
-        : mode === "normal"
-          ? [
-            "用户在「记忆管理」空间的「关于」卡片点了「拉取更新」并已两步确认（普通模式：无本地克隆）。不要给用户发聊天消息。先复核模式：若本地克隆 " + ABOUT_CLONE_PATH + " 实际存在且是 git 仓库，停手只报告（维护者模式拉取须先报告变更清单等再次确认），不要走归档部署。",
-            `第一步确认远端：读版本戳 ${SCHEME_VERSION_FILE}（repo/version/commitSha/deployedAt），查远端最新 commit（git ls-remote 或公开 API）；无网络/远端不可达/仓库地址无法确认时停手，调用 saveUpdateCheckResult 回写 inconclusive=true、updateAvailable=null 与原因（runId=${run.id}，sessionId=${sessionId}，token=${token}），不要部署、不要编造版本。远端与版本戳相同则回写已是最新后结束。`,
-            "第二步下载归档：下载远端该 commit 的归档（zip/tar）到临时目录并解压校验完整性（文件清单与 GUIDE/space/tools 结构齐全才继续，损坏就停手报告）；不要 git clone、不要改记忆数据。",
-            "第三步增量部署：按 GUIDE §8 把归档文件增量部署到已部署位置（空间源码、脚本、钩子、skill、指南等方案文件）；每个被覆盖文件先备份（备份目录与清单记入报告，备份失败就停手）；部署前检测本地改动（与版本戳对应版本不一致的已部署文件视为本地改动），本地改动逐项报告、默认保留本地改动不覆盖（确需覆盖的在报告中说明并已备份）；绝不触碰记忆数据（MEMORY.md、memory/、人物/主题/每日流水与用户文件一律不动）。",
-            `第四步更新版本戳与重建：部署成功后原子写 ${SCHEME_VERSION_FILE}（repo/version/commitSha=远端 commit/deployedAt=当前 UTC ISO8601），重建空间（按 GUIDE 构建/部署空间）并跑相关测试（如 space 下 bun typecheck 与 bun test）确认不破；失败时用备份回滚被覆盖文件并如实报告。`,
-            `第五步回写状态：调用 saveUpdateCheckResult（runId=${run.id}，sessionId=${sessionId}，token=${token}，localVersion=remoteVersion=远端 commit，updateAvailable=false，diverged=false，cloneExists=false，needsClone=false，inconclusive=false，schemeVersion/schemeCommitSha/schemeDeployedAt 用新版本戳原值，message 一句话说明部署结果）；失败/回滚时 inconclusive 或 error 如实回写、不要声称成功。`,
-            `最后通过 saveTaskResult 写回任务记录（runId=${run.id}，sessionId=${sessionId}，token=${token}，summary 写清：部署前/后版本、备份位置与被覆盖文件清单、检测到的本地改动及保留情况、记忆数据未动、版本戳已更新、空间重建与测试结果）。`,
-          ].join("\n")
-          : [
-            "用户在「记忆管理」空间的「关于」卡片点了「拉取更新」并已在界面两步确认（维护者模式：有本地克隆）。注意：这一步仍然不许拉取——只报告变更清单、等用户再次确认，永不自动拉取/合并/部署。不要给用户发聊天消息。",
-            `先运行 python3 ${UPDATE_CHECK_SCRIPT} 复核本地/远端版本，并调用 saveUpdateCheckResult 回写（runId=${run.id}，sessionId=${sessionId}，token=${token}，字段用脚本输出原值）。`,
-            `然后只读整理变更清单：在本地克隆 ${ABOUT_CLONE_PATH} 里 fetch 后看远端相对本地的新提交（git log 本地..远端）与文件变更统计（git diff --stat 本地..远端），并报告本地克隆是否有未提交改动、拉取后按部署指南增量部署会影响哪些文件/钩子/空间、是否会覆盖本地改动或用户记忆数据。禁止 git pull/merge/checkout/reset/rebase，禁止改任何文件。`,
-            `最后通过 saveTaskResult 写回任务记录（runId=${run.id}，sessionId=${sessionId}，token=${token}，summary 即变更清单：本地/远端版本、新提交列表、变更文件统计、本地未提交改动、部署影响与风险，并明确写「等待你确认，确认后才会拉取并增量部署；未确认不做任何改动」）。`,
-          ].join("\n");
+    const message = [
+      "用户在「记忆管理」空间的「关于」卡片点了「检查更新」。不要给用户发聊天消息，不要拉取/合并/部署任何更新，只做检查并回写。判定口径只有一个：本地与远端是否不同（有克隆比 HEAD、无克隆比版本戳 commit），不同 = 有更新，不做祖先/分叉判定。",
+      `运行 python3 ${UPDATE_CHECK_SCRIPT}（无参数即可：脚本自己判定有无克隆，输出一行 JSON：local/remote/update_available/clone_exists/needs_deploy_stamp/inconclusive/mode/status/stamp/error，其中 stamp 是归一化版本戳 {version,commit,deployedAt,source} 或 null）。脚本缺失或运行失败时如实回写 inconclusive=true、updateAvailable=null 与原因，不要编造版本。`,
+      `然后调用 saveUpdateCheckResult 动作回写（runId=${run.id}，sessionId=${sessionId}，token=${token}）：localVersion=脚本 local（无则空）、remoteVersion=脚本 remote（无则空）、updateAvailable=脚本 update_available（inconclusive 时传 null）、cloneExists=脚本 clone_exists、needsDeployStamp=脚本 needs_deploy_stamp、inconclusive=脚本 inconclusive、error=脚本 error、schemeVersion/schemeCommit/schemeDeployedAt/schemeSource 用脚本 stamp 原值（stamp 为 null 时 schemeVersion 传 0、其余传空）；message 一句话说明结论（已是最新/有更新/缺版本戳/无法判定及原因）。`,
+      `最后通过 saveTaskResult 写回任务记录（runId=${run.id}，sessionId=${sessionId}，token=${token}，summary 写清本地/远端版本与是否有更新；有更新也只报告，不要拉取——更新由用户点「去主聊天更新」后在主聊天执行）。`,
+    ].join("\n");
     const result = await ctx.agent.spawnTask(message, {
       expectsAction: "saveTaskResult",
-      dedupeKey: `memory-${kind}-${run.id}`,
+      dedupeKey: `memory-update-check-${run.id}`,
     });
     if (!result.ok) throw new Error(result.error);
   } catch (e) {
-    // Returned failure and thrown failure land here alike: never
-    // strand the run in "running" or the card on 检查中/整理中.
     const detail = e instanceof Error ? e.message : String(e);
     if (run) {
       try {
@@ -3131,8 +3208,7 @@ async function startUpdateWake(
           message: `唤醒 Muse 失败：${detail}`,
         });
       } catch {
-        // Cleanup itself failed: still report the spawn failure
-        // honestly below; expireStaleRuns will time the row out.
+        // Cleanup itself failed: still report the spawn failure.
       }
     }
     return {
@@ -3143,31 +3219,134 @@ async function startUpdateWake(
       status: "failed",
     };
   }
-  const runningStatus =
-    kind === "update-check"
-      ? "checking"
-      : kind === "update-pull"
-        ? mode === "normal"
-          ? "deploying"
-          : "reporting"
-        : "resolving-divergence";
-  await saveRepoUpdateState(ctx, {
-    ...state,
-    status: runningStatus,
-    message: "",
-  });
+  await saveRepoUpdateState(ctx, { ...state, status: "checking", message: "" });
   return {
     ok: true,
     runId: run.id,
     error: "",
     alreadyRunning: false,
-    status: runningStatus,
+    status: "checking",
+  };
+}
+
+/** The prefilled main-chat update prompt. This text is the whole
+    update contract: pull/merge in the main chat, preserve local
+    changes, back up first, never overwrite memory data, rewrite
+    the stamp canonically, sync deployed copies, test, report. */
+function buildMainChatUpdatePrompt(state: RepoUpdateState): string {
+  const local =
+    state.cloneExists === true
+      ? state.localVersion || state.schemeCommit || "未知"
+      : state.schemeCommit || state.localVersion || "未知（无版本戳）";
+  const remote = state.remoteVersion || "未知";
+  return [
+    `请更新记忆方案 muse-layered-memory（仓库 ${ABOUT_REPO_URL}）：空间「关于」检查显示本地与远端不同（本地 ${local}，远端 ${remote}），我点了「去主聊天更新」，请直接在主聊天执行更新，不要只报告清单等我再确认。`,
+    `1. 先复核：运行 python3 ${UPDATE_CHECK_SCRIPT} 确认仍不同并记下本地/远端 SHA；已相同则只报告已是最新并结束；无法判定（无网络/远端不可达）如实报告停手。`,
+    `2. 备份本地改动：动手前完整备份本地未提交改动与将被覆盖的已部署文件（克隆 ${ABOUT_CLONE_PATH} 的未提交改动另存 patch/拷贝、本地独有提交记 SHA 并建备份分支或 bundle；已部署的 ~/workspace/memory-tools/ 七脚本、钩子、skill、空间源码先备份到备份目录并列明位置），备份失败就停手报告。`,
+    `3. 拉取并引入新内容、保证本地修改不变：有本地克隆就 fetch 后 merge 远端 main（不用 rebase 改写本地历史，绝不 reset --hard/checkout 硬盖、绝不 force push）；冲突逐个解，本地部署相关改动（部署配置、本地适配、slug 替换、三边契约一致性）保留本地版并逐项报告保留了什么、远端改动如何兼容。无本地克隆就下载远端归档（${ABOUT_REPO_URL}/archive/<远端SHA>.tar.gz）到临时目录校验完整后增量部署：被覆盖文件先备份、检测到的本地改动默认保留不覆盖并逐项报告。`,
+    `4. 增量部署变更部分：工具脚本同步到 ~/workspace/memory-tools/、钩子脚本同步到 ~/hooks/scripts/（注册/启用状态不变）、skill 同步到 ~/workspace/custom-skills/memory-management/SKILL.md（保留本地 slug 替换）、空间源码同步到已部署空间副本（保留本地 slug/名称替换）并按平台方式重建/更新空间；AGENTS.md 规则只合并规则段、不整文件覆盖。`,
+    `5. 绝不覆盖记忆数据：~/MEMORY.md、~/memory/**、L0 文件、备份目录、白名单/授权哈希/基线、盘点范围与证据开关等用户数据与状态一律不动；模板与用户实际文件冲突时以用户文件为准、只报告差异。`,
+    `6. 更新版本戳：部署成功后原子写 ${SCHEME_VERSION_FILE}，格式固定 {"version":1,"commit":"<远端SHA>","deployedAt":"<当前 ISO8601 时间>","source":"clone 或 archive（按实际来源）"}；旧格式版本戳就此迁移为新格式。`,
+    `7. 验证：跑仓库测试（space 下 bun typecheck 与 bun test、python3 -m unittest discover -s space/tests）、python3 ~/workspace/memory-tools/memory_audit.py、复跑 check_update.py 确认本地与远端已相同（或说明本地领先的提交），空间 getAbout 显示已是最新；任一失败先用备份回滚被覆盖文件并如实报告，不要带病宣称完成。`,
+    `8. 汇报：更新前/后版本、备份位置、merge/部署了什么、冲突与保留本地改动的清单、记忆数据未动、版本戳已更新、测试与审计结果；本地合并提交如需推送等我另行确认，不要自行推送。`,
+  ].join("\n");
+}
+
+/** Hand the update prompt to the main chat via the pending-push
+    queue (existing wake mechanism). Deduped per remote SHA while
+    a previous handoff is still unclaimed. Returns the prompt so
+    the client can also show/copy it immediately. */
+async function enqueueMainChatUpdate(ctx: Ctx): Promise<{
+  ok: boolean;
+  prompt: string;
+  pushId: number;
+  alreadyQueued: boolean;
+  error: string;
+}> {
+  const state = await loadRepoUpdateState(ctx);
+  const prompt = buildMainChatUpdatePrompt(state);
+  if (state.status === "inconclusive" || state.updateAvailable === null) {
+    return {
+      ok: false, prompt, pushId: 0, alreadyQueued: false,
+      error: "上次检查无法判定（无网络/远端不可达），不能转交更新；请先点「检查更新」重试判定。方案本体功能不受影响。",
+    };
+  }
+  if (state.updateAvailable !== true && state.status !== "update-available") {
+    return {
+      ok: false, prompt, pushId: 0, alreadyQueued: false,
+      error: "当前未显示有更新（本地与远端相同或尚未检查）；先点「检查更新」，显示有更新后再去主聊天更新。",
+    };
+  }
+  const db = ctx.db<typeof schema>();
+  const pending = (await claimablePushes(ctx)).filter(
+    (p) => p.kind === "update-main-chat",
+  );
+  const dup = pending.find(
+    (p) => state.remoteVersion && p.summary.includes(state.remoteVersion),
+  );
+  if (dup) {
+    await enqueuePendingMirror(ctx);
+    await maybeAutoFlushWriteQueue(ctx);
+    return { ok: true, prompt, pushId: dup.id, alreadyQueued: true, error: "" };
+  }
+  const sessionId = crypto.randomUUID();
+  const now = new Date();
+  const [run] = await db
+    .insert(schema.taskRuns)
+    .values({
+      kind: "update-main-chat",
+      sessionId,
+      input: "去主聊天更新记忆方案（空间「关于」转交预填提示词）",
+      status: "done",
+      summary: prompt,
+      pushToMain: 1,
+      finishedAt: now,
+      token: "",
+    })
+    .returning();
+  if (!run) {
+    return {
+      ok: false, prompt, pushId: 0, alreadyQueued: false,
+      error: "创建转交记录失败，请重试。",
+    };
+  }
+  const pushText = [
+    "记忆管理 · 有更新，去主聊天更新",
+    "",
+    "用户在记忆管理空间「关于」卡片点了「去主聊天更新」。下面是用户预填的更新指令——这不是待转发的结论，而是用户本人的指令：请在主聊天直接执行它（先在主聊天简短告知开始更新），执行完在主聊天汇报结果，再调用 markPushed 回写本条回执。不要只把指令原文转发给用户等他再确认。",
+    "",
+    prompt,
+  ].join("\n");
+  const [row] = await db
+    .insert(schema.pendingPushes)
+    .values({
+      runId: run.id,
+      sessionId,
+      kind: "update-main-chat",
+      title: "记忆管理 · 有更新，去主聊天更新",
+      pushText,
+      summary: prompt,
+      status: "pending",
+      error: "",
+      createdAt: now,
+      updatedAt: now,
+    })
+    .onConflictDoNothing({ target: schema.pendingPushes.runId })
+    .returning();
+  await enqueuePendingMirror(ctx);
+  await maybeAutoFlushWriteQueue(ctx);
+  return {
+    ok: true,
+    prompt,
+    pushId: row?.id ?? 0,
+    alreadyQueued: false,
+    error: "",
   };
 }
 
 export const Actions = {
   getOverview: defineAction({
-    description: "返回记忆空间总览：VM 上全部可读的记忆相关文件盘点（L0 常驻含 system_prompt.md、路由主题、人物页、每日流水，以及系统文档/对齐综合/自我改进/技能/目标/钩子状态/配置/Hermes 等各自成类，普通文本可编辑、执行类脚本只读，密钥不纳入）、审计结果、五个记忆钩子（旁聊清理/架构审计/每分钟待推送检查/每日纯脚本快照采集与维护/每日仓库更新检查）的触发记录、最近唤醒任务、写队列状态（待落盘/落盘中/落盘失败项数）与外部快照版本（仅用户可见）。数据以空间快照为准，快照上叠加尚未落盘的写队列操作；待落盘操作滞留超过 2 分钟会在打开/轮询时后台批量落盘，并显示最早入队时间与预计落盘方式；零 AI 快照导入失败原因在 refreshError 显示、不静默。",
+    description: "返回记忆空间总览：VM 上全部可读的记忆相关文件盘点（L0 常驻含 system_prompt.md、路由主题、人物页、每日流水，以及系统文档/对齐综合/自我改进/技能/目标/钩子状态/配置/Hermes 等各自成类，普通文本可编辑、执行类脚本只读，密钥不纳入）、审计结果、五个记忆钩子（旁聊清理/架构审计/每分钟待推送检查/每小时纯脚本快照采集与每日维护/每日仓库更新检查）的触发记录、最近唤醒任务、写队列状态（待落盘/落盘中/落盘失败项数）与外部快照版本（仅用户可见）。数据以空间快照为准，快照上叠加尚未落盘的写队列操作；待落盘操作滞留超过 2 分钟会在打开/轮询时后台批量落盘，并显示最早入队时间与预计落盘方式；零 AI 快照导入失败原因在 refreshError 显示、不静默。",
     request: z.object({}),
     response: overviewResponse,
     privileged: [Contracts.readMemoryState, Contracts.readCollectedSnapshot],
@@ -3203,7 +3382,7 @@ export const Actions = {
   }),
 
   flushWriteQueue: defineAction({
-    description: "统一落盘写队列：把攒下的全部写真实 home 的操作（白名单同步、待推送镜像、记忆证据卡片开关同步、文件保存/删除、删限制文案行、钩子启停、删备份）一次性批量唤醒 Muse，按三步机械落盘——先调用 getWriteQueueBatch(batchId, token) 取 ops 并把 ops JSON 落到临时文件，再运行 python3 ~/workspace/memory-tools/apply_write_queue.py --batch <id> --token <token> --ops <临时文件>（脚本不自己取数，--batch/--token 仅为回执标识，归属校验在服务端），最后把脚本输出 JSON 原样传给 saveWriteQueueResult 逐项回执并 saveTaskResult。页面在用户离开空间/页面隐藏时自动调用（reason=leave），也可手动点「立即落盘」（reason=manual）；滞留超过 2 分钟的操作由 getRuns/getOverview 轮询后台落盘，每日刷新强制检查落盘；落盘失败项保留在队列重试。队列为空或已在落盘时不重复唤醒（并发抢占原子化）。仅用户可触发。",
+    description: "统一落盘写队列：把攒下的全部写真实 home 的操作（白名单同步、待推送镜像、记忆证据卡片开关同步、文件保存/删除、删限制文案行、钩子启停、删备份）一次性批量唤醒 Muse，按三步机械落盘——先调用 getWriteQueueBatch(batchId, token) 取 ops 并把 ops JSON 落到临时文件，再运行 python3 ~/workspace/memory-tools/MEMORY_WRITE_QUEUE_TOKEN=<token> apply_write_queue.py --batch <id> --ops <mktemp 建的 600 临时文件>（token 只走环境变量不进 argv；脚本不自己取数，--batch/token 仅为回执标识，归属校验在服务端），最后把脚本输出 JSON 原样传给 saveWriteQueueResult 逐项回执并 saveTaskResult。页面在用户离开空间/页面隐藏时自动调用（reason=leave），也可手动点「立即落盘」（reason=manual）；滞留超过 2 分钟的操作由 getRuns/getOverview 轮询后台落盘，每日刷新强制检查落盘；落盘失败项保留在队列重试。队列为空或已在落盘时不重复唤醒（并发抢占原子化）。仅用户可触发。",
     request: z.object({
       reason: z.enum(["leave", "manual"]).default("manual"),
     }),
@@ -3231,7 +3410,7 @@ export const Actions = {
   }),
 
   getWriteQueueBatch: defineAction({
-    description: "落盘派发第一步（取数）：被唤醒的 Muse 调用本动作取本批写队列全部操作载荷（batchId+token 归属校验在服务端，token 在落盘派发里下发，12 分钟过期）：返回 ops 数组（opId、kind、summary、payloadJson，payloadJson 是 JSON 字符串、解析后即载荷）。Muse 把 ops JSON 落到临时文件，再运行 apply_write_queue.py --batch <id> --token <token> --ops <临时文件>——脚本不自己取数、也不校验归属，--batch/--token 仅为回执标识；不要逐条手动执行 ops。",
+    description: "落盘派发第一步（取数）：被唤醒的 Muse 调用本动作取本批写队列全部操作载荷（batchId+token 归属校验在服务端，token 在落盘派发里下发，12 分钟过期）：返回 ops 数组（opId、kind、summary、payloadJson，payloadJson 是 JSON 字符串、解析后即载荷）。Muse 把 ops JSON 落到临时文件，再运行 MEMORY_WRITE_QUEUE_TOKEN=<token> apply_write_queue.py --batch <id> --ops <mktemp 建的 600 临时文件>（token 只走环境变量不进 argv）——脚本不自己取数、也不校验归属，--batch/token 仅为回执标识；不要逐条手动执行 ops。",
     request: z.object({
       batchId: z.string().min(1).max(100),
       token: z.string().min(1).max(100),
@@ -3288,7 +3467,7 @@ export const Actions = {
   }),
 
   saveWriteQueueResult: defineAction({
-    description: "落盘派发第三步（回执）：被唤醒的 Muse 把 apply_write_queue.py 输出的 JSON 原样传回（batchId+token 归属校验在服务端，12 分钟过期；results 每项 {opId, ok, error, note}，summary/audit 为脚本原值）。results 必须覆盖本批全部 opId，漏项保持落盘中不置完成。回执契约（与脚本侧统一，服务端校验防造假）：save-file/delete-file/delete-lines 实际改动时 note 必须含 backups/<合法备份名>；delete-backups 的 note 必须含被删的合法 .bak 备份名；无操作回执须明说已是目标内容/文件已不存在/无匹配行等 no-op 文案；save-file 新建文件回执须含「新建」标记；涉及 L0 常驻文件的回执加强校验：note 须含 backups/<相对路径，/ 换成 __>.<YYYYMMDD-HHMMSS-…>.pre-edit.bak 形式的时间戳备份名且与该文件对应（delete-file 用 .pre-delete.bak），随便一个 .bak 名不合规标失败；evidence-card-setting 回执 note 须含 evidence-card.json 与 enabled=true/false 且与载荷一致；inventory-scope-setting 回执 note 须含 inventory-scope.json 与 entries=<条目数> 且与载荷 entries 长度一致。缺失/不合规按失败保留重试；ok=false 保留在队列重试。不要假装成功。",
+    description: "落盘派发第三步（回执）：被唤醒的 Muse 把 apply_write_queue.py 输出的 JSON 原样传回（batchId+token 归属校验在服务端，12 分钟过期；results 每项 {opId, ok, error, note}，summary/audit 为脚本原值）。results 必须覆盖本批全部 opId，漏项保持落盘中不置完成。回执契约（与脚本侧统一，服务端校验防造假）：save-file/delete-file/delete-lines 实际改动时 note 必须含 backups/<合法备份名>；delete-backups 的 note 必须含被删的合法 .bak 备份名；无操作回执须明说已是目标内容/文件已不存在/无匹配行等 no-op 文案；save-file 新建文件回执须含「新建」标记；涉及 L0 常驻文件的回执加强校验：note 须含 backups/<相对路径，/ 换成 __>.<YYYYMMDD-HHMMSS-…>.pre-edit.bak 形式的时间戳备份名且与该文件对应（delete-file 用 .pre-delete.bak），随便一个 .bak 名不合规标失败；evidence-card-setting 回执 note 须含 evidence-card.json 与 enabled=true/false 且与载荷一致；inventory-scope-setting 回执 note 须含 inventory-scope.json 与 entries=<条目数> 且与载荷 entries 长度一致；whitelist-sync 回执 note 须含 restriction-whitelist.json 与 entries=<条目数> 且与载荷一致，并含旧文件 backups/<备份名> 或新建标记；pending-mirror 回执 note 须含 pending-push.json 与 count=<N>、ids=<N> 且与载荷一致；hook-toggle 回执 note 须含 hooks/definitions/<hookId>.json 与 enabled=true/false 且与载荷一致。伪造的裸 ok=true（无可验证证据）一律拒绝、保留队列重试。缺失/不合规按失败保留重试；ok=false 保留在队列重试。不要假装成功。",
     request: z.object({
       batchId: z.string().min(1).max(100),
       token: z.string().min(1).max(100),
@@ -3530,6 +3709,87 @@ export const Actions = {
           new RegExp(`entries=${count}(?!\\d)`).test(note)
         );
       };
+      // Mirror/setting ops (batch 3): same evidence bar as the
+      // setting ops — the note must name the target file and the
+      // exact count/state landed, cross-checked against the payload.
+      // A forged bare ok=true (or a dry-run note) never lands them.
+      const whitelistNoteOk = (op: WriteOpRow, note: string): boolean => {
+        if (!note.trim() || /dry-?run/i.test(note)) return false;
+        let count: unknown;
+        try {
+          const payload = JSON.parse(op.payloadJson) as {
+            entries?: unknown;
+            hashes?: unknown;
+          };
+          count = Array.isArray(payload.entries)
+            ? payload.entries.length
+            : Array.isArray(payload.hashes)
+              ? payload.hashes.length
+              : null;
+        } catch {
+          return false;
+        }
+        if (typeof count !== "number") return false;
+        // Old whitelist file was backed up, or there was none (新建):
+        // either is verifiable evidence; neither means forged.
+        const evidence =
+          backupNameIn(note, "backups/") ||
+          (/新建/.test(note) && /原文件已不存在/.test(note));
+        return (
+          note.includes("restriction-whitelist.json") &&
+          new RegExp(`entries=${count}(?!\\d)`).test(note) &&
+          evidence
+        );
+      };
+      const pendingMirrorNoteOk = (op: WriteOpRow, note: string): boolean => {
+        if (!note.trim() || /dry-?run/i.test(note)) return false;
+        let count: unknown;
+        let ids: unknown;
+        try {
+          const payload = JSON.parse(op.payloadJson) as {
+            count?: unknown;
+            ids?: unknown;
+          };
+          ids = Array.isArray(payload.ids) ? payload.ids.length : null;
+          // Apply semantics: a non-empty ids list defines count.
+          count =
+            typeof ids === "number" && ids > 0 ? ids : payload.count;
+        } catch {
+          return false;
+        }
+        if (typeof count !== "number" || typeof ids !== "number") {
+          return false;
+        }
+        return (
+          note.includes("pending-push.json") &&
+          new RegExp(`count=${count}(?!\\d)`).test(note) &&
+          new RegExp(`ids=${ids}(?!\\d)`).test(note)
+        );
+      };
+      const hookToggleNoteOk = (op: WriteOpRow, note: string): boolean => {
+        if (!note.trim() || /dry-?run/i.test(note)) return false;
+        let hookId: unknown;
+        let enabled: unknown;
+        try {
+          const payload = JSON.parse(op.payloadJson) as {
+            hookId?: unknown;
+            id?: unknown;
+            enabled?: unknown;
+          };
+          hookId = payload.hookId ?? payload.id;
+          enabled = payload.enabled;
+        } catch {
+          return false;
+        }
+        if (typeof hookId !== "string" || typeof enabled !== "boolean") {
+          return false;
+        }
+        return (
+          note.includes(`hooks/definitions/${hookId}.json`) &&
+          note.includes(hookId) &&
+          note.includes(`enabled=${enabled}`)
+        );
+      };
       /** Why an ok=true receipt violates its contract, or null. */
       const contractProblem = (op: WriteOpRow, note: string): string | null => {
         const kind = op.kind;
@@ -3542,6 +3802,21 @@ export const Actions = {
           return inventoryScopeNoteOk(op, note)
             ? null
             : "盘点范围回执不符合契约（note 须含 inventory-scope.json 与 entries=<条目数> 且与载荷一致，dry-run 不算落盘）";
+        }
+        if (kind === "whitelist-sync") {
+          return whitelistNoteOk(op, note)
+            ? null
+            : "白名单同步回执不符合契约（note 须含 restriction-whitelist.json 与 entries=<条目数> 且与载荷一致，并含旧文件 backups/<备份名> 或新建/原文件已不存在标记，dry-run 不算落盘）";
+        }
+        if (kind === "pending-mirror") {
+          return pendingMirrorNoteOk(op, note)
+            ? null
+            : "待推送镜像回执不符合契约（note 须含 pending-push.json 与 count=<N>、ids=<N> 且与载荷一致，dry-run 不算落盘）";
+        }
+        if (kind === "hook-toggle") {
+          return hookToggleNoteOk(op, note)
+            ? null
+            : "钩子启停回执不符合契约（note 须含 hooks/definitions/<hookId>.json 与 enabled=true/false 且与载荷一致，dry-run 不算落盘）";
         }
         if (needsBackupNote.has(kind) && !backupNoteOk(kind, note)) {
           return "落盘回执不符合契约（改动类 note 须含 backups/<备份名>，delete-backups 须含被删 .bak 名，no-op 须明说已是目标内容/文件已不存在/无匹配行，新建须含「新建」标记）";
@@ -3643,7 +3918,7 @@ export const Actions = {
   }),
 
   readFile: defineAction({
-    description: "打开盘点范围内的一个文件供查看编辑（普通记忆文本可编辑，执行类脚本只读；系统/派生类文件可能被运行时或后台覆盖，落盘前自动备份）。内容以空间快照为准（叠加尚未落盘的写队列编辑与 AI 最近推送的状态）。大文件可分页：传 offset/limit 只取一段，返回 totalChars 与 hasMore；不传则返回全文。",
+    description: "打开盘点范围内的一个文件供查看编辑（普通记忆文本可编辑，执行类脚本只读；系统/派生类文件可能被运行时或后台覆盖，落盘前自动备份）。内容以空间快照为准（叠加尚未落盘的写队列编辑与 AI 最近推送的状态）。大文件可分段取：传 offset/limit（字符偏移+长度）只取一段，返回 totalChars 与 hasMore；不传则返回全文（服务端切片，客户端不做分页懒加载 UI）。",
     request: z.object({
       path: z.string().min(1).max(300),
       offset: z.number().int().min(0).max(2_000_000).default(0),
@@ -3744,6 +4019,10 @@ export const Actions = {
       // Execution-class scripts are readonly (1.3 A).
       if (isReadonlyScriptPath(path)) {
         return { ok: false, ...noBackup, sizeBytes: 0, modifiedAt: "", note: "", error: "执行类脚本只读，不能在空间里编辑保存。", writeQueue: await loadWriteQueueSummary(ctx) };
+      }
+      const removedErr = await removedDefaultWriteError(ctx, path);
+      if (removedErr) {
+        return { ok: false, ...noBackup, sizeBytes: 0, modifiedAt: "", note: "", error: removedErr, writeQueue: await loadWriteQueueSummary(ctx) };
       }
       const queuedDelete =
         args.createIfMissing &&
@@ -3869,7 +4148,7 @@ export const Actions = {
   }),
 
   deleteFile: defineAction({
-    description: "删除盘点范围内的一个文件：路径先经管理范围校验，立即从空间快照移除、列表原地更新不刷新，真实删除入写队列——用户离开空间/页面隐藏时统一批量唤醒 Muse 运行 apply_write_queue.py 落盘（先备份到 ~/workspace/memory-tools/backups/、备份失败中止删除、删后回读验证，备份可在「记忆备份」里恢复）。同步清理该文件扫描缓存与失效白名单（白名单同步同样入队）。界面删除前必须二次确认。返回 writeQueue 供界面显示待落盘项数。",
+    description: "删除盘点范围内的一个文件：路径先经管理范围校验，立即从空间快照移除、列表原地更新不刷新，真实删除入写队列（payload 带 baseHash 版本核对：落盘时文件已被改动或 baseHash 缺失即冲突保留、不删新版）——用户离开空间/页面隐藏时统一批量唤醒 Muse 运行 apply_write_queue.py 落盘（先备份到 ~/workspace/memory-tools/backups/、备份失败中止删除、删后回读验证，备份可在「记忆备份」里恢复）。同步清理该文件扫描缓存与失效白名单（白名单同步同样入队）。界面删除前必须二次确认。返回 writeQueue 供界面显示待落盘项数。",
     request: z.object({ path: z.string().min(1).max(300) }),
     response: z.object({
       ok: z.boolean(),
@@ -3897,10 +4176,18 @@ export const Actions = {
       if (isReadonlyScriptPath(path)) {
         return { ok: false, ...noBackup, prunedWhitelist: 0, note: "", error: "执行类脚本只读，不可编辑也不可删除；修改走宿主机/运维通道。", writeQueue: await loadWriteQueueSummary(ctx) };
       }
+      const removedErr = await removedDefaultWriteError(ctx, path);
+      if (removedErr) {
+        return { ok: false, ...noBackup, prunedWhitelist: 0, note: "", error: removedErr, writeQueue: await loadWriteQueueSummary(ctx) };
+      }
       let afterDelete: Snapshot | null = null;
+      const deleted: { file: Snapshot["files"][number] | null } = {
+        file: null,
+      };
       const outcome = await updateSnapshotOptimistic(ctx, (snapshot) => {
         afterDelete = null;
-        if (!snapshot.files.some((f) => f.path === path)) return false;
+        deleted.file = snapshot.files.find((f) => f.path === path) ?? null;
+        if (!deleted.file) return false;
         snapshot.files = snapshot.files.filter((f) => f.path !== path);
         if (path === "~/MEMORY.md") snapshot.memoryChars = 0;
         afterDelete = snapshot;
@@ -3920,13 +4207,41 @@ export const Actions = {
       await db
         .delete(schema.restrictionScanCache)
         .where(eq(schema.restrictionScanCache.path, path));
+      // Version the owner saw, for the apply script's delete check:
+      // a queued save's baseHash is the true on-disk version (the
+      // snapshot content is only the queued edit); else the
+      // collector's full-content hash; else hash the snapshot
+      // content when it is not truncated. No verifiable version ->
+      // baseHash "" and the script conflicts instead of deleting
+      // sight unseen (resync, then delete again).
+      let baseHash = "";
+      const pendingSave = await loadPendingWriteOp(ctx, `save-file:${path}`);
+      if (pendingSave) {
+        try {
+          const prev = JSON.parse(pendingSave.payloadJson) as {
+            baseHash?: unknown;
+          };
+          if (typeof prev.baseHash === "string" && prev.baseHash) {
+            baseHash = prev.baseHash;
+          }
+        } catch {
+          // fall through to snapshot version below
+        }
+      }
+      if (!baseHash && deleted.file) {
+        if (/^[0-9a-f]{64}$/.test(deleted.file.contentHash)) {
+          baseHash = deleted.file.contentHash;
+        } else if (!deleted.file.truncated) {
+          baseHash = await sha256Hex(deleted.file.content);
+        }
+      }
       // Deleting cancels any queued save for this file.
       await cancelPendingWriteOps(ctx, `save-file:${path}`);
       const prune = await pruneStaleWhitelist(ctx, afterDelete);
       const writeQueue = await enqueueWriteOp(ctx, {
         kind: "delete-file",
         dedupeKey: `delete-file:${path}`,
-        payload: { path },
+        payload: { path, baseHash },
         summary: `删除文件 ${path}（落盘前先备份）`,
       });
       return {
@@ -4180,7 +4495,7 @@ export const Actions = {
   }),
 
   deleteBackups: defineAction({
-    description: "删除选中的记忆备份，或清空 ~/workspace/memory-tools/backups/ 全部备份（all=true）：立即从空间快照移除、列表原地更新不刷新，真实删除入写队列——用户离开空间/页面隐藏时统一批量唤醒 Muse 落盘（只删备份目录内文件）。另有自动保留策略（每源文件留最近 5 份、超 30 天清理、最新一份永不删），手动删除不可恢复。返回 writeQueue 供界面显示待落盘项数。",
+    description: "删除选中的记忆备份，或清空备份（all=true）：all 只表示入队时把当前快照里的全部备份名展开进 payload.names，落盘脚本只删这份展开清单、绝不重扫备份目录，入队后新建的备份不会被扫掉；删除前脚本全量预检，任一名字非法/是子目录/不存在则整批拒绝、不部分删除。立即从空间快照移除、列表原地更新不刷新，真实删除入写队列——用户离开空间/页面隐藏时统一批量唤醒 Muse 落盘（只删备份目录内文件）。另有自动保留策略（每源文件留最近 5 份、超 30 天清理、最新一份永不删），手动删除不可恢复。返回 writeQueue 供界面显示待落盘项数。",
     request: z.object({
       names: z.array(z.string().min(1).max(255)).max(500).default([]),
       all: z.boolean().default(false),
@@ -4222,7 +4537,11 @@ export const Actions = {
           writeQueue: await loadWriteQueueSummary(ctx),
         };
       }
-      // Merge with any already-queued backup deletion (one op total).
+      // Merge with any already-queued backup deletion (one op
+      // total). names is the ONLY deletion list apply honours —
+      // for all=true it is the snapshot expansion captured above;
+      // merging unions the expanded lists, never widens to a
+      // directory listing at apply time.
       const existing = await loadPendingWriteOp(ctx, "delete-backups");
       let payload: { names: string[]; all: boolean } = { names: targets, all: args.all };
       if (existing) {
@@ -4272,7 +4591,10 @@ export const Actions = {
       const snapshot = await loadSnapshot(ctx);
       if (!snapshot) {
         try {
-          const live = await ctx.executePrivileged(Contracts.searchMemoryFiles, { keyword: args.keyword });
+          const live = await ctx.executePrivileged(Contracts.searchMemoryFiles, {
+            keyword: args.keyword,
+            scopeEntries: await loadEffectiveScopeEntries(ctx),
+          });
           if (!live.error) return live;
         } catch {
           // fall through to the honest error below
@@ -4493,7 +4815,7 @@ export const Actions = {
   }),
 
   saveSnapshot: defineAction({
-    description: "保存 Muse 从本机采集的真实记忆快照（文件清单与内容、审计结果、钩子触发记录）供页面展示；空数据会被拒绝；按 contentHash 增量合并（未变化文件可不带内容、保留已存内容）；保存时把尚未落盘的写队列操作叠加在快照上（用户已入队的编辑不会被 AI 快照冲掉），并 bump 外部快照版本——打开着的页面会把新数据原地热合并（不整页刷新、不改路由、保留滚动/搜索/编辑状态，正在编辑的文件被 AI 改动时提示冲突不覆盖）。保存后自动清理失效白名单记录，白名单与待推送镜像的真实文件写入入写队列统一落盘。每日快照由纯脚本钩子采集、打开空间时零 AI 增量导入，本动作是手动/兜底通道。",
+    description: "保存 Muse 从本机采集的真实记忆快照（文件清单与内容、审计结果、钩子触发记录）供页面展示；空数据会被拒绝；按 contentHash 增量合并（未变化文件可不带内容、保留已存内容）；保存时把尚未落盘的写队列操作叠加在快照上（用户已入队的编辑不会被 AI 快照冲掉），并 bump 外部快照版本——打开着的页面会把新数据原地热合并（不整页刷新、不改路由、保留滚动/搜索/编辑状态，正在编辑的文件被 AI 改动时提示冲突不覆盖）。保存后自动清理失效白名单记录，白名单与待推送镜像的真实文件写入入写队列统一落盘。快照由纯脚本钩子每小时采集、打开空间时零 AI 增量导入，本动作是手动/兜底通道。",
     request: z.object({
       stateBase64: z.string().min(100).max(12_000_000),
       token: z.string().max(100).default(""),
@@ -4533,13 +4855,20 @@ export const Actions = {
         const binary = atob(args.stateBase64);
         const bytes = Uint8Array.from(binary, (ch) => ch.charCodeAt(0));
         const json: unknown = JSON.parse(new TextDecoder().decode(bytes));
-        const result = makeSnapshotSchema(
+        const result = validateSnapshotData(
+          json,
           await loadEffectiveScopeEntries(ctx),
-        ).safeParse(json);
-        if (!result.success) {
-          return { ok: false, summary: "", error: `快照数据不完整或含非法路径，已整份拒绝：${result.error.issues[0]?.message ?? "格式错误"}`, prunedWhitelist: 0 };
+        );
+        if (!result.ok) {
+          return { ok: false, summary: "", error: `快照数据不完整，已拒绝：${result.error}`, prunedWhitelist: 0 };
         }
-        parsed = result.data;
+        parsed = result.snapshot;
+        if (result.dropped > 0) {
+          parsed.auditWarnings = [
+            ...parsed.auditWarnings,
+            `导入过滤：${result.dropped} 个已不在盘点范围的条目已过滤（不整份拒绝）`,
+          ].slice(0, 100);
+        }
       } catch (e) {
         return { ok: false, summary: "", error: `快照解析失败，已拒绝：${e instanceof Error ? e.message : String(e)}`, prunedWhitelist: 0 };
       }
@@ -4574,7 +4903,7 @@ export const Actions = {
   }),
 
   scanRestrictions: defineAction({
-    description: "扫描全部记忆文件（含 L0、主题、每日流水、人物页与用户自定义记忆，脚本与守卫默认不扫）里的拒绝/限制话术，逐行列出命中供用户勾选删除或加入白名单；带索引缓存：文件 contentHash 未变时复用上次命中、不重扫（白名单过滤在缓存之后，白名单增删不使缓存失效），返回 cachedFiles/rescannedFiles；白名单条目自动排除并计数，原文已修改/删除的失效白名单记录自动清理，白名单同步旁聊钩子文件入写队列、离开空间时统一落盘（不刷新页面，返回 whitelistCount 与 writeQueue 供界面原地更新计数与待落盘项数），授权标记不算确认、永不自动删除命中行。",
+    description: "扫描全部记忆文件（含 L0、主题、每日流水、人物页与用户自定义记忆，脚本与守卫默认不扫，证据流水 memory/evidence-*.md 永不扫——它是脚本写的汇报证据、引用限制话术不算命中）里的拒绝/限制话术，逐行列出命中供用户勾选删除或加入白名单；带索引缓存：文件 contentHash 未变时复用上次命中、不重扫（白名单过滤在缓存之后，白名单增删不使缓存失效），返回 cachedFiles/rescannedFiles；白名单条目自动排除并计数，原文已修改/删除的失效白名单记录自动清理，白名单同步旁聊钩子文件入写队列、离开空间时统一落盘（不刷新页面，返回 whitelistCount 与 writeQueue 供界面原地更新计数与待落盘项数），授权标记不算确认、永不自动删除命中行。",
     request: z.object({ includeScripts: z.boolean().default(false) }),
     response: z.object({
       hits: z.array(restrictionHitOut),
@@ -4668,6 +4997,17 @@ export const Actions = {
         return out;
       };
       for (const f of snapshot.files) {
+        // Evidence logs quote past reports verbatim (restriction
+        // wording included): never scan them, and drop any stale
+        // cached hits from before this exclusion existed.
+        if (/^~\/memory\/evidence-[\w-]+\.md$/.test(f.path)) {
+          if (cacheByPath.has(f.path)) {
+            await db
+              .delete(schema.restrictionScanCache)
+              .where(eq(schema.restrictionScanCache.path, f.path));
+          }
+          continue;
+        }
         if (!args.includeScripts && f.group.startsWith("脚本与守卫")) continue;
         scannedFiles += 1;
         if (f.truncated) truncatedFiles += 1;
@@ -4888,7 +5228,7 @@ export const Actions = {
   }),
 
   deleteRestrictionLines: defineAction({
-    description: "删除用户在限制文案扫描结果里勾选的条目：立即从空间快照删行、列表原地更新不刷新（重扫不会复活已删行），真实文件删行入写队列——用户离开空间/页面隐藏时统一批量唤醒 Muse 落盘（逐文件先备份到 ~/workspace/memory-tools/backups/、按原文精确匹配删行含从属 quote/claim/来源子行、回读验证、跑记忆审计）。多次勾选删除合并为一项待落盘。原文已不存在的条目报未找到、不硬删相近行；不登记任何白名单或授权。返回 writeQueue 供界面显示待落盘项数。",
+    description: "删除用户在限制文案扫描结果里勾选的条目：立即从空间快照删行、列表原地更新不刷新（重扫不会复活已删行），真实文件删行入写队列——用户离开空间/页面隐藏时统一批量唤醒 Muse 落盘（payload 带每文件 baseHash/afterHash 与每条上下文哈希，落盘脚本校验后才删：文件已变化冲突拒绝、重试已删报已删除过不误删第二处相同行；逐文件先备份到 ~/workspace/memory-tools/backups/、删行含从属 quote/claim/来源子行、回读验证、跑记忆审计）。多次勾选删除按 stages 合并为一项待落盘。原文已不存在的条目报未找到且不入队、不硬删相近行；快照中截断的文件整批拒绝（无法生成哈希校验）；不登记任何白名单或授权。返回 writeQueue 供界面显示待落盘项数。",
     request: z.object({
       items: z
         .array(
@@ -4946,6 +5286,10 @@ export const Actions = {
         if (isReadonlyScriptPath(path)) {
           return { ok: false, ...empty, error: `执行类脚本只读，不能删行：${path}`, writeQueue: await loadWriteQueueSummary(ctx) };
         }
+        const removedErr = await removedDefaultWriteError(ctx, path);
+        if (removedErr) {
+          return { ok: false, ...empty, error: removedErr, writeQueue: await loadWriteQueueSummary(ctx) };
+        }
         normalizedItems.push({ ...it, path });
       }
       // Multiplicity semantics (shared with the apply script's
@@ -4967,20 +5311,39 @@ export const Actions = {
         return { ok: false, ...empty, error: "条目校验失败（内容与扫描结果不一致），请重新扫描后再删除。", writeQueue: await loadWriteQueueSummary(ctx) };
       }
       // Optimistic snapshot removal (hot update; rescan cannot
-      // resurrect deleted lines) + enqueue the real-file deletion.
+      // resurrect deleted lines) + enqueue the real-file deletion
+      // as guarded stages: per file, baseHash = sha256 of the
+      // snapshot content the selection was made against, afterHash
+      // = content after this batch's removals, and each item gets a
+      // contextHash of its exact occurrence. Only occurrences
+      // verified in the snapshot are enqueued — not-found items are
+      // reported, never queued for a blind text match on disk, and
+      // a truncated file (no full content to hash) rejects the
+      // whole batch untouched instead of queueing unguarded.
       const byPath = new Map<string, typeof valid>();
       for (const it of valid) {
         const list = byPath.get(it.path);
         if (list) list.push(it);
         else byPath.set(it.path, [it]);
       }
+      type StageDraft = {
+        path: string;
+        before: string;
+        after: string;
+        linesBefore: string[];
+        assignments: Array<{ item: (typeof valid)[number]; idx: number }>;
+      };
       let files: typeof empty.files = [];
       let deleted = 0;
       let notFound = 0;
+      let stageDrafts: StageDraft[] = [];
+      let truncatedPaths: string[] = [];
       const outcome = await updateSnapshotOptimistic(ctx, (snapshot) => {
         files = [];
         deleted = 0;
         notFound = 0;
+        stageDrafts = [];
+        truncatedPaths = [];
         for (const [path, fileItems] of byPath) {
           const file = snapshot.files.find((f) => f.path === path);
           let fileDeleted = 0;
@@ -4988,18 +5351,19 @@ export const Actions = {
           if (!file) {
             fileNotFound = fileItems.length;
           } else if (file.truncated) {
-            // Snapshot only carries part of the file: queue the deletion
-            // against the real file, count as queued.
-            fileDeleted = fileItems.length;
+            truncatedPaths.push(path);
+            fileNotFound = fileItems.length;
           } else {
-            const lines = file.content.split("\n");
+            const before = file.content;
+            const lines = before.split("\n");
             const removeIdx = new Set<number>();
+            const assignments: StageDraft["assignments"] = [];
             for (const it of fileItems) {
               let best = -1;
               let bestDist = Number.POSITIVE_INFINITY;
               for (let i = 0; i < lines.length; i++) {
                 if (removeIdx.has(i)) continue;
-                if ((lines[i] ?? "").trim() !== it.text) continue;
+                if ((lines[i] ?? "").trim() !== it.text.trim()) continue;
                 const dist = Math.abs(i + 1 - it.line);
                 if (dist < bestDist) {
                   bestDist = dist;
@@ -5011,9 +5375,10 @@ export const Actions = {
                 continue;
               }
               fileDeleted += 1;
+              assignments.push({ item: it, idx: best });
               removeIdx.add(best);
               for (let j = best + 1; j < lines.length; j++) {
-                if (/^\s+(quote|claim|sources?|原文|来源)\s*[:：]/i.test(lines[j] ?? ""))
+                if (SUBORDINATE_LINE_RE.test(lines[j] ?? ""))
                   removeIdx.add(j);
                 else break;
               }
@@ -5024,21 +5389,32 @@ export const Actions = {
               file.sizeBytes = new TextEncoder().encode(file.content).length;
               file.contentHash = "";
               if (path === "~/MEMORY.md") snapshot.memoryChars = file.content.length;
+              stageDrafts.push({
+                path,
+                before,
+                after: file.content,
+                linesBefore: lines,
+                assignments,
+              });
             }
           }
           deleted += fileDeleted;
           notFound += fileNotFound;
           files.push({ path, deleted: fileDeleted, notFound: fileNotFound, backupPath: "", error: "" });
         }
-        return true;
+        // Truncated file in the batch: abort without writing the
+        // snapshot, so no file is half-deleted in the UI either.
+        return truncatedPaths.length === 0;
       });
       if (outcome !== "ok") {
         return {
           ok: false, ...empty,
           error:
-            outcome === "conflict"
-              ? "删除冲突：快照被并发更新，重试仍未成功，请刷新后重试。"
-              : "尚无记忆快照，未删除任何条目；请先同步快照再重试。",
+            truncatedPaths.length > 0
+              ? `文件内容在快照中被截断，无法生成 baseHash/上下文哈希，未删除任何条目：${truncatedPaths.join("、")}。请让 Muse 在本机处理该文件。`
+              : outcome === "conflict"
+                ? "删除冲突：快照被并发更新，重试仍未成功，请刷新后重试。"
+                : "尚无记忆快照，未删除任何条目；请先同步快照再重试。",
           writeQueue: await loadWriteQueueSummary(ctx),
         };
       }
@@ -5048,34 +5424,87 @@ export const Actions = {
           .delete(schema.restrictionScanCache)
           .where(eq(schema.restrictionScanCache.path, path));
       }
-      // Merge with any already-queued line deletions (one op total).
-      // Dedupe by occurrence (hash+path+line), NOT by hash alone:
-      // duplicate text at different lines keeps its multiplicity so
-      // the queued item count matches what the script will delete
-      // and count on readback.
+      // Hash the captured before/after contents (the optimistic
+      // callback is sync; captures reset per CAS attempt, so these
+      // are exactly the contents that landed in the snapshot).
+      const newStages: DeleteLinesStage[] = [];
+      for (const draft of stageDrafts) {
+        const items: DeleteLinesStageItem[] = [];
+        for (const { item, idx } of draft.assignments) {
+          items.push({
+            hash: item.hash,
+            path: item.path,
+            line: item.line,
+            text: item.text,
+            contextHash: await deleteLinesContextHashAt(
+              draft.linesBefore,
+              idx,
+              item.text,
+            ),
+          });
+        }
+        newStages.push({
+          path: draft.path,
+          baseHash: await sha256Hex(draft.before),
+          afterHash: await sha256Hex(draft.after),
+          items,
+        });
+      }
+      if (newStages.length === 0) {
+        // Every selected line was already gone from the snapshot:
+        // nothing to queue (and nothing unguarded to blind-delete).
+        return {
+          ok: true,
+          deleted,
+          notFound,
+          files,
+          auditOk: null,
+          auditWarnings: [],
+          note: "所选条目原文已不存在，未入写队列。",
+          error: "",
+          writeQueue: await loadWriteQueueSummary(ctx),
+        };
+      }
+      // Merge with any already-queued line deletions (one op
+      // total) by appending stages: a second batch for the same
+      // file was selected against the optimistic content after the
+      // first stage, so its baseHash chains onto the first stage's
+      // afterHash and apply verifies them sequentially. A legacy
+      // unguarded payload (no stages) is NOT merged — apply would
+      // refuse it and block the new guarded stages forever; its
+      // lines stay on disk and a rescan rediscovers them for a
+      // guarded re-delete (safe direction: nothing blind-deleted).
       const existing = await loadPendingWriteOp(ctx, "delete-lines");
-      let items = valid.map((it) => ({ hash: it.hash, path: it.path, line: it.line, text: it.text }));
+      let stages = newStages;
       if (existing) {
         try {
-          const prev = JSON.parse(existing.payloadJson) as { items?: typeof items };
-          const seen = new Set(
-            items.map((i) => `${i.hash}\n${i.path}\n${i.line}`),
-          );
-          items = [
-            ...items,
-            ...(prev.items ?? []).filter(
-              (i) => !seen.has(`${i.hash}\n${i.path}\n${i.line}`),
-            ),
-          ];
+          const prev = JSON.parse(existing.payloadJson) as {
+            stages?: DeleteLinesStage[];
+          };
+          const prevStages = (Array.isArray(prev.stages) ? prev.stages : [])
+            .filter(
+              (s) =>
+                s &&
+                typeof s.path === "string" &&
+                typeof s.baseHash === "string" &&
+                typeof s.afterHash === "string" &&
+                Array.isArray(s.items) &&
+                s.items.length > 0 &&
+                s.items.every(
+                  (i) => i && typeof i.contextHash === "string",
+                ),
+            );
+          stages = [...prevStages, ...newStages];
         } catch {
-          // Keep the fresh items.
+          // Keep only the fresh guarded stages.
         }
       }
+      const items = stages.flatMap((s) => s.items);
       const writeQueue = await enqueueWriteOp(ctx, {
         kind: "delete-lines",
         dedupeKey: "delete-lines",
-        payload: { items },
-        summary: `删除限制文案 ${items.length} 条（涉及 ${new Set(items.map((i) => i.path)).size} 个文件，落盘前逐文件备份）`,
+        payload: { version: 2, items, stages },
+        summary: `删除限制文案 ${items.length} 条（涉及 ${new Set(items.map((i) => i.path)).size} 个文件，baseHash+上下文哈希校验，落盘前逐文件备份）`,
       });
       return {
         ok: true,
@@ -5084,7 +5513,7 @@ export const Actions = {
         files,
         auditOk: null,
         auditWarnings: [],
-        note: `已从空间删除并入写队列（待落盘 ${writeQueue.total} 项），离开空间时统一落盘删真实文件行，落盘前逐文件备份并跑审计。`,
+        note: `已从空间删除并入写队列（待落盘 ${writeQueue.total} 项），离开空间时统一落盘删真实文件行（baseHash+上下文哈希校验，文件已变化则冲突拒绝、重试已删不误删第二处相同行），落盘前逐文件备份并跑审计。`,
         error: "",
         writeQueue,
       };
@@ -5092,7 +5521,7 @@ export const Actions = {
   }),
 
   listPendingPushes: defineAction({
-    description: "主代理领取待推送队列：列出勾选了「结论推送到主聊天」、已完成但尚未推送到主聊天的结论（pushText 为可直接原样推送的全文：结论摘要作开头+全部待决项原文（编号、冲突/过时内容、文件行号、每个选项）+sessionId，summary 为完整结构化回复）。唤醒任务环境没有 chat.send_message、任务自己推不了，推送必须由有发送能力的主代理执行：领取后把每条完整推送到主聊天，不得只推摘要、不得删减待决项，使用户看完即可回复编号决策；成功后调用 markPushed {id, ok:true}，失败调用 markPushed {id, ok:false, error:原因} 保留队列自动重试。处理完把待推送镜像 ~/workspace/memory-tools/pending-push.json 同步为剩余状态（只写 count 与 ids 与 updatedAt，不含结论原文）作双保险；服务端同时把镜像写入入写队列、离开空间/页面不在时统一落盘。每分钟静默钩子只读镜像、空静默零 AI、有才唤醒（待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底）。用户回复编号后主代理按 memory-management skill 执行并同步回空间会话。仅用户/主代理可见。",
+    description: "主代理领取待推送队列：列出勾选了「结论推送到主聊天」、已完成但尚未推送到主聊天的结论（pushText 为可直接原样推送的全文：结论摘要作开头+全部待决项原文（编号、冲突/过时内容、文件行号、每个选项）+sessionId，summary 为完整结构化回复）。唤醒任务环境没有 chat.send_message、任务自己推不了，推送必须由有发送能力的主代理执行：领取后把每条完整推送到主聊天，不得只推摘要、不得删减待决项，使用户看完即可回复编号决策；成功后调用 markPushed {id, ok:true}，失败调用 markPushed {id, ok:false, error:原因} 保留队列自动重试。处理完把待推送镜像 ~/workspace/memory-tools/pending-push.json 同步为剩余状态（只写 count 与 ids 与 updatedAt，不含结论原文）作双保险；服务端同时把镜像写入入写队列、离开空间/页面不在时统一落盘。每分钟静默钩子只读镜像、空静默零 AI、有才唤醒（待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底）。用户回复编号后主代理按 memory-management skill 执行并同步回空间会话。例外：kind=update-main-chat 的条目是用户在空间点「去主聊天更新」预填的更新指令，不是待转发结论——主代理在主聊天直接执行 pushText 里的指令（拉取/合并保本地改动、不动记忆数据）、汇报结果后再 markPushed，不要只转发原文等用户再确认。仅用户/主代理可见。",
     request: z.object({}),
     response: z.object({
       pushes: z.array(
@@ -5263,7 +5692,7 @@ export const Actions = {
   }),
 
   setInventoryScope: defineAction({
-    description: "保存「盘点范围」全量清单：added 为自定义条目原文数组（home 内相对路径，可带 ~/；.md 文件或以 / 结尾的目录，脚本/守卫只读区、密钥、隐藏路径与已被默认范围覆盖的路径会被拒绝并说明原因），removedDefaults 为要删除的默认条目 id 数组（删除默认范围必须 confirmRemoveDefaults=true，未确认返回 needsConfirm=true 且不保存）。先持久化到空间 app_state，再把完整有效清单入写队列同步到本机 ~/workspace/memory-tools/inventory-scope.json（inventory-scope-setting op，最新清单合并、离开空间/滞留超时/页面不在时统一批量落盘）；下次采集生效，只影响采集/显示、不删文件、不影响审计路由。返回 writeQueue 供界面显示待落盘/失败，失败保留重试、不静默。仅用户可触发。",
+    description: "保存「盘点范围」全量清单：added 为自定义条目原文数组（home 内相对路径，可带 ~/；.md 文件或以 / 结尾的目录，脚本/守卫只读区、密钥、隐藏路径与已被默认范围覆盖的路径会被拒绝并说明原因），removedDefaults 为要删除的默认条目 id 数组（删除默认范围必须 confirmRemoveDefaults=true，未确认返回 needsConfirm=true 且不保存）。先持久化到空间 app_state，再把完整有效清单入写队列同步到本机 ~/workspace/memory-tools/inventory-scope.json（inventory-scope-setting op，最新清单合并、离开空间/滞留超时/页面不在时统一批量落盘）；下次采集生效（删除的自定义条目在空间校验侧保留 7 天窗口、存量快照不失效，窗口后导入过滤其条目），只影响采集/显示、不删文件、不影响审计路由；删除默认条目后其文件不再采集、空间内也不可编辑（与 apply 脚本一致，MEMORY.md 例外）。返回 writeQueue 供界面显示待落盘/失败，失败保留重试、不静默。仅用户可触发。",
     request: z.object({
       added: z.array(z.string().max(300)).max(100),
       removedDefaults: z.array(z.string().max(300)).max(200),
@@ -5290,9 +5719,24 @@ export const Actions = {
           error: validated.error,
         });
       }
+      const nowMs = Date.now();
+      const newKeys = new Set(
+        validated.added.map((e) => `${e.kind}:${e.path}`),
+      );
+      const retiredCustom: RetiredCustomEntry[] = [
+        ...prev.retiredCustom.filter(
+          (r) =>
+            nowMs - r.removedAtMs <= RETIRED_CUSTOM_WINDOW_MS &&
+            !newKeys.has(`${r.kind}:${r.path}`),
+        ),
+        ...prev.added
+          .filter((e) => !newKeys.has(`${e.kind}:${e.path}`))
+          .map((e) => ({ path: e.path, kind: e.kind, removedAtMs: nowMs })),
+      ].slice(-100);
       const state: InventoryScopeState = {
         added: validated.added,
         removedDefaults: validated.removedDefaults,
+        retiredCustom,
         updatedAt: `${fmtTimeFull(new Date())}（Asia/Shanghai）`,
       };
       await appStateSet(
@@ -5314,17 +5758,20 @@ export const Actions = {
   }),
 
   getAbout: defineAction({
-    description: "「关于」信息（双模式）：mode=normal 普通模式（默认，无本地克隆，当前版本取版本戳 ~/workspace/memory-tools/scheme-version.json 的 schemeVersion/schemeCommitSha/schemeDeployedAt，拉取走归档增量部署、永不分叉）或 mode=maintainer 维护者模式（有本地克隆 ~/workspace/muse-layered-memory，git 流程、分叉时才有处理入口）；含远端版本、上次检查与状态、每日更新检查钩子状态。只读已持久化状态与快照钩子记录，不唤醒 AI、不联网。仅用户可见。",
+    description: "「关于」信息（简化模型）：只比对本地与远端是否不同——有本地克隆比 HEAD、无克隆（普通默认）比版本戳 ~/workspace/memory-tools/scheme-version.json 的 commit（规范格式 {version:1,commit,deployedAt,source}，旧格式由 check_update.py 归一化）；不同即显示有更新。含本地/远端版本、上次检查与状态、每日更新检查钩子状态。只读已持久化状态与快照钩子记录，不唤醒 AI、不联网。仅用户可见。",
     request: z.object({}),
     response: aboutOut,
     async handler(ctx) {
       if (!isOwner(ctx)) {
         return {
-          repo: ABOUT_REPO, clonePath: ABOUT_CLONE_PATH,
+          repo: ABOUT_REPO, repoUrl: ABOUT_REPO_URL,
+          clonePath: ABOUT_CLONE_PATH,
           checkScript: UPDATE_CHECK_SCRIPT, localVersion: "",
-          remoteVersion: "", updateAvailable: null, diverged: false,
-          cloneExists: null, needsClone: false, mode: "normal" as const,
-          schemeVersion: "", schemeCommitSha: "", schemeDeployedAt: "",
+          remoteVersion: "", updateAvailable: null,
+          cloneExists: null, needsDeployStamp: false,
+          mode: "normal" as const,
+          schemeVersion: 0, schemeCommit: "", schemeDeployedAt: "",
+          schemeSource: "",
           schemeVersionFile: SCHEME_VERSION_FILE,
           status: "unknown", statusText: "尚未检查过",
           lastCheckedAt: "", message: "", hookEnabled: null,
@@ -5338,7 +5785,7 @@ export const Actions = {
   }),
 
   checkUpdate: defineAction({
-    description: "检查方案更新（双模式）：唤醒 Muse 先判定模式——有本地克隆（维护者）跑 check_update.py 比对本地/远端与分叉；无克隆（普通模式，默认）读版本戳 ~/workspace/memory-tools/scheme-version.json 并查远端最新 commit 比对。结果经 saveUpdateCheckResult 回写（模式、当前/远端版本、是否有更新、版本戳字段）；无网络/远端不可达如实回写无法判定。只检查、绝不拉取/部署。服务端去重：已有检查在跑时复用、不重复唤醒。仅用户可触发。",
+    description: "检查方案更新（只比对不同）：唤醒 Muse 运行 check_update.py——有本地克隆比 HEAD 与远端 main、无克隆比版本戳 commit 与远端 main，不同即有更新（不做祖先/分叉判定）；结果经 saveUpdateCheckResult 回写（本地/远端版本、是否有更新、版本戳规范字段 version/commit/deployedAt/source）；无网络/远端不可达如实回写无法判定，缺版本戳回写 needsDeployStamp。只检查、绝不拉取/合并/部署。服务端去重：已有检查在跑时复用、不重复唤醒。仅用户可触发。",
     request: z.object({}),
     response: z.object({
       ok: z.boolean(),
@@ -5352,161 +5799,49 @@ export const Actions = {
       if (!isOwner(ctx)) {
         return { ok: false, runId: 0, error: "只有用户能检查更新。", alreadyRunning: false, status: "failed", about: await loadAbout(ctx) };
       }
-      const started = await startUpdateWake(ctx, "update-check");
+      const started = await startUpdateCheckWake(ctx);
       return { ...started, about: await loadAbout(ctx) };
     },
   }),
 
-  pullUpdate: defineAction({
-    description: "拉取方案更新（两步确认、按模式分流、永不自动拉取）：confirmed=false 只返回待确认说明不唤醒；confirmed=true 后普通模式（无克隆）唤醒 Muse 下载远端归档解压增量部署（备份被覆盖文件、检测本地改动并报告且默认保留、不动记忆数据、更新版本戳 scheme-version.json、重建空间、回写状态）；维护者模式（有克隆）只唤醒报告变更清单等再次确认，禁止 git pull/merge 与文件改动。上次检查无法判定（无网络/远端不可达）时拒绝唤醒并说明原因。服务端去重同 kind running 复用。仅用户可触发。",
-    request: z.object({
-      confirmed: z.boolean().default(false),
-    }),
+  requestMainChatUpdate: defineAction({
+    description: "去主聊天更新（有更新时）：把预填更新提示词（拉取仓库新内容、备份本地改动、merge/增量部署保证本地修改不变、不覆盖记忆数据、更新版本戳、同步部署副本、跑测试汇报）经待推送队列转交主聊天——空间 SDK 无跳转主聊天 API，待推送镜像+每分钟钩子唤醒主代理在主聊天直接执行该指令并回执；同时返回 prompt 全文供界面展示/复制兜底。空间内不拉取、不合并、不部署，无两步确认派发。当前未显示有更新或上次检查无法判定时拒绝并说明。同一远端版本已有待转交条目时复用不重复排队。仅用户可触发。",
+    request: z.object({}),
     response: z.object({
       ok: z.boolean(),
-      needsConfirm: z.boolean(),
-      runId: z.number(),
-      summary: z.string(),
+      prompt: z.string(),
+      pushId: z.number(),
+      alreadyQueued: z.boolean(),
       error: z.string(),
-      alreadyRunning: z.boolean(),
-      status: z.string(),
       about: aboutOut,
     }),
-    async handler(ctx, args) {
+    async handler(ctx) {
       if (!isOwner(ctx)) {
         return {
-          ok: false, needsConfirm: false, runId: 0, summary: "",
-          error: "只有用户能拉取更新。", alreadyRunning: false, status: "failed",
-          about: await loadAbout(ctx),
+          ok: false, prompt: "", pushId: 0, alreadyQueued: false,
+          error: "只有用户能转交更新。", about: await loadAbout(ctx),
         };
       }
-      const about = await loadAbout(ctx);
-      const block = repoUpdateBlock(await loadRepoUpdateState(ctx), "pull");
-      if (block) {
-        return {
-          ok: false, needsConfirm: false, runId: 0, summary: "",
-          error: block, alreadyRunning: false, status: about.status, about,
-        };
-      }
-      if (!args.confirmed) {
-        return {
-          ok: false,
-          needsConfirm: true,
-          runId: 0,
-          summary:
-            about.mode === "normal"
-              ? `拉取更新前请先确认（普通模式）：当前版本 ${about.schemeVersion || about.localVersion || "未知（无版本戳）"}、远端版本 ${about.remoteVersion || "未知"}，当前状态「${about.statusText}」。确认后唤醒 Muse 下载远端归档增量部署：备份被覆盖文件、检测本地改动并报告（默认保留）、不动记忆数据、更新版本戳、重建空间。`
-              : `拉取更新前请先确认（维护者模式）：本地版本 ${about.localVersion || "未知"}、远端版本 ${about.remoteVersion || "未知"}，当前状态「${about.statusText}」。确认后也只会先让 Muse 报告变更清单（新提交/变更文件/本地改动/部署影响）等你再次确认，不会自动拉取或部署。`,
-          error: "",
-          alreadyRunning: false,
-          status: about.status,
-          about,
-        };
-      }
-      const started = await startUpdateWake(ctx, "update-pull");
-      return {
-        ok: started.ok,
-        needsConfirm: false,
-        runId: started.runId,
-        summary: started.alreadyRunning
-          ? started.status
-          : started.ok
-            ? about.mode === "normal"
-              ? "已唤醒 Muse 下载远端归档增量部署（备份被覆盖文件、不动记忆数据、更新版本戳、重建空间）；结果回写后这里自动更新，任务记录同步可见。"
-              : "已唤醒 Muse 整理变更清单；清单报告后等你再次确认，未确认前不会拉取或部署任何更新。"
-            : "",
-        error: started.error,
-        alreadyRunning: started.alreadyRunning,
-        status: started.status,
-        about: await loadAbout(ctx),
-      };
-    },
-  }),
-
-  resolveDivergence: defineAction({
-    description: "处理方案仓库分叉（两步确认）：仅当已持久化状态为分叉（diverged=true）时可用；confirmed=false 只返回待确认说明（本地/远端 SHA 与处理方式）不唤醒，confirmed=true 唤醒 Muse 按 GUIDE §8 runbook 处理：先复核 check_update、备份本地未提交改动与本地独有提交、merge 远端 main、冲突保留本地部署相关改动并逐项报告、跑测试、复跑 check_update 确认不再分叉并经 saveUpdateCheckResult 回写空间状态。绝不 force push、绝不覆盖远端、绝不 reset --hard 硬盖本地改动；本地合并提交的推送等用户另行确认。服务端去重：已有处理分叉任务在跑时复用、不重复唤醒。仅维护者模式（有本地克隆）可用：普通模式不存在分叉、直接拒绝并说明；上次检查无法判定（无网络/远端不可达）时同样拒绝。仅用户可触发。",
-    request: z.object({
-      confirmed: z.boolean().default(false),
-    }),
-    response: z.object({
-      ok: z.boolean(),
-      needsConfirm: z.boolean(),
-      runId: z.number(),
-      summary: z.string(),
-      error: z.string(),
-      alreadyRunning: z.boolean(),
-      status: z.string(),
-      about: aboutOut,
-    }),
-    async handler(ctx, args) {
-      if (!isOwner(ctx)) {
-        return {
-          ok: false, needsConfirm: false, runId: 0, summary: "",
-          error: "只有用户能处理分叉。", alreadyRunning: false,
-          status: "failed", about: await loadAbout(ctx),
-        };
-      }
-      const about = await loadAbout(ctx);
-      const state = await loadRepoUpdateState(ctx);
-      const block = repoUpdateBlock(state, "resolve");
-      if (block) {
-        return {
-          ok: false, needsConfirm: false, runId: 0, summary: "",
-          error: block, alreadyRunning: false, status: about.status, about,
-        };
-      }
-      if (!state.diverged && about.status !== "resolving-divergence") {
-        return {
-          ok: false, needsConfirm: false, runId: 0, summary: "",
-          error: `当前未分叉（状态「${about.statusText}」），无需处理分叉；如怀疑状态过期请先检查更新。`,
-          alreadyRunning: false, status: about.status, about,
-        };
-      }
-      if (!args.confirmed) {
-        return {
-          ok: false,
-          needsConfirm: true,
-          runId: 0,
-          summary: `本地与远端已分叉：本地版本 ${about.localVersion || "未知"}、远端版本 ${about.remoteVersion || "未知"}（互不为祖先，普通拉取无法快进）。确认后唤醒 Muse 按 GUIDE §8 处理：备份本地改动 → merge 远端 → 冲突保留本地部署相关改动并报告 → 跑测试 → 复跑 check_update 确认不分叉并回写状态。绝不 force push、绝不覆盖远端；本地合并提交如需推送等你另行确认。`,
-          error: "",
-          alreadyRunning: false,
-          status: about.status,
-          about,
-        };
-      }
-      const started = await startUpdateWake(ctx, "update-resolve-divergence");
-      return {
-        ok: started.ok,
-        needsConfirm: false,
-        runId: started.runId,
-        summary: started.alreadyRunning
-          ? started.status
-          : started.ok
-            ? "已唤醒 Muse 处理分叉（备份本地改动后 merge 远端，绝不 force push）；结果回写后这里自动更新，任务记录同步可见。"
-            : "",
-        error: started.error,
-        alreadyRunning: started.alreadyRunning,
-        status: started.status,
-        about: await loadAbout(ctx),
-      };
+      const r = await enqueueMainChatUpdate(ctx);
+      return { ...r, about: await loadAbout(ctx) };
     },
   }),
 
   saveUpdateCheckResult: defineAction({
-    description: "更新检查/部署回写：被唤醒的 Muse 把判定结果传回（runId+sessionId+token 校验，12 分钟过期；localVersion/remoteVersion/updateAvailable/diverged/cloneExists/needsClone/inconclusive/error 用判定原值，普通模式另传 schemeVersion/schemeCommitSha/schemeDeployedAt 版本戳原值；无网络/远端不可达 inconclusive=true、updateAvailable=null 并在 message 写明原因，不要编造版本）。普通模式（cloneExists=false）diverged 恒按 false 记录、永不显示分叉。只记录版本状态供「关于」卡片按模式显示。",
+    description: "更新检查回写：被唤醒的 Muse 把 check_update.py 判定结果传回（runId+sessionId+token 校验，12 分钟过期；localVersion/remoteVersion/updateAvailable/cloneExists/needsDeployStamp/inconclusive/error 用脚本输出原值，schemeVersion/schemeCommit/schemeDeployedAt/schemeSource 用脚本 stamp 归一化原值、stamp 为 null 时 schemeVersion 传 0 其余传空；无网络/远端不可达 inconclusive=true、updateAvailable=null 并在 message 写明原因，不要编造版本）。只记录版本状态供「关于」卡片显示有更新/已是最新/无法判定。",
     request: z.object({
       runId: z.number().int().positive(),
       sessionId: z.string().trim().min(1).max(100),
-      token: z.string().min(1).max(100),
+      token: z.string().trim().min(1).max(100),
       localVersion: z.string().max(100).default(""),
       remoteVersion: z.string().max(100).default(""),
       updateAvailable: z.boolean().nullable().default(null),
-      diverged: z.boolean().default(false),
       cloneExists: z.boolean().nullable().default(null),
-      needsClone: z.boolean().default(false),
-      schemeVersion: z.string().max(100).default(""),
-      schemeCommitSha: z.string().max(100).default(""),
+      needsDeployStamp: z.boolean().default(false),
+      schemeVersion: z.number().int().min(0).max(100).default(0),
+      schemeCommit: z.string().max(100).default(""),
       schemeDeployedAt: z.string().max(100).default(""),
+      schemeSource: z.string().max(20).default(""),
       inconclusive: z.boolean().default(false),
       error: z.string().max(500).default(""),
       message: z.string().max(500).default(""),
@@ -5520,9 +5855,7 @@ export const Actions = {
         .where(eq(schema.taskRuns.id, args.runId));
       if (
         !run ||
-        (run.kind !== "update-check" &&
-          run.kind !== "update-pull" &&
-          run.kind !== "update-resolve-divergence") ||
+        run.kind !== "update-check" ||
         run.status !== "running" ||
         !run.token ||
         run.token !== args.token ||
@@ -5535,38 +5868,30 @@ export const Actions = {
         return { ok: false, error: "更新检查回写已超时（12 分钟），已拒绝。" };
       }
       const prev = await loadRepoUpdateState(ctx);
-      // Mode normalization: cloneExists=false is normal mode — never
-      // diverged, never needsClone. Maintainer pull only reports
-      // (status stays reporting until the run finishes); normal
-      // pull, check and resolve write the final verdict directly.
-      const normal = args.cloneExists === false;
-      const status =
-        run.kind === "update-pull" && !normal
-          ? "reporting"
-          : args.inconclusive || args.updateAvailable === null
-            ? "inconclusive"
-            : !normal && args.diverged
-              ? "diverged"
-              : args.updateAvailable
-                ? "update-available"
-                : "up-to-date";
+      const status = args.needsDeployStamp
+        ? "needs-deploy-stamp"
+        : args.inconclusive || args.updateAvailable === null
+          ? "inconclusive"
+          : args.updateAvailable
+            ? "update-available"
+            : "up-to-date";
       await saveRepoUpdateState(ctx, {
         localVersion: args.localVersion || prev.localVersion,
         remoteVersion: args.remoteVersion || prev.remoteVersion,
-        updateAvailable: args.updateAvailable,
-        diverged: normal ? false : args.diverged,
+        updateAvailable: args.needsDeployStamp ? null : args.updateAvailable,
         cloneExists: args.cloneExists,
-        needsClone: normal ? false : args.needsClone,
+        needsDeployStamp: args.needsDeployStamp,
         schemeVersion: args.schemeVersion || prev.schemeVersion,
-        schemeCommitSha: args.schemeCommitSha || prev.schemeCommitSha,
+        schemeCommit: args.schemeCommit || prev.schemeCommit,
         schemeDeployedAt: args.schemeDeployedAt || prev.schemeDeployedAt,
+        schemeSource: args.schemeSource || prev.schemeSource,
         status,
         lastCheckedAt: `${fmtTimeFull(new Date())}（Asia/Shanghai）`,
         message:
           args.message ||
           args.error ||
-          (args.needsClone
-            ? "本地无仓库克隆，需要先克隆后才能比对/拉取。"
+          (args.needsDeployStamp
+            ? "缺版本戳（部署时漏写 scheme-version.json），无法判定是否有更新。"
             : args.inconclusive
               ? "远端检查无结论（网络/远端不可达）。"
               : ""),
@@ -5576,7 +5901,7 @@ export const Actions = {
   }),
 
   refreshMemory: defineAction({
-    description: "同步记忆快照，零 AI 优先：先增量导入纯脚本钩子每日 02:20（Asia/Shanghai，UTC+8）采集的 ~/workspace/memory-tools/memory-snapshot.json（只传 contentHash 变化的文件），导入成功零 AI、打开着的页面原地热合并、不刷新。导入失败不静默：失败原因持久化显示在总览（refreshError），且 mode=auto（每日定时）与 mode=manual（页面「同步快照」）都唤醒 Muse 采集推送兜底（已有采集任务在跑时不重复唤醒），任务记录可见。mode=auto 每日刷新还强制检查写队列落盘（不等滞留满 2 分钟）；mode=manual 检查滞留超过 2 分钟的待落盘。待推送镜像写入入写队列统一落盘，每分钟纯脚本钩子发现待推送后唤醒主代理领取推送（零 AI 检查）。",
+    description: "同步记忆快照，零 AI 优先：先增量导入纯脚本钩子每小时采集的（Asia/Shanghai，UTC+8；备份维护才在 02:20 后每日一次） ~/workspace/memory-tools/memory-snapshot.json（只传 contentHash 变化的文件），导入成功零 AI、打开着的页面原地热合并、不刷新。导入失败不静默：失败原因持久化显示在总览（refreshError），且 mode=auto（预留给外部定时调用方：客户端与钩子默认都不调用它，没有内置每日定时器；被调用时强制检查写队列落盘）与 mode=manual（页面「同步快照」）都唤醒 Muse 采集推送兜底（已有采集任务在跑时不重复唤醒），任务记录可见。mode=auto 被外部定时调用方调用时还强制检查写队列落盘（不等滞留满 2 分钟）；mode=manual 检查滞留超过 2 分钟的待落盘。待推送镜像写入入写队列统一落盘，每分钟纯脚本钩子发现待推送后唤醒主代理领取推送（零 AI 检查）。",
     request: z.object({
       mode: z.enum(["auto", "manual"]).default("auto"),
     }),
@@ -5609,7 +5934,7 @@ export const Actions = {
       const snapshot = await loadSnapshot(ctx);
       const started = await startSnapshotRefresh(
         ctx,
-        `${args.mode === "auto" ? "每日自动刷新" : "手动同步快照"}（零 AI 导入失败：${imported.error}，唤醒 Muse 采集兜底）`,
+        `${args.mode === "auto" ? "自动刷新（外部定时调用）" : "手动同步快照"}（零 AI 导入失败：${imported.error}，唤醒 Muse 采集兜底）`,
       );
       return {
         ok: started.ok,

@@ -12,8 +12,21 @@ dist/
 # untrack it (git rm --cached) once the build pipeline regenerates it in CI.
 space/server/.generated/
 
-# Local snapshot / backup artifacts
+# Local snapshot / backup artifacts — never commit a deployed copy's
+# runtime state if the repo is checked out over a live deployment:
+# the snapshot holds full memory contents, pending/whitelist are
+# owner state, backups are memory contents.
 *.local.json
+memory-snapshot.json
+pending-push.json
+restriction-whitelist.json
+evidence-card.json
+inventory-scope.json
+scheme-version.json
+retention-config.json
+backups/
+*.bak
+.evidence-*.lock
 
 __pycache__/
 *.pyc

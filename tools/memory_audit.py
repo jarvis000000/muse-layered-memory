@@ -21,7 +21,12 @@ Checks:
   are hash-checked against the repo too and drift warns (absent =
   note only: memory-tools is the primary deployment); snapshot
   freshness (~/workspace/memory-tools/memory-snapshot.json
-  capturedAt within 26 hours); restriction-whitelist.json parses
+  capturedAt within 26 hours) and its permission bits (the snapshot
+  holds full memory contents, so group/other access warns — it must
+  be 600); the deployed skill is compared with the repo copy after
+  slug normalization (the repo skill carries the <your-space-slug>
+  placeholder, the deployed copy the real slug — either form, used
+  consistently, passes; any other drift still warns); restriction-whitelist.json parses
   when present (absent = note only, no whitelist synced yet is not
   a warning; present but unparseable still warns; count=0 while scan
   logs show excluded_whitelist>0 or a backup holds entries warns —
@@ -83,6 +88,33 @@ SNAPSHOT_MAX_AGE_HOURS = 26
 
 def sha256_file(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+SKILL_PLACEHOLDER = "<your-space-slug>"
+
+
+def skill_matches_repo(deployed_text, repo_text):
+    """Deployed skill vs repo skill with slug normalization.
+
+    The repo skill is generic: every space-slug mention is the
+    <your-space-slug> placeholder. Deployment substitutes the real
+    slug (or, harmlessly, leaves the placeholder). Normalize by
+    matching the repo text with the placeholder as a slug-shaped
+    capture that must be identical at every occurrence — so a real
+    slug passes, a placeholder passes, but two different slugs or
+    any other wording drift still fail."""
+    if SKILL_PLACEHOLDER not in repo_text:
+        return deployed_text == repo_text
+    capture = r"(?P<slug><your-space-slug>|[\w-]+)"
+    pattern = re.escape(repo_text).replace(
+        re.escape(SKILL_PLACEHOLDER), capture)
+    # Repeated placeholders must capture the same slug: turn every
+    # capture after the first into a backreference.
+    first = pattern.find(capture)
+    head = pattern[:first + len(capture)]
+    tail = pattern[first + len(capture):]
+    pattern = head + tail.replace(capture, "(?P=slug)")
+    return re.fullmatch(pattern, deployed_text, re.S) is not None
 
 
 def audit(home, repo_dir, now=None):
@@ -172,6 +204,14 @@ def audit(home, repo_dir, now=None):
             if not deployed.is_file():
                 warnings.append(f"deployed file missing: ~/{deployed_rel} "
                                 f"(repo: {repo_rel})")
+            elif repo_rel == "skills/memory-management/SKILL.md" and \
+                    skill_matches_repo(
+                        deployed.read_text(encoding="utf8",
+                                           errors="replace"),
+                        canonical.read_text(encoding="utf8",
+                                            errors="replace")):
+                notes.append("deployed skill matches repo "
+                             "(slug-normalized)")
             elif sha256_file(deployed) != sha256_file(canonical):
                 warnings.append(f"deployed file differs from repo: "
                                 f"~/{deployed_rel} != {repo_rel} "
@@ -210,9 +250,25 @@ def audit(home, repo_dir, now=None):
         warnings.append("snapshot missing: "
                         "~/workspace/memory-tools/memory-snapshot.json")
     else:
+        # The snapshot holds full memory contents: group/other access
+        # is a leak, warn (the snapshot hook writes it chmod 600).
         try:
-            captured = json.loads(snapshot.read_text(encoding="utf8")) \
-                .get("capturedAt", "")
+            snap_mode = snapshot.stat().st_mode & 0o777
+            if snap_mode & 0o077:
+                warnings.append(
+                    f"snapshot permissions too open: "
+                    f"~/workspace/memory-tools/memory-snapshot.json "
+                    f"is {snap_mode:03o}, must be 600 "
+                    "(it holds full memory contents; chmod 600 it)")
+        except OSError:
+            pass
+        try:
+            data = json.loads(snapshot.read_text(encoding="utf8"))
+            captured = data.get("capturedAt", "") \
+                if isinstance(data, dict) else ""
+            if not isinstance(captured, str) or not captured:
+                raise ValueError(
+                    f"capturedAt missing or not a string: {captured!r}")
             captured_dt = datetime.fromisoformat(
                 captured.replace("Z", "+00:00"))
             if captured_dt.tzinfo is None:
@@ -225,7 +281,7 @@ def audit(home, repo_dir, now=None):
                 warnings.append(f"snapshot stale: capturedAt {captured} is "
                                 f"{age_hours:.1f}h old "
                                 f"(> {SNAPSHOT_MAX_AGE_HOURS}h)")
-        except (ValueError, OSError) as e:
+        except (ValueError, OSError, AttributeError, TypeError) as e:
             warnings.append(f"snapshot unparseable: {e}")
     whitelist = tools_dir / "restriction-whitelist.json"
     if not whitelist.is_file():

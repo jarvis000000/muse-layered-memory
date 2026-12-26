@@ -20,7 +20,8 @@ done
 # maintenance (backup retention + log rotation) still runs once per
 # Asia/Shanghai day, first poll after 02:20.
 #   1. Collect snapshot -> ~/workspace/memory-tools/memory-snapshot.json
-#      (atomic tmp+rename). The space imports it incrementally (only
+#      (atomic tmp+rename, chmod 600: it holds full memory contents;
+#      the audit warns when group/other can read it). The space imports it incrementally (only
 #      contentHash-changed files) on open / manual sync, zero AI.
 #      NOTE: memory-snapshot.json is deliberately NOT inventoried by the
 #      collector itself (it contains the whole snapshot; listing it
@@ -108,7 +109,9 @@ if [ "$FILES_COUNT" -le 0 ]; then
   fail "collector produced empty/invalid snapshot (files=$FILES_COUNT), not overwriting previous snapshot"
 fi
 if [ "$DRY" != "1" ]; then
+  chmod 600 "$TMP_SNAP"
   mv "$TMP_SNAP" "$SNAPSHOT"
+  chmod 600 "$SNAPSHOT"
 fi
 rm -f "$TMP_SNAP" "$TMP_ERR"
 
@@ -158,6 +161,9 @@ for log_id in side-chat-memory-daily-cleanup memory-architecture-audit memory-pe
     if [ "$DRY" != "1" ]; then
       TMP_LOG="$(mktemp "$HOME/hooks/logs/.rotate-XXXXXX")"
       if tail -n 500 "$LOG_FILE" > "$TMP_LOG"; then
+        # Preserve the log's original permission bits across rotation
+        # (mktemp creates 600; do not silently tighten/loosen).
+        chmod "$(stat -c %a "$LOG_FILE" 2>/dev/null || echo 600)" "$TMP_LOG" 2>/dev/null || true
         mv "$TMP_LOG" "$LOG_FILE"
       else
         rm -f "$TMP_LOG"

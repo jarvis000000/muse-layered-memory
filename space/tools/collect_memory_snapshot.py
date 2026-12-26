@@ -81,7 +81,7 @@ HOOKS = [
     {
         "id": "memory-snapshot-daily",
         "kind": "daily",
-        "name": "每日快照采集与维护（纯脚本）",
+        "name": "快照采集（每小时）与每日维护（纯脚本）",
         "triggerDesc": "每小时纯脚本正式采集一次快照（Asia/Shanghai）到 ~/workspace/memory-tools/memory-snapshot.json（零 AI；打开空间时快照超过 30 分钟自动同步），备份保留与日志轮转仍每天 02:20 后跑一次：备份保留（opt-in，默认关闭：未启用时只报告本应删除数、不删任何备份；启用后每源文件留最近 5 份、超 30 天清理、最新一份永不删）与记忆钩子日志轮转（保留最近 500 行）；成功静默，失败才唤醒 Muse",
         "scriptPath": "~/hooks/scripts/memory-snapshot-daily.sh",
         "extraPaths": [
@@ -112,6 +112,8 @@ HOOKS = [
     },
 ]
 
+# Mirrors SCRIPT_EXTRA in pathPolicy.ts exactly (contract test
+# compares): every script/guard file is collected read-only.
 SCRIPT_EXTRA = [
     "hooks/scripts/side-chat-memory-daily-cleanup.sh",
     "hooks/scripts/memory-architecture-audit.sh",
@@ -121,6 +123,10 @@ SCRIPT_EXTRA = [
     "workspace/memory-tools/memory_audit.py",
     "workspace/memory-tools/apply_write_queue.py",
     "workspace/memory-tools/check_update.py",
+    "workspace/memory-tools/collect_memory_snapshot.py",
+    "workspace/memory-tools/backup_retention.py",
+    "workspace/memory-tools/find_duplicates.py",
+    "workspace/memory-tools/evidence_log.py",
     "workspace/side-chat-memory-guard/README.md",
     "workspace/side-chat-memory-guard/authorized-hashes.txt",
 ]
@@ -260,7 +266,10 @@ def is_inventoried(rel, scope=None):
     if scope:
         if rel != "MEMORY.md" and scope_matches(rel, scope["removed"]):
             return False
-        if rel.endswith(".md") and scope_matches(rel, scope["added"]):
+        if rel.lower().endswith(".md") \
+                and not any(seg.startswith(".")
+                            for seg in rel.split("/")) \
+                and scope_matches(rel, scope["added"]):
             return True
     if rel in POLICY_MANAGED_ROOT or rel in POLICY_SCRIPT_EXTRA \
             or rel in POLICY_EXTRA_EXACT:
@@ -289,7 +298,7 @@ def is_inventoried(rel, scope=None):
 # Missing file -> static default; corrupt/invalid file -> static
 # default too, never a partial scope. Either way the snapshot
 # carries an "inventoryScope" metadata block saying which happened.
-SCOPE_REL =SCOPE_REL = "workspace/memory-tools/inventory-scope.json"
+SCOPE_REL = "workspace/memory-tools/inventory-scope.json"
 SCOPE_FORBIDDEN_DIRS = (
     "hooks/scripts",
     "workspace/side-chat-memory-guard",
@@ -386,7 +395,17 @@ LAST_SCOPE = {"source": "default", "added": [], "removed": [],
               "error": ""}
 
 
-def validate_scope_entry(raw):
+DEFAULT_COVERED_DIRS = (
+    "docs", "dreams", "memory/topics", "memory/people",
+    "memory/groups", "memory/materials",
+)
+
+
+def _is_static_inventoried(rel):
+    return is_inventoried(rel)
+
+
+def validate_scope_entry(raw, _for_removed=False):
     """Normalize one *added* (custom) scope entry or raise.
 
     Custom entries are home-relative .md files or directories, never
@@ -401,6 +420,8 @@ def validate_scope_entry(raw):
         raise ValueError(f"自定义盘点范围不支持通配符：~/{rel}")
     if is_secret_rel(rel):
         raise ValueError(f"盘点范围路径指向密钥/凭据范围，拒绝：~/{rel}")
+    if any(seg.startswith(".") for seg in rel.split("/")):
+        raise ValueError(f"隐藏文件/目录（. 开头）不纳入自定义范围：~/{rel}")
     if is_script_rel(rel) or rel.endswith((".sh", ".py")):
         raise ValueError(f"执行类脚本/守卫文件不可增删盘点范围：~/{rel}")
     for forbidden in SCOPE_FORBIDDEN_DIRS:
@@ -413,11 +434,24 @@ def validate_scope_entry(raw):
             raise ValueError(
                 f"执行类脚本/守卫文件不可增删盘点范围：~/{rel}")
     base = rel.rsplit("/", 1)[-1]
-    if base == ".md" or ("." in base and not base.endswith(".md")
+    if base.lower() == ".md" or ("." in base
+                         and not base.lower().endswith(".md")
                          and "." + base.rsplit(".", 1)[-1].lower()
                          in SCOPE_FILE_EXTS):
         raise ValueError(
             f"盘点范围条目须为 .md 文件或目录：~/{rel}")
+    # Default-covered paths need no custom entry (mirrors
+    # validateCustomScopeEntry in pathPolicy.ts): a .md file already
+    # in the static inventory, or a directory at/under a fully
+    # default-covered directory.
+    if _for_removed:
+        pass
+    elif rel.lower().endswith(".md"):
+        if _is_static_inventoried(rel):
+            raise ValueError(f"该文件已在默认盘点范围内，无需重复添加：~/{rel}")
+    elif any(rel == d or rel.startswith(d + "/")
+             for d in DEFAULT_COVERED_DIRS):
+        raise ValueError(f"该目录已在默认盘点范围内，无需重复添加：~/{rel}")
     return rel
 
 
@@ -439,7 +473,7 @@ def validate_removed_entry(raw):
         raise ValueError(f"盘点范围路径指向密钥/凭据范围，拒绝：~/{rel}")
     if rel in DEFAULT_SCOPE_PATHS:
         return rel
-    return validate_scope_entry(raw)
+    return validate_scope_entry(raw, _for_removed=True)
 
 
 def validate_scope_entries(added_raw, removed_raw):
@@ -508,7 +542,7 @@ def scope_matches(rel, entries):
             if _scope_glob_re(entry).match(rel):
                 return True
             continue
-        if rel.startswith(entry + "/") and rel.endswith(".md"):
+        if rel.startswith(entry + "/") and rel.lower().endswith(".md"):
             return True
     return False
 
@@ -893,7 +927,7 @@ def collect_files(memory_text):
     # Entries already collected via the static inventory keep their
     # original group (add() dedupes by path).
     for entry in scope["added"]:
-        if entry.endswith(".md"):
+        if entry.lower().endswith(".md"):
             add(entry, "自定义盘点范围",
                 "inventory-scope.json 新增盘点（.md 文件）")
             continue
@@ -901,11 +935,13 @@ def collect_files(memory_text):
                 os.path.join(HOME, entry)):
             dirnames[:] = sorted(
                 d for d in dirnames
-                if not os.path.islink(os.path.join(dirpath, d))
+                if not d.startswith(".")
+                and not os.path.islink(os.path.join(dirpath, d))
                 and not is_secret_rel(os.path.relpath(
                     os.path.join(dirpath, d), HOME)))
             for name in sorted(filenames):
-                if not name.endswith(".md"):
+                if name.startswith(".") \
+                        or not name.lower().endswith(".md"):
                     continue
                 rel = os.path.relpath(
                     os.path.join(dirpath, name), HOME)
@@ -1139,7 +1175,7 @@ def classify(hook_id, row):
                       f" · {retention_desc}"
                       f" · 日志轮转 {payload.get('logsRotated', 0)} 个（纯脚本零 AI）")
         elif payload.get("error"):
-            result = f"每日采集/维护失败，已唤醒 Muse：{payload['error']}"
+            result = f"快照采集/维护失败，已唤醒 Muse：{payload['error']}"
     elif hook_id == "memory-pending-push-watch":
         if isinstance(payload.get("count"), int):
             result = ("无待推送，静默零 AI" if payload["count"] == 0
@@ -1194,7 +1230,7 @@ def classify(hook_id, row):
             "daily snapshot failed": "快照采集失败，已唤醒 Muse",
             "snapshot collect failed": "快照采集失败，已唤醒 Muse",
             "already collected today": "今天已采集过，本轮跳过",
-            "before daily snapshot window": "未到每日采集时间，本轮跳过",
+            "before daily snapshot window": "未到维护时间，本轮跳过维护",
             "pending pushes already woken within 10 minutes": "同一批待推送 10 分钟内已唤醒过，本轮静默不重复唤醒",
             "already checked today": "今天已正式查过，本轮跳过",
             "no update": "已是最新版本，无更新",
