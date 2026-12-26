@@ -51,6 +51,7 @@ if [ "$DRY" != "1" ]; then
 fi
 
 SPACE_TOOLS="$HOME/workspace/ts-spaces/memory-manager/tools"
+[ -f "$SPACE_TOOLS/collect_memory_snapshot.py" ] || SPACE_TOOLS="$HOME/workspace/memory-tools"
 COLLECTOR="$SPACE_TOOLS/collect_memory_snapshot.py"
 RETENTION="$SPACE_TOOLS/backup_retention.py"
 SNAPSHOT="$HOME/workspace/memory-tools/memory-snapshot.json"
