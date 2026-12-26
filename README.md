@@ -37,7 +37,7 @@ A panel-style file manager space mirrors the whole structure:
 - Dual search (filename + full-text) filtering the list together, hit highlighting with jump-to-line.
 - Wake-Muse dialog: organize / modify / search / audit / cleanup in a chat popup. **Sessions are modeled by `session_id`** — history and stats count sessions, not sends; restoring a conversation restores all its turns **and** the dispatch context (prior turns are attached as context on every send, capped at 20 turns / ~30k chars with truncation declared).
 - Scheduled-task cards for all five hooks: status, last automatic poll, last formal scan, next run, trigger history, enable/disable. The daily update check (`check_update.py`, ancestor-based, `GIT_TERMINAL_PROMPT=0`, always one JSON line — inconclusive/needs-clone/diverged never misreported as update or up-to-date) is silent when up to date, wakes to report and ask when an update exists, and never auto-pulls. The About card (`getAbout` read-only / `checkUpdate` check-only wake / `pullUpdate` two-step) shows local/remote versions; even a confirmed pull click only wakes a change-list report for further owner confirmation — the sandbox holds no repo credentials, so pulling is a deployment step run after confirmation per the guide's pull/merge/rollback/incremental-deploy runbook, never overwriting memory data.
-- Memory write reports carry evidence: full file path + line number + the key sentence written (deletions show the re-check result) — "saved" alone is not completion.
+- Memory write reports carry evidence: full file path + line number + the key sentence written (deletions show the re-check result) — "saved" alone is not completion. Evidence goes in a default-collapsed expandable card; the main reply stays a short conclusion (Markdown `<details>` does not collapse in the Muse web client).
 - Mobile-adapted layout, container-internal scrolling, back-stack navigation that never breaks the memory chain.
 
 ![Memory management space — main view](docs/images/screenshot-main.svg)
@@ -95,7 +95,7 @@ MIT — reuse, adapt, and share improvements.
 - 双搜索框（文件名 + 正文）同时过滤列表，命中高亮并定位行号。
 - 唤醒 Muse 弹窗对话：整理/修改/检索/审计/清理。**以 session_id 为会话基准**——历史与统计按会话数而非发送次数；恢复对话恢复全部轮次**并恢复派发上下文**（每次发送自动附带此前轮次，上限 20 轮/约 3 万字，截断声明）。
 - 定时任务卡管理全部 5 个钩子：状态、上次自动轮询、上次正式扫描、下次触发、触发记录、启停。每日更新检查（`check_update.py`，祖先判定、`GIT_TERMINAL_PROMPT=0`、永远输出一行 JSON，inconclusive/needs-clone/diverged 不误报为有更新/已最新）无更新静默、有更新唤醒报告询问、永不自动拉取。空间「关于」卡片（`getAbout` 只读 / `checkUpdate` 只检查唤醒 / `pullUpdate` 两步确认）显示本地/远端版本；确认拉取也只唤醒报告变更清单等用户再次确认——沙箱不持有仓库凭据，拉取是确认后按指南拉取/合并/回滚/增量部署 runbook 执行的部署动作，绝不覆盖记忆数据。
-- 记忆写入汇报必须给证据：文件完整路径+行号+所写关键原句（删除给复查结果），只说「记好了」不算完成。
+- 记忆写入汇报必须给证据：文件完整路径+行号+所写关键原句（删除给复查结果），只说「记好了」不算完成。证据放默认收起的折叠卡片，正文只留结论（Markdown `<details>` 在 Muse 网页端不收起）。
 - 移动端适配、容器内滚动、返回栈不断链。
 
 ### 部署

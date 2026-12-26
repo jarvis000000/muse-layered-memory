@@ -369,7 +369,7 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 1. 整理记忆：盘点 MEMORY.md、memory/topics、每日流水、L0 文件与现有记忆相关任务；备份原 MEMORY.md；把正文按主题合并迁入主题文件（无归属的按我的实际主题新建），MEMORY.md 改成纯路由索引（只写什么场景打开哪个文件）；同步 AGENTS.md 核心规则、memory/topics/memory-architecture.md 规范；部署审计程序 memory_audit.py 并实跑通过；同时把六脚本部署到 ~/workspace/memory-tools/ 并逐个实测可运行：memory_audit.py（仓库 tools/memory_audit.py 整文件部署）、space/tools/collect_memory_snapshot.py、space/tools/backup_retention.py、space/tools/apply_write_queue.py（落盘三步链：getWriteQueueBatch 取 ops→临时文件→--ops 喂脚本→回执）、tools/find_duplicates.py、tools/check_update.py。
 2. 部署守卫：创建旁聊默认不记忆规则（AGENTS.md 含 side-chat-no-memory:v1 标记与分层核心规则）、守卫 README 与授权哈希文件、5 个钩子（脚本整文件复制仓库 space/hooks/*.sh 到 ~/hooks/scripts/ 后注册启用：side-chat-memory-daily-cleanup 00:30 后正式扫、memory-architecture-audit 01:10 后正式扫、memory-pending-push-watch 每分钟、memory-snapshot-daily 02:20 后采集、memory-repo-update-check 每天首次轮询查更新且永不自动拉取）；逐个 dry-run 测试后启用，报告上次/下次触发。时刻均为 Asia/Shanghai。
 3. 创建「记忆管理」全栈空间：严格按方案 §4 规格——面板型文件管理、左侧独立卡导航（分类从我的 MEMORY.md 路由自动生成）、双搜索框同时过滤列表、详情子页与返回栈、编辑/预览互斥单按钮、唤醒弹窗对话（新建聊天/历史记录2行摘要/恢复对话/路径可点击跳转）、定时任务管理区（含每日更新检查）、「方案内置管理」的「关于」卡片（本地/远端版本与检查/拉取按钮）、容器内滚动、小圆角紧凑布局。数据层用 Muse 推送快照模式（空间运行时读不到 home 文件时），空数据拒绝、失败明确报错；每日 02:20 快照钩子 + refreshMemory(mode=auto)（隔离下零 AI 导入不可行，每日唤醒推送兜底是预期路径，失败不静默）。
-4. 证据规矩：此后一切记忆写入/修改/删除的汇报必须给证据——每个变更文件的完整路径+行号+所写关键原句，删除给复查结果；只说「记好了」不算完成（skill 的 Evidence rule 同口径）。验收：调用空间 getOverview 实测返回真实文件数与钩子记录（不要只听建造者自测）；实测打开文件、全文检索、保存备份；把空间入口发我，并请我亲自点击验证界面手感（探针非用户身份进不了页面）。
+4. 证据规矩：此后一切记忆写入/修改/删除的汇报必须给证据——每个变更文件的完整路径+行号+所写关键原句，删除给复查结果；只说「记好了」不算完成（skill 的 Evidence rule 同口径）。证据展示：正文只留结论，路径+行号+原句放默认收起、可点开/收起的折叠卡片（HTML widget），不以大段 Markdown 铺正文；Markdown `<details>` 在 Muse 网页端实测不收起，不要用。验收：调用空间 getOverview 实测返回真实文件数与钩子记录（不要只听建造者自测）；实测打开文件、全文检索、保存备份；把空间入口发我，并请我亲自点击验证界面手感（探针非用户身份进不了页面）。
 ```
 
 建造空间时给建造者的补充数据要求：把真实文件清单（分组、路径、大小、修改时间）、5 个钩子的启用状态/脚本路径/上次自动触发/上次正式扫描与结果（读日志核实，Asia/Shanghai）写进建造要求，明确「以本机实时读取为准，不要编造」。
@@ -392,7 +392,7 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 - [ ] 落盘链实测：保存一文件后离开空间，派发走 getWriteQueueBatch 取 ops→临时文件→`apply_write_queue.py --ops`→saveWriteQueueResult 回执，note 含 `backups/<name>.bak`；新建/恢复已删除文件 note 含「新建」；no-op 明说 no-op；滞留超 2 分钟的操作被轮询落盘、每日 auto 刷新强制落盘；超时口径 12 分钟；另测一笔 L0 受保护文件（如 TOOLS.md）保存落盘：脚本 permission 回执后文件工具兜底成功、真实文件已改、备份在 backups/、队列归零。
 - [ ] 5 个钩子全部注册启用并 dry-run 通过（清理 00:30/审计 01:10/待推送每分钟/快照 02:20/更新检查每天首次轮询，Asia/Shanghai）；「关于」卡片 getAbout 显示本地/远端版本，checkUpdate 只检查回写，pullUpdate 两步确认且只报告变更清单、永不自动拉取；check_update 的 inconclusive/needs_clone/diverged 如实呈现、不误报更新。
 - [ ] 路由指向静态清单外路径不收录已验证；白名单 cyrb53 完整行 hash 与清理钩子一致（加白名单后钩子排除计数正确）；重复行删行只删指定处数、回读计数正确；备份保留默认关已验证（无 opt-in 时只报告不删；`--enable`/配置文件启用后每源最近 5 份/超 30 天清理/最新永不删，dry-run 核对）。
-- [ ] 记忆写入汇报遵守证据规矩（文件路径+行号+关键原句，删除给复查结果）。
+- [ ] 记忆写入汇报遵守证据规矩（文件路径+行号+关键原句，删除给复查结果；证据放默认收起的折叠卡片，正文只留结论）。
 - [ ] 用户亲自打开空间逐项点击确认手感（探针/沙箱非用户身份无法代替）。
 
 ## 7. 已知坑（实测）

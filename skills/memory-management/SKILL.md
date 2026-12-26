@@ -60,6 +60,7 @@ file's full path and line number and quote the key sentence written;
 for deletions, show the re-check result proving no residue. Saying
 "记好了" alone is not completion. Canonical text: memory-architecture.md
 写入流程第 4 步.
+Presentation: keep the main reply to the conclusion; put file paths, line numbers and quoted key sentences in a default-collapsed expandable HTML widget card, not as a large Markdown block in the body. Markdown `<details>` does not collapse in the Muse web client (tested); do not use it.
 
 ## Record / activate gate
 
