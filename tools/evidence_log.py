@@ -79,7 +79,11 @@ except Exception:  # pragma: no cover - zoneinfo data missing
 HEADER = "# 记忆证据（本对话）\n\n"
 _HEADER_RE = re.compile(r"^# 记忆证据(?:（本对话）| · .*)\n\n?")
 MAX_BYTES = 200 * 1024
-EVIDENCE_RE = re.compile(r"^evidence-([A-Za-z0-9_-]+)\.md$")
+# Unicode word chars, matching the JS side (pathPolicy/actions
+# [\p{L}\p{N}\p{M}_-]) and collector/apply [\w-]: a manually named
+# evidence-中文.md is the same evidence file everywhere. Generated
+# names stay ASCII (chat_prefix cleans to [A-Za-z0-9_-]).
+EVIDENCE_RE = re.compile(r"^evidence-([\w-]+)\.md$")
 _SENTENCE_END = re.compile(r"[。！？.!?\n]")
 # Orphan (chat gone) deletion grace: mtime must be at least this old.
 ORPHAN_GRACE_SECONDS = 86400
@@ -163,8 +167,27 @@ def _render(sections, header=HEADER):
     return text
 
 
+def _ensure_private_dir(path):
+    """Create `path`/missing ancestors owner-only (700), matching
+    the audit's private-directory rule from birth; existing
+    directories are never silently re-moded."""
+    missing = []
+    cursor = path
+    while not cursor.exists():
+        missing.append(cursor)
+        if cursor.parent == cursor:
+            break
+        cursor = cursor.parent
+    for directory in reversed(missing):
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            continue
+        os.chmod(directory, 0o700)
+
+
 def _atomic_write(path, text):
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_private_dir(path.parent)
     tmp = path.parent / f".{path.name}.tmp-{os.getpid()}-{secrets.token_hex(6)}"
     # Preserve original permission bits (600 stays 600); new = 600.
     try:
@@ -204,7 +227,7 @@ def append_evidence(home, chat_id, request, evidence, now=None,
     title = section_title(request, now)
     section = f"## {title}\n" + "\n".join(lines)
     mem_dir = home / "memory"
-    mem_dir.mkdir(parents=True, exist_ok=True)
+    _ensure_private_dir(mem_dir)
     path = mem_dir / f"evidence-{prefix}.md"
     lock_path = mem_dir / f".evidence-{prefix}.lock"
     with open(lock_path, "a+") as lock:
@@ -350,7 +373,7 @@ def cleanup_evidence(home, days=7, keep_chat_ids=None, dry_run=False,
     if mem_dir.is_dir():
         deleted_names = {name for _, name, _ in to_delete}
         for lock in sorted(mem_dir.glob(".evidence-*.lock")):
-            m = re.match(r"^\.evidence-([A-Za-z0-9_-]+)\.lock$",
+            m = re.match(r"^\.evidence-([\w-]+)\.lock$",
                          lock.name)
             if not m or not lock.is_file() or lock.is_symlink():
                 continue

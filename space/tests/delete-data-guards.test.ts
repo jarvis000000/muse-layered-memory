@@ -79,4 +79,22 @@ describe("actions.ts delete-data guards (source pins)", () => {
     expect(ACTIONS).not.toContain("snapshot.backups = []");
     expect(ACTIONS).toContain("names is the ONLY deletion list");
   });
+  test("failed delete-lines stages never merge into a new deletion", () => {
+    // Only a PENDING op's stages chain onto the new batch; a failed
+    // stage would poison every retry of the new stages behind it.
+    expect(ACTIONS).toContain(
+      'if (existing && existing.status === "pending")',
+    );
+    expect(ACTIONS).toContain("A FAILED");
+  });
+  test("receipt note/error bounds accept long segmented notes", () => {
+    expect(ACTIONS).toContain("note: z.string().max(100_000)");
+    expect(ACTIONS).toContain("error: z.string().max(100_000)");
+    expect(ACTIONS).not.toContain("note: z.string().max(1000)");
+  });
+  test("delete-backups receipt names are verified against payload", () => {
+    expect(ACTIONS).toContain("deleteBackupsNoteOk");
+    expect(ACTIONS).toContain("deleted + missing + kept !== payloadNames.size");
+    expect(ACTIONS).toContain("payloadNames.has(t)");
+  });
 });

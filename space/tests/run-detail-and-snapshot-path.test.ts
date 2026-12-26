@@ -17,7 +17,10 @@ describe("任务记录查看详情", () => {
     expect(app).toContain("发送 {turn.createdAt}");
     expect(app).toContain("完成 {turn.finishedAt}");
     expect(app).toContain("whitespace-pre-wrap break-words text-sm\">{turn.input}");
-    expect(app).toContain("plainSummary(turn.summary)");
+    // Detail shows the FULL summary; plainSummary (160-char cap) is
+    // only for list cards.
+    expect(app).toContain("turn.summary ? turn.summary :");
+    expect(app).not.toContain("plainSummary(turn.summary)");
   });
 });
 

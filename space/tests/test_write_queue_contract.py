@@ -97,24 +97,47 @@ def is_allowed_backup_name(name):
     )
 
 
-def backup_note_ok(kind, note):
-    # Replica of the current actions.ts backupNoteOk.
+def backup_note_ok(kind, note, payload_names=None):
+    # Replica of the current actions.ts backupNoteOk (delete-backups
+    # additionally verified against payload.names).
     if not note.strip():
+        return False
+    if re.search(r"dry-?run", note, re.I):
         return False
 
     def backup_name_in(prefix):
-        for m in re.finditer(prefix + r"([^\s\"'）)，,、;；]+)", note):
+        for m in re.finditer(prefix + r"([^\s\"\'）)，,、;；]+)", note):
             name = re.sub(r"[。.]+$", "", m.group(1))
             if name.endswith(".bak") and is_allowed_backup_name(name):
                 return True
         return False
 
     if kind == "delete-backups":
-        if re.search(r"(已删|删除)备份\s*0\s*个", note) and \
-                re.search(r"已不存在|无备份", note):
-            return True
-        return backup_name_in(r"backups/") or \
-            backup_name_in(r"(?:^|[\s：:，,、])")
+        if payload_names is None:
+            return False
+        payload = set(payload_names)
+        def count_of(pattern):
+            m = re.search(pattern, note)
+            return int(m.group(1)) if m else None
+        deleted = count_of(r"(?:已删|删除)备份\s*(\d+)\s*个")
+        if deleted is None:
+            return False
+        missing = count_of(r"已不存在\s*(\d+)\s*个") or 0
+        kept = count_of(r"保留本批新备份\s*(\d+)\s*个") or 0
+        if deleted + missing + kept != len(payload):
+            return False
+        listed = []
+        for tok in re.split(r"[\s、；;，,：:（）()]+", note):
+            tok = re.sub(r"^backups/", "", tok)
+            tok = re.sub(r"[。.]+$", "", tok)
+            if tok.endswith(".bak"):
+                listed.append(tok)
+        if not all(t in payload and is_allowed_backup_name(t)
+                   for t in listed):
+            return False
+        if deleted > 0 and not listed:
+            return False
+        return True
     if backup_name_in(r"backups/"):
         return True
     if kind == "save-file" and "新建" in note:
@@ -151,11 +174,11 @@ class ReceiptNoteContractTest(unittest.TestCase):
         payload.update(payload_extra)
         return {"opId": 1, "kind": "save-file", "payloadJson": payload}
 
-    def assert_note_ok(self, kind, receipt):
+    def assert_note_ok(self, kind, receipt, payload_names=None):
         result = receipt["results"][0]
         self.assertTrue(result["ok"], receipt)
         self.assertTrue(
-            backup_note_ok(kind, result["note"]),
+            backup_note_ok(kind, result["note"], payload_names),
             f"{kind} note fails server backupNoteOk: {result['note']!r}")
         return result["note"]
 
@@ -205,7 +228,7 @@ class ReceiptNoteContractTest(unittest.TestCase):
         code, r = self.run_ops([{"opId": 1, "kind": "delete-backups",
                                  "payloadJson": {"names": names[:1]}}])
         self.assertEqual(code, 0, r)
-        note = self.assert_note_ok("delete-backups", r)
+        note = self.assert_note_ok("delete-backups", r, names[:1])
         self.assertIn(names[0], note)
 
         # 6. newly created file: 新建 marker, truthful no-backup note
@@ -232,17 +255,143 @@ class ReceiptNoteContractTest(unittest.TestCase):
         note = self.assert_note_ok("delete-lines", r)
         self.assertIn("已删除过", note)
         self.assertIn("原文已不存在", note)
-        # delete-backups with an absent name: preflight rejects the
-        # whole op (no partial deletion); empty list is a no-op
+        # delete-backups with an absent name: already-deleted
+        # success (receipt-lost retry must not wedge in preflight);
+        # empty list is a no-op. Both notes account against payload.
+        absent = "a.md.20260101-000000-000001.pre-edit.bak"
         code, r = self.run_ops([{"opId": 1, "kind": "delete-backups",
-                                 "payloadJson": {"names": [
-                                     "a.md.20260101-000000-000001.pre-edit.bak"]}}])
-        self.assertEqual(code, 1, r)
-        self.assertFalse(r["results"][0]["ok"])
+                                 "payloadJson": {"names": [absent]}}])
+        self.assertEqual(code, 0, r)
+        note = self.assert_note_ok("delete-backups", r, [absent])
+        self.assertIn("已删备份 0 个", note)
+        self.assertIn("已不存在 1 个", note)
         code, r = self.run_ops([{"opId": 1, "kind": "delete-backups",
                                  "payloadJson": {"names": []}}])
         self.assertEqual(code, 0, r)
-        self.assert_note_ok("delete-backups", r)
+        self.assert_note_ok("delete-backups", r, [])
+
+    def test_delete_lines_multi_stage_retry_idempotent(self):
+        # Two stages for one file; stage 2 deletes stage 1's context
+        # neighbour, so per-stage context re-framing alone conflicts
+        # on a receipt-lost retry — the chain afterHash must carry it.
+        target = self.home / "memory/topics/a.md"
+        before = "P\n- first\n- second\nQ\n"
+        mid = "P\n- second\nQ\n"
+        after = "P\nQ\n"
+        target.write_text(before, encoding="utf8")
+        op = delete_lines_op([
+            delete_stage("~/memory/topics/a.md", before, mid,
+                         [(2, "- first")]),
+            delete_stage("~/memory/topics/a.md", mid, after,
+                         [(2, "- second")]),
+        ])
+        code, r = self.run_ops([op])
+        self.assertEqual(code, 0, r)
+        self.assertEqual(target.read_text(), after)
+        # Receipt lost: identical payload retries as already-deleted,
+        # never conflict, never deletes anything else.
+        code, r = self.run_ops([op])
+        self.assertEqual(code, 0, r)
+        note = self.assert_note_ok("delete-lines", r)
+        self.assertIn("已删除过 2 条", note)
+        self.assertEqual(target.read_text(), after)
+        # Prefix landed only (file at stage 1 afterHash): resume at
+        # stage 2 instead of conflicting on stage 1.
+        target.write_text(mid, encoding="utf8")
+        code, r = self.run_ops([op])
+        self.assertEqual(code, 0, r)
+        self.assertEqual(target.read_text(), after)
+        # Three-stage chain, fully landed, retries clean too.
+        before3 = "P\n- a\n- b\n- c\nQ\n"
+        op3 = delete_lines_op([
+            delete_stage("~/memory/topics/a.md", before3,
+                         "P\n- b\n- c\nQ\n", [(2, "- a")]),
+            delete_stage("~/memory/topics/a.md", "P\n- b\n- c\nQ\n",
+                         "P\n- c\nQ\n", [(2, "- b")]),
+            delete_stage("~/memory/topics/a.md", "P\n- c\nQ\n",
+                         "P\nQ\n", [(2, "- c")]),
+        ])
+        target.write_text(before3, encoding="utf8")
+        code, r = self.run_ops([op3])
+        self.assertEqual(code, 0, r)
+        code, r = self.run_ops([op3])
+        self.assertEqual(code, 0, r)
+        self.assertIn("已删除过 3 条", r["results"][0]["note"])
+        self.assertEqual(target.read_text(), "P\nQ\n")
+
+    def test_delete_backups_partial_missing_and_payload_accounting(self):
+        backup_dir = self.home / "workspace/memory-tools/backups"
+        backup_dir.mkdir(parents=True)
+        present = "a.md.20260101-000000-000001.pre-edit.bak"
+        absent = "gone.md.20260101-000000-000002.pre-edit.bak"
+        (backup_dir / present).write_text("x")
+        names = [present, absent]
+        code, r = self.run_ops([{"opId": 1, "kind": "delete-backups",
+                                 "payloadJson": {"names": names}}])
+        self.assertEqual(code, 0, r)
+        self.assertFalse((backup_dir / present).exists())
+        note = self.assert_note_ok("delete-backups", r, names)
+        self.assertIn("已删备份 1 个", note)
+        self.assertIn("已不存在 1 个", note)
+        # Receipt-lost retry: everything missing now, still ok.
+        code, r = self.run_ops([{"opId": 1, "kind": "delete-backups",
+                                 "payloadJson": {"names": names}}])
+        self.assertEqual(code, 0, r)
+        note = self.assert_note_ok("delete-backups", r, names)
+        self.assertIn("已不存在 2 个", note)
+        # Server replica: a foreign .bak name or under-accounted
+        # count never passes, however legal the name looks.
+        foreign = "other.md.20260101-000000-000009.pre-edit.bak"
+        self.assertFalse(backup_note_ok(
+            "delete-backups", f"已删备份 2 个： {foreign}", names))
+        self.assertFalse(backup_note_ok(
+            "delete-backups", f"已删备份 1 个： {present}", names))
+        self.assertFalse(backup_note_ok(
+            "delete-backups", "已删备份 2 个", names))
+        self.assertTrue(backup_note_ok(
+            "delete-backups",
+            f"已删备份 1 个： {present}；已不存在 1 个： {absent}", names))
+
+    def test_long_receipt_notes_segmented_under_cap(self):
+        # Many-file delete-lines: note stays under the script cap,
+        # keeps an L0 evidence segment, counts the omitted tail.
+        stages = []
+        l0 = self.home / "MEMORY.md"
+        l0.write_text("keep\n- l0 remove\n", encoding="utf8")
+        stages.append(delete_stage(
+            "~/MEMORY.md", "keep\n- l0 remove\n", "keep\n",
+            [(2, "- l0 remove")]))
+        for i in range(120):
+            rel = f"memory/topics/topic-{i:03d}-{'x' * 40}.md"
+            (self.home / rel).write_text(
+                f"keep{i}\n- remove {i}\n", encoding="utf8")
+            stages.append(delete_stage(
+                f"~/{rel}", f"keep{i}\n- remove {i}\n", f"keep{i}\n",
+                [(2, f"- remove {i}")]))
+        code, r = self.run_ops([delete_lines_op(stages)])
+        self.assertEqual(code, 0, r)
+        note = self.assert_note_ok("delete-lines", r)
+        self.assertLessEqual(len(note), apply_queue.NOTE_MAX_CHARS)
+        self.assertIn("~/MEMORY.md", note)
+        self.assertIn("MEMORY.md.", note)  # L0 timestamped backup name
+        self.assertIn("段省略", note)
+        # Many-names delete-backups: capped list, full accounting.
+        backup_dir = self.home / "workspace/memory-tools/backups"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        names = []
+        for i in range(200):
+            name = (f"memory__topics__t{i:03d}-{'y' * 60}.md."
+                    f"20260101-000000-{i:06d}.pre-edit.bak")
+            (backup_dir / name).write_text("x")
+            names.append(name)
+        code, r = self.run_ops([{"opId": 1, "kind": "delete-backups",
+                                 "payloadJson": {"names": names}}])
+        self.assertEqual(code, 0, r)
+        note = self.assert_note_ok("delete-backups", r, names)
+        self.assertLessEqual(len(note), apply_queue.NOTE_MAX_CHARS)
+        self.assertIn("已删备份 200 个", note)
+        remaining = {q.name for q in backup_dir.iterdir()}
+        self.assertTrue(remaining.isdisjoint(names))
 
     def test_delete_lines_duplicate_text_multiple_items(self):
         target = self.home / "memory/topics/a.md"

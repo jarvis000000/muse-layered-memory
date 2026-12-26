@@ -5,7 +5,7 @@ if [ -z "${HATCH_HOOK_RUNTIME:-}" ] || [ ! -f "$HATCH_HOOK_RUNTIME" ]; then
   exit 2
 fi
 source "$HATCH_HOOK_RUNTIME"
-for tool in date jq python3; do
+for tool in date jq python3 flock; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "fail: required tool missing: $tool" >&2
     log "hook dependency missing" "{\"tool\":\"$tool\",\"hook\":\"memory-snapshot-daily\"}" || true
@@ -38,7 +38,7 @@ done
 TODAY="$(TZ=Asia/Shanghai date +%F)"
 NOW_HM="$(TZ=Asia/Shanghai date +%H%M)"
 STATE_DIR="${HATCH_HOOK_STATE_DIR:-$HOME/hooks/state/memory-snapshot-daily}"
-mkdir -p "$STATE_DIR"
+mkdir -p -m 700 "$STATE_DIR"
 LAST_RUN_FILE="$STATE_DIR/last-maintenance-date"
 LAST_WAKE_FILE="$STATE_DIR/last-wake-date"
 DRY="${HATCH_HOOK_DRY_RUN:-0}"
@@ -62,7 +62,7 @@ COLLECTOR="$MEMORY_TOOLS/collect_memory_snapshot.py"
 RETENTION="$MEMORY_TOOLS/backup_retention.py"
 [ -f "$RETENTION" ] || RETENTION="$TS_TOOLS/backup_retention.py"
 SNAPSHOT="$HOME/workspace/memory-tools/memory-snapshot.json"
-mkdir -p "$HOME/workspace/memory-tools"
+mkdir -p -m 700 "$HOME/workspace/memory-tools"
 
 fail() {
   local msg="$1"
@@ -90,6 +90,16 @@ fail() {
 }
 
 # 1. Collect (to temp, validate, atomic rename).
+# Collect lock: the per-minute pending-push hook (and a manual
+# collect) write the same snapshot file; serialize collect+rename
+# so an older collect never renames over a newer one. Wait (this
+# is the hourly backstop — it must land), but bounded.
+if [ "$DRY" != "1" ]; then
+  exec 9>"$HOME/workspace/memory-tools/.collect.lock"
+  if ! flock -w 300 9; then
+    fail "collect lock held >300s, snapshot not collected this poll"
+  fi
+fi
 TMP_SNAP="$(mktemp "$HOME/workspace/memory-tools/.memory-snapshot.json.tmp-XXXXXX")"
 TMP_ERR="$(mktemp "$HOME/workspace/memory-tools/.collector-err-XXXXXX")"
 trap 'rm -f "$TMP_SNAP" "$TMP_ERR"' EXIT
@@ -114,6 +124,7 @@ if [ "$DRY" != "1" ]; then
   chmod 600 "$SNAPSHOT"
 fi
 rm -f "$TMP_SNAP" "$TMP_ERR"
+[ "$DRY" != "1" ] && exec 9>&-
 
 BACKUPS_DELETED=0
 BACKUPS_WOULD_DELETE=0

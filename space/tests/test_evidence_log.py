@@ -298,6 +298,28 @@ class EvidenceLogTest(unittest.TestCase):
         self.assertEqual(evidence_log.list_evidence(self.home),
                          {"files": []})
 
+    def test_unicode_evidence_name_recognized_and_dir_700(self):
+        # JS/Python agree on Unicode evidence names: a manually
+        # named evidence-中文.md lists/cleans like an ASCII one.
+        mem = self.home / "memory"
+        mem.mkdir()
+        (mem / "evidence-中文对话.md").write_text("# 证据\n")
+        files = evidence_log.list_evidence(self.home)["files"]
+        self.assertEqual([f["chatPrefix"] for f in files], ["中文对话"])
+        # Append creates ~/memory owner-only (700) from birth.
+        import os as _os
+        other = Path(self.tmp.name) / "other-home"
+        other.mkdir()
+        old_umask = _os.umask(0o022)
+        try:
+            evidence_log.append_evidence(
+                other, "abcd1234", "请求", ["~/MEMORY.md:1 — 索引"],
+                now=NOW)
+        finally:
+            _os.umask(old_umask)
+        self.assertEqual((other / "memory").stat().st_mode & 0o777,
+                         0o700)
+
     def test_cli_append_and_list_json(self):
         env = dict(os.environ, MEMORY_TOOLS_HOME=str(self.home))
         out = subprocess.run(

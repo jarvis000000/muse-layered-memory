@@ -5,7 +5,7 @@ if [ -z "${HATCH_HOOK_RUNTIME:-}" ] || [ ! -f "$HATCH_HOOK_RUNTIME" ]; then
   exit 2
 fi
 source "$HATCH_HOOK_RUNTIME"
-for tool in date jq python3; do
+for tool in date jq python3 flock; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "fail: required tool missing: $tool" >&2
     log "hook dependency missing" "{\"tool\":\"$tool\",\"hook\":\"memory-pending-push-watch\"}" || true
@@ -27,7 +27,11 @@ done
 # day to re-sync it from listPendingPushes (pushing anything queued).
 # A fresh empty mirror stays silent zero-AI as before.
 # Change-triggered snapshot collect (zero-AI definition): every
-# minute also fingerprint memory files (path+mtime+size). No change
+# minute also fingerprint everything the collector inventories
+# (path+mtime+size: L0 + memory/**.md, docs/dreams, custom skills,
+# goals, hook definitions/logs/scripts, config, backups listing,
+# scope/state json, owner-added scope entries — via the collector's
+# own is_inventoried/load_inventory_scope when importable). No change
 # = no collect, silent. Changed = pure-script run the collector to
 # refresh ~/workspace/memory-tools/memory-snapshot.json (atomic,
 # chmod 600), NO AI wake; space sync then just maps/imports that
@@ -37,7 +41,7 @@ done
 
 MIRROR="$HOME/workspace/memory-tools/pending-push.json"
 STATE_DIR="${HATCH_HOOK_STATE_DIR:-$HOME/hooks/state/memory-pending-push-watch}"
-mkdir -p "$STATE_DIR"
+mkdir -p -m 700 "$STATE_DIR"
 LAST_WAKE_FILE="$STATE_DIR/last-wake.json"
 LAST_SELFHEAL_FILE="$STATE_DIR/last-selfheal-wake"
 FINGERPRINT_FILE="$STATE_DIR/memory-fingerprint"
@@ -70,27 +74,108 @@ self_heal() {
 
 memory_fingerprint() {
   python3 - "$HOME" <<'PYEOF'
-import hashlib, os, sys
+import contextlib, hashlib, importlib.util, io, os, sys
 home = sys.argv[1]
 roots = ["MEMORY.md", "IDENTITY.md", "USER.md", "SOUL.md", "AGENTS.md",
          "TOOLS.md", "HEARTBEAT.md", "PROACTIVE_PREFERENCES.md"]
-h = hashlib.sha256(); n = 0
+# State files that change snapshot content without being inventoried
+# files themselves (scope/whitelist/evidence-card/stamp/retention).
+extra = ["workspace/memory-tools/inventory-scope.json",
+         "workspace/memory-tools/restriction-whitelist.json",
+         "workspace/memory-tools/evidence-card.json",
+         "workspace/memory-tools/scheme-version.json",
+         "workspace/memory-tools/retention-config.json"]
+# Bounded candidate trees; membership is decided by the collector's
+# is_inventoried (static inventory + owner scope), so this list only
+# bounds the walk, it does not redefine the inventory. Depth caps
+# keep one-level patterns (custom-skills/*/SKILL.md, goals/*/GOAL.md)
+# from walking whole trees every minute.
+trees = [("memory", None), ("docs", None), ("dreams", None),
+         ("hooks/scripts", 1), ("hooks/definitions", 1),
+         ("hooks/logs", 1), ("hooks/state", 1),
+         ("workspace/system", 1), ("workspace/self_improvement", 2),
+         ("workspace/custom-skills", 2), ("workspace/goals", 2),
+         ("workspace/cron.d", 3), ("workspace/memory-tools", 1),
+         ("workspace/side-chat-memory-guard", 1),
+         ("workspace/ts-spaces/memory-manager/tools", 1),
+         ("config", 1), ("user", 1), ("assets/onboarding_tour", 1),
+         (".hermes", 3)]
+collector = None
+scope = None
+for cand in ("workspace/memory-tools/collect_memory_snapshot.py",
+             "workspace/ts-spaces/memory-manager/tools/"
+             "collect_memory_snapshot.py"):
+    path = os.path.join(home, cand)
+    if not os.path.isfile(path):
+        continue
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "collector_for_fingerprint", path)
+        mod = importlib.util.module_from_spec(spec)
+        os.environ["MEMORY_TOOLS_HOME"] = home
+        with contextlib.redirect_stdout(io.StringIO()):
+            spec.loader.exec_module(mod)
+        if hasattr(mod, "is_inventoried"):
+            collector = mod
+            scope = mod.load_inventory_scope()
+    except BaseException:
+        # Import must never take the fingerprint down (a collector
+        # that raises/exits on import falls back to L0+memory).
+        collector = None
+    break
+h = hashlib.sha256(); seen = set()
 def add(rel):
-    global n
+    if rel in seen:
+        return
+    seen.add(rel)
     p = os.path.join(home, rel)
     try:
         st = os.stat(p)
     except OSError:
-        return
-    h.update(f"{rel}\0{st.st_mtime_ns}\0{st.st_size}\n".encode()); n += 1
-for rel in roots:
+        h.update(f"{rel}\0missing\n".encode()); return
+    h.update(f"{rel}\0{st.st_mtime_ns}\0{st.st_size}\n".encode())
+for rel in roots + extra:
     add(rel)
-mem = os.path.join(home, "memory")
-for dirpath, _dirs, files in os.walk(mem):
-    for name in sorted(files):
-        if name.endswith(".md"):
-            add(os.path.relpath(os.path.join(dirpath, name), home))
-print(f"{h.hexdigest()} {n}")
+if collector is not None:
+    for rel in sorted(collector.POLICY_MANAGED_ROOT
+                      | collector.POLICY_SCRIPT_EXTRA
+                      | collector.POLICY_EXTRA_EXACT):
+        add(rel)
+    for entry in (scope or {}).get("added", []):
+        # Owner-added scope: a .md file directly, a directory tree.
+        if entry.lower().endswith(".md"):
+            add(entry)
+        else:
+            trees.append((entry, None))
+def wanted(rel):
+    if rel.startswith("memory/") and rel.endswith(".md"):
+        return True
+    return collector is not None and collector.is_inventoried(rel, scope)
+for tree, max_depth in trees:
+    base = os.path.join(home, tree)
+    if not os.path.isdir(base):
+        continue
+    for dirpath, dirs, files in os.walk(base):
+        rel_dir = os.path.relpath(dirpath, home)
+        depth = 0 if rel_dir == tree else \
+            rel_dir[len(tree) + 1:].count("/") + 1
+        dirs[:] = sorted(d for d in dirs
+                         if not d.startswith(".")
+                         and (max_depth is None or depth < max_depth))
+        for name in sorted(files):
+            rel = os.path.relpath(os.path.join(dirpath, name), home)
+            if wanted(rel):
+                add(rel)
+# Backups listing (names+mtime+size) feeds the snapshot backups
+# section; content is never read for the fingerprint.
+backups = os.path.join(home, "workspace/memory-tools/backups")
+try:
+    for name in sorted(os.listdir(backups)):
+        if name.endswith(".bak"):
+            add("workspace/memory-tools/backups/" + name)
+except OSError:
+    pass
+print(f"{h.hexdigest()} {len(seen)}")
 PYEOF
 }
 
@@ -111,7 +196,23 @@ EOF
   local collector="$HOME/workspace/memory-tools/collect_memory_snapshot.py"
   [ -f "$collector" ] || collector="$HOME/workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py"
   local snapshot="$HOME/workspace/memory-tools/memory-snapshot.json"
-  mkdir -p "$HOME/workspace/memory-tools"
+  mkdir -p -m 700 "$HOME/workspace/memory-tools"
+  # Collect lock: the hourly snapshot hook (and a manual collect)
+  # write the same snapshot file; never collect concurrently or an
+  # older collect can rename over a newer one. Non-blocking here:
+  # another collect is already refreshing the snapshot, and the
+  # fingerprint is NOT advanced, so any change it missed is
+  # re-collected next minute.
+  if [ "$DRY" != "1" ]; then
+    exec 9>"$HOME/workspace/memory-tools/.collect.lock"
+    if ! flock -n 9; then
+      exec 9>&-
+      log "memory change collect skipped (collect lock held)" \
+        "$(jq -cn --argjson files "${count:-0}" \
+          '{memoryChanged:true,files:$files,collected:false,lockHeld:true}')"
+      return 0
+    fi
+  fi
   local tmp_snap tmp_err status err files_count
   tmp_snap="$(mktemp "$HOME/workspace/memory-tools/.memory-snapshot.json.tmp-XXXXXX")"
   tmp_err="$(mktemp "$HOME/workspace/memory-tools/.collector-err-XXXXXX")"
@@ -139,6 +240,7 @@ EOF
     elif wake "memory change collect failed" "$payload"; then
       printf '%s' "$today" > "$LAST_COLLECT_WAKE_FILE"
     fi
+    [ "$DRY" != "1" ] && exec 9>&-
     return 0
   fi
   rm -f "$tmp_err"
@@ -153,6 +255,7 @@ EOF
   log "memory files changed, snapshot collected" \
     "$(jq -cn --argjson files "${count:-0}" --argjson snapshotFiles "$files_count" \
       '{memoryChanged:true,files:$files,snapshotFiles:$snapshotFiles,collected:true}')"
+  [ "$DRY" != "1" ] && exec 9>&-
   return 0
 }
 

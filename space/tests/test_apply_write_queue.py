@@ -431,12 +431,22 @@ class ApplyWriteQueueTest(unittest.TestCase):
                                      "../MEMORY.md"]}}])
         self.assertEqual(code, 1, r)
         error = r["results"][0]["error"]
-        # Every problem named, valid file NOT partially deleted.
-        self.assertIn(missing, error)
+        # Every real problem named, valid file NOT partially
+        # deleted. The missing name is NOT a problem (already
+        # deleted counts as success once problems are gone).
         self.assertIn("子目录", error)
         self.assertIn("../MEMORY.md", error)
         self.assertTrue((backup_dir / valid).is_file())
         self.assertTrue((backup_dir / "subdir.pre-edit.bak").is_dir())
+        # Without the illegal/dir names, valid + missing succeeds:
+        # present deletes, missing counts 已不存在, no wedge.
+        code, r = self.run_ops([{"opId": 1, "kind": "delete-backups",
+                                 "payloadJson": {"names": [
+                                     valid, missing]}}])
+        self.assertEqual(code, 0, r)
+        self.assertFalse((backup_dir / valid).exists())
+        self.assertIn("已删备份 1 个", r["results"][0]["note"])
+        self.assertIn("已不存在 1 个", r["results"][0]["note"])
 
     def test_delete_backups_all_without_names_rejected(self):
         backup_dir = self.home / "workspace/memory-tools/backups"

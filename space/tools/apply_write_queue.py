@@ -70,9 +70,16 @@ Safety contract (shared with the space server):
     time, never a fresh directory listing (backups created after
     enqueue are not swept). The whole list is preflighted before
     any deletion: one illegal name / subdirectory / symlink /
-    missing file rejects the op with every problem named and
-    nothing deleted (no partial deletion). Backups created by
-    this same batch are still kept, never deleted.
+    non-file rejects the op with every problem named and nothing
+    deleted (no partial deletion). A name that is simply MISSING
+    is not a problem: it counts as already-deleted (已不存在) and
+    the rest still delete, so a receipt-lost retry — or a name
+    retention/manual cleanup already removed — never wedges the
+    op in preflight forever. The receipt note accounts for the
+    whole list (已删 X + 已不存在 Y + 保留本批新备份 Z = payload
+    names count) and lists only payload names, which the server
+    cross-checks against payload.names. Backups created by this
+    same batch are still kept, never deleted.
   - delete-lines payloads must carry per-stage baseHash/afterHash
     plus a per-item contextHash (see delete_lines_context_hash).
     A file whose current hash equals afterHash is the exact
@@ -84,14 +91,30 @@ Safety contract (shared with the space server):
     prev/next context now adjacent) is a conflict and is refused
     untouched — a retry after a successful delete therefore
     reports already-deleted instead of deleting a second identical
-    line. Unguarded (legacy) payloads are refused; rescan to
-    regenerate. All files/stages are planned and verified in
-    memory before any file is backed up or written.
+    line. Multi-stage chains for one file are retry-idempotent
+    as a chain: if the file already sits at some later stage's
+    afterHash (the whole chain, or a prefix of it, landed but the
+    receipt was lost), every stage up to that point counts as
+    already-deleted and planning resumes from the next stage —
+    per-stage context re-framing alone would conflict there,
+    because a later stage may have deleted an earlier stage's
+    context neighbour. Unguarded (legacy) payloads are refused;
+    rescan to regenerate. All files/stages are planned and
+    verified in memory before any file is backed up or written.
+  - Receipt notes are segmented/capped (NOTE_MAX_CHARS) so a long
+    multi-file delete-lines or many-names delete-backups note is
+    never rejected by the server's note length bound: per-file /
+    per-name segments are kept until the budget, L0 evidence
+    segments and the count accounting always survive, and the
+    omitted tail is counted explicitly instead of truncated
+    mid-name.
   - Receipt note contract (server backupNoteOk): an ok save-file /
     delete-file / delete-lines note names its backup as
     ~/workspace/memory-tools/backups/<legal backup name> (parenthesized
-    so the name is captured cleanly), delete-backups names at least
-    one deleted .bak file, and a genuine no-op says so explicitly
+    so the name is captured cleanly), delete-backups accounts for
+    its whole names list (已删/已不存在/保留 counts summing to the
+    payload count, listed .bak names all from the payload), and a
+    genuine no-op says so explicitly
     (已是目标内容 / 文件已不存在 / 原文已不存在 / no-op). A newly
     created file has no original to back up: its note carries the
     新建 marker and states the file did not exist before
@@ -165,6 +188,10 @@ MANAGED_ROOT = [
     "MEMORY.md", "IDENTITY.md", "USER.md", "SOUL.md", "AGENTS.md",
     "HEARTBEAT.md", "TOOLS.md", "PROACTIVE_PREFERENCES.md",
 ]
+# L0 standing files (mirrors L0_REL_PATHS in pathPolicy.ts): their
+# per-file receipt segments are evidence the server strengthens
+# checks on, so note segmentation never drops them.
+L0_REL_PATHS = frozenset(MANAGED_ROOT + ["workspace/system/system_prompt.md"])
 # Executable scripts + their guard files: collected/displayed
 # read-only, never queue-edited. Mirrors SCRIPT_EXTRA in
 # space/server/src/pathPolicy.ts (the guard README / authorized
@@ -231,15 +258,76 @@ SECRET_SEGMENTS = {".ssh", ".aws", ".gnupg", ".netrc"}
 # token/password/secret/credential(s) substrings included, so e.g.
 # notes/api-token.md, config/db-password.yaml and a backups/ copy of
 # either are never collected or written. Keep collector/apply copies
-# identical (scope validation must agree on both sides).
+# identical (scope validation must agree on both sides), and
+# identical to pathPolicy.ts SECRET_NAME_RE (contract test compares
+# the pattern text): .env dot-segments (foo.env/.env.local), .envrc,
+# key/cert-store extensions with suffixes (key.pem.bak), ssh keys
+# with any suffix (id_rsa_backup), .netrc, bounded key/keys words
+# (api-key.md, not monkey.md/keyboard.md).
 SECRET_NAME_RE = re.compile(
-    r"(^\.env($|\.)|credentials?|secret|token|password|passwd"
-    r"|\.(pem|key)$|^id_(rsa|ed25519|ecdsa|dsa)($|\.))",
+    r"(\.env($|\.)|^\.envrc($|\.)|credentials?|secret|token|password"
+    r"|passwd|\.(pem|key|p12|pfx|keystore|jks)($|\.)"
+    r"|^id_(rsa|ed25519|ecdsa|dsa)($|[._-])|^\.netrc($|\.)"
+    r"|(^|[-_.])keys?($|[-_.]))",
     re.I,
 )
 # Backup names: Unicode letters/digits (via \w), dot, underscore, hyphen;
 # ".." and path separators are rejected separately.
 BACKUP_NAME_RE = re.compile(r"^\.?[\w][\w.-]*$")
+
+# Receipt note budget: the server accepts notes up to 100_000 chars
+# (saveWriteQueueResult), but a generated note stays far under it
+# by segmenting — segments are kept whole until the budget, never
+# truncated mid-name/mid-evidence, and the omitted tail is counted.
+NOTE_MAX_CHARS = 8000
+
+
+def segmented_note(head, segments, priority=(), tail=""):
+    """Join head + "；"-separated segments within NOTE_MAX_CHARS.
+
+    `segments` is a list of strings; indices in `priority` (L0
+    evidence segments) are always kept, other segments are kept in
+    order until the budget runs out, and any omitted segments are
+    replaced by one explicit count segment. `tail` (e.g. a dry-run
+    marker) always survives. A note that already fits is returned
+    byte-identical to the plain join."""
+    full = head + "；".join(segments) + tail
+    if len(full) <= NOTE_MAX_CHARS:
+        return full
+    keep = set(priority)
+    # Reserve room for the omitted-count segment + tail.
+    budget = NOTE_MAX_CHARS - len(head) - len(tail) - 40
+    used = sum(len(segments[i]) + 1 for i in keep)
+    for i, segment in enumerate(segments):
+        if i in keep:
+            continue
+        if used + len(segment) + 1 > budget:
+            continue
+        keep.add(i)
+        used += len(segment) + 1
+    omitted = len(segments) - len(keep)
+    kept = [segments[i] for i in sorted(keep)]
+    if omitted:
+        kept.append(f"其余 {omitted} 段省略（共 {len(segments)} 段）")
+    return head + "；".join(kept) + tail
+
+
+def capped_name_list(names, budget=1200):
+    """Names joined for a receipt note, capped by characters (not
+    just count): whole names only, omitted tail counted as
+    "等 N 个" so the server's subset + count accounting still
+    verifies against the payload."""
+    shown, used = [], 0
+    for name in names:
+        extra = len(name) + (1 if shown else 0)
+        if shown and used + extra > budget:
+            break
+        shown.append(name)
+        used += extra
+    text = "、".join(shown)
+    if len(shown) < len(names):
+        text += f" 等 {len(names)} 个"
+    return text
 
 
 def utc_now_iso():
@@ -827,6 +915,28 @@ def parse_removed_defaults(raw):
     return sorted(set(raw))
 
 
+def _drop_secret_scope_entries(added_raw, removed_raw):
+    """Drop secret-named entries from a scope *file* being loaded.
+
+    A secret entry can only arrive via a hand-edited/legacy scope
+    file or a secret-pattern widening that reclassifies a formerly
+    legal entry. It must never take the whole scope down with it
+    (fallback-invalid would silently lose every custom entry):
+    drop just those entries — secrets are never inventoried anyway
+    — and report them in the load error. The write path
+    (validate_scope_entries via the setting op) still rejects a
+    secret entry outright; only file loading is forgiving."""
+    def is_secret_entry(raw):
+        rel = raw[2:] if raw.startswith("~/") else raw
+        return is_secret_rel(rel.rstrip("/"))
+    dropped = [e for e in added_raw + removed_raw if is_secret_entry(e)]
+    if not dropped:
+        return added_raw, removed_raw, []
+    return ([e for e in added_raw if not is_secret_entry(e)],
+            [e for e in removed_raw if not is_secret_entry(e)],
+            dropped)
+
+
 def load_inventory_scope(home: Path):
     """Read the scope file; missing/corrupt/invalid -> static default.
 
@@ -842,12 +952,16 @@ def load_inventory_scope(home: Path):
         if not isinstance(raw, dict) or raw.get("version") != 1 \
                 or isinstance(raw.get("version"), bool):
             raise OpError("inventory-scope.json version 须为 1")
-        added, removed = validate_scope_entries(*_scope_file_lists(raw))
+        added_raw, removed_raw, dropped = _drop_secret_scope_entries(
+            *_scope_file_lists(raw))
+        added, removed = validate_scope_entries(added_raw, removed_raw)
     except (OSError, ValueError, OpError) as e:
         return {"source": "fallback-invalid", "added": [], "removed": [],
                 "error": str(e)}
+    error = ("dropped secret scope entries (never inventoried): "
+             + ", ".join(dropped)) if dropped else ""
     return {"source": "inventory-scope.json", "added": added,
-            "removed": removed, "error": ""}
+            "removed": removed, "error": error}
 
 
 def is_writable_rel(rel: str, home: Path) -> bool:
@@ -891,6 +1005,30 @@ def permission_op_error(action, exc):
         code="permission")
 
 
+def ensure_private_dir(path: Path):
+    """Create `path` and any missing ancestors owner-only (700).
+
+    Directories this script creates hold memory contents (backups,
+    new memory files), matching the audit's exact-700 rule for
+    memory-tools/backups from birth instead of creating 755 under a
+    loose umask and warning forever. Only newly created components
+    are chmodded — an existing directory's mode is never silently
+    tightened here (the audit reports it; the owner decides)."""
+    missing = []
+    cursor = path
+    while not cursor.exists():
+        missing.append(cursor)
+        if cursor.parent == cursor:
+            break
+        cursor = cursor.parent
+    for directory in reversed(missing):
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            continue  # raced creation: not ours to chmod
+        os.chmod(directory, 0o700)
+
+
 class Applier:
     def __init__(self, home: Path, dry_run: bool):
         self.home = home
@@ -921,7 +1059,7 @@ class Applier:
         return rel, abs_path
 
     def atomic_write(self, abs_path: Path, data: bytes):
-        abs_path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(abs_path.parent)
         # Re-check parent containment after mkdir (symlink swap guard).
         if Path(os.path.realpath(abs_path.parent)) != self.home_real / abs_path.parent.relative_to(self.home) \
                 and abs_path.parent != self.home:
@@ -963,7 +1101,7 @@ class Applier:
             raise OpError(f"生成的备份名不合法：{name}")
         backup_dir = self.home / BACKUP_DIR_REL
         try:
-            backup_dir.mkdir(parents=True, exist_ok=True)
+            ensure_private_dir(backup_dir)
             if Path(os.path.realpath(backup_dir)) != self.home_real / BACKUP_DIR_REL:
                 raise OpError("备份目录经符号链接指向别处，中止")
             self.atomic_write(backup_dir / name, original)
@@ -1196,9 +1334,10 @@ class Applier:
                   f"removedDefaults={len(removed_defaults)}")
         unmapped_note = ""
         if unmapped:
-            shown = ", ".join(unmapped[:10])
-            if len(unmapped) > 10:
-                shown += f" 等 {len(unmapped)} 条"
+            # Character-capped like the other receipt name lists:
+            # 10 unmapped ids can each be 300 chars and push the
+            # note past the server bound on their own.
+            shown = capped_name_list(unmapped).replace("、", ", ")
             unmapped_note = (
                 f"；未映射 removedDefaults {len(unmapped)} 条"
                 f"（保留在 removedDefaults、未计入 removed）：{shown}")
@@ -1493,30 +1632,63 @@ class Applier:
         # a multi-file delete-lines never half-lands.
         plans = {}
         order = []
-        total_deleted = total_already = 0
         for stage in stages:
             rel, abs_path = self.resolve(stage["path"])
-            plan = plans.get(rel)
-            if plan is None:
-                if not abs_path.is_file():
-                    raise OpError(
-                        f"冲突：~/{rel} 文件已不存在，无法核对 "
-                        "baseHash/上下文哈希，未删行，"
-                        "请重新扫描后重试", code="conflict")
-                original = abs_path.read_bytes()
-                plan = {
-                    "rel": rel,
-                    "abs_path": abs_path,
-                    "original": original,
-                    "original_text": original.decode(
-                        "utf8", errors="replace"),
-                    "deleted": 0,
-                    "already": 0,
-                }
-                plan["text"] = plan["original_text"]
-                plans[rel] = plan
-                order.append(plan)
-            deleted, already = self._plan_delete_lines_stage(plan, stage)
+            if rel in plans:
+                continue
+            if not abs_path.is_file():
+                raise OpError(
+                    f"冲突：~/{rel} 文件已不存在，无法核对 "
+                    "baseHash/上下文哈希，未删行，"
+                    "请重新扫描后重试", code="conflict")
+            original = abs_path.read_bytes()
+            plan = {
+                "rel": rel,
+                "abs_path": abs_path,
+                "original": original,
+                "original_text": original.decode(
+                    "utf8", errors="replace"),
+                "deleted": 0,
+                "already": 0,
+            }
+            plan["text"] = plan["original_text"]
+            plans[rel] = plan
+            order.append(plan)
+        # Multi-stage chain retry idempotency: stages for one file
+        # chain baseHash -> afterHash -> next baseHash. If the file
+        # already sits exactly at some stage's afterHash, that
+        # stage and every earlier stage for the file have landed
+        # (receipt lost after the write, or a prefix landed before
+        # a later file failed) — count them already-deleted and
+        # resume planning from the next stage, whose baseHash is
+        # this content. Without this, per-stage planning conflicts
+        # on the first stage: its context neighbour may itself
+        # have been deleted by a later stage, so neither its
+        # afterHash nor its deleted-context adjacency matches the
+        # final content, and the retry wedges as a conflict.
+        already_stages = set()
+        stages_by_rel = {}
+        for idx, stage in enumerate(stages):
+            rel, _ = self.resolve(stage["path"])
+            stages_by_rel.setdefault(rel, []).append(idx)
+        for rel, indices in stages_by_rel.items():
+            current_hash = sha256_hex(
+                plans[rel]["original_text"].encode("utf8"))
+            furthest = -1
+            for pos, idx in enumerate(indices):
+                if stages[idx]["afterHash"] == current_hash:
+                    furthest = pos
+            for idx in indices[:furthest + 1]:
+                already_stages.add(idx)
+        total_deleted = total_already = 0
+        for idx, stage in enumerate(stages):
+            rel, _ = self.resolve(stage["path"])
+            plan = plans[rel]
+            if idx in already_stages:
+                deleted, already = 0, len(stage["items"])
+            else:
+                deleted, already = self._plan_delete_lines_stage(
+                    plan, stage)
             plan["deleted"] += deleted
             plan["already"] += already
             total_deleted += deleted
@@ -1540,8 +1712,11 @@ class Applier:
                         f"{backup_names[plan['rel']]}）")
             self.memory_changed = True
         notes = []
+        priority = []
         for plan in order:
             rel = plan["rel"]
+            if rel in L0_REL_PATHS:
+                priority.append(len(notes))
             if plan["deleted"] and self.dry_run:
                 notes.append(
                     f"dry-run：~/{rel} 将删 {plan['deleted']} 条"
@@ -1557,14 +1732,17 @@ class Applier:
                 notes.append(
                     f"~/{rel} 已删除过 {plan['already']} 条，"
                     "原文已不存在（no-op）")
+        # Segmented note: a many-file delete must not produce a
+        # note the server rejects for length; L0 segments (the
+        # strengthened-check evidence) always survive the cap.
         if total_deleted == 0 and not self.dry_run:
-            return (f"删行 0 条，已删除过 {total_already} 条，"
-                    "原文已不存在（no-op）；" + "；".join(notes))
-        note = (f"删行 {total_deleted} 条，"
-                f"已删除过 {total_already} 条；" + "；".join(notes))
-        if self.dry_run and "dry-run" not in note:
-            note += "（dry-run，未写入）"
-        return note
+            return segmented_note(
+                f"删行 0 条，已删除过 {total_already} 条，"
+                "原文已不存在（no-op）；", notes, priority)
+        tail = "（dry-run，未写入）" if self.dry_run else ""
+        return segmented_note(
+            f"删行 {total_deleted} 条，已删除过 {total_already} 条；",
+            notes, priority, tail)
 
     def op_hook_toggle(self, p):
         hook_id = p.get("hookId") or p.get("id") or ""
@@ -1619,16 +1797,20 @@ class Applier:
             unique_names.append(name)
         backup_dir = self.home / BACKUP_DIR_REL
         # Full preflight before deleting anything: one illegal name,
-        # subdirectory, symlink, non-file or missing target rejects
-        # the whole op with every problem named — no partial
-        # deletion of the valid prefix of the list.
+        # subdirectory, symlink or non-file rejects the whole op
+        # with every problem named — no partial deletion of the
+        # valid prefix of the list. A simply MISSING name is not a
+        # problem: it is already deleted (receipt lost on the first
+        # attempt, retention, manual cleanup), so it counts as
+        # 已不存在 and the remaining names still delete instead of
+        # the op wedging in preflight on every retry.
         problems = []
         if backup_dir.is_symlink() or (
                 backup_dir.exists()
                 and Path(os.path.realpath(backup_dir))
                 != self.home_real / BACKUP_DIR_REL):
             problems.append("备份目录经符号链接指向别处")
-        targets, skipped_new = [], []
+        targets, skipped_new, missing = [], [], []
         for name in unique_names:
             if not is_backup_name(name):
                 problems.append(f"备份名不合法：{name!r}")
@@ -1637,7 +1819,7 @@ class Applier:
             if target.is_symlink():
                 problems.append(f"备份目标是符号链接：{name}")
             elif not target.exists():
-                problems.append(f"备份文件不存在：{name}")
+                missing.append(name)
             elif target.is_dir():
                 problems.append(f"备份目标是子目录：{name}")
             elif not target.is_file():
@@ -1651,9 +1833,9 @@ class Applier:
             else:
                 targets.append(name)
         if problems:
-            raise OpError(
-                "delete-backups 预检未通过，未删除任何备份："
-                + "；".join(problems))
+            raise OpError(segmented_note(
+                "delete-backups 预检未通过，未删除任何备份：",
+                problems))
         deleted = []
         for name in targets:
             if not self.dry_run:
@@ -1665,25 +1847,32 @@ class Applier:
                 if target.exists():
                     raise OpError(f"删除备份后回读仍在：{name}")
             deleted.append(name)
-        # Receipt evidence for delete-backups is naming the deleted
-        # .bak files themselves (no new backup is created).
-        def name_list(ns):
-            shown = "、".join(ns[:10])
-            return shown + (f" 等 {len(ns)} 个" if len(ns) > 10 else "")
-
+        # Receipt accounting for delete-backups (no new backup is
+        # created): 已删 + 已不存在 + 保留本批新备份 must sum to the
+        # payload names count, and every listed .bak name is a
+        # payload name — the server cross-checks both, so a note
+        # naming an unrelated .bak or under-accounting the list
+        # never lands the op. Name lists are character-capped
+        # (whole names only) so a long list cannot push the note
+        # past the server's length bound.
+        segments = []
         if deleted:
-            note = (f"{'dry-run：将删' if self.dry_run else '已删'}"
-                    f"备份 {len(deleted)} 个： {name_list(deleted)}")
-            if self.dry_run:
-                note += "（no-op，未写入）"
+            verb = "dry-run：将删" if self.dry_run else "已删"
+            segments.append(
+                f"{verb}备份 {len(deleted)} 个： "
+                f"{capped_name_list(deleted)}")
         else:
-            note = "已删备份 0 个（no-op，无备份可删）"
+            segments.append("已删备份 0 个（no-op，无备份可删）")
+        if missing:
+            segments.append(
+                f"已不存在 {len(missing)} 个： "
+                f"{capped_name_list(missing)}")
         if skipped_new:
-            note += (f"；保留本批新备份 {len(skipped_new)} 个： "
-                     f"{name_list(skipped_new)}")
-        if self.dry_run and "dry-run" not in note:
-            note += "（dry-run，未写入）"
-        return note
+            segments.append(
+                f"保留本批新备份 {len(skipped_new)} 个： "
+                f"{capped_name_list(skipped_new)}")
+        tail = "（dry-run，未写入）" if self.dry_run else ""
+        return segmented_note("", segments, tail=tail)
 
     def run_audit(self):
         if not self.memory_changed or self.dry_run:

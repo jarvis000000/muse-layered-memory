@@ -43,7 +43,7 @@ done
 TODAY="$(TZ=Asia/Shanghai date +%F)"
 NOW_HM="$(TZ=Asia/Shanghai date +%H%M)"
 STATE_DIR="${HATCH_HOOK_STATE_DIR:-$HOME/hooks/state/side-chat-memory-daily-cleanup}"
-mkdir -p "$STATE_DIR"
+mkdir -p -m 700 "$STATE_DIR"
 LAST_SCAN_FILE="$STATE_DIR/last-scan-date"
 BASELINE_FILE="$STATE_DIR/baseline-hashes.txt"
 CANDIDATES_FILE="$STATE_DIR/candidates.json"

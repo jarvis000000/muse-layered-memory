@@ -648,7 +648,7 @@ function snapshotPushInstruction(
       ? `、runId 传 ${runId}、sessionId 传 ${sessionId}（token 与本任务绑定，服务端校验三者一致）`
       : "";
   return [
-    `最后刷新空间快照（点击同步=主动采集真实数据）：先核对指纹快照新鲜度——待推送钩子每分钟指纹检测、记忆变化即纯脚本重采 ${COLLECTED_SNAPSHOT}，所以它基本就是最新真实数据。核对方法：读该文件 capturedAt，且确认没有记忆文件比它新（find ~/memory -name '*.md' -newer ${COLLECTED_SNAPSHOT}，并比对 ~/MEMORY.md 等 L0 文件 mtime）。capturedAt 在 5 分钟内、files 非空、且无更新的记忆文件时，快照跟得上当前指纹，直接用它 saveSnapshot 映射导入，不要重复采集；跟不上（有更新文件）、超过 5 分钟、不存在或为空时，当场运行采集器重采真实数据：python3 ${COLLECTOR} > ${COLLECTED_SNAPSHOT}.tmp 后原子 mv 覆盖 ${COLLECTED_SNAPSHOT}（chmod 600），再用新文件导入（脚本读不到 ~/MEMORY.md 时会报错退出，不要推送空数据）。`,
+    `最后刷新空间快照（点击同步=主动采集真实数据）：先核对指纹快照新鲜度——待推送钩子每分钟指纹检测、记忆变化即纯脚本重采 ${COLLECTED_SNAPSHOT}，所以它基本就是最新真实数据。核对方法：读该文件 capturedAt，且确认没有盘点范围内文件比它新（指纹范围含 L0、~/memory、~/docs、~/dreams、自定义技能/目标、钩子定义/日志/脚本、配置与备份清单：find ~/memory ~/docs ~/dreams ~/workspace/custom-skills ~/workspace/goals ~/hooks/definitions ~/hooks/logs -newer ${COLLECTED_SNAPSHOT}，并比对 ~/MEMORY.md 等 L0 文件 mtime）。capturedAt 在 5 分钟内、files 非空、且无更新的记忆文件时，快照跟得上当前指纹，直接用它 saveSnapshot 映射导入，不要重复采集；跟不上（有更新文件）、超过 5 分钟、不存在或为空时，当场运行采集器重采真实数据（与钩子共用采集锁防并发，锁文件 ~/workspace/memory-tools/.collect.lock）：flock -w 300 ~/workspace/memory-tools/.collect.lock python3 ${COLLECTOR} > ${COLLECTED_SNAPSHOT}.tmp 后原子 mv 覆盖 ${COLLECTED_SNAPSHOT}（chmod 600），再用新文件导入（脚本读不到 ~/MEMORY.md 时会报错退出，不要推送空数据）。`,
     `然后调用 saveSnapshot 动作，参数 stateBase64 传 {"$file": "<快照文件路径>"}、token 传 ${token}${binding}。服务端按 contentHash 增量合并：未变化文件保留已存内容；尚未落盘的写队列操作会叠加在快照上显示（不要重复执行队列里的写入），打开着的页面会原地热合并新快照、不刷新。`,
     "saveSnapshot 返回 ok=false 时不要声称刷新成功，在结果摘要里写明失败原因。",
   ].join("");
@@ -1084,18 +1084,27 @@ async function cancelPendingWriteOps(ctx: Ctx, dedupeKey: string): Promise<void>
  * untouched (no new op, no updatedAt churn). An identical payload
  * applied within the last 30 minutes is skipped, so snapshot stores
  * that re-enqueue the same mirror/setting state never wake AI in a
- * loop — EXCEPT save-file/delete-file, which are explicit owner
- * actions on a file whose on-disk state may have changed since the
- * identical payload landed (re-save after an external revert,
- * re-delete after a recreate): those always enqueue and let the
- * apply script's baseHash check arbitrate. whitelist-sync goes
- * further: its payload is content-addressed (deterministic
- * settingId/setAt), so when the LATEST done op already carries the
- * identical payload the state on disk is already this state and no
- * new pending op is added, however long ago it landed (a rollback
- * still lands, because the intervening different state is then the
- * latest done op). A change made while the same op is flushing
- * becomes a new pending op.
+ * loop — EXCEPT save-file/delete-file/delete-lines, which are
+ * explicit owner actions on a file whose on-disk state may have
+ * changed since the identical payload landed (re-save after an
+ * external revert, re-delete after a recreate, re-delete lines
+ * restored since): those always enqueue and let the apply script's
+ * baseHash/context check arbitrate (a genuinely already-deleted
+ * delete-lines receipts as an explicit no-op there). The done
+ * dedupe only ever consults the LATEST done op: in an A -> B -> A
+ * rollback the older A row must not swallow the re-enqueued A even
+ * inside the 30-minute window, because B is what is on disk.
+ * whitelist-sync goes further: its payload is content-addressed
+ * (deterministic settingId/setAt), so when the LATEST done op
+ * already carries the identical state no new pending op is added,
+ * however long ago it landed. Flushing combinations follow the
+ * same latest-state-wins rule: re-enqueueing the flushing state is
+ * a no-op only when nothing different is queued behind it (A
+ * flushing + B pending + A again replaces B, so the rollback is
+ * the final state), and enqueueing a state equal to the latest
+ * done one while a DIFFERENT state is flushing queues behind the
+ * flushing op instead of deduping against the done row (A done +
+ * B flushing + A again must land after B).
  */
 async function enqueueWriteOp(
   ctx: Ctx,
@@ -1138,87 +1147,105 @@ async function enqueueWriteOp(
   const newHasMarker =
     whitelistField(payloadJson, "force") === true ||
     whitelistField(payloadJson, "all") === true;
-  const flushingSame = rows.find(
-    (r) =>
-      r.status === "flushing" &&
-      (r.payloadHash === payloadHash ||
-        (sameWhitelistState(r) &&
-          // A marker upgrade while flushing still queues behind it.
-          (!newHasMarker ||
-            whitelistField(r.payloadJson, "force") === true ||
-            whitelistField(r.payloadJson, "all") === true))),
-  );
-  if (!flushingSame) {
-    const existing = rows.find((r) => r.status === "pending" || r.status === "failed");
-    if (
-      existing &&
-      ((existing.status === "pending" &&
-        existing.payloadHash === payloadHash) ||
-        (sameWhitelistState(existing) &&
-          // Same entries already queued/failed: keep that op (and
-          // its marker) unless this enqueue upgrades it with a
-          // force/all marker the queued op lacks.
-          !(newHasMarker &&
-            whitelistField(existing.payloadJson, "force") !== true &&
-            whitelistField(existing.payloadJson, "all") !== true)))
-    ) {
-      // Identical state already queued: keep the original op (and
-      // its enqueue time) instead of replacing it in place.
-    } else if (existing) {
-      await db
-        .update(schema.writeQueue)
-        .set({
-          kind,
-          payloadJson,
-          payloadHash,
-          summary: op.summary,
-          status: "pending",
-          error: "",
-          batchId: "",
-          token: "",
-          updatedAt: now,
-        })
-        .where(eq(schema.writeQueue.id, existing.id));
-    } else {
-      // Identical state landed within the last 30 minutes = real file
-      // already holds it; skip (otherwise every snapshot store /
-      // page open would wake AI on leave for a no-op rewrite).
-      // Older done rows must NOT dedupe in general: a rollback
-      // (add -> remove -> re-add, toggle off -> on) reproduces an old
-      // payload exactly, and swallowing it leaves UI and disk split.
-      // Setting-type payloads (evidence-card / inventory-scope /
-      // hook-toggle) additionally carry a unique settingId/setAt, so
-      // their rollbacks never hash-collide at all. Two exceptions:
-      // save-file/delete-file never recentDone-dedupe (explicit owner
-      // action; on-disk state may differ from when the identical
-      // payload landed), and whitelist-sync dedupes against the
-      // latest done op regardless of age (content-addressed payload;
-      // identical to the last landed state = already on disk).
-      const DEDUPE_WINDOW_MS = 30 * 60 * 1000;
-      const recentDone =
-        kind === "save-file" || kind === "delete-file"
-          ? undefined
-          : rows.find((r) => {
-              if (r.status !== "done" || r.payloadHash !== payloadHash)
-                return false;
-              const doneAt = (r.appliedAt ?? r.updatedAt)?.getTime() ?? 0;
-              return now.getTime() - doneAt < DEDUPE_WINDOW_MS;
-            });
-      const latestDone = rows.find((r) => r.status === "done");
-      const whitelistAlreadyLanded =
-        !!latestDone && sameWhitelistState(latestDone);
-      if (!recentDone && !whitelistAlreadyLanded) {
-        await db.insert(schema.writeQueue).values({
-          kind,
-          dedupeKey: op.dedupeKey,
-          payloadJson,
-          payloadHash,
-          summary: op.summary,
-          status: "pending",
-          createdAt: now,
-          updatedAt: now,
-        });
-      }
+  const flushing = rows.find((r) => r.status === "flushing");
+  const flushingSame =
+    flushing &&
+    (flushing.payloadHash === payloadHash ||
+      (sameWhitelistState(flushing) &&
+        // A marker upgrade while flushing still queues behind it.
+        (!newHasMarker ||
+          whitelistField(flushing.payloadJson, "force") === true ||
+          whitelistField(flushing.payloadJson, "all") === true)))
+      ? flushing
+      : undefined;
+  // The pending/failed slot is decided FIRST, before any flushing
+  // or done dedupe: whatever is queued behind a flushing op is
+  // the state that lands last, so a re-enqueue must win over a
+  // different queued state even when it equals the flushing (or
+  // latest done) state — A flushing + B pending + A again replaces
+  // B instead of being swallowed as "already flushing".
+  const existing = rows.find((r) => r.status === "pending" || r.status === "failed");
+  if (
+    existing &&
+    ((existing.status === "pending" &&
+      existing.payloadHash === payloadHash) ||
+      (sameWhitelistState(existing) &&
+        // Same entries already queued/failed: keep that op (and
+        // its marker) unless this enqueue upgrades it with a
+        // force/all marker the queued op lacks.
+        !(newHasMarker &&
+          whitelistField(existing.payloadJson, "force") !== true &&
+          whitelistField(existing.payloadJson, "all") !== true)))
+  ) {
+    // Identical state already queued: keep the original op (and
+    // its enqueue time) instead of replacing it in place.
+  } else if (existing) {
+    await db
+      .update(schema.writeQueue)
+      .set({
+        kind,
+        payloadJson,
+        payloadHash,
+        summary: op.summary,
+        status: "pending",
+        error: "",
+        batchId: "",
+        token: "",
+        updatedAt: now,
+      })
+      .where(eq(schema.writeQueue.id, existing.id));
+  } else if (!flushingSame) {
+    // Nothing queued and the flushing op (if any) is a different
+    // state. A different flushing state means the disk is about to
+    // become that state, so this enqueue must queue behind it —
+    // deduping against the latest done row here would swallow an
+    // A done + B flushing + A rollback. Only with nothing flushing
+    // may the done dedupe apply, and then only against the LATEST
+    // done op: identical state landed within the last 30 minutes =
+    // real file already holds it; skip (otherwise every snapshot
+    // store / page open would wake AI on leave for a no-op
+    // rewrite). An older identical done row must NOT dedupe: an
+    // A -> B -> A rollback reproduces the old A payload exactly
+    // while B is on disk, and swallowing it leaves UI and disk
+    // split. Setting-type payloads (evidence-card /
+    // inventory-scope / hook-toggle) additionally carry a unique
+    // settingId/setAt, so their rollbacks never hash-collide at
+    // all. Exceptions: save-file/delete-file/delete-lines never
+    // recentDone-dedupe (explicit owner action; on-disk state may
+    // differ from when the identical payload landed — the apply
+    // script's baseHash/context check arbitrates and receipts a
+    // genuine already-done as an explicit no-op), and
+    // whitelist-sync dedupes against the latest done op regardless
+    // of age (content-addressed payload; identical to the last
+    // landed state = already on disk).
+    const DEDUPE_WINDOW_MS = 30 * 60 * 1000;
+    const latestDone = rows.find((r) => r.status === "done");
+    const recentDone =
+      flushing ||
+      kind === "save-file" ||
+      kind === "delete-file" ||
+      kind === "delete-lines" ||
+      !latestDone ||
+      latestDone.payloadHash !== payloadHash
+        ? undefined
+        : now.getTime() -
+              ((latestDone.appliedAt ?? latestDone.updatedAt)?.getTime() ?? 0) <
+            DEDUPE_WINDOW_MS
+          ? latestDone
+          : undefined;
+    const whitelistAlreadyLanded =
+      !flushing && !!latestDone && sameWhitelistState(latestDone);
+    if (!recentDone && !whitelistAlreadyLanded) {
+      await db.insert(schema.writeQueue).values({
+        kind,
+        dedupeKey: op.dedupeKey,
+        payloadJson,
+        payloadHash,
+        summary: op.summary,
+        status: "pending",
+        createdAt: now,
+        updatedAt: now,
+      });
     }
   }
   // Prune old done rows so the queue table stays small (keep latest 100).
@@ -1787,7 +1814,11 @@ async function importCollectedSnapshot(
           chars: f.chars, modifiedAt: f.modifiedAt,
           readonly: f.readonly || isReadonlyScriptPath(f.path),
           truncated: f.truncated, contentHash: f.contentHash,
-          content: f.changed ? f.content : (oldFiles.get(f.path)?.content ?? ""),
+          // Truncated (metadata-only config/hook/cron, >cap, budget-
+          // omitted) never backfills the previously stored full text:
+          // the narrowing exists so that content stops riding into the
+          // space, and an unchanged hash must not resurrect it.
+          content: f.changed ? f.content : f.truncated ? "" : (oldFiles.get(f.path)?.content ?? ""),
         };
       }),
       groupOrder: result.groupOrder,
@@ -1802,7 +1833,7 @@ async function importCollectedSnapshot(
       backups: result.backups.map((b) => ({
         name: b.name, sizeBytes: b.sizeBytes, modifiedAt: b.modifiedAt,
         sourcePath: b.sourcePath, truncated: b.truncated,
-        content: b.changed ? b.content : (oldBackups.get(b.name)?.content ?? ""),
+        content: b.changed ? b.content : b.truncated ? "" : (oldBackups.get(b.name)?.content ?? ""),
       })),
       backupDir: result.backupDir || BACKUP_DIR,
       capturedAt: result.capturedAt,
@@ -1866,13 +1897,16 @@ async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>>
   );
   if (!snapshot || snapshotAgeMs(snapshot.capturedAt) > 1800_000) {
     const imported = await importCollectedSnapshot(ctx);
-    if (imported.ok) {
+    if (imported.ok && !imported.unchanged) {
       await setRefreshError(ctx, "");
-      if (!imported.unchanged) {
-        snapshotFresh = await loadSnapshot(ctx);
-        snapshotVersion = await snapshotVersionOf(ctx);
-      }
+      snapshotFresh = await loadSnapshot(ctx);
+      snapshotVersion = await snapshotVersionOf(ctx);
     } else if (!snapshotSyncing) {
+      // Import failed, or unchanged: the collected file is no newer
+      // than the already-stale stored snapshot (hook not collecting),
+      // so unchanged is NOT success here — fall through to the same
+      // throttled wake fallback instead of clearing the error and
+      // re-importing the same stale file on every open forever.
       const lastAttempt = Number(
         await appStateGet(ctx, "last_open_refresh_attempt_ms"),
       );
@@ -3348,8 +3382,67 @@ function repoMode(state: RepoUpdateState): "normal" | "maintainer" {
   return state.cloneExists === true ? "maintainer" : "normal";
 }
 
+function shaEqualVersion(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  const [short, long] = a.length < b.length ? [a, b] : [b, a];
+  return short.length >= 7 && long.toLowerCase().startsWith(short.toLowerCase());
+}
+
+/** About auto-refresh from the local deploy stamp: a main-chat update
+    rewrites ~/workspace/memory-tools/scheme-version.json but nothing
+    rewrites the persisted check state, so About kept showing the old
+    local version / 有更新 until the next check. Read the stamp live
+    (privileged, zero AI, no network) and let a valid stamp override
+    the stale persisted scheme fields; in normal mode the verdict is
+    recomputed against the last known remote. A missing/invalid/
+    unreadable stamp (or a channel failure) keeps the persisted state
+    untouched — never wipe a good state on a failed read. The refreshed
+    state is persisted so getUpdatePrompt converges too. */
+async function refreshRepoStateFromStamp(
+  ctx: Ctx,
+  state: RepoUpdateState,
+): Promise<RepoUpdateState> {
+  try {
+    const stamp = await ctx.executePrivileged(Contracts.readSchemeVersion, {});
+    if (!stamp.ok || !stamp.commit) return state;
+    const next: RepoUpdateState = {
+      ...state,
+      schemeVersion: stamp.version || 1,
+      schemeCommit: stamp.commit,
+      schemeDeployedAt: stamp.deployedAt,
+      schemeSource: stamp.source,
+      needsDeployStamp: false,
+    };
+    if (state.cloneExists !== true) {
+      next.localVersion = stamp.commit;
+      if (state.remoteVersion) {
+        const same = shaEqualVersion(stamp.commit, state.remoteVersion);
+        next.updateAvailable = !same;
+        if (state.status !== "checking") {
+          next.status = same ? "up-to-date" : "update-available";
+          next.message = same
+            ? "本地版本戳已更新，与上次检查的远端版本相同，已是最新。"
+            : "本地版本戳已更新，与上次检查的远端版本仍不同，有更新。";
+        }
+      } else if (state.status === "needs-deploy-stamp") {
+        next.status = "unknown";
+        next.message = "";
+      }
+    }
+    if (JSON.stringify(next) !== JSON.stringify(state)) {
+      await saveRepoUpdateState(ctx, next);
+    }
+    return next;
+  } catch {
+    return state;
+  }
+}
+
 async function loadAbout(ctx: Ctx): Promise<AboutOut> {
-  const state = await loadRepoUpdateState(ctx);
+  const state = await refreshRepoStateFromStamp(
+    ctx,
+    await loadRepoUpdateState(ctx),
+  );
   const snapshot = await loadSnapshot(ctx);
   const hook = snapshot?.hooks.find((h) => h.id === "memory-repo-update-check");
   const db = ctx.db<typeof schema>();
@@ -3435,13 +3528,15 @@ async function startUpdateCheckWake(ctx: Ctx): Promise<{
 }> {
   const db = ctx.db<typeof schema>();
   await expireStaleRuns(ctx);
+  // Latest first: ascending + limit would miss a still-running check
+  // sitting behind 20 historical rows and wake a duplicate.
   const runningOfKind = async () =>
     (
       await db
         .select()
         .from(schema.taskRuns)
         .where(eq(schema.taskRuns.kind, "update-check"))
-        .orderBy(schema.taskRuns.id)
+        .orderBy(desc(schema.taskRuns.id))
         .limit(20)
     ).filter((r) => r.status === "running");
   const reuse = (runId: number) => ({
@@ -3475,17 +3570,20 @@ async function startUpdateCheckWake(ctx: Ctx): Promise<{
         alreadyRunning: false, status: "failed",
       };
     }
-    const [earliest] = await runningOfKind();
-    if (earliest && earliest.id !== run.id) {
+    // Latest OTHER running check (desc order puts our own new row
+    // first, so skip self): reuse it, cancel this duplicate wake.
+    const ownRunId = run.id;
+    const latestOther = (await runningOfKind()).find((r) => r.id !== ownRunId);
+    if (latestOther) {
       await db
         .update(schema.taskRuns)
         .set({
           status: "cancelled",
-          summary: `与任务 #${earliest.id} 重复（同 kind 已有 running），已取消本次唤醒并复用该任务。`,
+          summary: `与任务 #${latestOther.id} 重复（同 kind 已有 running），已取消本次唤醒并复用该任务。`,
           finishedAt: new Date(),
         })
         .where(eq(schema.taskRuns.id, run.id));
-      return reuse(earliest.id);
+      return reuse(latestOther.id);
     }
     const message = [
       "用户在「记忆管理」空间的「关于」卡片点了「检查更新」。不要给用户发聊天消息，不要拉取/合并/部署任何更新，只做检查并回写。判定口径只有一个：本地与远端是否不同（有克隆比 HEAD、无克隆比版本戳 commit），不同 = 有更新，不做祖先/分叉判定。",
@@ -3563,7 +3661,7 @@ function buildMainChatUpdatePrompt(state: RepoUpdateState): string {
     `4. 先备份、验证备份再动手：完整备份本地未提交改动（patch + 未跟踪文件拷贝/清单）、本地独有提交（记 SHA 并建备份分支或 bundle），以及全部将被覆盖的已部署文件（~/workspace/memory-tools/ 脚本、~/hooks/scripts/ 钩子、skill、空间源码副本）到带时间戳的备份目录；回读校验备份完整并报告备份位置。任一备份失败就停手报告，不要带病更新。`,
     `5. 引入新内容、保留本地修改：有本地克隆就 merge 远端 main（不用 rebase 改写本地历史，绝不 reset --hard / checkout 硬盖、绝不 force push）；冲突逐个解，本地部署相关改动（部署配置、本地适配、slug/名称替换、三边契约一致性）默认保留本地版并逐项报告保留了什么、远端改动如何兼容，拿不准的停下来问我、不要自行覆盖。无本地克隆就用第一阶段已校验的归档增量部署：被覆盖文件先备份，检测到的本地改动默认保留不覆盖并逐项报告。增量部署范围：工具脚本同步到 ~/workspace/memory-tools/、钩子脚本同步到 ~/hooks/scripts/（注册/启用状态不变）、skill 同步到 ~/workspace/custom-skills/memory-management/SKILL.md（保留本地 slug 替换）、空间源码同步到已部署空间副本（保留本地 slug/名称替换）并按平台方式重建/更新空间；AGENTS.md 只合并规则段、不整文件覆盖。`,
     `6. 绝不覆盖记忆数据：~/MEMORY.md、~/memory/**、L0 常驻文件、备份目录、白名单/授权哈希/基线、盘点范围与证据开关等用户数据与状态一律不动；模板与我的实际文件冲突时以我的文件为准、只报告差异。`,
-    `7. 部署后验证，验证通过才写版本戳：跑仓库测试（space 下 bun run typecheck 与 bun test、python3 -m unittest discover -s space/tests）、python3 ~/workspace/memory-tools/memory_audit.py，并确认钩子注册/启用状态未被改动。任一验证失败：先用第 4 条备份回滚被覆盖文件、如实报告失败与回滚结果，不要写新版本戳、不要带病宣称完成。验证全部通过后，原子写版本戳 ${SCHEME_VERSION_FILE}，格式固定 {"version":1,"commit":"<远端SHA>","deployedAt":"<当前 ISO8601 时间>","source":"clone 或 archive（按实际来源）"}（旧格式版本戳就此迁移）；再复跑 check_update.py 确认本地与远端已相同（或说明本地领先的提交），并确认空间「关于」显示已是最新。`,
+    `7. 部署后验证，验证通过才写版本戳：跑仓库测试（space 下 bun run typecheck 与 bun test、python3 -m unittest discover -s space/tests）、python3 ~/workspace/memory-tools/memory_audit.py，并确认钩子注册/启用状态未被改动。任一验证失败：先用第 4 条备份回滚被覆盖文件、如实报告失败与回滚结果，不要写新版本戳、不要带病宣称完成。验证全部通过后，原子写版本戳 ${SCHEME_VERSION_FILE}，格式固定 {"version":1,"commit":"<远端SHA>","deployedAt":"<当前 ISO8601 时间>","source":"archive"}（克隆部署写 "clone"；source 只能是这两个字面值之一，不要把说明写进值里；旧格式版本戳就此迁移）；再复跑 check_update.py 确认本地与远端已相同（或说明本地领先的提交），并确认空间「关于」显示已是最新。`,
     `8. 汇报：更新前/后版本、备份位置、实际 merge/部署了什么、冲突与保留本地改动的清单、记忆数据未动的确认、版本戳已更新、测试/审计/check_update 结果。本地合并提交如需推送等我另行确认，不要自行推送。`,
   ].join("\n");
 }
@@ -3577,7 +3675,10 @@ async function loadMainChatUpdatePrompt(ctx: Ctx): Promise<{
   prompt: string;
   error: string;
 }> {
-  const state = await loadRepoUpdateState(ctx);
+  const state = await refreshRepoStateFromStamp(
+    ctx,
+    await loadRepoUpdateState(ctx),
+  );
   if (state.status === "inconclusive" || state.updateAvailable === null) {
     return {
       ok: false,
@@ -3649,13 +3750,16 @@ export const Actions = {
       }
       await expireStaleWriteOps(ctx);
       const db = ctx.db<typeof schema>();
+      // Latest first, then reverse back to enqueue order: ascending +
+      // limit(500) hid the newest pending ops behind done history.
       const rows = await db
         .select()
         .from(schema.writeQueue)
-        .orderBy(schema.writeQueue.id)
+        .orderBy(desc(schema.writeQueue.id))
         .limit(500);
       const items = rows
         .filter((r) => r.status !== "done")
+        .reverse()
         .map(writeQueuePreviewItem);
       return { items, writeQueue: await loadWriteQueueSummary(ctx), error: "" };
     },
@@ -3747,7 +3851,7 @@ export const Actions = {
   }),
 
   saveWriteQueueResult: defineAction({
-    description: "落盘派发第三步（回执）：被唤醒的 Muse 把 apply_write_queue.py 输出的 JSON 原样传回（batchId+token 归属校验在服务端，12 分钟过期；results 每项 {opId, ok, error, note}，summary/audit 为脚本原值）。results 必须覆盖本批全部 opId，漏项保持落盘中不置完成。回执契约（与脚本侧统一，服务端校验防造假）：save-file/delete-file/delete-lines 实际改动时 note 必须含 backups/<合法备份名>；delete-backups 的 note 必须含被删的合法 .bak 备份名；无操作回执须明说已是目标内容/文件已不存在/无匹配行等 no-op 文案；save-file 新建文件回执须含「新建」标记；涉及 L0 常驻文件的回执加强校验：note 须含 backups/<相对路径，/ 换成 __>.<YYYYMMDD-HHMMSS-…>.pre-edit.bak 形式的时间戳备份名且与该文件对应（delete-file 用 .pre-delete.bak），随便一个 .bak 名不合规标失败；evidence-card-setting 回执 note 须含 evidence-card.json 与 enabled=true/false 且与载荷一致；inventory-scope-setting 回执 note 须含 inventory-scope.json 与 entries=<条目数> 且与载荷 entries 长度一致；whitelist-sync 回执 note 须含 restriction-whitelist.json 与 entries=<条目数> 且与载荷一致，并含旧文件 backups/<备份名> 或新建标记；pending-mirror 回执 note 须含 pending-push.json 与 count=<N>、ids=<N> 且与载荷一致；hook-toggle 回执 note 须含 hooks/definitions/<hookId>.json 与 enabled=true/false 且与载荷一致。伪造的裸 ok=true（无可验证证据）一律拒绝、保留队列重试。缺失/不合规按失败保留重试；ok=false 保留在队列重试。不要假装成功。",
+    description: "落盘派发第三步（回执）：被唤醒的 Muse 把 apply_write_queue.py 输出的 JSON 原样传回（batchId+token 归属校验在服务端，12 分钟过期；results 每项 {opId, ok, error, note}，summary/audit 为脚本原值）。results 必须覆盖本批全部 opId，漏项保持落盘中不置完成。回执契约（与脚本侧统一，服务端校验防造假）：save-file/delete-file/delete-lines 实际改动时 note 必须含 backups/<合法备份名>；delete-backups 的 note 必须含「已删备份 X 个」计数（另有已不存在/保留本批新备份计数时一并计入，合计须与载荷 names 去重后条数一致），且 note 中所列每个 .bak 名都必须在载荷 names 内（部分名字已不存在按已不存在计数、不算失败）；无操作回执须明说已是目标内容/文件已不存在/无匹配行等 no-op 文案；save-file 新建文件回执须含「新建」标记；涉及 L0 常驻文件的回执加强校验：note 须含 backups/<相对路径，/ 换成 __>.<YYYYMMDD-HHMMSS-…>.pre-edit.bak 形式的时间戳备份名且与该文件对应（delete-file 用 .pre-delete.bak），随便一个 .bak 名不合规标失败；evidence-card-setting 回执 note 须含 evidence-card.json 与 enabled=true/false 且与载荷一致；inventory-scope-setting 回执 note 须含 inventory-scope.json 与 entries=<条目数> 且与载荷 entries 长度一致；whitelist-sync 回执 note 须含 restriction-whitelist.json 与 entries=<条目数> 且与载荷一致，并含旧文件 backups/<备份名> 或新建标记；pending-mirror 回执 note 须含 pending-push.json 与 count=<N>、ids=<N> 且与载荷一致；hook-toggle 回执 note 须含 hooks/definitions/<hookId>.json 与 enabled=true/false 且与载荷一致。伪造的裸 ok=true（无可验证证据）一律拒绝、保留队列重试。缺失/不合规按失败保留重试；ok=false 保留在队列重试。不要假装成功。",
     request: z.object({
       batchId: z.string().min(1).max(100),
       token: z.string().min(1).max(100),
@@ -3760,8 +3864,15 @@ export const Actions = {
           z.object({
             opId: z.number().int().positive(),
             ok: z.boolean(),
-            error: z.string().max(1000).default(""),
-            note: z.string().max(1000).default(""),
+            // Long receipts must not be rejected wholesale: a
+            // multi-file delete-lines note carries one segment per
+            // file (path + backup name) and a delete-backups note
+            // lists deleted names, so both easily pass 1000 chars
+            // (the apply script additionally segments/caps its
+            // notes well under this bound, preserving the evidence
+            // segments). Error likewise lists preflight problems.
+            error: z.string().max(100_000).default(""),
+            note: z.string().max(100_000).default(""),
           }),
         )
         .max(500),
@@ -3854,8 +3965,9 @@ export const Actions = {
       // strength — a bare "ok" never lands an op):
       //  - save-file/delete-file/delete-lines that actually changed a
       //    file: note contains backups/<legal backup name>.bak
-      //  - delete-backups: note contains a deleted legal .bak name
-      //    (it creates no new backup of its own)
+      //  - delete-backups: 已删/已不存在/保留 counts sum to the
+      //    payload names count and every listed .bak name is in
+      //    the payload (it creates no new backup of its own)
       //  - explicit no-op: 已是目标内容/版本、文件已不存在、无匹配行
       //    等文案 (nothing changed, so no backup exists to name)
       //  - save-file creating a new file: note contains 「新建」
@@ -3868,25 +3980,56 @@ export const Actions = {
         }
         return false;
       };
-      const backupNoteOk = (kind: string, note: string): boolean => {
+      // delete-backups receipt, verified against the payload: the
+      // note's accounting (已删备份 X 个 + 已不存在 Y 个 + 保留本批
+      // 新备份 Z 个) must sum to the payload's deduped names count,
+      // and every .bak name the note lists must be one of those
+      // payload names — naming some unrelated legal .bak (or a
+      // count that does not account for the whole list) is not
+      // evidence this op landed. Partially-missing lists are a
+      // success shape, not a failure: names already gone (receipt
+      // lost on the first attempt, retention, manual cleanup)
+      // count as 已不存在 instead of wedging the op in preflight
+      // forever. The script caps how many names it lists, so the
+      // listed names are a subset check, the counts are the total.
+      const deleteBackupsNoteOk = (op: WriteOpRow, note: string): boolean => {
+        if (!note.trim() || /dry-?run/i.test(note)) return false;
+        let names: unknown;
+        try {
+          names = (JSON.parse(op.payloadJson) as { names?: unknown }).names;
+        } catch {
+          return false;
+        }
+        if (!Array.isArray(names) || !names.every((n) => typeof n === "string"))
+          return false;
+        const payloadNames = new Set(names as string[]);
+        const countOf = (re: RegExp): number | null => {
+          const m = note.match(re);
+          return m ? Number(m[1]) : null;
+        };
+        const deleted = countOf(/(?:已删|删除)备份\s*(\d+)\s*个/);
+        if (deleted === null) return false;
+        const missing = countOf(/已不存在\s*(\d+)\s*个/) ?? 0;
+        const kept = countOf(/保留本批新备份\s*(\d+)\s*个/) ?? 0;
+        if (deleted + missing + kept !== payloadNames.size) return false;
+        const listed = note
+          .split(/[\s、；;，,：:（）()]+/)
+          .map((t) => t.replace(/^backups\//, "").replace(/[。.]+$/, ""))
+          .filter((t) => t.endsWith(".bak"));
+        if (!listed.every((t) => payloadNames.has(t) && isAllowedBackupName(t)))
+          return false;
+        // Something actually deleted must name at least one of the
+        // deleted payload names as evidence.
+        if (deleted > 0 && listed.length === 0) return false;
+        return true;
+      };
+      const backupNoteOk = (op: WriteOpRow, note: string): boolean => {
+        const kind = op.kind;
         if (!note.trim()) return false;
         // A dry-run receipt proves nothing was written, however it is
         // phrased (script dry-run notes carry a no-op marker).
         if (/dry-?run/i.test(note)) return false;
-        if (kind === "delete-backups") {
-          // Pure no-op: nothing deleted because the backups were
-          // already gone (script: 已删备份 0 个；已不存在 N 个).
-          if (
-            /(已删|删除)备份\s*0\s*个/.test(note) &&
-            /已不存在|无备份/.test(note)
-          ) {
-            return true;
-          }
-          return (
-            backupNameIn(note, "backups/") ||
-            backupNameIn(note, "(?:^|[\\s：:，,、])")
-          );
-        }
+        if (kind === "delete-backups") return deleteBackupsNoteOk(op, note);
         if (backupNameIn(note, "backups/")) return true;
         if (kind === "save-file" && /新建/.test(note)) return true;
         if (
@@ -4098,8 +4241,8 @@ export const Actions = {
             ? null
             : "钩子启停回执不符合契约（note 须含 hooks/definitions/<hookId>.json 与 enabled=true/false 且与载荷一致，dry-run 不算落盘）";
         }
-        if (needsBackupNote.has(kind) && !backupNoteOk(kind, note)) {
-          return "落盘回执不符合契约（改动类 note 须含 backups/<备份名>，delete-backups 须含被删 .bak 名，no-op 须明说已是目标内容/文件已不存在/无匹配行，新建须含「新建」标记）";
+        if (needsBackupNote.has(kind) && !backupNoteOk(op, note)) {
+          return "落盘回执不符合契约（改动类 note 须含 backups/<备份名>，delete-backups 须含「已删备份 X 个」且已删+已不存在+保留本批新备份计数与载荷 names 条数一致、所列 .bak 名都在载荷 names 内，no-op 须明说已是目标内容/文件已不存在/无匹配行，新建须含「新建」标记）";
         }
         if (!l0NoteOk(op, note)) {
           return "L0 文件回执不符合加强契约（note 须含 backups/<相对路径，/ 换成 __>.<YYYYMMDD-HHMMSS-…>.pre-edit.bak 形式的时间戳备份名且与该 L0 文件对应；delete-file 用 .pre-delete.bak，no-op/新建须明说）";
@@ -4784,7 +4927,7 @@ export const Actions = {
   }),
 
   deleteBackups: defineAction({
-    description: "删除选中的记忆备份，或清空备份（all=true）：all 只表示入队时把当前快照里的全部备份名展开进 payload.names，落盘脚本只删这份展开清单、绝不重扫备份目录，入队后新建的备份不会被扫掉；删除前脚本全量预检，任一名字非法/是子目录/不存在则整批拒绝、不部分删除。立即从空间快照移除、列表原地更新不刷新，真实删除入写队列——用户离开空间/页面隐藏时统一批量唤醒 Muse 落盘（只删备份目录内文件）。另有备份保留清理（opt-in、默认关闭只报告不删，用户在 retention-config.json 显式启用后才清理：每源文件留最近 5 份、超 30 天清理、最新一份永不删；不启用时只靠这里手动删除/清空），手动删除不可恢复。返回 writeQueue 供界面显示待落盘项数。",
+    description: "删除选中的记忆备份，或清空备份（all=true）：all 只表示入队时把当前快照里的全部备份名展开进 payload.names，落盘脚本只删这份展开清单、绝不重扫备份目录，入队后新建的备份不会被扫掉；删除前脚本全量预检，任一名字非法/是子目录/符号链接则整批拒绝、不部分删除；名字已不存在（回执丢失重试、保留清理或手动删过）按已删除计数、不卡死整批，其余存在的照常删除。立即从空间快照移除、列表原地更新不刷新，真实删除入写队列——用户离开空间/页面隐藏时统一批量唤醒 Muse 落盘（只删备份目录内文件）。另有备份保留清理（opt-in、默认关闭只报告不删，用户在 retention-config.json 显式启用后才清理：每源文件留最近 5 份、超 30 天清理、最新一份永不删；不启用时只靠这里手动删除/清空），手动删除不可恢复。返回 writeQueue 供界面显示待落盘项数。",
     request: z.object({
       names: z.array(z.string().min(1).max(255)).max(500).default([]),
       all: z.boolean().default(false),
@@ -5185,7 +5328,10 @@ export const Actions = {
         const oldByPath = new Map(stored.files.map((f) => [f.path, f]));
         for (const f of parsed.files) {
           const old = oldByPath.get(f.path);
-          if (old && f.contentHash && old.contentHash === f.contentHash && !f.content) {
+          // !truncated: a metadata-only/truncated file must not
+          // backfill the previously stored full text (same guard the
+          // backups branch below already had).
+          if (old && !f.truncated && f.contentHash && old.contentHash === f.contentHash && !f.content) {
             f.content = old.content;
           }
         }
@@ -5306,7 +5452,7 @@ export const Actions = {
         // Evidence logs quote past reports verbatim (restriction
         // wording included): never scan them, and drop any stale
         // cached hits from before this exclusion existed.
-        if (/^~\/memory\/evidence-[\w-]+\.md$/.test(f.path)) {
+        if (/^~\/memory\/evidence-[\p{L}\p{N}\p{M}_-]+\.md$/u.test(f.path)) {
           if (cacheByPath.has(f.path)) {
             await db
               .delete(schema.restrictionScanCache)
@@ -5780,18 +5926,23 @@ export const Actions = {
           writeQueue: await loadWriteQueueSummary(ctx),
         };
       }
-      // Merge with any already-queued line deletions (one op
-      // total) by appending stages: a second batch for the same
+      // Merge with any already-queued PENDING line deletions (one
+      // op total) by appending stages: a second batch for the same
       // file was selected against the optimistic content after the
       // first stage, so its baseHash chains onto the first stage's
-      // afterHash and apply verifies them sequentially. A legacy
-      // unguarded payload (no stages) is NOT merged — apply would
-      // refuse it and block the new guarded stages forever; its
-      // lines stay on disk and a rescan rediscovers them for a
-      // guarded re-delete (safe direction: nothing blind-deleted).
+      // afterHash and apply verifies them sequentially. A FAILED
+      // op's stages are NOT merged into the new deletion: a stage
+      // that already failed (conflict — the file moved under it)
+      // would be re-verified first on every retry and poison the
+      // new stages behind it forever, so the new payload replaces
+      // the failed row alone; the failed lines stay on disk and a
+      // rescan (after the next snapshot sync) rediscovers them for
+      // a fresh guarded re-delete. A legacy unguarded payload (no
+      // stages) is likewise NOT merged (safe direction: nothing
+      // blind-deleted).
       const existing = await loadPendingWriteOp(ctx, "delete-lines");
       let stages = newStages;
-      if (existing) {
+      if (existing && existing.status === "pending") {
         try {
           const prev = JSON.parse(existing.payloadJson) as {
             stages?: DeleteLinesStage[];
@@ -6073,9 +6224,10 @@ export const Actions = {
   }),
 
   getAbout: defineAction({
-    description: "「关于」信息（简化模型）：只比对本地与远端是否不同——有本地克隆比 HEAD、无克隆（普通默认）比版本戳 ~/workspace/memory-tools/scheme-version.json 的 commit（规范格式 {version:1,commit,deployedAt,source}，旧格式由 check_update.py 归一化）；不同即显示有更新，界面提供「复制更新提示词」引导用户粘贴到主聊天更新（空间不自动派发、不拉取）。含本地/远端版本、上次检查与状态、每日更新检查钩子状态。只读已持久化状态与快照钩子记录，不唤醒 AI、不联网。仅用户可见。",
+    description: "「关于」信息（简化模型）：只比对本地与远端是否不同——有本地克隆比 HEAD、无克隆（普通默认）比版本戳 ~/workspace/memory-tools/scheme-version.json 的 commit（规范格式 {version:1,commit,deployedAt,source}，旧格式由 check_update.py 归一化）；不同即显示有更新，界面提供「复制更新提示词」引导用户粘贴到主聊天更新（空间不自动派发、不拉取）。含本地/远端版本、上次检查与状态、每日更新检查钩子状态。打开时先经特权通道读本地版本戳 scheme-version.json 自动刷新（主聊天更新后版本戳已变、旧检查状态随之覆盖并按已知远端重算，不必等下次检查；读不到版本戳保留已持久化状态），其余只读已持久化状态与快照钩子记录，不唤醒 AI、不联网。仅用户可见。",
     request: z.object({}),
     response: aboutOut,
+    privileged: [Contracts.readSchemeVersion],
     async handler(ctx) {
       if (!isOwner(ctx)) {
         return {
@@ -6110,6 +6262,7 @@ export const Actions = {
       status: z.string(),
       about: aboutOut,
     }),
+    privileged: [Contracts.readSchemeVersion],
     async handler(ctx) {
       if (!isOwner(ctx)) {
         return { ok: false, runId: 0, error: "只有用户能检查更新。", alreadyRunning: false, status: "failed", about: await loadAbout(ctx) };
@@ -6127,6 +6280,7 @@ export const Actions = {
       prompt: z.string(),
       error: z.string(),
     }),
+    privileged: [Contracts.readSchemeVersion],
     async handler(ctx) {
       if (!isOwner(ctx)) {
         return { ok: false, prompt: "", error: "只有用户能获取更新提示词。" };

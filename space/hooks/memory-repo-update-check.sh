@@ -37,7 +37,7 @@ done
 # retried on the next poll instead of swallowing the reminder.
 
 STATE_DIR="${HATCH_HOOK_STATE_DIR:-$HOME/hooks/state/memory-repo-update-check}"
-mkdir -p "$STATE_DIR"
+mkdir -p -m 700 "$STATE_DIR"
 STATE="$STATE_DIR/state.json"
 TODAY="$(TZ=Asia/Shanghai date +%F)"
 DRY="${HATCH_HOOK_DRY_RUN:-0}"

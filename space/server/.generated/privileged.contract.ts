@@ -229,6 +229,23 @@ export const Contracts = definePrivilegedContracts({
       error: z.string(),
     }),
   },
+  // Local deploy stamp (~/workspace/memory-tools/scheme-version.json),
+  // read live so About reflects a main-chat update immediately instead
+  // of the stale persisted check state. Normalized like check_update.py
+  // (canonical {version:1,commit,deployedAt,source}; legacy SHA-in-
+  // version / commitSha shapes accepted). ok=false (missing/invalid/
+  // unreadable) never overwrites the persisted state on the actions side.
+  readSchemeVersion: {
+    request: z.object({}),
+    response: z.object({
+      ok: z.boolean(),
+      version: z.number(),
+      commit: z.string(),
+      deployedAt: z.string(),
+      source: z.string(),
+      error: z.string(),
+    }),
+  },
   searchMemoryFiles: {
     request: z.object({
       keyword: z.string().min(1).max(100),

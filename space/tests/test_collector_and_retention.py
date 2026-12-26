@@ -25,6 +25,34 @@ collector = load("collect_memory_snapshot")
 retention = load("backup_retention")
 
 
+class ClassifyBrokenGitTest(unittest.TestCase):
+    def _classify(self, payload):
+        row = {"payload": payload, "outcome": "silent", "script_logs": []}
+        return collector.classify("memory-repo-update-check", row)[1]
+
+    def test_broken_git_fallback_up_to_date_not_failure(self):
+        result = self._classify({
+            "update_available": False, "inconclusive": False,
+            "needs_deploy_stamp": False, "clone_exists": False,
+            "error": "ignored broken .git at /x (cannot read HEAD: "
+                     "fatal); fell back to deploy stamp"})
+        self.assertIn("已是最新版本", result)
+        self.assertIn("已忽略损坏的 .git", result)
+        self.assertNotIn("更新检查失败", result)
+
+    def test_broken_git_fallback_update_available_not_failure(self):
+        result = self._classify({
+            "update_available": True, "inconclusive": False,
+            "needs_deploy_stamp": False,
+            "error": "ignored broken .git at /x; fell back to deploy stamp"})
+        self.assertIn("有更新", result)
+        self.assertNotIn("更新检查失败", result)
+
+    def test_real_error_still_failure(self):
+        result = self._classify({"error": "boom"})
+        self.assertIn("更新检查失败", result)
+
+
 class CollectorTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -122,7 +150,13 @@ class CollectorTest(unittest.TestCase):
     def test_secret_named_files_excluded_everywhere(self):
         for rel in ("notes/api-token.md", "notes/db-password.md",
                     "notes/credential-rotation.md",
-                    "notes/my-secret.md", "config/token.yaml"):
+                    "notes/my-secret.md", "config/token.yaml",
+                    # Expanded filename shapes (three-side pattern):
+                    "notes/foo.env.md", "notes/.envrc.md",
+                    "notes/api-key.md", "notes/private_key.md",
+                    "notes/keys.md", "notes/id_rsa_backup.md",
+                    "notes/key.pem.bak.md", "notes/cert.key.old.md",
+                    "notes/store.p12.md", "notes/.netrc.bak.md"):
             self.assertTrue(collector.is_secret_rel(rel), rel)
             self.assertIsNone(collector.safe_rel(rel), rel)
             self.assertFalse(collector.is_inventoried(rel), rel)
@@ -137,6 +171,62 @@ class CollectorTest(unittest.TestCase):
         self.assertIn("~/memory/topics/ok.md", paths)
         self.assertNotIn("~/memory/topics/api-token.md", paths)
         self.assertNotIn("TOKEN-VALUE-123", json.dumps(files))
+
+    def test_secret_pattern_identical_three_sides(self):
+        # pathPolicy.ts / collector / apply carry the same pattern
+        # text; bounded key word must not eat ordinary names.
+        apply_mod = load("apply_write_queue")
+        self.assertEqual(collector.SECRET_NAME_RE.pattern,
+                         apply_mod.SECRET_NAME_RE.pattern)
+        ts = (Path(__file__).resolve().parents[1]
+              / "server/src/pathPolicy.ts").read_text(encoding="utf8")
+        self.assertIn(collector.SECRET_NAME_RE.pattern, ts)
+        for rel in ("notes/monkey.md", "notes/keyboard.md",
+                    "notes/keynote.md", "notes/environment.md",
+                    "notes/env.md"):
+            self.assertFalse(collector.is_secret_rel(rel), rel)
+            self.assertFalse(apply_mod.is_secret_rel(rel), rel)
+
+    def test_scope_file_secret_entry_dropped_not_whole_scope(self):
+        # One secret entry in inventory-scope.json (hand-edited or
+        # reclassified by the widened pattern) drops alone; the
+        # rest of the scope still applies on both readers.
+        apply_mod = load("apply_write_queue")
+        scope_file = (self.home
+                      / "workspace/memory-tools/inventory-scope.json")
+        scope_file.write_text(json.dumps({
+            "version": 1,
+            "added": ["notes/ok.md", "notes/api-key.md"],
+            "removed": ["docs/**/*.md", "notes/db-password.md"],
+        }), encoding="utf8")
+        for loaded in (collector.load_inventory_scope(),
+                       apply_mod.load_inventory_scope(self.home)):
+            self.assertEqual(loaded["source"], "inventory-scope.json")
+            self.assertEqual(loaded["added"], ["notes/ok.md"])
+            self.assertEqual(loaded["removed"], ["docs/**/*.md"])
+            self.assertIn("api-key", loaded["error"])
+        # The write path still rejects a secret entry outright.
+        with self.assertRaises(Exception):
+            collector.validate_scope_entries(["notes/api-key.md"], [])
+
+    def test_apply_creates_private_dirs_700(self):
+        # Creation即700: backups/memory-tools born owner-only even
+        # under a loose umask, matching the audit's exact-700 rule;
+        # existing dirs are not silently re-moded.
+        apply_mod = load("apply_write_queue")
+        old_umask = os.umask(0o022)
+        try:
+            fresh = self.home / "fresh/memory-tools/backups"
+            apply_mod.ensure_private_dir(fresh)
+            for directory in (self.home / "fresh",
+                              self.home / "fresh/memory-tools", fresh):
+                self.assertEqual(
+                    directory.stat().st_mode & 0o777, 0o700, directory)
+            fresh.chmod(0o755)
+            apply_mod.ensure_private_dir(fresh)
+            self.assertEqual(fresh.stat().st_mode & 0o777, 0o755)
+        finally:
+            os.umask(old_umask)
 
     def test_config_hook_cron_metadata_only(self):
         (self.home / "MEMORY.md").write_text("# index\n")

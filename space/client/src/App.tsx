@@ -828,6 +828,18 @@ function WriteQueuePreviewDialog({
     queryFn: () => api.listWriteQueue({}),
     staleTime: 0,
   });
+  // 落盘后重拉: the flush itself only starts the wake; when the queue
+  // counts move (flushing -> done/failed, via the runs poll) while this
+  // dialog is open, refetch so landed ops disappear instead of showing
+  // the stale pre-flush list forever.
+  const queueCounts = `${queue.pending}/${queue.flushing}/${queue.failed}`;
+  const prevQueueCounts = useRef(queueCounts);
+  useEffect(() => {
+    if (prevQueueCounts.current === queueCounts) return;
+    prevQueueCounts.current = queueCounts;
+    void preview.refetch();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [queueCounts]);
   const items = preview.data?.items ?? [];
   const waiting = queue.pending + queue.failed;
   const canFlush = waiting > 0 && queue.flushing === 0 && !flushing;
@@ -1211,9 +1223,10 @@ export function App() {
     error: "",
   });
   const detailScroll = useRef(new Map<string, number>());
-  // Scroll position of the panel list container (the page itself never
-  // scrolls), restored when 返回上一页 lands back on the panel.
-  const panelScroll = useRef(0);
+  // Scroll position per panel category (the page itself never
+  // scrolls): each list remembers its own place, switching category
+  // never inherits another list's offset, first visit starts at top.
+  const panelScroll = useRef(new Map<string, number>());
 
   const data = overview.data;
   const resolvePath: PathResolver = useMemo(
@@ -1226,7 +1239,7 @@ export function App() {
     category,
     dialogKind,
     dialogVisible,
-    scrollY: view.type === "panel" ? panelScroll.current : 0,
+    scrollY: view.type === "panel" ? (panelScroll.current.get(category) ?? 0) : 0,
   });
 
   const openFile = (
@@ -1293,7 +1306,6 @@ export function App() {
     setCategorySheetOpen(false);
     closeDialog();
     clearSearch();
-    panelScroll.current = 0;
     setCategory(cat);
     setView({ type: "panel" });
   };
@@ -1308,7 +1320,7 @@ export function App() {
       return;
     }
     setStack((s) => s.slice(0, -1));
-    if (prev.view.type === "panel") panelScroll.current = prev.scrollY;
+    if (prev.view.type === "panel") panelScroll.current.set(prev.category, prev.scrollY);
     setCategory(prev.category);
     setView(prev.view);
     setDialogKind(prev.dialogKind);
@@ -1319,7 +1331,6 @@ export function App() {
     setCategorySheetOpen(false);
     setStack([]);
     clearSearch();
-    panelScroll.current = 0;
     setCategory(c);
     setView({ type: "panel" });
   };
@@ -1535,66 +1546,73 @@ export function App() {
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">
             {category === HOOKS ? (
               <HookPanel
+                key={category}
                 hooks={data.hooks}
                 onOpenHook={openHook}
-                initialScroll={panelScroll.current}
+                initialScroll={panelScroll.current.get(category) ?? 0}
                 onScrollChange={(y) => {
-                  panelScroll.current = y;
+                  panelScroll.current.set(category, y);
                 }}
               />
             ) : category === BACKUPS ? (
               <BackupsPanel
+                key={category}
                 data={data}
                 onOpenBackup={openBackup}
-                  initialScroll={panelScroll.current}
+                  initialScroll={panelScroll.current.get(category) ?? 0}
                 onScrollChange={(y) => {
-                  panelScroll.current = y;
+                  panelScroll.current.set(category, y);
                 }}
               />
             ) : category === INVENTORY ? (
               <InventoryPanel
+                key={category}
                 data={data}
                 onSelectCategory={selectCategory}
-                initialScroll={panelScroll.current}
+                initialScroll={panelScroll.current.get(category) ?? 0}
                 onScrollChange={(y) => {
-                  panelScroll.current = y;
+                  panelScroll.current.set(category, y);
                 }}
               />
             ) : category === RESTRICT ? (
               <RestrictPanel
+                key={category}
                 data={data}
                 scanState={scanState}
                 setScanState={setScanState}
                 onOpenFile={openFile}
                 onOpenWhitelist={() => selectCategory(WHITELIST)}
-                initialScroll={panelScroll.current}
+                initialScroll={panelScroll.current.get(category) ?? 0}
                 onScrollChange={(y) => {
-                  panelScroll.current = y;
+                  panelScroll.current.set(category, y);
                 }}
               />
             ) : category === WHITELIST ? (
               <WhitelistPanel
+                key={category}
                 onOpenFile={openFile}
                 onScan={() => selectCategory(RESTRICT)}
-                initialScroll={panelScroll.current}
+                initialScroll={panelScroll.current.get(category) ?? 0}
                 onScrollChange={(y) => {
-                  panelScroll.current = y;
+                  panelScroll.current.set(category, y);
                 }}
               />
             ) : category === ABOUT ? (
               <AboutPanel
-                initialScroll={panelScroll.current}
+                key={category}
+                initialScroll={panelScroll.current.get(category) ?? 0}
                 onScrollChange={(y) => {
-                  panelScroll.current = y;
+                  panelScroll.current.set(category, y);
                 }}
               />
             ) : category === RUNS ? (
               <RunsPanel
+                key={category}
                   runs={data.runs}
                 onWake={openWake}
-                initialScroll={panelScroll.current}
+                initialScroll={panelScroll.current.get(category) ?? 0}
                 onScrollChange={(y) => {
-                  panelScroll.current = y;
+                  panelScroll.current.set(category, y);
                 }}
               />
             ) : (
@@ -1612,9 +1630,9 @@ export function App() {
                 onGrepResult={setGrepResult}
                 onOpenFile={openFile}
                 onOpenCategorySheet={() => setCategorySheetOpen(true)}
-                initialScroll={panelScroll.current}
+                initialScroll={panelScroll.current.get(category) ?? 0}
                 onScrollChange={(y) => {
-                  panelScroll.current = y;
+                  panelScroll.current.set(category, y);
                 }}
               />
             )}
@@ -1645,15 +1663,28 @@ function useScrollRestore(
 ) {
   const elRef = useRef<HTMLElement | null>(null);
   const start = useRef(initialScroll);
+  // Programmatic restore must not report back: before content lays out
+  // the browser clamps scrollTop, and reporting that clamped value
+  // would overwrite the saved position (cross-file/list crosstalk).
+  const restoring = useRef(true);
   useEffect(() => {
-    if (elRef.current) elRef.current.scrollTop = start.current;
+    const apply = () => {
+      if (elRef.current) elRef.current.scrollTop = start.current;
+    };
+    apply();
+    const raf = requestAnimationFrame(() => {
+      apply();
+      restoring.current = false;
+    });
+    return () => cancelAnimationFrame(raf);
   }, []);
   return {
     scrollRef: (el: HTMLElement | null) => {
       elRef.current = el;
     },
-    handleScroll: (e: { currentTarget: HTMLElement }) =>
-      onScrollChange(e.currentTarget.scrollTop),
+    handleScroll: (e: { currentTarget: HTMLElement }) => {
+      if (!restoring.current) onScrollChange(e.currentTarget.scrollTop);
+    },
     // In-place list updates (whitelist add/remove, rescan) capture and
     // restore the scroll position so the page never jumps/reloads.
     getScrollTop: () => elRef.current?.scrollTop ?? 0,
@@ -1743,23 +1774,32 @@ function SyncBanner({ data }: { data: Overview }) {
   const latestRefresh = data.runs.find((r) => r.kind === "refresh");
   const [showDone, setShowDone] = useState(false);
   const [dismissedError, setDismissedError] = useState("");
+  // Failure of a refresh run observed running in THIS session only.
+  // A historical failed run in the list (possibly long since followed
+  // by a successful import, which clears refreshError) must not
+  // resurrect a 同步失败 banner on every open.
+  const [observedFailure, setObservedFailure] = useState("");
   const prevSyncing = useRef(false);
   useEffect(() => {
     if (prevSyncing.current && !syncing) {
       if (latestRefresh?.status === "done") {
         setShowDone(true);
+        setObservedFailure("");
         const timer = setTimeout(() => setShowDone(false), 4000);
         prevSyncing.current = syncing;
         return () => clearTimeout(timer);
       }
+      if (latestRefresh?.status === "failed" && latestRefresh.summary) {
+        setObservedFailure(`同步失败：${latestRefresh.summary}`);
+      }
     }
     prevSyncing.current = syncing;
-  }, [syncing, latestRefresh?.status]);
+  }, [syncing, latestRefresh?.status, latestRefresh?.summary]);
   const error =
     !syncing && data.refreshError && !data.refreshError.includes("正在同步最新记忆")
       ? data.refreshError
-      : !syncing && latestRefresh?.status === "failed" && latestRefresh.summary
-        ? `同步失败：${latestRefresh.summary}`
+      : !syncing
+        ? observedFailure
         : "";
   if (syncing) {
     return (
@@ -3664,7 +3704,12 @@ function FileDetail({
   const baseContentRef = useRef<string | null>(null);
   const ownSaveRef = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const startScroll = useRef(initialScroll);
+  // Preview and editor keep separate positions; neither overwrites
+  // the other (the edit container is overflow-hidden, its scrollTop
+  // collapses to 0 and must never be reported as the preview place).
+  const previewScroll = useRef(initialScroll);
+  const editScroll = useRef(0);
+  const restoringScroll = useRef(true);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const backdropInnerRef = useRef<HTMLDivElement>(null);
   const hitRefs = useRef<Array<HTMLElement | null>>([]);
@@ -3692,9 +3737,22 @@ function FileDetail({
     hitRefs.current = [];
   }, [path, highlight?.keyword, highlight?.line]);
 
+  // Restore only once content has rendered (restoring into the
+  // still-empty container clamps to 0 and the scroll event would
+  // overwrite this file's saved place). Hot updates afterwards do
+  // not re-restore, so the reading position never jumps.
+  const previewRestored = useRef(false);
   useEffect(() => {
-    if (scrollRef.current) scrollRef.current.scrollTop = startScroll.current;
-  }, []);
+    if (previewRestored.current || !query.data || query.data.error) return;
+    previewRestored.current = true;
+    restoringScroll.current = true;
+    requestAnimationFrame(() => {
+      if (scrollRef.current && mode === "preview")
+        scrollRef.current.scrollTop = previewScroll.current;
+      restoringScroll.current = false;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [query.data]);
 
   const save = useMutation({
     mutationFn: (content: string) => api.saveFile({ path, content }),
@@ -4022,7 +4080,14 @@ function FileDetail({
 
   /** 进入编辑：保留命中高亮与当前命中位置（定位到同一处）。 */
   const enterEdit = () => {
+    if (scrollRef.current) previewScroll.current = scrollRef.current.scrollTop;
     setMode("edit");
+    requestAnimationFrame(() => {
+      if (textareaRef.current) {
+        textareaRef.current.scrollTop = editScroll.current;
+        syncBackdrop();
+      }
+    });
     setSavedMsg("");
     if (highlight && hits.length > 0) {
       setShowHighlight(true);
@@ -4035,7 +4100,13 @@ function FileDetail({
     setDraft(null);
     setConflict(null);
     setSaveError("");
+    if (textareaRef.current) editScroll.current = textareaRef.current.scrollTop;
     setMode("preview");
+    restoringScroll.current = true;
+    requestAnimationFrame(() => {
+      if (scrollRef.current) scrollRef.current.scrollTop = previewScroll.current;
+      restoringScroll.current = false;
+    });
     if (highlight && showHighlight && hits.length > 0) {
       setTimeout(() => scrollToHit(clampedHit), 80);
     }
@@ -4297,7 +4368,11 @@ function FileDetail({
       {/* Scroll container below the breadcrumb header. */}
       <div
         ref={scrollRef}
-        onScroll={(e) => onScrollChange(e.currentTarget.scrollTop)}
+        onScroll={(e) => {
+          if (mode !== "preview" || restoringScroll.current) return;
+          previewScroll.current = e.currentTarget.scrollTop;
+          onScrollChange(e.currentTarget.scrollTop);
+        }}
         className={`scroll-thin min-h-0 flex-1 ${
           mode === "edit" ? "flex flex-col overflow-hidden py-2" : "overflow-y-auto py-3"
         }`}
@@ -4364,7 +4439,11 @@ function FileDetail({
                 setDraft(e.target.value);
                 setSavedMsg("");
               }}
-              onScroll={syncBackdrop}
+              onScroll={() => {
+                if (textareaRef.current)
+                  editScroll.current = textareaRef.current.scrollTop;
+                syncBackdrop();
+              }}
               autoCapitalize="off"
               autoCorrect="off"
               spellCheck={false}
@@ -6745,7 +6824,7 @@ function RunsPanel({
                   )}
                   <p className="mt-2 text-xs font-medium text-[var(--dim)]">输出摘要</p>
                   <p className="mt-0.5 whitespace-pre-wrap break-words text-sm">
-                    {turn.summary ? plainSummary(turn.summary) : turn.status === "running" ? "Muse 执行中…" : "（无摘要）"}
+                    {turn.summary ? turn.summary : turn.status === "running" ? "Muse 执行中…" : "（无摘要）"}
                   </p>
                   <PushReceipt run={turn} />
                 </div>

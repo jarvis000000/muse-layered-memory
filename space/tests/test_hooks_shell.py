@@ -402,6 +402,70 @@ class PendingPushChangeTest(HookShellTest):
         self.assertEqual(len(json.loads(snap.read_text())["files"]), 9)
         self.assertEqual(self.events("wake"), [])
 
+    def test_fingerprint_covers_docs_and_backups(self):
+        # Fingerprint scope = collector inventory, not just
+        # L0+memory: a docs change (real collector importable via
+        # the deployed copy) triggers a pure-script recollect.
+        tools = self.home / "workspace/memory-tools"
+        real = (REPO / "space/tools/collect_memory_snapshot.py")
+        (tools / "collect_memory_snapshot.py").write_text(
+            real.read_text(encoding="utf8"), encoding="utf8")
+        docs = self.home / "docs"
+        docs.mkdir(parents=True)
+        (docs / "guide.md").write_text("v1")
+        self.run_hook("memory-pending-push-watch")  # baseline
+        snap = tools / "memory-snapshot.json"
+        self.assertFalse(snap.exists())
+        (docs / "guide.md").write_text("v2 longer")
+        self.run_hook("memory-pending-push-watch")
+        self.assertTrue(snap.exists())
+        self.assertEqual(self.events("wake"), [])
+        # No change: no recollect (snapshot mtime/content stable).
+        before = snap.read_bytes()
+        self.run_hook("memory-pending-push-watch")
+        self.assertEqual(snap.read_bytes(), before)
+        # A new backup also changes the fingerprint.
+        backups = tools / "backups"
+        backups.mkdir(exist_ok=True)
+        (backups / "MEMORY.md.20261226-000000-000001.pre-edit.bak") \
+            .write_text("# index")
+        collected_before = len([1 for _k, r, _p in self.events("log")
+                                if "snapshot collected" in r])
+        self.run_hook("memory-pending-push-watch")
+        collected_after = len([1 for _k, r, _p in self.events("log")
+                               if "snapshot collected" in r])
+        self.assertEqual(collected_after, collected_before + 1)
+
+    def test_collect_lock_held_skips_and_retries(self):
+        # Another collect holding .collect.lock: skip silently,
+        # fingerprint not advanced, next run collects.
+        import fcntl
+        self.run_hook("memory-pending-push-watch",
+                      COLLECT_FILES="1")  # baseline
+        (self.home / "MEMORY.md").write_text("v2 longer")
+        lock_path = (self.home
+                     / "workspace/memory-tools/.collect.lock")
+        with open(lock_path, "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.run_hook("memory-pending-push-watch",
+                          COLLECT_FILES="3")
+            snap = (self.home / "workspace/memory-tools"
+                    / "memory-snapshot.json")
+            self.assertFalse(snap.exists())
+            payload = self.last_payload("log", "collect lock held")
+            self.assertIs(payload["lockHeld"], True)
+            self.assertEqual(self.events("wake"), [])
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        self.run_hook("memory-pending-push-watch", COLLECT_FILES="3")
+        snap = (self.home / "workspace/memory-tools"
+                / "memory-snapshot.json")
+        self.assertEqual(len(json.loads(snap.read_text())["files"]), 3)
+
+    def test_created_state_and_tools_dirs_are_700(self):
+        self.run_hook("memory-pending-push-watch")
+        state = self.state / "memory-pending-push-watch"
+        self.assertEqual(state.stat().st_mode & 0o777, 0o700)
+
     def test_collect_failure_wakes_once_per_day_retries(self):
         self.run_hook("memory-pending-push-watch")
         (self.home / "MEMORY.md").write_text("v2 longer")

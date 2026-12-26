@@ -268,7 +268,8 @@ hook in the platform hook list (enabled, last/next trigger).
   12 minutes. Also land one L0 protected file (e.g. `~/TOOLS.md`)
   through the file-tool fallback and verify the real file changed,
   the backup exists, and the queue returned to zero.
-- About card versions match the local clone commit; scheduled-task cards
+- About card versions match the local clone HEAD or the deploy-stamp
+  commit (no clone is the ordinary default); scheduled-task cards
   show all five hooks with real trigger records.
 - The owner personally clicks through the space (probes cannot
   substitute).

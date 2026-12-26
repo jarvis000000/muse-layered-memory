@@ -12,8 +12,10 @@ Checks:
   files (memory/materials/*.md, memory/people/<page>.md,
   memory/groups/<page>.md; INDEX.md excepted) must not be routed
   from MEMORY.md directly, and no file may be routed twice.
-- Deployment health: the five hook definition files exist, parse as
-  JSON objects and are enabled; the seven deployed tools, the skill
+- Deployment health: the five hook definition files exist and parse as
+  JSON objects (enabled=true, or enabled=false for an owner-disabled
+  hook — a legitimate disable is a note, never a warning; a missing or
+  non-boolean enabled still warns); the seven deployed tools, the skill
   and the five hook scripts exist whether or not a repo clone is
   present (ordinary/no-clone mode included). Deployed scripts match
   the repo copies by sha256 when a clone is available (repo path
@@ -208,9 +210,12 @@ def audit(home, repo_dir, now=None):
                 "in their index file, not MEMORY.md)")
 
     # --- deployment health ---
-    # Hook definitions must exist, parse as a JSON object and be
-    # enabled — a present-but-disabled/unparseable definition means
-    # the hook silently never runs, which is not a clean audit.
+    # Hook definitions must exist and parse as a JSON object with a
+    # boolean enabled. enabled=false is a legitimate owner disable
+    # (the space hook toggle writes exactly that) — note it, do not
+    # warn, or every intentional disable trains the owner to ignore
+    # the audit. Missing/non-boolean enabled or an unparseable
+    # definition still warns: that state was never chosen.
     for hook_id in HOOK_IDS:
         definition = home / "hooks" / "definitions" / f"{hook_id}.json"
         if not definition.is_file():
@@ -226,6 +231,11 @@ def audit(home, repo_dir, now=None):
         if not isinstance(parsed, dict):
             warnings.append(f"hook definition is not a JSON object: "
                             f"~/hooks/definitions/{hook_id}.json")
+        elif parsed.get("enabled") is False:
+            notes.append(f"hook definition disabled by owner: "
+                         f"~/hooks/definitions/{hook_id}.json "
+                         "(enabled=false; legitimate disable, "
+                         "not a warning)")
         elif parsed.get("enabled") is not True:
             warnings.append(f"hook definition not enabled: "
                             f"~/hooks/definitions/{hook_id}.json "
@@ -314,9 +324,14 @@ def audit(home, repo_dir, now=None):
                             "(stale fallback would run old code; "
                             "redeploy or remove the copy)")
     tools_dir = home / "workspace" / "memory-tools"
-    # Private directories (700): they hold the snapshot, backups and
-    # guard state with full memory contents, so any group/other
-    # access is a leak even when the snapshot file itself is 600.
+    # Private directories (exactly 700): they hold the snapshot,
+    # backups and guard state with full memory contents, so any
+    # group/other access is a leak even when the snapshot file
+    # itself is 600, and a missing owner bit (500/600) breaks the
+    # tools that must write there. Creators (hooks mkdir -m 700,
+    # apply/evidence_log private-dir creation) make them 700 from
+    # birth, so an exact-700 audit never false-alarms on a fresh
+    # deployment.
     for rel in PRIVATE_DIRS:
         directory = home / rel
         if not directory.is_dir():
@@ -325,7 +340,7 @@ def audit(home, repo_dir, now=None):
             dir_mode = directory.stat().st_mode & 0o777
         except OSError:
             continue
-        if dir_mode & 0o077:
+        if dir_mode != 0o700:
             warnings.append(
                 f"directory permissions too open: ~/{rel} "
                 f"is {dir_mode:03o}, must be 700 "

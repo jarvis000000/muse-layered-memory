@@ -176,6 +176,40 @@ describe("simplified update model (source pins)", () => {
     expect(privileged).toContain("自定义盘点范围");
   });
 
+  test("About reads local stamp and overrides stale persisted state", () => {
+    expect(actions).toContain("refreshRepoStateFromStamp");
+    expect(actions).toContain("Contracts.readSchemeVersion");
+    expect(actions).toContain("privileged: [Contracts.readSchemeVersion]");
+    // Valid stamp overrides; failed read keeps persisted state.
+    expect(actions).toContain("if (!stamp.ok || !stamp.commit) return state;");
+    expect(privileged).toContain("readSchemeVersion: async ()");
+    expect(privileged).toContain("workspace/memory-tools/scheme-version.json");
+  });
+
+  test("update-check dedupe takes latest running (orderBy desc)", () => {
+    const start = actions.indexOf("async function startUpdateCheckWake");
+    const body = actions.slice(start, actions.indexOf("function buildMainChatUpdatePrompt", start));
+    expect(body).toContain(".orderBy(desc(schema.taskRuns.id))");
+    expect(body).toContain("latestOther");
+    expect(body).not.toContain(".orderBy(schema.taskRuns.id)");
+  });
+
+  test("truncated metadata never backfills old full text", () => {
+    // saveSnapshot files branch guard (backups already had it).
+    expect(actions).toContain("old && !f.truncated && f.contentHash");
+    // Incremental import: truncated file/backup content stays empty.
+    expect(actions).toContain('f.changed ? f.content : f.truncated ? ""');
+    expect(actions).toContain('b.changed ? b.content : b.truncated ? ""');
+  });
+
+  test("broken .git successful fallback is not classified as failure", () => {
+    expect(privileged).toContain("brokenGitNote");
+    expect(privileged).toContain("已忽略损坏的 .git，回退版本戳比对");
+    const collector = read("space/tools/collect_memory_snapshot.py");
+    expect(collector).toContain("broken_git_note");
+    expect(collector).toContain("已忽略损坏的 .git，回退版本戳比对");
+  });
+
   test("action count is 36", () => {
     expect(actions.split("defineAction({").length - 1).toBe(36);
   });

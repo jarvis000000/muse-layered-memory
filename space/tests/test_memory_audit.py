@@ -149,13 +149,26 @@ class AuditHealthTest(unittest.TestCase):
                     for w in warnings), (rel, warnings))
             path.write_text(saved)
 
-    def test_hook_definition_disabled_unparseable_non_object_warn(self):
+    def test_hook_definition_owner_disabled_is_note_not_warning(self):
+        # enabled=false is the legitimate owner disable (space hook
+        # toggle writes exactly that): note only, audit stays clean.
+        definition = (self.home
+                      / "hooks/definitions/memory-snapshot-daily.json")
+        definition.write_text(json.dumps(
+            {"id": "memory-snapshot-daily", "enabled": False}))
+        warnings, notes = audit_mod.audit(self.home,
+                                          self.home / "no-repo")
+        self.assertEqual(warnings, [])
+        self.assertTrue(any("disabled by owner" in n for n in notes),
+                        notes)
+
+    def test_hook_definition_unparseable_non_object_warn(self):
         definition = (self.home
                       / "hooks/definitions/memory-snapshot-daily.json")
         for payload, needle in (
-                (json.dumps({"id": "x", "enabled": False}),
-                 "not enabled"),
                 (json.dumps({"id": "x"}), "not enabled"),
+                (json.dumps({"id": "x", "enabled": "yes"}),
+                 "not enabled"),
                 ("{broken", "unparseable"),
                 ('["not", "an", "object"]', "not a JSON object"),
                 ('"just a string"', "not a JSON object")):
@@ -185,6 +198,15 @@ class AuditHealthTest(unittest.TestCase):
         warnings, _ = audit_mod.audit(self.home, self.home / "no-repo")
         self.assertEqual(warnings, [])
         for directory in (tools, backups):
+            # Exact 700: too-open (755) and missing owner bits
+            # (500, no group/other access but unwritable) both warn.
+            directory.chmod(0o500)
+            warnings, _ = audit_mod.audit(self.home,
+                                          self.home / "no-repo")
+            self.assertTrue(
+                any("directory permissions too open" in w
+                    and "500" in w and "700" in w for w in warnings),
+                (directory, warnings))
             directory.chmod(0o755)
             warnings, _ = audit_mod.audit(self.home,
                                           self.home / "no-repo")

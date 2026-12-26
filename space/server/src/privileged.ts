@@ -266,6 +266,23 @@ export const Contracts = definePrivilegedContracts({
       error: z.string(),
     }),
   },
+  // Local deploy stamp (~/workspace/memory-tools/scheme-version.json),
+  // read live so About reflects a main-chat update immediately instead
+  // of the stale persisted check state. Normalized like check_update.py
+  // (canonical {version:1,commit,deployedAt,source}; legacy SHA-in-
+  // version / commitSha shapes accepted). ok=false (missing/invalid/
+  // unreadable) never overwrites the persisted state on the actions side.
+  readSchemeVersion: {
+    request: z.object({}),
+    response: z.object({
+      ok: z.boolean(),
+      version: z.number(),
+      commit: z.string(),
+      deployedAt: z.string(),
+      source: z.string(),
+      error: z.string(),
+    }),
+  },
   searchMemoryFiles: {
     request: z.object({
       keyword: z.string().min(1).max(100),
@@ -734,20 +751,31 @@ function classifyRecord(hookId: string, row: LogRow): { label: string; result: s
     // clone. Only a missing deploy stamp (needs_deploy_stamp, or
     // the legacy needs_clone from a pre-archive check_update.py)
     // gets the stamp reminder.
+    // Broken .git + successful stamp fallback: check_update.py still
+    // carries the "ignored broken .git … fell back to deploy stamp"
+    // note in error, but the verdict itself succeeded — never classify
+    // that as 更新检查失败 (mirror of collector classify()).
+    const brokenGitNote =
+      typeof payload.error === "string" &&
+      payload.error.includes("broken .git") &&
+      payload.inconclusive !== true &&
+      payload.needs_deploy_stamp !== true
+        ? "（已忽略损坏的 .git，回退版本戳比对）"
+        : "";
     if (payload.needs_deploy_stamp === true || payload.needs_clone === true) {
       result = "缺版本戳（无克隆为默认常态，不提示克隆），已唤醒 Muse 提示补版本戳（只提醒一次）";
     } else if (payload.diverged === true) {
-      result = "本地与远端不同（分叉也只按不同计），已唤醒 Muse 提示到空间「关于」点「复制更新提示词」粘贴到主聊天更新（不自动拉取）";
+      result = `本地与远端不同（分叉也只按不同计），已唤醒 Muse 提示到空间「关于」点「复制更新提示词」粘贴到主聊天更新（不自动拉取）${brokenGitNote}`;
     } else if (payload.update_available === true) {
-      result = "本地与远端不同、有更新，已唤醒 Muse 提示到空间「关于」点「复制更新提示词」粘贴到主聊天更新（不自动拉取）";
+      result = `本地与远端不同、有更新，已唤醒 Muse 提示到空间「关于」点「复制更新提示词」粘贴到主聊天更新（不自动拉取）${brokenGitNote}`;
     } else if (payload.error === "check_update.py missing") {
       result = "更新检查脚本缺失，已唤醒 Muse 重新部署（只提醒一次）";
     } else if (payload.inconclusive === true) {
       result = "远端检查无结论（网络/远端不可达），当天不再重试";
+    } else if (payload.update_available === false) {
+      result = `已是最新版本，无更新${brokenGitNote}`;
     } else if (typeof payload.error === "string" && payload.error) {
       result = `更新检查失败：${payload.error}`;
-    } else if (typeof payload.update_available === "boolean") {
-      result = "已是最新版本，无更新";
     }
   } else if (hookId === "memory-pending-push-watch") {
     if (typeof payload.count === "number") {
@@ -1650,6 +1678,72 @@ export const handlers = definePrivilegedHandlers(Contracts, {
       droppedEntries,
       error: files.length === 0 ? "脚本采集的快照文件全部不在管理范围内，已拒绝导入。" : "",
     };
+  },
+
+  readSchemeVersion: async () => {
+    const fail = (error: string) => ({
+      ok: false, version: 0, commit: "", deployedAt: "", source: "", error,
+    });
+    // Prefer a home candidate that actually contains the stamp (same
+    // sandbox-copy caveat as readCollectedSnapshot).
+    let home = await resolveHome();
+    for (const candidate of homeCandidates()) {
+      try {
+        await access(join(candidate, "workspace/memory-tools/scheme-version.json"));
+        home = candidate;
+        break;
+      } catch {
+        // keep looking
+      }
+    }
+    const abs = join(home, "workspace/memory-tools/scheme-version.json");
+    try {
+      const lst = await lstat(abs).catch(() => null);
+      if (!lst) return fail("版本戳不存在（~/workspace/memory-tools/scheme-version.json）。");
+      if (!lst.isFile() || lst.isSymbolicLink()) {
+        return fail("版本戳不是普通文件（或为符号链接），已拒绝读取。");
+      }
+      if (!(await realpathWithin(home, abs, "workspace/memory-tools"))) {
+        return fail("版本戳真实路径不在 ~/workspace/memory-tools/ 内，已拒绝读取。");
+      }
+      if (lst.size > 64 * 1024) return fail("版本戳文件过大，已拒绝读取。");
+      const parsed: unknown = JSON.parse(await readFile(abs, "utf8"));
+      if (!parsed || typeof parsed !== "object") return fail("版本戳不是 JSON 对象。");
+      const stamp = parsed as Record<string, unknown>;
+      // Normalize legacy shapes exactly like check_update.py: canonical
+      // version must be int 1; legacy commitSha / SHA-in-version read
+      // compatibly (mode maintainer -> source clone, else archive).
+      const shaRe = /^[0-9a-fA-F]{7,64}$/;
+      const rawVersion = stamp.version;
+      if (
+        typeof rawVersion === "boolean" ||
+        typeof rawVersion === "number" && rawVersion !== 1
+      ) {
+        return fail("版本戳 version 不是 1。");
+      }
+      let commit = typeof stamp.commit === "string" ? stamp.commit : "";
+      let legacy = false;
+      if (!shaRe.test(commit)) {
+        commit = typeof stamp.commitSha === "string" ? stamp.commitSha : "";
+        if (!shaRe.test(commit)) {
+          commit = typeof rawVersion === "string" ? rawVersion : "";
+        }
+        legacy = true;
+      }
+      if (!shaRe.test(commit)) return fail("版本戳 commit 不是合法 SHA。");
+      if (!legacy && rawVersion !== 1) return fail("版本戳 version 不是 1。");
+      let source = typeof stamp.source === "string" ? stamp.source : "";
+      if (source !== "archive" && source !== "clone") {
+        if (stamp.mode === "maintainer") source = "clone";
+        else if (stamp.mode === "normal" || stamp.mode === "archive" || "commitSha" in stamp || typeof rawVersion === "string") source = "archive";
+        else return fail('版本戳 source 不是 "archive"/"clone"。');
+      }
+      const deployedAt = typeof stamp.deployedAt === "string" ? stamp.deployedAt : "";
+      if (!deployedAt.trim()) return fail("版本戳缺 deployedAt。");
+      return { ok: true, version: 1, commit, deployedAt, source, error: "" };
+    } catch (e) {
+      return fail(`读不到版本戳：${e instanceof Error ? e.message : String(e)}`);
+    }
   },
 
   searchMemoryFiles: async ({ keyword, scopeEntries }) => {

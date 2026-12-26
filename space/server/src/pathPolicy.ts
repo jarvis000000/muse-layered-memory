@@ -171,7 +171,7 @@ function isManagedMd(rel: string): boolean {
   if (/^memory\/groups\/[\p{L}\p{N}_.-]+\.md$/u.test(rel)) return true;
   if (/^memory\/materials\/[\p{L}\p{N}_.-]+\.md$/u.test(rel)) return true;
   if (/^memory\/\d{4}-\d{2}-\d{2}\.md$/.test(rel)) return true;
-  if (/^memory\/evidence-[\p{L}\p{N}_-]+\.md$/u.test(rel)) return true;
+  if (/^memory\/evidence-[\p{L}\p{N}\p{M}_-]+\.md$/u.test(rel)) return true;
   return false;
 }
 
@@ -288,7 +288,7 @@ export function isReadonlyScriptPath(input: string): boolean {
   const rel = input.startsWith("~/") ? input.slice(2) : input;
   if (SCRIPT_EXTRA.includes(rel) || HOOK_SCRIPT_PATTERN.test(rel)) return true;
   // Per-chat evidence logs are script-written流水: display-only.
-  if (/^memory\/evidence-[\p{L}\p{N}_-]+\.md$/u.test(rel)) return true;
+  if (/^memory\/evidence-[\p{L}\p{N}\p{M}_-]+\.md$/u.test(rel)) return true;
   return /\.(sh|py)$/.test(rel) && isInventoried(rel);
 }
 
@@ -533,8 +533,15 @@ export interface CustomScopeEntry {
 }
 
 const SECRET_SEGMENTS = new Set([".ssh", ".aws", ".gnupg", ".netrc"]);
+// Keep identical to SECRET_NAME_RE in collect_memory_snapshot.py /
+// apply_write_queue.py (contract test compares the pattern text):
+// .env anywhere as a dot-segment (foo.env, .env.local), .envrc,
+// credential/secret/token/password substrings, key/cert-store
+// extensions even with a suffix (key.pem.bak), ssh private keys
+// with any suffix (id_rsa_backup), .netrc, and a bounded key/keys
+// word (api-key.md, private_key.md — but not monkey.md/keyboard.md).
 const SECRET_NAME_RE =
-  /(^\.env($|\.)|credentials?|secret|token|password|passwd|\.(pem|key)$|^id_(rsa|ed25519|ecdsa|dsa)($|\.))/i;
+  /(\.env($|\.)|^\.envrc($|\.)|credentials?|secret|token|password|passwd|\.(pem|key|p12|pfx|keystore|jks)($|\.)|^id_(rsa|ed25519|ecdsa|dsa)($|[._-])|^\.netrc($|\.)|(^|[-_.])keys?($|[-_.]))/i;
 
 /** Script/guard read-only directory zones (mirrors
     SCOPE_FORBIDDEN_DIRS in collect_memory_snapshot.py /

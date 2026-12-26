@@ -14,6 +14,18 @@ describe("sync banner lifecycle", () => {
     expect(app).toContain("关闭同步提示");
     expect(app).not.toContain("data.snapshotSyncing || data.refreshError");
   });
+  test("historical failed refresh does not banner on open", () => {
+    // Only a failure observed transitioning in this session shows;
+    // the old derivation from the latest historical failed run is gone.
+    expect(app).toContain("observedFailure");
+    expect(app).not.toContain(
+      'latestRefresh?.status === "failed" && latestRefresh.summary\n        ? `同步失败',
+    );
+  });
+  test("auto-sync unchanged falls through to wake fallback", () => {
+    expect(actions).toContain("imported.ok && !imported.unchanged");
+    expect(actions).toContain("unchanged is NOT success here");
+  });
   test("server never persists in-progress text as refreshError", () => {
     expect(actions).not.toContain(
       'setRefreshError(\n        ctx,\n        "正在同步最新记忆',

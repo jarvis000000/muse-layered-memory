@@ -608,6 +608,28 @@ def _scope_file_lists(raw):
             "（或 removedDefaults 数组）")
     return added, removed
 
+def _drop_secret_scope_entries(added_raw, removed_raw):
+    """Drop secret-named entries from a scope *file* being loaded.
+
+    A secret entry can only arrive via a hand-edited/legacy scope
+    file or a secret-pattern widening that reclassifies a formerly
+    legal entry. It must never take the whole scope down with it
+    (fallback-invalid would silently lose every custom entry):
+    drop just those entries — secrets are never inventoried anyway
+    — and report them in the load error. The write path
+    (validate_scope_entries via the setting op) still rejects a
+    secret entry outright; only file loading is forgiving."""
+    def is_secret_entry(raw):
+        rel = raw[2:] if raw.startswith("~/") else raw
+        return is_secret_rel(rel.rstrip("/"))
+    dropped = [e for e in added_raw + removed_raw if is_secret_entry(e)]
+    if not dropped:
+        return added_raw, removed_raw, []
+    return ([e for e in added_raw if not is_secret_entry(e)],
+            [e for e in removed_raw if not is_secret_entry(e)],
+            dropped)
+
+
 def load_inventory_scope():
     """Read ~/workspace/memory-tools/inventory-scope.json under HOME.
 
@@ -625,12 +647,16 @@ def load_inventory_scope():
         if not isinstance(raw, dict) or raw.get("version") != 1 \
                 or isinstance(raw.get("version"), bool):
             raise ValueError("inventory-scope.json version 须为 1")
-        added, removed = validate_scope_entries(*_scope_file_lists(raw))
+        added_raw, removed_raw, dropped = _drop_secret_scope_entries(
+            *_scope_file_lists(raw))
+        added, removed = validate_scope_entries(added_raw, removed_raw)
     except (OSError, ValueError) as e:
         return {"source": "fallback-invalid", "added": [],
                 "removed": [], "error": str(e)}
+    error = ("dropped secret scope entries (never inventoried): "
+             + ", ".join(dropped)) if dropped else ""
     return {"source": "inventory-scope.json", "added": added,
-            "removed": removed, "error": ""}
+            "removed": removed, "error": error}
 
 # Full VM inventory of readable memory-related files ( owner asked
 # why ~/workspace/system/system_prompt.md was not in L0 and whether every
@@ -738,10 +764,17 @@ SECRET_SEGMENTS = {".ssh", ".aws", ".gnupg", ".netrc"}
 # token/password/secret/credential(s) substrings included, so e.g.
 # notes/api-token.md, config/db-password.yaml and a backups/ copy of
 # either are never collected or written. Keep collector/apply copies
-# identical (scope validation must agree on both sides).
+# identical (scope validation must agree on both sides), and
+# identical to pathPolicy.ts SECRET_NAME_RE (contract test compares
+# the pattern text): .env dot-segments (foo.env/.env.local), .envrc,
+# key/cert-store extensions with suffixes (key.pem.bak), ssh keys
+# with any suffix (id_rsa_backup), .netrc, bounded key/keys words
+# (api-key.md, not monkey.md/keyboard.md).
 SECRET_NAME_RE = re.compile(
-    r"(^\.env($|\.)|credentials?|secret|token|password|passwd"
-    r"|\.(pem|key)$|^id_(rsa|ed25519|ecdsa|dsa)($|\.))",
+    r"(\.env($|\.)|^\.envrc($|\.)|credentials?|secret|token|password"
+    r"|passwd|\.(pem|key|p12|pfx|keystore|jks)($|\.)"
+    r"|^id_(rsa|ed25519|ecdsa|dsa)($|[._-])|^\.netrc($|\.)"
+    r"|(^|[-_.])keys?($|[-_.]))",
     re.I,
 )
 
@@ -1296,20 +1329,30 @@ def classify(hook_id, row):
         # to clone. Only a missing deploy stamp (needs_deploy_stamp,
         # or legacy needs_clone) gets the stamp reminder. Mirrors
         # privileged.ts classifyRecord.
+        # Broken .git + successful stamp fallback: error still carries
+        # the "ignored broken .git" note, but the verdict succeeded —
+        # never classify that as 更新检查失败 (mirror privileged.ts).
+        broken_git_note = (
+            "（已忽略损坏的 .git，回退版本戳比对）"
+            if isinstance(payload.get("error"), str)
+            and "broken .git" in payload["error"]
+            and not payload.get("inconclusive")
+            and not payload.get("needs_deploy_stamp")
+            else "")
         if payload.get("needs_deploy_stamp") or payload.get("needs_clone"):
             result = "缺版本戳（无克隆为默认常态，不提示克隆），已唤醒 Muse 提示补版本戳（只提醒一次）"
         elif payload.get("diverged"):
-            result = "本地与远端不同（分叉也只按不同计），已唤醒 Muse 提示到空间「关于」点「复制更新提示词」粘贴到主聊天更新（不自动拉取）"
+            result = "本地与远端不同（分叉也只按不同计），已唤醒 Muse 提示到空间「关于」点「复制更新提示词」粘贴到主聊天更新（不自动拉取）" + broken_git_note
         elif payload.get("update_available"):
-            result = "本地与远端不同、有更新，已唤醒 Muse 提示到空间「关于」点「复制更新提示词」粘贴到主聊天更新（不自动拉取）"
+            result = "本地与远端不同、有更新，已唤醒 Muse 提示到空间「关于」点「复制更新提示词」粘贴到主聊天更新（不自动拉取）" + broken_git_note
         elif payload.get("error") == "check_update.py missing":
             result = "更新检查脚本缺失，已唤醒 Muse 重新部署（只提醒一次）"
         elif payload.get("inconclusive"):
             result = "远端检查无结论（网络/远端不可达），当天不再重试"
+        elif payload.get("update_available") is False:
+            result = "已是最新版本，无更新" + broken_git_note
         elif payload.get("error"):
             result = f"更新检查失败：{payload['error']}"
-        elif isinstance(payload.get("update_available"), bool):
-            result = "已是最新版本，无更新"
     else:
         if isinstance(payload.get("warnings"), int):
             result = ("审计干净，告警 0" if payload["warnings"] == 0

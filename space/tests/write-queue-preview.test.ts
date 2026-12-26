@@ -106,6 +106,10 @@ describe("listWriteQueue action (source pinned)", () => {
     const block = ACTIONS.slice(start, ACTIONS.indexOf("flushWriteQueue: defineAction({", start));
     expect(block).toContain("isOwner(ctx)");
     expect(block).toContain('r.status !== "done"');
+    // Latest first so newest pending never falls off the 500 limit
+    // behind done history; reversed back to enqueue order for display.
+    expect(block).toContain(".orderBy(desc(schema.writeQueue.id))");
+    expect(block).toContain(".reverse()");
     expect(block).not.toContain("payloadJson:");
     expect(block).not.toContain("batchId:");
     expect(block).not.toContain("token:");
@@ -141,6 +145,9 @@ describe("preview dialog UI (source pinned)", () => {
     }
     expect(block).toContain("立即落盘");
     expect(block).toContain("关闭");
+    // 落盘后重拉: queue counts moving while open refetches the list.
+    expect(block).toContain("queueCounts");
+    expect(block).toContain("preview.refetch()");
     expect(block).toContain('aria-label="待落盘内容预览"');
   });
 });

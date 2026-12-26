@@ -161,6 +161,9 @@ describe("custom inventory scope validation", () => {
       ok: true,
       entry: { path: "notes", kind: "dir" },
     });
+    // Bounded key word: ordinary names containing "key" pass.
+    expect(validateCustomScopeEntry("~/notes/monkey.md").ok).toBe(true);
+    expect(validateCustomScopeEntry("~/notes/keyboard.md").ok).toBe(true);
   });
   test("rejects absolute, traversal, hidden, secret, non-md", () => {
     for (const p of [
@@ -168,6 +171,10 @@ describe("custom inventory scope validation", () => {
       "~/notes/../MEMORY.md",
       "~/.ssh/keys.md",
       "~/notes/.hidden.md",
+      "~/notes/api-key.md",
+      "~/notes/private_key.md",
+      "~/notes/foo.env.md",
+      "~/notes/id_rsa_backup.md",
       "~/notes/data.json",
       "~/notes/*.md",
       "~/",
