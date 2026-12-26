@@ -373,6 +373,19 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 2. 部署守卫：创建旁聊默认不记忆规则（AGENTS.md 含 side-chat-no-memory:v1 标记与分层核心规则）、守卫 README 与授权哈希文件、5 个钩子（脚本整文件复制仓库 space/hooks/*.sh 到 ~/hooks/scripts/ 后注册启用：side-chat-memory-daily-cleanup 00:30 后正式扫、memory-architecture-audit 01:10 后正式扫、memory-pending-push-watch 每分钟、memory-snapshot-daily 每小时采集、memory-repo-update-check 每天首次轮询查更新且永不自动拉取）；逐个 dry-run 测试后启用，报告上次/下次触发。时刻均为 Asia/Shanghai。
 3. 创建「记忆管理」全栈空间：严格按方案 §4 规格——面板型文件管理、左侧独立卡导航（分类从我的 MEMORY.md 路由自动生成）、双搜索框同时过滤列表、详情子页与返回栈、编辑/预览互斥单按钮、唤醒弹窗对话（新建聊天/历史记录2行摘要/恢复对话/路径可点击跳转）、定时任务管理区（含每日更新检查）、「方案内置管理」的「关于」卡片（本地/远端版本与检查/拉取按钮）、容器内滚动、小圆角紧凑布局。数据层用 Muse 推送快照模式（空间运行时读不到 home 文件时），空数据拒绝、失败明确报错；每小时快照钩子 + 变更预推送 + 打开自动同步（隔离下唤醒推送兜底，失败不静默）。
 4. 证据规矩：此后一切记忆写入/修改/删除的汇报必须给证据——每个变更文件的完整路径+行号+所写关键原句，删除给复查结果；只说「记好了」不算完成（skill 的 Evidence rule 同口径）。证据展示：正文只留结论，路径+行号+原句放默认收起、可点开/收起的折叠卡片（HTML widget），不以大段 Markdown 铺正文；Markdown `<details>` 在 Muse 网页端实测不收起，不要用。验收：调用空间 getOverview 实测返回真实文件数与钩子记录（不要只听建造者自测）；实测打开文件、全文检索、保存备份；把空间入口发我，并请我亲自点击验证界面手感（探针非用户身份进不了页面）。
+
+**紧凑版证据卡片（强制）**：收起态只占一行高度（标题+「展开」按钮），内边距最小、无空白区；展开才显示证据列表。禁止大块空白占位：不得给收起态设 min-height、固定高度、大 padding/margin，或把证据区用 visibility:hidden/opacity:0 隐藏（仍占位）——必须 display:none。直接套用下面模板，只替换证据条目：
+
+```html
+<div style="box-sizing:border-box;margin:0;padding:0;border:1px solid var(--hatch-widget-border);border-radius:8px;background:var(--hatch-widget-surface);color:var(--hatch-widget-text);font-size:13px;line-height:1.45">
+  <button type="button" onclick="var b=this.nextElementSibling,o=b.style.display!=='none';b.style.display=o?'none':'block';this.querySelector('span').textContent=o?'展开 ▾':'收起 ▴'" style="box-sizing:border-box;display:flex;justify-content:space-between;align-items:center;width:100%;margin:0;padding:6px 10px;border:0;background:none;color:inherit;font:inherit;cursor:pointer;text-align:left">记记证据<span style="color:var(--hatch-widget-muted)">展开 ▾</span></button>
+  <div style="display:none;margin:0;padding:0 10px 8px">
+    <div>~/memory/topics/example.md:40 — 「关键原句」</div>
+    <!-- 每条证据一行：完整路径:行号 — 关键原句；删除给复查结果 -->
+  </div>
+</div>
+```
+
 ```
 
 建造空间时给建造者的补充数据要求：把真实文件清单（分组、路径、大小、修改时间）、5 个钩子的启用状态/脚本路径/上次自动触发/上次正式扫描与结果（读日志核实，Asia/Shanghai）写进建造要求，明确「以本机实时读取为准，不要编造」。

@@ -40,6 +40,19 @@ A panel-style file manager space mirrors the whole structure:
 - Wake-Muse dialog: organize / modify / search / audit / cleanup in a chat popup. **Sessions are modeled by `session_id`** — history and stats count sessions, not sends; restoring a conversation restores all its turns **and** the dispatch context (prior turns are attached as context on every send, capped at 20 turns / ~30k chars with truncation declared).
 - Scheduled-task cards for all five hooks: status, last automatic poll, last formal scan, next run, trigger history, enable/disable. The daily update check (`check_update.py`, ancestor-based, `GIT_TERMINAL_PROMPT=0`, always one JSON line — inconclusive/needs-clone/diverged never misreported as update or up-to-date) is silent when up to date, wakes to report and ask when an update exists, and never auto-pulls. The About card (`getAbout` read-only / `checkUpdate` check-only wake / `pullUpdate` two-step) shows local/remote versions; even a confirmed pull click only wakes a change-list report for further owner confirmation — the sandbox holds no repo credentials, so pulling is a deployment step run after confirmation per the guide's pull/merge/rollback/incremental-deploy runbook, never overwriting memory data.
 - Memory write reports carry evidence: full file path + line number + the key sentence written (deletions show the re-check result) — "saved" alone is not completion. Evidence goes in a default-collapsed expandable card; the main reply stays a short conclusion (Markdown `<details>` does not collapse in the Muse web client).
+
+**Compact evidence card (mandatory)**: collapsed state occupies exactly one line (title + expand button), minimal padding, no blank area; the evidence list shows only when expanded. Large blank placeholders are forbidden: never set min-height, fixed height, or large padding/margin on the collapsed card, and never hide the evidence area with visibility:hidden/opacity:0 (still occupies space) — use display:none. Use this template verbatim, replacing only the evidence lines:
+
+```html
+<div style="box-sizing:border-box;margin:0;padding:0;border:1px solid var(--hatch-widget-border);border-radius:8px;background:var(--hatch-widget-surface);color:var(--hatch-widget-text);font-size:13px;line-height:1.45">
+  <button type="button" onclick="var b=this.nextElementSibling,o=b.style.display!=='none';b.style.display=o?'none':'block';this.querySelector('span').textContent=o?'Expand ▾':'Collapse ▴'" style="box-sizing:border-box;display:flex;justify-content:space-between;align-items:center;width:100%;margin:0;padding:6px 10px;border:0;background:none;color:inherit;font:inherit;cursor:pointer;text-align:left">Memory evidence<span style="color:var(--hatch-widget-muted)">Expand ▾</span></button>
+  <div style="display:none;margin:0;padding:0 10px 8px">
+    <div>~/memory/topics/example.md:40 — "key sentence"</div>
+    <!-- one line per evidence item: full path:line — key sentence; deletions show re-check -->
+  </div>
+</div>
+```
+
 - Mobile-adapted layout, container-internal scrolling, back-stack navigation that never breaks the memory chain.
 
 ![Memory management space — main view](docs/images/screenshot-main.svg)
