@@ -49,6 +49,14 @@ Run `~/workspace/memory-tools/memory_audit.py` (script-only) plus the user's
 supplementary focus if given; report alerts with type+location, fix mechanical
 index/reference errors, ask before splitting/merging content.
 
+## Evidence rule (汇报必须给证据)
+
+After any memory write/edit/delete, the report must list each changed
+file's full path and line number and quote the key sentence written;
+for deletions, show the re-check result proving no residue. Saying
+"记好了" alone is not completion. Canonical text: memory-architecture.md
+写入流程第 4 步.
+
 ## Record / activate gate
 
 Before writing a new entry and when activating memory: check target + related

@@ -38,23 +38,31 @@ for v in exact.values():
 print(f"完全重复组: {n}\n")
 
 print("## 高相似候选 (Jaccard>=0.75, 跨文件)")
+# 快速版(2026-12-26): gram 集合预计算 + 高频 gram 截断(df>20 不建索引)
+# + 长度比预过滤, 避免旧版逐对重算 grams 的 O(n^2) 卡顿
+gsets = [grams(r[3]) for r in rows]
 idx = defaultdict(list)
+for j, gs in enumerate(gsets):
+    for g in gs: idx[g].append(j)
+idx = {g: v for g, v in idx.items() if len(v) <= 20}
+cand = []
 for j, r in enumerate(rows):
-    for g in grams(r[3]): idx[g].append(j)
-seen = set(); cand = []
-for j, r in enumerate(rows):
-    gs = grams(r[3])
+    gs = gsets[j]
     if not gs: continue
     hits = defaultdict(int)
     for g in gs:
-        for k in idx[g]:
+        for k in idx.get(g, ()):
             if k > j: hits[k] += 1
     for k, c in hits.items():
         if rows[k][0] == r[0]: continue
-        union = len(gs | grams(rows[k][3]))
-        sim = c / union if union else 0
-        if sim >= 0.75 and (j, k) not in seen:
-            seen.add((j, k)); cand.append((sim, r, rows[k]))
+        ks = gsets[k]
+        # Jaccard>=0.75 要求长度比 >=0.75 且交集 >= 0.75*并集下界
+        if min(len(gs), len(ks)) < 0.75 * max(len(gs), len(ks)): continue
+        inter = len(gs & ks)
+        union = len(gs) + len(ks) - inter
+        sim = inter / union if union else 0
+        if sim >= 0.75:
+            cand.append((sim, r, rows[k]))
 for sim, a, b in sorted(cand, reverse=True)[:80]:
     print(f"- [{sim:.2f}] {a[0]}:{a[1]} {a[2][:70]}")
     print(f"       {b[0]}:{b[1]} {b[2][:70]}")
