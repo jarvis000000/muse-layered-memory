@@ -223,6 +223,9 @@ export const Contracts = definePrivilegedContracts({
       ok: z.boolean(),
       unchanged: z.boolean(),
       capturedAt: z.string(),
+      // Content fingerprint embedded by the collector ("" for
+      // legacy snapshot files predating it).
+      fingerprint: z.string(),
       groupOrder: z.array(z.string()),
       memoryChars: z.number(),
       topicCount: z.number(),
@@ -1489,7 +1492,8 @@ export const handlers = definePrivilegedHandlers(Contracts, {
 
   readCollectedSnapshot: async ({ scopeEntries, sinceCapturedAt, knownHashes, knownBackups }) => {
     const empty = {
-      ok: false, unchanged: false, capturedAt: "", groupOrder: [] as string[],
+      ok: false, unchanged: false, capturedAt: "", fingerprint: "",
+      groupOrder: [] as string[],
       memoryChars: 0, topicCount: 0, dailyCount: 0, peopleCount: 0,
       auditOk: null as boolean | null, auditOutput: "", auditWarnings: [] as string[],
       hooks: [] as Array<{
@@ -1555,6 +1559,7 @@ export const handlers = definePrivilegedHandlers(Contracts, {
       return { ...empty, error: "脚本采集的快照文件不是合法 JSON，已拒绝导入。" };
     }
     const capturedAt = typeof data.capturedAt === "string" ? data.capturedAt : "";
+    const fingerprint = typeof data.fingerprint === "string" ? data.fingerprint : "";
     const filesIn = Array.isArray(data.files) ? data.files : [];
     if (!capturedAt || filesIn.length === 0 || typeof data.memoryChars !== "number" || data.memoryChars <= 0) {
       return { ...empty, error: "脚本采集的快照为空或不完整，已拒绝导入。" };
@@ -1573,7 +1578,7 @@ export const handlers = definePrivilegedHandlers(Contracts, {
         ? capturedMs <= sinceMs
         : capturedAt <= sinceCapturedAt)
     ) {
-      return { ...empty, ok: true, unchanged: true, capturedAt };
+      return { ...empty, ok: true, unchanged: true, capturedAt, fingerprint };
     }
     const known = new Map(knownHashes.map((k) => [k.path, k.hash]));
     const knownBackupSet = new Set(knownBackups);
@@ -1666,7 +1671,7 @@ export const handlers = definePrivilegedHandlers(Contracts, {
       }];
     });
     return {
-      ok: true, unchanged: false, capturedAt,
+      ok: true, unchanged: false, capturedAt, fingerprint,
       groupOrder: Array.isArray(data.groupOrder) ? data.groupOrder.map(str) : [],
       memoryChars: num(data.memoryChars), topicCount: num(data.topicCount),
       dailyCount: num(data.dailyCount), peopleCount: num(data.peopleCount),

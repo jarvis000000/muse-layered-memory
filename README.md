@@ -4,7 +4,7 @@
 
 > **One line:** a layered memory system for [Muse](https://muse.ai) personal agents — a tiny routing index always injected, detail loaded on demand, script-only guards that cost zero AI when clean, and a management space that mirrors the real files.
 
-Designed, built and battle-tested in a real daily-use environment, then generalized (no personal business structure) so any user's Muse can deploy it. Nothing in this repo self-installs; deployment is a guided, verified procedure (see [Quick start](#quick-start)).
+Designed, built and battle-tested in a real daily-use environment, then generalized (no personal business structure) so any user's Muse can deploy it. **The complete memory space can be replicated quickly:** hand the guide to your Muse and it follows the deployment order and acceptance checklist to rebuild the same space, guards, hooks and tools in your own environment. Nothing in this repo self-installs; deployment is a guided, verified procedure (see [Quick start](#quick-start)).
 
 ![Layered memory architecture](docs/images/architecture.svg)
 
@@ -52,7 +52,7 @@ Seven tools deploy to `~/workspace/memory-tools/`: `memory_audit.py`, `collect_m
 | Feature | What it does |
 |---|---|
 | Fingerprint-triggered collect | Every minute the pending-push hook fingerprints memory files; on change a pure script re-collects the snapshot file — no AI wake. Hourly collect as backstop |
-| Click-to-sync active collect | "Sync snapshot" checks fingerprint freshness: fresh enough → map-import directly; stale (>5 min) or missing → collect real data on the spot, then import. Opening the space auto-syncs when the snapshot is >30 min old |
+| Click-to-sync fingerprint verdict | "Sync snapshot" compares fingerprints, never age: collected-snapshot content fingerprint equal to the stored one → "already latest (fingerprint match)" with a force-re-sync option, no collect/import/wake; different → import the script-collected snapshot directly; missing/corrupt/import-failed → wake Muse to re-collect on the spot |
 | Incremental import | contentHash-incremental; out-of-scope entries filtered and counted, never whole-snapshot rejection; metadata-only entries never backfill old full text |
 | Hot update | Page merges in place — no refresh, scroll/search/edit state preserved; sync banner auto-dismisses on success, stays dismissible on failure |
 | Scroll isolation | Per-category / per-file / preview-vs-editor scroll positions; nested wheel chaining in preview and tables |
@@ -77,17 +77,35 @@ Panel-style file manager (36 actions) mirroring the whole structure:
 | Image preview | Image paths clickable; first open caches into space blob storage |
 | Mobile layout | Container-internal scrolling, back-stack navigation that never breaks the memory chain |
 
-![Memory management space — main view](docs/images/screenshot-main.svg)
+![Memory management space — main view](docs/images/screenshot-main.png)
 
-![File detail / edit view](docs/images/screenshot-edit.svg)
+*Main view: category navigation, dual search, audit badge and pending-flush count.*
 
-![Wake-Muse dialog with session context](docs/images/screenshot-dialog.svg)
+![Editing MEMORY.md in the space](docs/images/edit-demo.gif)
+
+*Edit demo: open a memory file, edit it in place, and queue the write for flush.*
+
+![Wake-Muse organize dialog](docs/images/dialog.png)
+
+*Wake-Muse dialog: an organize run with its conclusion and follow-up input.*
+
+![Flush preview modal](docs/images/flush-preview.png)
+
+*Flush preview: every queued operation is listed before anything is written to disk.*
+
+![Task record detail modal](docs/images/task-detail.png)
+
+*Task detail: per-turn status, times, input and output summary.*
 
 ![Session context model](docs/images/session-context.svg)
 
 ### Update (differ-only, copy-prompt)
 
 No local clone or GitHub account needed. Deployment writes a canonical deploy stamp (`scheme-version.json`: `{"version":1,"commit":...,"deployedAt":...,"source":"archive"|"clone"}`). The daily check only compares whether local differs from remote (clone HEAD, else stamp commit); inconclusive / needs-deploy-stamp are reported truthfully, never as update or up-to-date. When different, the About card shows "update available" and a **Copy update prompt** button — paste it into the main chat; the prompt first shows a change list and waits for confirmation, then backs up, preserves local modifications, deploys, verifies and reports, never overwriting memory data, never auto-dispatching (guide §8). The About card re-reads the local stamp, so a finished update shows immediately.
+
+![About card with update available](docs/images/about-update.png)
+
+*About card: local vs remote version, check-update and copy-update-prompt actions.*
 
 ## Architecture
 
@@ -112,7 +130,7 @@ Management: "Memory Manager" space (full-stack web artifact, slug memory-manager
 
 ## Quick start
 
-Hand [GUIDE.zh-CN.md](GUIDE.zh-CN.md) (or [GUIDE.en.md](GUIDE.en.md)) to your Muse. Deployment order (guide §5): check remote SHA first → download archive → `bootstrap.py` inventory (confirm the done/to-do list) → organize memory → seven tools → five hooks (register + enable + dry-run) → space → skill + deploy stamp → audit acceptance last.
+Hand [GUIDE.zh-CN.md](GUIDE.zh-CN.md) (or [GUIDE.en.md](GUIDE.en.md)) to your Muse to **quickly replicate the complete memory space** — space, five hooks, seven tools, skill and rules, verified end to end. Deployment order (guide §5): check remote SHA first → download archive → `bootstrap.py` inventory (confirm the done/to-do list) → organize memory → seven tools → five hooks (register + enable + dry-run) → space → skill + deploy stamp → audit acceptance last.
 
 > **Warning: creating the space alone is not a deployment.** Nothing self-installs. A space-only install looks complete but is not: wake-Muse references a skill that does not exist, task cards have no hooks behind them, snapshot collection never runs. Deployment is complete only when the skill is installed, all five hooks are registered/enabled/dry-run verified, the seven tools run, the audit passes, the first manual sync shows real file counts, the write-queue chain lands a real edit (including an L0 file via the file-tool fallback) with a valid receipt, the About card matches the clone HEAD or deploy-stamp commit, and the rules are in `AGENTS.md` (guide §6 acceptance checklist).
 
@@ -151,7 +169,7 @@ This project acknowledges and thanks the [LINUX DO](https://linux.do/) community
 
 > **一句话：** 一套给 [Muse](https://muse.ai) 个人智能体的分层记忆系统——小而准的路由索引常驻注入，细节按需打开；纯脚本守卫干净时零 AI 消耗；记忆管理空间镜像真实文件。
 
-在真实日常使用环境中设计、建成并逐项实测，再去除个人业务特例，泛化为任何用户的 Muse 都能部署的方案。本仓库没有任何自安装机制，部署是按指南逐步执行并验收（见[快速开始](#快速开始)）。
+在真实日常使用环境中设计、建成并逐项实测，再去除个人业务特例，泛化为任何用户的 Muse 都能部署的方案。**可以快速复刻完整的记忆空间：** 把指南交给你的 Muse，它按部署步序与验收清单在你的环境里重建同一套空间、守卫、钩子与工具。本仓库没有任何自安装机制，部署是按指南逐步执行并验收（见[快速开始](#快速开始)）。
 
 ### 为什么
 
@@ -197,7 +215,7 @@ This project acknowledges and thanks the [LINUX DO](https://linux.do/) community
 | 功能 | 说明 |
 |---|---|
 | 指纹触发采集 | 待推送钩子每分钟指纹检测，记忆变化即纯脚本重采快照文件，不唤醒 AI；每小时兜底采集 |
-| 点击同步主动采集 | 点「同步快照」主动采集真实数据：核对指纹新鲜度：跟得上直接映射导入，跟不上或超 5 分钟当场重采真实数据再导入；打开空间快照超 30 分钟自动同步 |
+| 点击同步指纹判定 | 点「同步快照」先比指纹不看时间：脚本快照内容指纹与已存快照一致→提示「当前已是最新（指纹一致）」并提供强制重新同步，不采集不导入；不一致直接增量导入脚本已采集快照；缺失/损坏/导入失败才唤醒 Muse 当场重采 |
 | 增量导入 | contentHash 增量；越界条目过滤计数不整份拒绝；元数据条目不回填旧全文 |
 | 原地热更新 | 页面原地合并、不刷新，滚动/搜索/编辑状态保留；同步提示条成功自动消失、失败保留可关 |
 | 滚动隔离 | 按分类/按文件/预览与编辑各自记位置；预览与表格内滚轮链式滚动 |
@@ -222,9 +240,33 @@ This project acknowledges and thanks the [LINUX DO](https://linux.do/) community
 | 图片预览 | 图片路径可点击，首次打开缓存进空间 |
 | 移动端适配 | 容器内滚动，返回栈不断链 |
 
+![记忆管理空间主界面](docs/images/screenshot-main.png)
+
+*主界面：分类导航、双搜索、审计徽标与待落盘计数。*
+
+![在空间里编辑 MEMORY.md](docs/images/edit-demo.gif)
+
+*编辑演示：打开记忆文件、原地编辑，写入排队等待落盘。*
+
+![唤醒 Muse 整理记忆弹窗](docs/images/dialog.png)
+
+*唤醒 Muse 弹窗：一次整理运行的结论与后续输入。*
+
+![落盘预览弹窗](docs/images/flush-preview.png)
+
+*落盘预览：写盘前逐项列出队列里的全部操作。*
+
+![任务记录详情弹窗](docs/images/task-detail.png)
+
+*任务详情：逐轮状态、时间、输入与输出摘要。*
+
 #### 更新（只比对不同，复制提示词）
 
 不需要本地克隆或 GitHub 账号。部署写规范版本戳 `scheme-version.json`（`{"version":1,"commit":...,"deployedAt":...,"source":"archive"|"clone"}`）。每日检查只比对本地与远端是否不同（克隆 HEAD 或版本戳 commit）；inconclusive/needs_deploy_stamp 如实呈现，不误报。不同时「关于」卡片显示「有更新」与**复制更新提示词**按钮，粘贴到主聊天更新：提示词先展示变更清单等确认，再备份、保留本地修改、部署、验证汇报，绝不覆盖记忆数据、不自动派发（指南 §8）。关于卡片回读本地版本戳，更新完立即显示最新。
+
+![关于卡片：有更新](docs/images/about-update.png)
+
+*关于卡片：本地与远端版本、检查更新与复制更新提示词。*
 
 ### 架构
 
@@ -249,7 +291,7 @@ L3 每日流水（搜索召回）     ~/memory/YYYY-MM-DD.md
 
 ### 快速开始
 
-把 [GUIDE.zh-CN.md](GUIDE.zh-CN.md) 交给你的 Muse。部署步序（指南 §5）：先查远端 SHA→下载归档→bootstrap 盘点（清单确认）→整理记忆→七脚本→五钩子（注册+启用+dry-run）→空间→skill+版本戳→审计验收放最后。
+把 [GUIDE.zh-CN.md](GUIDE.zh-CN.md) 交给你的 Muse，即可**快速复刻完整的记忆空间**——空间、五钩子、七脚本、skill 与守则一并落地并端到端验收。部署步序（指南 §5）：先查远端 SHA→下载归档→bootstrap 盘点（清单确认）→整理记忆→七脚本→五钩子（注册+启用+dry-run）→空间→skill+版本戳→审计验收放最后。
 
 > **注意：只建空间不算部署完成。** 没有任何自安装机制。只装空间看起来像装完了，其实没有：唤醒整理引用的 skill 不存在、定时任务卡后面没有钩子、快照采集不会自己跑。skill 装好、5 钩子注册启用并 dry-run 验证、七脚本可运行、审计通过、首次手动同步显示真实文件数、落盘链真实落一笔（含 L0 走文件工具兜底）且回执合法、关于卡片与克隆 HEAD 或版本戳一致、规则写进 `AGENTS.md`，才算部署完成（指南 §6 验收清单）。
 

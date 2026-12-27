@@ -272,11 +272,12 @@ on a script is never worked around by chmodding it writable.
   bootstrap re-check.
 - Snapshot: FIRST manual sync after building the space updates the
   snapshot time with real file counts (`getOverview` matches logs).
-  Clicking sync actively collects real data: check fingerprint-
-  snapshot freshness (per-minute fingerprint hook re-collects on
-  change, so it is basically the latest real data) — within
-  5 minutes and no newer memory file: direct saveSnapshot mapping;
-  otherwise re-run the collector on the spot, then import. The sync
+  Clicking sync compares fingerprints, never age: the collector
+  embeds a content fingerprint; equal to the stored snapshot's means
+  "already latest (fingerprint match)" with a force-re-sync option
+  (no collect/import/wake); different imports the script-collected
+  snapshot directly; only missing/corrupt/import-failed wakes Muse
+  to re-run the collector on the spot, then import. The sync
   banner auto-dismisses when the run finishes; a failed sync shows
   `refreshError` (manually dismissible, never silent).
 - Write-queue chain: save a file, leave the space, and verify dispatch
@@ -302,4 +303,4 @@ changes go through the host/ops channel. Times are stored in UTC and
 displayed in Asia/Shanghai; hook formal times (00:30 / 01:10 / hourly snapshot collect
 with maintenance after 02:20 / first daily poll) are Asia/Shanghai wall clock.
 
-Freshness (latest on open): snapshot hook collects hourly (pure script, zero AI; retention/log rotation still daily after 02:20); pending-push watch fingerprints memory files every minute — no change means no collect, a change pure-script runs the collector to refresh the snapshot file (no AI wake); sync only maps/imports the already-collected file. Opening the space auto-syncs a snapshot older than 30 minutes (zero-AI privileged-channel import first, wake-push fallback on failure, no repeat within the window) with an in-page syncing notice and hot update. Cost: zero AI throughout; only collect failure wakes at most once daily.
+Freshness (latest on open): snapshot hook collects hourly (pure script, zero AI; retention/log rotation still daily after 02:20); pending-push watch fingerprints memory files every minute — no change means no collect, a change pure-script runs the collector to refresh the snapshot file (no AI wake); sync compares the collected content fingerprint with the stored one (equal = already latest, force option offered; different = import the collected file; missing/failed = wake to re-collect). Opening the space imports the newest collect; a fingerprint-equal snapshot never wakes, however old. Cost: zero AI throughout; only collect failure wakes at most once daily.

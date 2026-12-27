@@ -64,6 +64,23 @@ class CollectorTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_snapshot_fingerprint_stable_and_content_sensitive(self):
+        files = [{"path": "~/MEMORY.md", "contentHash": "a" * 64,
+                  "sizeBytes": 10},
+                 {"path": "~/memory/topics/x.md", "contentHash": "b" * 64,
+                  "sizeBytes": 20}]
+        fp1 = collector.snapshot_fingerprint(files, [])
+        # Order does not matter; re-collecting unchanged memory at a
+        # later time yields the identical fingerprint.
+        fp2 = collector.snapshot_fingerprint(list(reversed(files)), [])
+        self.assertEqual(fp1, fp2)
+        changed = [dict(files[0], contentHash="c" * 64), files[1]]
+        self.assertNotEqual(fp1, collector.snapshot_fingerprint(changed, []))
+        self.assertNotEqual(
+            fp1,
+            collector.snapshot_fingerprint(
+                files, [{"name": "x.bak", "sizeBytes": 1}]))
+
     def test_parse_routing_filters_illegal(self):
         text = (
             "## 组\n| 场景 | 文件 |\n|---|---|\n"

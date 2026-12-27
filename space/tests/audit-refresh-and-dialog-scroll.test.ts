@@ -16,7 +16,7 @@ describe("audit badge freshness", () => {
   });
   test("audit dialog has re-audit refresh button", () => {
     expect(app).toContain("重新审计/刷新");
-    expect(app).toContain("onRefresh={() => sync.mutate()}");
+    expect(app).toContain("onRefresh={() => sync.mutate(false)}");
   });
 });
 

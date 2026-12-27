@@ -186,6 +186,9 @@ export const Contracts = definePrivilegedContracts({
       ok: z.boolean(),
       unchanged: z.boolean(),
       capturedAt: z.string(),
+      // Content fingerprint embedded by the collector ("" for
+      // legacy snapshot files predating it).
+      fingerprint: z.string(),
       groupOrder: z.array(z.string()),
       memoryChars: z.number(),
       topicCount: z.number(),

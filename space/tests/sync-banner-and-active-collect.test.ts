@@ -34,22 +34,39 @@ describe("sync banner lifecycle", () => {
   });
 });
 
-describe("click sync actively collects real data", () => {
-  test("dispatch checks fingerprint freshness, 5-minute rule", () => {
-    expect(actions).toContain("点击同步=主动采集真实数据");
-    expect(actions).toContain("capturedAt 在 5 分钟内");
-    expect(actions).toContain("当场运行采集器重采真实数据");
+describe("click sync compares fingerprints, never age", () => {
+  test("equal fingerprint = already latest + force option, no wake", () => {
+    expect(actions).toContain("当前已是最新（指纹一致）");
+    expect(actions).toContain("upToDate: true");
+    expect(actions).toContain("result.fingerprint === stored.fingerprint");
+    expect(actions).toContain("force: z.boolean().default(false)");
+    expect(app).toContain("强制重新同步");
+    expect(app).toContain("r.upToDate");
+    expect(app).toContain("api.refreshMemory({ mode: \"manual\", force })");
+  });
+  test("different fingerprint imports collected; missing/failed wakes", () => {
+    expect(actions).toContain("imported.ok && !imported.unchanged");
+    expect(actions).toContain("脚本快照缺失/导入失败，当场重采真实数据再导入");
+    expect(actions).toContain("强制重新同步快照：当场重采真实数据再导入");
+  });
+  test("no 5-minute age rule anywhere in sync path", () => {
+    expect(actions).not.toContain("capturedAt 在 5 分钟内");
+    expect(actions).not.toContain("超过 5 分钟");
+    expect(app).not.toContain("5 分钟");
     expect(actions).not.toContain("零 AI 导入失败");
-    expect(app).not.toContain("零 AI 优先");
   });
   test("docs carry the same wording", () => {
     for (const doc of ["GUIDE.zh-CN.md", "README.md"]) {
       const text = readFileSync(join(root, doc), "utf8");
-      expect(text).toContain("主动采集真实数据");
+      expect(text).toContain("指纹一致");
+      expect(text).toContain("强制重新同步");
+      expect(text).not.toContain("超 5 分钟");
       expect(text).not.toContain("零 AI 导入");
     }
     const en = readFileSync(join(root, "GUIDE.en.md"), "utf8");
-    expect(en).toContain("actively collects real data");
+    expect(en).toContain("already latest (fingerprint match)");
+    expect(en).toContain("force-re-sync");
+    expect(en).not.toContain("within 5 minutes");
     expect(en).not.toContain("zero-AI import");
   });
 });

@@ -450,6 +450,10 @@ function makeSnapshotSchema() {
     .default([]),
   backupDir: z.string().max(200).default(BACKUP_DIR),
   capturedAt: z.string().min(1).max(40),
+  // Collector content fingerprint (path+contentHash+size set);
+  // legacy snapshots predate it and default to "" (unknown, never
+  // treated as fingerprint-equal).
+  fingerprint: z.string().max(80).default(""),
   });
 }
 type Snapshot = z.infer<ReturnType<typeof makeSnapshotSchema>>;
@@ -661,7 +665,7 @@ function snapshotPushInstruction(
       ? `、runId 传 ${runId}、sessionId 传 ${sessionId}（token 与本任务绑定，服务端校验三者一致）`
       : "";
   return [
-    `最后刷新空间快照（点击同步=主动采集真实数据）：先核对指纹快照新鲜度——待推送钩子每分钟指纹检测、记忆变化即纯脚本重采 ${COLLECTED_SNAPSHOT}，所以它基本就是最新真实数据。核对方法：读该文件 capturedAt，且确认没有盘点范围内文件比它新（指纹范围含 L0、~/memory、~/docs、~/dreams、自定义技能/目标、钩子定义/日志/脚本、配置与备份清单：find ~/memory ~/docs ~/dreams ~/workspace/custom-skills ~/workspace/goals ~/hooks/definitions ~/hooks/logs -newer ${COLLECTED_SNAPSHOT}，并比对 ~/MEMORY.md 等 L0 文件 mtime）。capturedAt 在 5 分钟内、files 非空、且无更新的记忆文件时，快照跟得上当前指纹，直接用它 saveSnapshot 映射导入，不要重复采集；跟不上（有更新文件）、超过 5 分钟、不存在或为空时，当场运行采集器重采真实数据（与钩子共用采集锁防并发，锁文件 ~/workspace/memory-tools/.collect.lock）：flock -w 300 ~/workspace/memory-tools/.collect.lock python3 ${COLLECTOR} > ${COLLECTED_SNAPSHOT}.tmp 后原子 mv 覆盖 ${COLLECTED_SNAPSHOT}（chmod 600），再用新文件导入（脚本读不到 ~/MEMORY.md 时会报错退出，不要推送空数据）。`,
+    `最后刷新空间快照（指纹判定，不看时间）：脚本持续采集 ${COLLECTED_SNAPSHOT} 并内嵌内容指纹 fingerprint（采集器 --fingerprint 可算当前指纹）。本次唤醒只因强制重新同步、或脚本快照缺失/损坏/导入失败：当场运行采集器重采真实数据（与钩子共用采集锁防并发，锁文件 ~/workspace/memory-tools/.collect.lock）：flock -w 300 ~/workspace/memory-tools/.collect.lock python3 ${COLLECTOR} > ${COLLECTED_SNAPSHOT}.tmp 后原子 mv 覆盖 ${COLLECTED_SNAPSHOT}（chmod 600），再用新文件导入（脚本读不到 ~/MEMORY.md 时会报错退出，不要推送空数据）。不要按 capturedAt 年龄决定是否重采：记忆不变时指纹恒等，旧采集也是最新。`,
     `然后调用 saveSnapshot 动作，参数 stateBase64 传 {"$file": "<快照文件路径>"}、token 传 ${token}${binding}。服务端按 contentHash 增量合并：未变化文件保留已存内容；尚未落盘的写队列操作会叠加在快照上显示（不要重复执行队列里的写入），打开着的页面会原地热合并新快照、不刷新。`,
     "saveSnapshot 返回 ok=false 时不要声称刷新成功，在结果摘要里写明失败原因。",
     READONLY_DEPLOY_RULE,
@@ -1924,8 +1928,8 @@ async function storeSnapshot(
  */
 async function importCollectedSnapshot(
   ctx: Ctx,
-): Promise<{ ok: boolean; unchanged: boolean; changedFiles: number; totalFiles: number; capturedAt: string; summary: string; error: string }> {
-  const fail = (error: string) => ({ ok: false, unchanged: false, changedFiles: 0, totalFiles: 0, capturedAt: "", summary: "", error });
+): Promise<{ ok: boolean; unchanged: boolean; upToDate: boolean; changedFiles: number; totalFiles: number; capturedAt: string; summary: string; error: string }> {
+  const fail = (error: string) => ({ ok: false, unchanged: false, upToDate: false, changedFiles: 0, totalFiles: 0, capturedAt: "", summary: "", error });
   try {
     const stored = await loadSnapshot(ctx);
     // The privileged side validates collected paths before they cross
@@ -1955,8 +1959,20 @@ async function importCollectedSnapshot(
     if (responseChars > 8_000_000) {
       return fail("脚本采集快照变化内容过大，已拒绝导入。");
     }
+    // Fingerprint verdict (never capturedAt age): the collected
+    // snapshot's content fingerprint equals the stored snapshot's
+    // means memory has not changed since — already latest, import
+    // nothing, however old the collect is. Legacy snapshots without
+    // a fingerprint never count as equal.
+    if (
+      result.fingerprint &&
+      stored?.fingerprint &&
+      result.fingerprint === stored.fingerprint
+    ) {
+      return { ok: true, unchanged: true, upToDate: true, changedFiles: 0, totalFiles: stored.files.length, capturedAt: result.capturedAt, summary: "当前已是最新（指纹一致），无需同步。", error: "" };
+    }
     if (result.unchanged) {
-      return { ok: true, unchanged: true, changedFiles: 0, totalFiles: stored?.files.length ?? 0, capturedAt: result.capturedAt, summary: `快照已是最新（脚本采集于 ${fmtCapturedAt(result.capturedAt)} Asia/Shanghai），无变化文件需导入。`, error: "" };
+      return { ok: true, unchanged: true, upToDate: false, changedFiles: 0, totalFiles: stored?.files.length ?? 0, capturedAt: result.capturedAt, summary: `快照已是最新（脚本采集于 ${fmtCapturedAt(result.capturedAt)} Asia/Shanghai），无变化文件需导入。`, error: "" };
     }
     const oldFiles = new Map((stored?.files ?? []).map((f) => [f.path, f]));
     const oldBackups = new Map((stored?.backups ?? []).map((b) => [b.name, b]));
@@ -1992,6 +2008,7 @@ async function importCollectedSnapshot(
       })),
       backupDir: result.backupDir || BACKUP_DIR,
       capturedAt: result.capturedAt,
+      fingerprint: result.fingerprint,
     };
     const validated = validateSnapshotData(candidate, scopeEntries);
     if (!validated.ok) {
@@ -2000,7 +2017,7 @@ async function importCollectedSnapshot(
     const dropped = validated.dropped + (result.droppedEntries ?? 0);
     const { summary } = await storeSnapshot(ctx, validated.snapshot);
     return {
-      ok: true, unchanged: false, changedFiles,
+      ok: true, unchanged: false, upToDate: false, changedFiles,
       totalFiles: validated.snapshot.files.length, capturedAt: result.capturedAt,
       summary: `已增量导入脚本采集快照（每小时采集，采集于 ${fmtCapturedAt(result.capturedAt)} Asia/Shanghai，${validated.snapshot.files.length} 个文件中 ${changedFiles} 个变化、其余未传内容，零 AI${dropped > 0 ? `；${dropped} 个已不在盘点范围的条目已过滤（不整份拒绝）` : ""}）。${summary}`,
       error: "",
@@ -2062,6 +2079,7 @@ async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>>
       snapshotFresh = await loadSnapshot(ctx);
       snapshotVersion = await snapshotVersionOf(ctx);
     } else if (
+      !imported.upToDate &&
       !snapshotSyncing &&
       (!snapshot || snapshotAgeMs(snapshot.capturedAt) > 1800_000)
     ) {
@@ -6601,23 +6619,60 @@ export const Actions = {
   }),
 
   refreshMemory: defineAction({
-    description: "同步记忆快照（点击=主动采集真实数据）：唤醒 Muse 核对指纹快照新鲜度——待推送钩子每分钟指纹检测、记忆变化即纯脚本重采 ~/workspace/memory-tools/memory-snapshot.json，它基本就是最新真实数据；快照 capturedAt 在 5 分钟内且无更新记忆文件时直接 saveSnapshot 映射导入，跟不上或超过 5 分钟当场运行采集器重采再导入。已有同步任务在跑不重复唤醒，任务记录可见，完成后打开着的页面原地热更新、不刷新页面，同步提示条随任务结束自动消失。mode=auto 预留给外部定时调用方（客户端与钩子默认都不调用、没有内置每日定时器），被调用时强制检查写队列落盘；mode=manual（页面「同步快照」）只落滞留超过 2 分钟的待落盘。同步没能启动时失败原因持久化为总览 refreshError 明示（可手动关闭），不静默。",
+    description: "同步记忆快照（指纹判定，不看时间）：点击先比指纹——脚本持续采集的快照内容指纹与空间已存快照指纹一致时返回 upToDate「当前已是最新（指纹一致）」，不采集、不导入、不唤醒，页面提供「强制重新同步」选项（force=true 时唤醒 Muse 当场重采再导入）；指纹不一致时直接增量导入脚本已采集的最新快照（零 AI）；脚本快照缺失/损坏/导入失败才唤醒 Muse 当场重采。已有同步任务在跑不重复唤醒，任务记录可见，完成后原地热更新、不刷新页面，同步提示条随任务结束自动消失。mode=auto 预留外部定时调用方（默认无调用方），被调用时强制检查写队列落盘；mode=manual 只落滞留超过 2 分钟的待落盘。同步没能启动时失败原因持久化 refreshError 明示（可手动关闭），不静默。",
     request: z.object({
       mode: z.enum(["auto", "manual"]).default("auto"),
+      force: z.boolean().default(false),
     }),
-    response: z.object({ ok: z.boolean(), snapshotAt: z.string(), summary: z.string() }),
+    response: z.object({
+      ok: z.boolean(), snapshotAt: z.string(), summary: z.string(),
+      upToDate: z.boolean(),
+    }),
     async handler(ctx, args) {
       if (!isOwner(ctx)) {
-        return { ok: false, snapshotAt: "", summary: "只有用户能刷新。" };
+        return { ok: false, snapshotAt: "", summary: "只有用户能刷新。", upToDate: false };
       }
       await enqueuePendingMirror(ctx);
       await maybeFlushStrandedWriteQueue(ctx, args.mode === "auto");
       const snapshot = await loadSnapshot(ctx);
+      if (!args.force) {
+        // Fingerprint first: equal fingerprint = already latest
+        // (no collect/import/wake, however old capturedAt is);
+        // different = import the script-collected snapshot directly.
+        const imported = await importCollectedSnapshot(ctx);
+        if (imported.upToDate) {
+          await setRefreshError(ctx, "");
+          return {
+            ok: true,
+            snapshotAt: snapshot?.capturedAt ?? imported.capturedAt,
+            summary: "当前已是最新（指纹一致），无需同步。如需重采真实数据，可强制重新同步。",
+            upToDate: true,
+          };
+        }
+        if (imported.ok && !imported.unchanged) {
+          await setRefreshError(ctx, "");
+          return {
+            ok: true,
+            snapshotAt: imported.capturedAt,
+            summary: imported.summary,
+            upToDate: false,
+          };
+        }
+        if (imported.ok && imported.unchanged && snapshot) {
+          // Collected file no newer than stored and no fingerprint
+          // verdict available (legacy snapshot): one wake recollect
+          // embeds the fingerprint so later clicks judge by it.
+        }
+        // Missing/corrupt collected snapshot or import failure:
+        // fall through to the wake-recollect path below.
+      }
       const started = await startSnapshotRefresh(
         ctx,
-        args.mode === "auto"
-          ? "自动刷新（外部定时调用）：核对指纹快照新鲜度，跟得上直接映射导入，跟不上当场重采真实数据再导入"
-          : "手动同步快照：主动采集真实数据（核对指纹快照新鲜度，跟得上直接映射导入，跟不上或超过 5 分钟当场重采再导入）",
+        args.force
+          ? "强制重新同步快照：当场重采真实数据再导入（指纹一致时用户选择强制）"
+          : args.mode === "auto"
+            ? "自动刷新（外部定时调用）：脚本快照缺失/导入失败，当场重采真实数据再导入"
+            : "手动同步快照：脚本快照缺失/导入失败，当场重采真实数据再导入",
       );
       if (!started.ok) {
         await setRefreshError(ctx, "同步没能启动，快照未刷新；稍后再点「同步快照」重试，详情见任务记录。");
@@ -6628,8 +6683,9 @@ export const Actions = {
         ok: started.ok,
         snapshotAt: snapshot?.capturedAt ?? "",
         summary: started.ok
-          ? `${started.deduped ? "正在同步最新记忆…已有同步任务在跑，不重复唤醒" : "正在同步最新记忆…已唤醒 Muse 主动采集真实数据"}${snapshot ? `（当前快照采集于 ${fmtCapturedAt(snapshot.capturedAt)} Asia/Shanghai）` : "（当前尚无快照）"}，完成后原地热更新、不刷新页面。`
+          ? `${started.deduped ? "正在同步最新记忆…已有同步任务在跑，不重复唤醒" : "正在同步最新记忆…已唤醒 Muse 当场重采真实数据"}${snapshot ? `（当前快照采集于 ${fmtCapturedAt(snapshot.capturedAt)} Asia/Shanghai）` : "（当前尚无快照）"}，完成后原地热更新、不刷新页面。`
           : "同步没能启动，快照未刷新；稍后再点「同步快照」重试，详情见任务记录。",
+        upToDate: false,
       };
     },
   }),

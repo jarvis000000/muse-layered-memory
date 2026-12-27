@@ -416,7 +416,7 @@ const TIP_HIDE_DELAY_MS = 500;
 const SCAN_TIP_TEXT =
   "逐行扫描全部记忆文件里的拒绝/限制话术，勾选删除或加入白名单；行内带「授权」字样不算确认。";
 const SYNC_TIP_TEXT =
-  "点击同步=主动采集真实数据：唤醒 Muse 核对指纹快照新鲜度（待推送钩子每分钟指纹检测、记忆变化即纯脚本重采快照文件，它基本就是最新真实数据）；快照在 5 分钟内且无更新记忆文件时直接映射导入，跟不上或超过 5 分钟当场重采再导入。完成后原地热更新、不刷新页面，同步提示条随任务结束自动消失；同步失败原因显示在总览、可手动关闭。打开空间时快照超过 30 分钟也会自动同步。所有时间均为 Asia/Shanghai。";
+  "点击同步先比指纹（不看时间）：脚本持续采集的快照内容指纹与空间已存快照指纹一致时提示「当前已是最新（指纹一致）」，不采集不导入，可选强制重新同步；指纹不一致直接增量导入脚本已采集的最新快照；脚本快照缺失/损坏/导入失败才唤醒 Muse 当场重采。完成后原地热更新、不刷新页面，同步提示条随任务结束自动消失；同步失败原因显示在总览、可手动关闭。所有时间均为 Asia/Shanghai。";
 const BUILTIN_TIP_TEXT =
   "记忆方案结构自带、每套部署必有的分类：路由索引、常驻身份与守则（L0）、记忆系统本身、每日流水、常驻偏好与心跳、钩子与定时定义、记忆方案与采集工具等。点根节点收起/展开。";
 const OWN_TIP_TEXT =
@@ -1904,9 +1904,18 @@ function OverviewPanel({
   onNotice: (msg: string) => void;
 }) {
   const queryClient = useQueryClient();
+  const [forceSyncOpen, setForceSyncOpen] = useState(false);
   const sync = useMutation({
-    mutationFn: () => api.refreshMemory({ mode: "manual" }),
+    mutationFn: (force: boolean) =>
+      api.refreshMemory({ mode: "manual", force }),
     onSuccess: (r) => {
+      if (r.upToDate) {
+        // Fingerprint-equal: already latest, offer force re-sync
+        // instead of silently doing nothing.
+        setForceSyncOpen(true);
+        return;
+      }
+      setForceSyncOpen(false);
       onNotice(r.summary);
       // Explicit user sync: background-merge fresh overview in place
       // (category/search/scroll untouched, no page reload).
@@ -2052,7 +2061,7 @@ function OverviewPanel({
             <button
               type="button"
               disabled={sync.isPending}
-              onClick={() => sync.mutate()}
+              onClick={() => sync.mutate(false)}
               aria-label="同步快照"
               className={`flex w-full items-center justify-center gap-1.5 md:w-auto ${BTN_GHOST}`}
             >
@@ -2099,12 +2108,22 @@ function OverviewPanel({
       </div>
 
       <SyncBanner data={data} />
+      {forceSyncOpen && (
+        <ConfirmDialog
+          title="当前已是最新（指纹一致）"
+          body="脚本采集的快照指纹与空间已存快照指纹一致，记忆没有变化，无需同步。是否强制重新同步（当场重采真实数据再导入）？"
+          confirmLabel="强制重新同步"
+          busy={sync.isPending}
+          onCancel={() => setForceSyncOpen(false)}
+          onConfirm={() => sync.mutate(true)}
+        />
+      )}
       {auditOpen && (
         <AuditWarningsDialog
           warnings={data.auditWarnings}
           snapshotAt={data.snapshotAt}
           refreshing={sync.isPending}
-          onRefresh={() => sync.mutate()}
+          onRefresh={() => sync.mutate(false)}
           onClose={() => setAuditOpen(false)}
         />
       )}

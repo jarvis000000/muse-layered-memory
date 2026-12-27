@@ -1516,10 +1516,31 @@ def collect_hook(defn):
     }
 
 
+def snapshot_fingerprint(files, backups):
+    """Content fingerprint of a collected snapshot: sha256 over the
+    sorted (path, contentHash, sizeBytes) file set plus backup
+    (name, sizeBytes). Deliberately NOT time-based: unchanged memory
+    re-collected an hour (or a week) later yields the identical
+    fingerprint, so click-sync can tell "already latest" from the
+    fingerprint alone instead of capturedAt age. Hook records/audit
+    text are excluded — they churn without memory changing."""
+    h = hashlib.sha256()
+    for f in sorted(files, key=lambda f: f.get("path", "")):
+        h.update("{}\0{}\0{}\n".format(
+            f.get("path", ""), f.get("contentHash", ""),
+            f.get("sizeBytes", 0)).encode())
+    for b in sorted(backups, key=lambda b: b.get("name", "")):
+        h.update("backup\0{}\0{}\n".format(
+            b.get("name", ""), b.get("sizeBytes", 0)).encode())
+    return h.hexdigest()
+
+
 def main(argv=None):
     global HOME
     ap = argparse.ArgumentParser()
     ap.add_argument("--home", default="")
+    ap.add_argument("--fingerprint", action="store_true",
+                    help="print only the content fingerprint")
     args = ap.parse_args(argv)
     if args.home:
         HOME = os.path.expanduser(args.home)
@@ -1534,6 +1555,12 @@ def main(argv=None):
 
     (files, group_order, topic_count, daily_count, people_count,
      truncated, content_budget) = collect_files(memory_text)
+    backups = collect_backups([f["path"] for f in files],
+                              content_budget, scope=LAST_SCOPE)
+    fingerprint = snapshot_fingerprint(files, backups)
+    if args.fingerprint:
+        print(fingerprint)
+        return 0
     audit_ok, audit_output, audit_warnings = run_audit()
     snapshot = {
         "files": files,
@@ -1546,8 +1573,8 @@ def main(argv=None):
         "auditOutput": audit_output,
         "auditWarnings": audit_warnings,
         "hooks": [collect_hook(h) for h in HOOKS],
-        "backups": collect_backups([f["path"] for f in files],
-                                   content_budget, scope=LAST_SCOPE),
+        "backups": backups,
+        "fingerprint": fingerprint,
         # Which inventory scope produced this snapshot: "default"
         # (no inventory-scope.json), "inventory-scope.json" (valid
         # file applied, added/removed as listed), or
