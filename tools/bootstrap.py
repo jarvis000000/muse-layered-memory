@@ -186,10 +186,14 @@ def inventory(home, repo):
                     compile(source, str(tool_path), "exec")
                 except (SyntaxError, ValueError) as exc:
                     problem = f"语法错误（{exc}）"
-            if not problem and not os.access(tool_path, os.X_OK):
-                problem = "不可执行（chmod +x）"
+            if not problem and \
+                    (tool_path.stat().st_mode & 0o777) != 0o444:
+                problem = ("部署脚本须 chmod 444 只读"
+                           f"（当前 {tool_path.stat().st_mode & 0o777:03o}；"
+                           "以 python3 <路径> 运行、不需执行位）")
         check(f"工具脚本 {tool} 已部署", not problem,
-              f"从仓库部署到 ~/workspace/memory-tools/{tool} 并实测可运行"
+              f"从仓库部署到 ~/workspace/memory-tools/{tool}、"
+              "chmod 444 只读并实测可运行"
               + (f"（当前：{problem}）" if problem else ""))
     for hook_id in HOOK_IDS:
         definition = home / "hooks" / "definitions" / f"{hook_id}.json"
@@ -216,11 +220,14 @@ def inventory(home, repo):
         if enabled and not script.is_file():
             enabled = False
             problem = "钩子脚本不存在"
-        elif enabled and not os.access(script, os.X_OK):
+        elif enabled and (script.stat().st_mode & 0o777) != 0o444:
             enabled = False
-            problem = "钩子脚本不可执行（chmod +x）"
+            problem = ("钩子脚本须 chmod 444 只读"
+                       f"（当前 {script.stat().st_mode & 0o777:03o}；"
+                       "平台以 bash 运行、不需执行位）")
         check(f"钩子 {hook_id} 已注册启用", enabled,
-              f"复制 space/hooks/{hook_id}.sh 注册启用并 dry-run 验证"
+              f"复制 space/hooks/{hook_id}.sh 到 ~/hooks/scripts/、"
+              "chmod 444 只读、注册启用并 dry-run 验证"
               + (f"（当前：{problem}）" if problem else ""))
     check("快照文件存在（首次手动同步已做）",
           (home / "workspace/memory-tools/memory-snapshot.json").is_file(),

@@ -24,6 +24,8 @@ def deploy_all(home):
         path.parent.mkdir(parents=True, exist_ok=True)
         if not path.exists():
             path.write_text("# deployed\n")
+        if deployed_rel.endswith((".py", ".sh")):
+            path.chmod(0o444)
     (home / "workspace/memory-tools").chmod(0o700)
 
 
@@ -75,6 +77,27 @@ class AuditHealthTest(unittest.TestCase):
         self.assertIn("WARNING:", out.getvalue())
         self.assertNotIn("deployment health checks pass",
                          out.getvalue())
+
+    def test_writable_deployed_script_warns_444(self):
+        # 444 is the hard seal against stale-snapshot bulk
+        # write-back: any writable deployed hook/tool script
+        # (incl. "-2" registration copies) warns.
+        tool = self.home / "workspace/memory-tools/memory_audit.py"
+        tool.chmod(0o660)
+        variant = (self.home
+                   / "hooks/scripts/memory-snapshot-daily-2.sh")
+        variant.write_text("# deployed\n")
+        variant.chmod(0o644)
+        warnings, _ = audit_mod.audit(self.home, self.home / "no-repo")
+        self.assertTrue(any("not read-only" in w and "660" in w
+                            and "444" in w for w in warnings), warnings)
+        self.assertTrue(any("memory-snapshot-daily-2.sh" in w
+                            and "not read-only" in w
+                            for w in warnings), warnings)
+        tool.chmod(0o444)
+        variant.chmod(0o444)
+        warnings, _ = audit_mod.audit(self.home, self.home / "no-repo")
+        self.assertEqual(warnings, [])
 
     def test_missing_hook_definition_warns(self):
         (self.home / "hooks/definitions/memory-snapshot-daily.json").unlink()

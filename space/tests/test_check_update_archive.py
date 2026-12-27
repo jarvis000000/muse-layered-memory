@@ -307,7 +307,7 @@ class BootstrapStampTest(unittest.TestCase):
         tools.mkdir(parents=True)
         for tool in bootstrap.TOOLS:
             (tools / tool).write_text("# tool\n", encoding="utf-8")
-            (tools / tool).chmod(0o755)
+            (tools / tool).chmod(0o444)
         (tools / "memory-snapshot.json").write_text("{}", encoding="utf-8")
         definitions = home / "hooks" / "definitions"
         definitions.mkdir(parents=True)
@@ -319,7 +319,7 @@ class BootstrapStampTest(unittest.TestCase):
         for hook_id in bootstrap.HOOK_IDS:
             (scripts / f"{hook_id}.sh").write_text(
                 "#!/bin/sh\n", encoding="utf-8")
-            (scripts / f"{hook_id}.sh").chmod(0o755)
+            (scripts / f"{hook_id}.sh").chmod(0o444)
         self.absent_repo = Path(self.tmp.name) / "no-clone"
 
     def tearDown(self):
@@ -368,13 +368,14 @@ class BootstrapStampTest(unittest.TestCase):
         self.assertTrue(any("memory-snapshot-daily" in item
                             for item in todo), todo)
 
-    def test_tool_syntax_empty_and_not_executable_todo(self):
+    def test_tool_syntax_empty_and_writable_todo(self):
         write_stamp(self.home / bootstrap.STAMP_REL)
         tool = self.home / "workspace/memory-tools/evidence_log.py"
         for content, mode, needle in (
-                ("def broken(:\n", 0o755, "语法错误"),
-                ("", 0o755, "为空"),
-                ("# tool\n", 0o644, "不可执行")):
+                ("def broken(:\n", 0o444, "语法错误"),
+                ("", 0o444, "为空"),
+                ("# tool\n", 0o644, "chmod 444")):
+            tool.chmod(0o644)
             tool.write_text(content, encoding="utf-8")
             tool.chmod(mode)
             _done, todo = bootstrap.inventory(self.home,

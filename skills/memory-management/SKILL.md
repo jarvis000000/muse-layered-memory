@@ -221,7 +221,11 @@ ts-spaces space copy, or a backup — an old snapshot carrying old script
 text is display-only, and writing it back over the deployed copy is the
 recurring drift root cause. When the audit reports deployed-vs-repo
 drift, fix it repo→deployed only; never overwrite the repo with the
-deployed/snapshot version.
+deployed/snapshot version. Deployed hook/tool scripts are `chmod 444`
+read-only (hooks run via platform bash, tools via `python3 <path>` —
+no execute bit needed); sync order is chmod 644 → copy repo source →
+chmod 444, audit/bootstrap verify mode 444, and a 444/permission error
+on a script is never worked around by chmodding it writable.
 
 ### 3. Guard files and standing rules
 

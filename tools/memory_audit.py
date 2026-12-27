@@ -94,6 +94,16 @@ DEPLOYED_PAIRS = [
 HOOK_VARIANT_PAIRS = [
     (f"hooks/scripts/{h}-2.sh", f"space/hooks/{h}.sh") for h in HOOK_IDS
 ]
+# Deployed hook/tool scripts are chmod 444 (read-only file mode):
+# the last hard seal against a dispatched agent bulk-rewriting old
+# snapshot script contents over the deployment with file tools
+# (observed: 660, same-second, drift returns after every fix).
+# Hooks run via the platform bash and tools via python3 <path>, so
+# no execute bit is needed. Deployment sync (repo->deployed) must
+# chmod 644, copy, chmod 444; audit warns on any other mode.
+READONLY_MODE = 0o444
+READONLY_DEPLOYED = [rel for rel, _ in DEPLOYED_PAIRS
+                     if rel.endswith((".py", ".sh"))]
 TS_SPACE_PAIRS = [
     ("workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py",
      "space/tools/collect_memory_snapshot.py"),
@@ -285,6 +295,22 @@ def audit(home, repo_dir, now=None):
                             "(fix repo->deployed: sync the repo source over the "
                             "deployed copy; never restore scripts from a "
                             "snapshot, ts-spaces copy or backup)")
+    # Read-only file mode on deployed scripts (444): a writable
+    # deployed script is how stale snapshot contents get bulk
+    # written back over the deployment. Checked in every mode.
+    for deployed_rel in READONLY_DEPLOYED + \
+            [rel for rel, _ in HOOK_VARIANT_PAIRS]:
+        deployed = home / deployed_rel
+        if not deployed.is_file():
+            continue
+        mode = deployed.stat().st_mode & 0o777
+        if mode != READONLY_MODE:
+            warnings.append(
+                f"deployed script not read-only: ~/{deployed_rel} "
+                f"mode {mode:03o} != 444 (chmod 444 it; deployment "
+                "sync is chmod 644 -> copy repo source -> chmod 444; "
+                "never restore scripts from a snapshot, ts-spaces "
+                "copy or backup)")
     # Hook "-2" registration copies: absence fine, drift warns (a
     # stale copy is what the platform actually runs).
     for deployed_rel, repo_rel in HOOK_VARIANT_PAIRS:
