@@ -1898,6 +1898,14 @@ async function storeSnapshot(
     .values({ id: 1, snapshot: summary, refreshedAt: parsed.capturedAt })
     .onConflictDoUpdate({ target: schema.meta.id, set: { snapshot: summary, refreshedAt: parsed.capturedAt } });
   await bumpSnapshotVersion(ctx, parsed.capturedAt);
+  // Mirror the audit slice into app_state so the lightweight getRuns
+  // poll can patch the header badge without parsing the full snapshot:
+  // a fixed warning must disappear as soon as the newest collect
+  // lands, not linger as stale-snapshot residue.
+  await appStateSet(ctx, "audit_state", JSON.stringify({
+    auditOk: parsed.auditOk, auditWarnings: parsed.auditWarnings,
+    capturedAt: parsed.capturedAt,
+  }));
   await setRefreshError(ctx, "");
   await enqueuePendingMirror(ctx);
   return { summary, prunedWhitelist: prune.pruned };
@@ -2042,13 +2050,21 @@ async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>>
   let snapshotSyncing = runs.some(
     (r) => r.kind === "refresh" && r.status === "running",
   );
-  if (!snapshot || snapshotAgeMs(snapshot.capturedAt) > 1800_000) {
+  // Always try the newest script collect on open (not only when the
+  // stored snapshot is >30 min old): audit warnings fixed on disk
+  // must clear on open/sync instead of showing stale residue until
+  // the next hourly collect ages past the threshold. Unchanged is a
+  // cheap no-op; failure with a fresh stored snapshot stays silent.
+  {
     const imported = await importCollectedSnapshot(ctx);
     if (imported.ok && !imported.unchanged) {
       await setRefreshError(ctx, "");
       snapshotFresh = await loadSnapshot(ctx);
       snapshotVersion = await snapshotVersionOf(ctx);
-    } else if (!snapshotSyncing) {
+    } else if (
+      !snapshotSyncing &&
+      (!snapshot || snapshotAgeMs(snapshot.capturedAt) > 1800_000)
+    ) {
       // Import failed, or unchanged: the collected file is no newer
       // than the already-stale stored snapshot (hook not collecting),
       // so unchanged is NOT success here — fall through to the same
@@ -3863,10 +3879,13 @@ export const Actions = {
       runs: z.array(runOut),
       writeQueue: writeQueueOut,
       snapshotVersion: z.string(),
+      auditOk: z.boolean().nullable(),
+      auditWarnings: z.array(z.string()),
+      snapshotAt: z.string(),
     }),
     async handler(ctx) {
       if (!isOwner(ctx)) {
-        return { runs: [], writeQueue: EMPTY_WRITE_QUEUE, snapshotVersion: "" };
+        return { runs: [], writeQueue: EMPTY_WRITE_QUEUE, snapshotVersion: "", auditOk: null, auditWarnings: [], snapshotAt: "" };
       }
       await touchPageSeen(ctx);
       await expireStaleRuns(ctx);
@@ -3878,7 +3897,32 @@ export const Actions = {
         loadWriteQueueSummary(ctx),
         snapshotVersionOf(ctx),
       ]);
-      return { runs, writeQueue, snapshotVersion };
+      // Audit slice mirrored by storeSnapshot; backfill once from the
+      // stored snapshot for spaces deployed before the mirror existed.
+      let auditOk: boolean | null = null;
+      let auditWarnings: string[] = [];
+      let snapshotAt = "";
+      const mirrored = await appStateGet(ctx, "audit_state");
+      if (mirrored) {
+        try {
+          const parsed = JSON.parse(mirrored) as { auditOk?: boolean | null; auditWarnings?: string[]; capturedAt?: string };
+          auditOk = parsed.auditOk ?? null;
+          auditWarnings = Array.isArray(parsed.auditWarnings) ? parsed.auditWarnings : [];
+          snapshotAt = fmtCapturedAt(parsed.capturedAt ?? "");
+        } catch { /* fall through to backfill */ }
+      }
+      if (!mirrored) {
+        const snap = await loadSnapshot(ctx);
+        if (snap) {
+          auditOk = snap.auditOk;
+          auditWarnings = snap.auditWarnings;
+          snapshotAt = fmtCapturedAt(snap.capturedAt);
+          await appStateSet(ctx, "audit_state", JSON.stringify({
+            auditOk, auditWarnings, capturedAt: snap.capturedAt,
+          }));
+        }
+      }
+      return { runs, writeQueue, snapshotVersion, auditOk, auditWarnings, snapshotAt };
     },
   }),
 

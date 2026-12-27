@@ -1107,12 +1107,19 @@ export function App() {
     prevRunningIds.current = runningIds;
     if (
       JSON.stringify(cached.runs) !== JSON.stringify(polled.runs) ||
-      JSON.stringify(cached.writeQueue) !== JSON.stringify(polled.writeQueue)
+      JSON.stringify(cached.writeQueue) !== JSON.stringify(polled.writeQueue) ||
+      cached.auditOk !== polled.auditOk ||
+      JSON.stringify(cached.auditWarnings) !== JSON.stringify(polled.auditWarnings)
     ) {
       patchOverview(queryClient, (old) => ({
         ...old,
         runs: polled.runs,
         writeQueue: polled.writeQueue,
+        // Audit badge follows the newest collect: fixed warnings
+        // clear via the poll instead of lingering from an old snapshot.
+        auditOk: polled.auditOk,
+        auditWarnings: polled.auditWarnings,
+        snapshotAt: polled.snapshotAt || old.snapshotAt,
       }));
     }
     if (snapshotVersionRef.current === null) {
@@ -1832,9 +1839,15 @@ function SyncBanner({ data }: { data: Overview }) {
    徽标打开，逐条列出告警详情，关闭按钮/点遮罩关闭。 */
 function AuditWarningsDialog({
   warnings,
+  snapshotAt,
+  refreshing,
+  onRefresh,
   onClose,
 }: {
   warnings: string[];
+  snapshotAt: string;
+  refreshing: boolean;
+  onRefresh: () => void;
   onClose: () => void;
 }) {
   return createPortal(
@@ -1860,8 +1873,16 @@ function AuditWarningsDialog({
             ))}
           </ul>
         </div>
-        <div className="flex items-center justify-end px-4 pb-4">
-          <button type="button" onClick={onClose} className={`${BTN_GHOST} flex-1 sm:flex-none`}>关闭</button>
+        <div className="flex shrink-0 flex-wrap items-center gap-2 px-4 pb-4">
+          <span className="text-xs text-[var(--dim)]">
+            审计结果来自{snapshotAt ? `快照 ${snapshotAt}` : "当前快照"}；问题已修复时重新审计即可清空残留。
+          </span>
+          <span className="ml-auto flex gap-2">
+            <button type="button" onClick={onRefresh} disabled={refreshing} className={BTN_PRIMARY}>
+              {refreshing ? "重新审计中…" : "重新审计/刷新"}
+            </button>
+            <button type="button" onClick={onClose} className={BTN_GHOST}>关闭</button>
+          </span>
         </div>
       </div>
     </div>,
@@ -2078,9 +2099,12 @@ function OverviewPanel({
       </div>
 
       <SyncBanner data={data} />
-      {auditOpen && data.auditWarnings.length > 0 && (
+      {auditOpen && (
         <AuditWarningsDialog
           warnings={data.auditWarnings}
+          snapshotAt={data.snapshotAt}
+          refreshing={sync.isPending}
+          onRefresh={() => sync.mutate()}
           onClose={() => setAuditOpen(false)}
         />
       )}
@@ -4465,14 +4489,14 @@ function FileDetail({
             role="alertdialog"
             aria-modal="true"
             aria-label="确认退出编辑"
-            className="scroll-thin max-h-[85dvh] w-full max-w-sm overflow-y-auto overscroll-contain rounded-t-lg border border-[var(--border)] bg-[var(--bg)] px-4 py-4 shadow-xl sm:rounded-lg"
+            className="flex max-h-[85dvh] w-full max-w-sm flex-col rounded-t-lg border border-[var(--border)] bg-[var(--bg)] px-4 py-4 shadow-xl sm:rounded-lg"
             onClick={(e) => e.stopPropagation()}
           >
-            <p className="text-base md:text-sm">有未保存修改，确认退出？</p>
-            <p className="mt-1 text-[13px] text-[var(--dim)]">
+            <p className="shrink-0 text-base md:text-sm">有未保存修改，确认退出？</p>
+            <p className="scroll-thin mt-1 min-h-0 flex-1 overflow-y-auto overscroll-contain text-[13px] text-[var(--dim)]">
               退出后本次修改会被丢弃，文件保持原样。
             </p>
-            <div className="mt-4 flex items-center justify-end gap-2">
+            <div className="mt-4 flex shrink-0 items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setConfirmingExit(false)}
@@ -5216,12 +5240,12 @@ function ConfirmDialog({
         role="alertdialog"
         aria-modal="true"
         aria-label={title}
-        className="scroll-thin max-h-[85dvh] w-full max-w-sm overflow-y-auto overscroll-contain rounded-t-lg border border-[var(--border)] bg-[var(--bg)] px-4 py-4 shadow-xl sm:rounded-lg"
+        className="flex max-h-[85dvh] w-full max-w-sm flex-col rounded-t-lg border border-[var(--border)] bg-[var(--bg)] px-4 py-4 shadow-xl sm:rounded-lg"
         onClick={(e) => e.stopPropagation()}
       >
-        <p className="text-base font-medium md:text-sm">{title}</p>
-        <p className="mt-1 break-words text-[13px] text-[var(--dim)]">{body}</p>
-        <div className="mt-4 flex items-center justify-end gap-2">
+        <p className="shrink-0 text-base font-medium md:text-sm">{title}</p>
+        <p className="scroll-thin mt-1 min-h-0 flex-1 overflow-y-auto overscroll-contain break-words text-[13px] text-[var(--dim)]">{body}</p>
+        <div className="mt-4 flex shrink-0 items-center justify-end gap-2">
           <button
             type="button"
             onClick={onCancel}
@@ -6791,10 +6815,10 @@ function RunsPanel({
             role="dialog"
             aria-modal="true"
             aria-label={`任务详情 ${detailSession.kindLabel}`}
-            className="scroll-thin max-h-[85dvh] w-full max-w-lg overflow-y-auto overscroll-contain rounded-t-lg border border-[var(--border)] bg-[var(--bg)] px-4 py-4 shadow-xl sm:rounded-lg"
+            className="flex max-h-[85dvh] w-full max-w-lg flex-col rounded-t-lg border border-[var(--border)] bg-[var(--bg)] shadow-xl sm:rounded-lg"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex shrink-0 flex-wrap items-center gap-2 px-4 pt-4">
               <p className="text-base font-medium md:text-sm">{detailSession.kindLabel}</p>
               <RunStatusChip status={detailSession.status} />
               <span className="text-xs text-[var(--dim)]">共 {detailSession.turns.length} 轮 · 更新 {detailSession.updatedAt}</span>
@@ -6807,7 +6831,7 @@ function RunsPanel({
                 关闭
               </button>
             </div>
-            <div className="mt-3 space-y-3">
+            <div className="scroll-thin mt-3 min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain px-4 pb-4">
               {detailSession.turns.map((turn, i) => (
                 <div key={turn.id} className={`${CARD} px-3 py-3`}>
                   <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--dim)]">

@@ -20,7 +20,10 @@ describe("scroll chaining", () => {
           expect(
             line.includes("max-h-[85dvh]") ||
               line.includes("max-h-[92dvh]") ||
-              line.includes("fixed z-[100]"),
+              line.includes("fixed z-[100]") ||
+              // Dialog internal content area (fixed header/buttons,
+              // scrollbar only inside): min-h-0 flex-1 overflow-y-auto.
+              (line.includes("min-h-0") && line.includes("flex-1") && line.includes("overflow-y-auto")),
           ).toBe(true);
         }
       }
