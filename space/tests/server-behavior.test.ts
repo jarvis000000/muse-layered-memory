@@ -13,9 +13,12 @@ import {
   parseCapturedAtMs,
   parseAuditStateMirror,
   pickWriteQueueLastError,
+  planAuditMirrorCasWrite,
   planAuditMirrorRefresh,
   planRefreshMemory,
   resolveAuditState,
+  resolveRepoDir,
+  snapshotRefusalReport,
   updateCheckClaimHolder,
 } from "../server/src/serverLogic";
 import {
@@ -549,5 +552,84 @@ describe("planAuditMirrorRefresh: latest-row content, caps, notOlder", () => {
         planAuditMirrorRefresh(latest, { ...collected, capturedAt }).action,
       ).toBe("reject");
     }
+  });
+});
+
+describe("resolveRepoDir: canonical TS/Python parity", () => {
+  const home = "/home/owner";
+  test("only ~/ expands, against deployment home", () => {
+    expect(resolveRepoDir(home, "~")).toBe(home);
+    expect(resolveRepoDir(home, "~/workspace/archive")).toBe(
+      "/home/owner/workspace/archive",
+    );
+  });
+  test("~user is relative under home, never expanded", () => {
+    expect(resolveRepoDir(home, "~root/repo")).toBe("/home/owner/~root/repo");
+    expect(resolveRepoDir(home, "~other/workspace/repo")).toBe(
+      "/home/owner/~other/workspace/repo",
+    );
+  });
+  test("absolute passes, relative under home, empty falls back", () => {
+    expect(resolveRepoDir(home, "/srv/repo")).toBe("/srv/repo");
+    expect(resolveRepoDir(home, "workspace/repo")).toBe(
+      "/home/owner/workspace/repo",
+    );
+    for (const bad of ["", null, undefined, 42, {}]) {
+      expect(resolveRepoDir(home, bad)).toBe(
+        "/home/owner/workspace/muse-layered-memory",
+      );
+    }
+  });
+});
+
+describe("planAuditMirrorCasWrite decisions", () => {
+  const mirror = {
+    auditOk: true,
+    auditWarnings: [],
+    auditDegradedReasons: [],
+    capturedAt: "2026-12-28T02:00:00Z",
+  };
+  test("invalid candidate never lands", () => {
+    expect(planAuditMirrorCasWrite("", { ...mirror, capturedAt: "junk" })).toBe(
+      "drop-invalid",
+    );
+    expect(planAuditMirrorCasWrite("", { ...mirror, capturedAt: "" })).toBe(
+      "drop-invalid",
+    );
+  });
+  test("identical is already-stored, newer existing wins", () => {
+    expect(planAuditMirrorCasWrite(JSON.stringify(mirror), mirror)).toBe(
+      "already-stored",
+    );
+    const newer = { ...mirror, capturedAt: "2026-12-28T03:00:00Z" };
+    expect(planAuditMirrorCasWrite(JSON.stringify(newer), mirror)).toBe(
+      "drop-newer-exists",
+    );
+  });
+  test("absent/corrupt/older existing writes (stored:false path heals)", () => {
+    expect(planAuditMirrorCasWrite("", mirror)).toBe("write");
+    expect(planAuditMirrorCasWrite("{broken", mirror)).toBe("write");
+    expect(planAuditMirrorCasWrite("{}", mirror)).toBe("write");
+    const older = { ...mirror, capturedAt: "2026-12-28T01:00:00Z" };
+    expect(planAuditMirrorCasWrite(JSON.stringify(older), mirror)).toBe(
+      "write",
+    );
+  });
+});
+
+describe("snapshotRefusalReport reports the standing snapshot", () => {
+  test("existing values, never the refused collect's", () => {
+    expect(
+      snapshotRefusalReport({
+        capturedAt: "2026-12-28T03:00:00Z",
+        files: [{}, {}, {}],
+      }),
+    ).toEqual({ capturedAt: "2026-12-28T03:00:00Z", totalFiles: 3 });
+  });
+  test("null existing reports empty/0, invents nothing", () => {
+    expect(snapshotRefusalReport(null)).toEqual({
+      capturedAt: "",
+      totalFiles: 0,
+    });
   });
 });

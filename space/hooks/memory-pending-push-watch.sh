@@ -307,7 +307,8 @@ EOF
 # Version guard: a repo whose commit neither matches the deploy
 # stamp nor is proven newer (stamp ancestor of HEAD) never
 # overwrites deployed content (stale clone), and neither does a
-# repo whose commit is unknown while the stamp commit is known
+# repo whose commit is unknown while the stamp commit is known,
+# and never when the stamp exists but is corrupt/unreadable
 # (fail-closed: unproven source, mode-only repair still applies);
 # overwritten files
 # are backed up under memory-tools/backups/self-heal-*.bak first.
@@ -324,24 +325,57 @@ self_heal_scripts() {
 import hashlib, json, os, re, subprocess, sys, tempfile, time
 home = sys.argv[1]
 dry = os.environ.get("DRY") == "1"
+# Stamp acceptance unified with TS/Python repoDir resolution:
+# regular file only, no symlink, <= 64 KiB, JSON object. A stamp
+# that EXISTS but fails acceptance/parsing is corrupt, which is
+# NOT the same as no stamp: corrupt blocks content self-heal
+# (fail-closed — the deployment version is unprovable), while a
+# genuinely absent stamp is a pre-stamp deployment and may heal.
+_stamp_corrupt = False
 def _stamp():
-    path = os.path.expanduser(os.environ.get(
-        "MEMORY_SCHEME_VERSION_FILE") or os.path.join(
-            home, "workspace/memory-tools/scheme-version.json"))
+    global _stamp_corrupt
+    path = os.environ.get("MEMORY_SCHEME_VERSION_FILE") or os.path.join(
+        home, "workspace/memory-tools/scheme-version.json")
+    if path == "~":
+        path = home
+    elif path.startswith("~/"):
+        path = os.path.join(home, path[2:])
+    elif not os.path.isabs(path):
+        path = os.path.join(home, path)
     try:
+        lst = os.lstat(path)
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        _stamp_corrupt = True
+        return {}
+    try:
+        if os.path.islink(path) or lst.st_size > 64 * 1024:
+            raise ValueError("stamp symlink/oversize")
         with open(path, encoding="utf8") as f:
             data = json.load(f)
-        return data if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            raise ValueError("stamp not a JSON object")
+        return data
     except Exception:
+        _stamp_corrupt = True
         return {}
 _stamp_data = _stamp()
-# Repo resolution: $MEMORY_REPO_DIR (expanduser) > stamp repoDir
-# (archive extract dir) > default clone path.
-repo = os.environ.get("MEMORY_REPO_DIR") or _stamp_data.get("repoDir") \
-    or os.path.join(home, "workspace/muse-layered-memory")
-repo = os.path.expanduser(repo)
-if not os.path.isabs(repo):
-    repo = os.path.join(home, repo)
+# Repo resolution: $MEMORY_REPO_DIR > stamp repoDir (archive
+# extract dir) > default clone path. Canonical expansion (TS
+# serverLogic.resolveRepoDir parity): only "~"/"~/" expand,
+# against home; "~user/..." is relative under home, never
+# another user's home; other relative paths resolve under home.
+def _resolve_repo(value):
+    if value == "~":
+        return home
+    if value.startswith("~/"):
+        return os.path.join(home, value[2:])
+    return value if os.path.isabs(value) else os.path.join(home, value)
+_repo_value = os.environ.get("MEMORY_REPO_DIR") or _stamp_data.get("repoDir")
+repo = _resolve_repo(
+    _repo_value if isinstance(_repo_value, str) and _repo_value
+    else os.path.join(home, "workspace/muse-layered-memory"))
 hooks = ["side-chat-memory-daily-cleanup", "memory-architecture-audit",
          "memory-pending-push-watch", "memory-snapshot-daily",
          "memory-repo-update-check"]
@@ -411,6 +445,10 @@ def version_guard_allows():
     broken/absent git). Mode-only 444 repair is always allowed
     by the caller.
     """
+    if _stamp_corrupt:
+        return False, ("deploy stamp exists but is corrupt/"
+                       "unreadable; content self-heal skipped "
+                       "(fail-closed version guard)")
     rc, sc = repo_commit(), stamp_commit()
     if sc and not rc:
         return False, (f"repo commit unknown but deploy stamp "

@@ -66,11 +66,15 @@ describe("audit badge freshness", () => {
     const vStart = actions.indexOf("function validateSnapshotData(");
     const vSegment = actions.slice(vStart, actions.indexOf("async function loadSnapshotRow", vStart));
     expect(vSegment).toContain("if (!isValidCapturedAt(parsed.data.capturedAt))");
-    // writeAuditMirrorCas drops an unorderable mirror outright.
+    // writeAuditMirrorCas delegates the decision to
+    // planAuditMirrorCasWrite (behaviour-tested in
+    // server-behavior.test.ts: drop-invalid / already-stored /
+    // drop-newer-exists / write, incl. stored:false healing);
+    // this pins only that the planner gates the CAS write.
     const mStart = actions.indexOf("async function writeAuditMirrorCas");
     const mSegment = actions.slice(mStart, actions.indexOf("async function setRefreshError", mStart));
-    expect(mSegment).toContain("if (!isValidCapturedAt(mirror.capturedAt)) return;");
-    expect(mSegment.indexOf("isValidCapturedAt")).toBeLessThan(
+    expect(mSegment).toContain('planAuditMirrorCasWrite(prev, mirror) !== "write"');
+    expect(mSegment.indexOf("planAuditMirrorCasWrite")).toBeLessThan(
       mSegment.indexOf("appStateCasSet"),
     );
   });

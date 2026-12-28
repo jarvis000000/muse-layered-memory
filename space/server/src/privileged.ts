@@ -7,7 +7,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { access, lstat, open, readFile, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join, relative, sep } from "node:path";
+import { basename, join, relative, sep } from "node:path";
 import {
   SCRIPT_EXTRA,
   guessSourceName,
@@ -23,6 +23,7 @@ import {
   auditVerdictFromRun,
   isValidCapturedAt,
   parseCapturedAtMs,
+  resolveRepoDir,
 } from "./serverLogic";
 
 // Live, zero-AI READ access to the user's memory files and the memory
@@ -583,10 +584,7 @@ async function resolveAuditRepoDir(home: string): Promise<string> {
       parsed && typeof parsed === "object"
         ? (parsed as Record<string, unknown>).repoDir
         : null;
-    if (typeof repoDir !== "string" || !repoDir) return fallback;
-    if (repoDir === "~") return home;
-    if (repoDir.startsWith("~/")) return join(home, repoDir.slice(2));
-    return isAbsolute(repoDir) ? repoDir : join(home, repoDir);
+    return resolveRepoDir(home, repoDir);
   } catch {
     return fallback;
   }

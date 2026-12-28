@@ -1277,23 +1277,28 @@ def run_audit():
     # residual MEMORY_REPO_DIR must not redirect the audit).
     repo_dir = os.path.join(HOME, "workspace/muse-layered-memory")
     try:
-        with open(os.path.join(
-                HOME, "workspace/memory-tools/scheme-version.json"),
-                encoding="utf8") as f:
-            _stamp = json.load(f)
-        _rd = _stamp.get("repoDir") if isinstance(_stamp, dict) else None
-        if isinstance(_rd, str) and _rd:
-            # "~" means this collector's HOME (--home /
-            # $MEMORY_TOOLS_HOME), not the process $HOME that
-            # expanduser() would use under a home override.
-            if _rd == "~":
-                repo_dir = HOME
-            elif _rd.startswith("~/"):
-                repo_dir = os.path.join(HOME, _rd[2:])
-            else:
-                repo_dir = os.path.expanduser(_rd)
-                if not os.path.isabs(repo_dir):
-                    repo_dir = os.path.join(HOME, repo_dir)
+        # Stamp acceptance + repoDir resolution are unified with
+        # the TS privileged channel (serverLogic.resolveRepoDir):
+        # regular file only, no symlink, <= 64 KiB, JSON object;
+        # only "~"/"~/" expand, against this collector's HOME
+        # (--home / $MEMORY_TOOLS_HOME) — "~user/..." is a plain
+        # relative path under HOME, never another user's home.
+        _stamp_path = os.path.join(
+            HOME, "workspace/memory-tools/scheme-version.json")
+        _lst = os.lstat(_stamp_path)
+        if not os.path.islink(_stamp_path) and _lst.st_size <= 64 * 1024:
+            with open(_stamp_path, encoding="utf8") as f:
+                _stamp = json.load(f)
+            _rd = _stamp.get("repoDir") if isinstance(_stamp, dict) else None
+            if isinstance(_rd, str) and _rd:
+                if _rd == "~":
+                    repo_dir = HOME
+                elif _rd.startswith("~/"):
+                    repo_dir = os.path.join(HOME, _rd[2:])
+                elif os.path.isabs(_rd):
+                    repo_dir = _rd
+                else:
+                    repo_dir = os.path.join(HOME, _rd)
     except Exception:
         pass
     env = dict(os.environ, HOME=HOME, MEMORY_TOOLS_HOME=HOME,

@@ -29,9 +29,11 @@ import {
   parseAuditStateMirror,
   parseCapturedAtMs,
   pickWriteQueueLastError,
+  planAuditMirrorCasWrite,
   planAuditMirrorRefresh,
   planRefreshMemory,
   resolveAuditState,
+  snapshotRefusalReport,
   updateCheckClaimHolder,
 } from "./serverLogic";
 
@@ -979,19 +981,13 @@ async function writeAuditMirrorCas<T extends { capturedAt: string }>(
   // be ordered against the existing mirror, so it must never land
   // — without this, `existingMs > newMs` is false for NaN and a
   // garbage mirror silently overwrites a newer valid one.
-  if (!isValidCapturedAt(mirror.capturedAt)) return;
   const value = JSON.stringify(mirror);
   for (let attempt = 0; attempt < 3; attempt++) {
     const prev = await appStateGet(ctx, "audit_state");
-    if (prev === value) return;
-    const existing = parseAuditStateMirror(prev);
-    if (existing) {
-      const existingMs = parseCapturedAtMs(existing.capturedAt);
-      const newMs = parseCapturedAtMs(mirror.capturedAt);
-      if (Number.isFinite(existingMs) && Number.isFinite(newMs) && existingMs > newMs) {
-        return; // newer mirror stands
-      }
-    }
+    // Decision in serverLogic.planAuditMirrorCasWrite (behaviour-
+    // tested): drop-invalid / already-stored / drop-newer-exists
+    // all stop here; only "write" reaches the CAS.
+    if (planAuditMirrorCasWrite(prev, mirror) !== "write") return;
     if (await appStateCasSet(ctx, "audit_state", prev, value)) return;
   }
 }
@@ -1984,7 +1980,15 @@ async function startSnapshotRefresh(ctx: Ctx, reason: string, force = false) {
 async function storeSnapshot(
   ctx: Ctx,
   parsed: Snapshot,
-): Promise<{ summary: string; prunedWhitelist: number; stored: boolean }> {
+): Promise<{
+  summary: string;
+  prunedWhitelist: number;
+  stored: boolean;
+  /** The snapshot that stands when stored=false (refused rollback):
+   * callers report THESE, never the refused collect's values. */
+  existingCapturedAt: string;
+  existingTotalFiles: number;
+}> {
   // Defence in depth: both callers validate first, but a snapshot
   // whose capturedAt cannot be ordered must never be stored.
   if (!isValidCapturedAt(parsed.capturedAt)) {
@@ -2014,10 +2018,13 @@ async function storeSnapshot(
     // unparseable stored value heals. Skipping leaves snapshot,
     // mirror, version and whitelist untouched.
     if (row?.snapshot && isOlderCapturedAt(parsed.capturedAt, row.snapshot.capturedAt)) {
+      const refusal = snapshotRefusalReport(row.snapshot);
       return {
         summary: `快照采集于 ${fmtCapturedAt(parsed.capturedAt)}（Asia/Shanghai），旧于已存快照 ${fmtCapturedAt(row.snapshot.capturedAt)}（Asia/Shanghai），未回退导入。`,
         prunedWhitelist: 0,
         stored: false,
+        existingCapturedAt: refusal.capturedAt,
+        existingTotalFiles: refusal.totalFiles,
       };
     }
     await applyPendingWriteOpsToSnapshot(ctx, parsed);
@@ -2047,7 +2054,13 @@ async function storeSnapshot(
   });
   await setRefreshError(ctx, "");
   await enqueuePendingMirror(ctx);
-  return { summary, prunedWhitelist: prune.pruned, stored: true };
+  return {
+    summary,
+    prunedWhitelist: prune.pruned,
+    stored: true,
+    existingCapturedAt: parsed.capturedAt,
+    existingTotalFiles: parsed.files.length,
+  };
 }
 
 /**
@@ -2209,18 +2222,22 @@ async function importCollectedSnapshot(
       return fail(`脚本采集快照校验失败，已拒绝导入：${validated.error}`);
     }
     const dropped = validated.dropped + (result.droppedEntries ?? 0);
-    const { summary, stored: storedSnapshot } = await storeSnapshot(
-      ctx,
-      validated.snapshot,
-    );
+    const {
+      summary,
+      stored: storedSnapshot,
+      existingCapturedAt,
+      existingTotalFiles,
+    } = await storeSnapshot(ctx, validated.snapshot);
     if (!storedSnapshot) {
       // A newer snapshot landed while this import was in flight;
-      // storeSnapshot refused the rollback. Report unchanged (the
-      // newest stored snapshot stands), never a landed import.
+      // storeSnapshot refused the rollback. Report unchanged with
+      // the STANDING snapshot's capturedAt/file count (from the
+      // freshest row storeSnapshot judged against), never the
+      // refused collect's time or the import-start read.
       return {
         ok: true, unchanged: true, upToDate: false, changedFiles: 0,
-        totalFiles: stored?.files.length ?? validated.snapshot.files.length,
-        capturedAt: result.capturedAt, summary, error: "",
+        totalFiles: existingTotalFiles,
+        capturedAt: existingCapturedAt, summary, error: "",
       };
     }
     return {

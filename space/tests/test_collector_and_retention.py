@@ -377,6 +377,27 @@ class CollectorTest(unittest.TestCase):
         self.assertIs(ok, True, output)
 
 
+    def test_run_audit_symlink_stamp_falls_back_default(self):
+        # Unified stamp acceptance: symlink stamp never followed;
+        # audit runs against the default clone path.
+        tools = self.home / "workspace/memory-tools"
+        tools.mkdir(parents=True, exist_ok=True)
+        real = tools / "real-stamp.json"
+        real.write_text(json.dumps({
+            "version": 1, "commit": "a" * 40,
+            "repoDir": "~/workspace/muse-layered-memory-aaaaaaaaaaaa"}))
+        (tools / "scheme-version.json").symlink_to(real)
+        (tools / "memory_audit.py").write_text(
+            "import os, sys\n"
+            f"home = {str(self.home)!r}\n"
+            "ok = (sys.argv[1:] == ['--home', home, '--repo',\n"
+            "       home + '/workspace/muse-layered-memory'])\n"
+            "print('OK: fallback' if ok else 'wrong repo ' + repr(sys.argv))\n"
+            "sys.exit(0 if ok else 3)\n")
+        ok, output, _w, _d = collector.run_audit()
+        self.assertIs(ok, True, output)
+
+
 class RetentionTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

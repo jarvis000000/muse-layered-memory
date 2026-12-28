@@ -1929,22 +1929,26 @@ class Applier:
         # Archive deployments record repoDir in the deploy stamp.
         repo_dir = self.home / "workspace/muse-layered-memory"
         try:
-            _stamp = json.loads((self.home / "workspace/memory-tools"
-                                 / "scheme-version.json").read_text(
-                                     encoding="utf8"))
-            _rd = _stamp.get("repoDir") if isinstance(_stamp, dict) else None
-            if isinstance(_rd, str) and _rd:
-                # "~" means this applier's home (--home /
-                # $MEMORY_TOOLS_HOME), not the process $HOME that
-                # expanduser() would use under a home override.
-                if _rd == "~":
-                    repo_dir = self.home
-                elif _rd.startswith("~/"):
-                    repo_dir = self.home / _rd[2:]
-                else:
-                    repo_dir = Path(_rd).expanduser()
-                    if not repo_dir.is_absolute():
-                        repo_dir = self.home / repo_dir
+            # Stamp acceptance + repoDir resolution unified with
+            # the TS privileged channel (serverLogic.resolveRepoDir):
+            # regular file only, no symlink, <= 64 KiB, JSON object;
+            # only "~"/"~/" expand, against this applier's home —
+            # "~user/..." is relative under home, never expanded.
+            _stamp_path = (self.home / "workspace/memory-tools"
+                           / "scheme-version.json")
+            _lst = _stamp_path.lstat()
+            if not _stamp_path.is_symlink() and _lst.st_size <= 64 * 1024:
+                _stamp = json.loads(_stamp_path.read_text(encoding="utf8"))
+                _rd = _stamp.get("repoDir") if isinstance(_stamp, dict) else None
+                if isinstance(_rd, str) and _rd:
+                    if _rd == "~":
+                        repo_dir = self.home
+                    elif _rd.startswith("~/"):
+                        repo_dir = self.home / _rd[2:]
+                    elif Path(_rd).is_absolute():
+                        repo_dir = Path(_rd)
+                    else:
+                        repo_dir = self.home / _rd
         except (ValueError, OSError):
             pass
         env = dict(os.environ, HOME=str(self.home),

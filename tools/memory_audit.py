@@ -555,20 +555,29 @@ def audit(home, repo_dir, now=None):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--home", default=os.environ.get("MEMORY_TOOLS_HOME", ""))
-    ap.add_argument("--repo", default=os.environ.get("MEMORY_REPO_DIR", ""))
+    ap.add_argument(
+        "--repo", default=os.environ.get("MEMORY_REPO_DIR", ""),
+        help="repo source dir for deployed-vs-repo hash checks; "
+             "relative paths (and ~/...) resolve under --home, "
+             "NOT the current working directory; ~user is not "
+             "expanded. Default: stamp repoDir, else "
+             "<home>/workspace/muse-layered-memory")
     args = ap.parse_args(argv)
     home = Path(args.home).expanduser() if args.home else Path.home()
 
     def expand_under_home(value):
-        # "~" in a repo path means the deployment home resolved
-        # above (--home / $MEMORY_TOOLS_HOME), not the process
-        # $HOME: with a home override, expanduser() would point
-        # repoDir at the real home's archive, not this home's.
+        # Canonical repo-path resolution, identical in TS
+        # (serverLogic.resolveRepoDir) and Python: "~" means the
+        # deployment home resolved above (--home /
+        # $MEMORY_TOOLS_HOME), not the process $HOME; "~user/..."
+        # is NOT expanded (plain relative path under home, so a
+        # stamp/flag cannot redirect at another user's home);
+        # other relative paths resolve under home, never the CWD.
         if value == "~":
             return home
         if value.startswith("~/"):
             return home / value[2:]
-        path = Path(value).expanduser()  # ~user form
+        path = Path(value)
         return path if path.is_absolute() else home / path
 
     if args.repo:
@@ -580,12 +589,17 @@ def main(argv=None):
         # archive source, and degrade forever.
         repo = home / "workspace" / "muse-layered-memory"
         try:
-            stamp = json.loads((home / "workspace/memory-tools"
-                                / "scheme-version.json").read_text(
-                                    encoding="utf8"))
-            repo_dir = stamp.get("repoDir") if isinstance(stamp, dict) else None
-            if isinstance(repo_dir, str) and repo_dir:
-                repo = expand_under_home(repo_dir)
+            # Stamp acceptance unified with TS: regular file only,
+            # no symlink, <= 64 KiB, JSON object; anything else is
+            # no stamp (default clone path), never followed.
+            stamp_path = (home / "workspace/memory-tools"
+                          / "scheme-version.json")
+            lst = stamp_path.lstat()
+            if not stamp_path.is_symlink() and lst.st_size <= 64 * 1024:
+                stamp = json.loads(stamp_path.read_text(encoding="utf8"))
+                repo_dir = stamp.get("repoDir") if isinstance(stamp, dict) else None
+                if isinstance(repo_dir, str) and repo_dir:
+                    repo = expand_under_home(repo_dir)
         except (ValueError, OSError):
             pass
     warnings, notes = audit(home, repo)

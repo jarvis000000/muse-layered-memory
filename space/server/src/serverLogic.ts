@@ -520,3 +520,72 @@ export function planAuditMirrorRefresh<
   } as TSnapshot;
   return { action: "apply", mirror, merged };
 }
+
+/**
+ * Canonical repoDir resolution, identical in TS and Python
+ * (collector / apply / memory_audit / self-heal hook): only "~"
+ * and "~/" expand, against the resolved deployment home — never
+ * the process $HOME, and "~user/..." is NOT expanded (it is a
+ * plain relative path under home, so a stamp cannot redirect the
+ * audit at another user's home). Absolute paths pass through;
+ * other relative paths resolve under home. A missing/empty/
+ * non-string repoDir falls back to the default clone path.
+ * Stamp-file acceptance is likewise unified: regular file only,
+ * no symlink, <= 64 KiB, JSON object — anything else is treated
+ * as no stamp (fallback), never followed.
+ */
+export function resolveRepoDir(home: string, repoDir: unknown): string {
+  const fallback = `${home}/workspace/muse-layered-memory`;
+  if (typeof repoDir !== "string" || !repoDir) return fallback;
+  if (repoDir === "~") return home;
+  if (repoDir.startsWith("~/")) return `${home}/${repoDir.slice(2)}`;
+  return repoDir.startsWith("/") ? repoDir : `${home}/${repoDir}`;
+}
+
+export type AuditMirrorCasPlan =
+  | "drop-invalid"
+  | "already-stored"
+  | "drop-newer-exists"
+  | "write";
+
+/**
+ * Decision half of writeAuditMirrorCas (actions.ts runs the CAS
+ * loop): an unorderable candidate never lands, an identical value
+ * is a no-op, a strictly newer existing mirror wins, anything
+ * else (absent/corrupt/older existing) writes.
+ */
+export function planAuditMirrorCasWrite(
+  prevRaw: string,
+  mirror: { capturedAt: string },
+): AuditMirrorCasPlan {
+  if (!isValidCapturedAt(mirror.capturedAt)) return "drop-invalid";
+  if (prevRaw === JSON.stringify(mirror)) return "already-stored";
+  const existing = parseAuditStateMirror(prevRaw);
+  if (existing) {
+    const existingMs = parseCapturedAtMs(existing.capturedAt);
+    const newMs = parseCapturedAtMs(mirror.capturedAt);
+    if (
+      Number.isFinite(existingMs) &&
+      Number.isFinite(newMs) &&
+      existingMs > newMs
+    ) {
+      return "drop-newer-exists";
+    }
+  }
+  return "write";
+}
+
+/**
+ * Response fields when storeSnapshot refuses a rollback: report
+ * the snapshot that actually stands (its capturedAt and file
+ * count), never the refused collect's. A null existing (refusal
+ * raced a delete) reports empty/0 rather than inventing values
+ * from the refused candidate.
+ */
+export function snapshotRefusalReport(
+  existing: { capturedAt: string; files: unknown[] } | null,
+): { capturedAt: string; totalFiles: number } {
+  return existing
+    ? { capturedAt: existing.capturedAt, totalFiles: existing.files.length }
+    : { capturedAt: "", totalFiles: 0 };
+}

@@ -104,6 +104,68 @@ class AuditHealthTest(unittest.TestCase):
         self.assertEqual(rc, 0, out.getvalue())
         self.assertIn("deployment health checks pass", out.getvalue())
 
+    def _matching_repo(self, repo):
+        for deployed_rel, repo_rel in audit_mod.DEPLOYED_PAIRS:
+            src = repo / repo_rel
+            src.parent.mkdir(parents=True, exist_ok=True)
+            src.write_text((self.home / deployed_rel).read_text())
+
+    def test_repo_relative_resolves_under_home_not_cwd(self):
+        # --repo relative path baseline is --home, never CWD:
+        # run from an unrelated cwd, repo under home still found.
+        import os
+        from unittest import mock
+        self._matching_repo(self.home / "workspace/rel-repo")
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {}):
+            os.environ.pop("MEMORY_REPO_DIR", None)
+            os.environ.pop("MEMORY_TOOLS_HOME", None)
+            cwd = os.getcwd()
+            os.chdir("/")
+            try:
+                with contextlib.redirect_stdout(out):
+                    rc = audit_mod.main(
+                        ["--home", str(self.home),
+                         "--repo", "workspace/rel-repo"])
+            finally:
+                os.chdir(cwd)
+        self.assertEqual(rc, 0, out.getvalue())
+
+    def test_stamp_symlink_and_tilde_user_not_followed(self):
+        # Unified stamp acceptance: symlink stamp is no stamp
+        # (fallback clone absent -> degraded), and repoDir
+        # "~root/..." is relative under home, never expanded.
+        import os
+        from unittest import mock
+        self._matching_repo(
+            self.home / "workspace/muse-layered-memory-aaaaaaaaaaaa")
+        tools = self.home / "workspace/memory-tools"
+        real = tools / "real-stamp.json"
+        real.write_text(json.dumps({
+            "version": 1, "commit": "a" * 40,
+            "repoDir": "~/workspace/muse-layered-memory-aaaaaaaaaaaa"}))
+        (tools / "scheme-version.json").symlink_to(real)
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {}):
+            os.environ.pop("MEMORY_REPO_DIR", None)
+            os.environ.pop("MEMORY_TOOLS_HOME", None)
+            with contextlib.redirect_stdout(out):
+                rc = audit_mod.main(["--home", str(self.home)])
+        self.assertEqual(rc, 2, out.getvalue())  # degraded, not pass
+        # ~user repoDir: relative under home (absent -> degraded),
+        # even though a matching repo exists at the ~/ path.
+        (tools / "scheme-version.json").unlink()
+        (tools / "scheme-version.json").write_text(json.dumps({
+            "version": 1, "commit": "a" * 40,
+            "repoDir": "~root/workspace/muse-layered-memory-aaaaaaaaaaaa"}))
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {}):
+            os.environ.pop("MEMORY_REPO_DIR", None)
+            os.environ.pop("MEMORY_TOOLS_HOME", None)
+            with contextlib.redirect_stdout(out):
+                rc = audit_mod.main(["--home", str(self.home)])
+        self.assertEqual(rc, 2, out.getvalue())
+
     def test_writable_deployed_script_warns_444(self):
         # 444 is the hard seal against stale-snapshot bulk
         # write-back: any writable deployed hook/tool script

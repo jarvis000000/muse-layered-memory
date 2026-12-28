@@ -620,14 +620,87 @@ class PendingPushChangeTest(HookShellTest):
         self.assertEqual(tool.read_text(), "tool\n")
         self.assertEqual(tool.stat().st_mode & 0o777, 0o444)
         self.assertEqual(self.events("wake"), [])
-        # Source pin: the canonical-absent mode-only branch itself
-        # is wrapped per file (a chmod failure there is not
-        # injectable as root, so pin the structure).
-        hook = (HOOKS / "memory-pending-push-watch.sh") \
-            .read_text(encoding="utf8")
-        branch = hook.split("# No clone: content unverifiable")[1]
-        self.assertIn("try:", branch.split("continue")[0])
-        self.assertIn("except Exception", branch.split("continue")[0])
+
+    def test_self_heal_mode_only_non_oserror_isolated_early(self):
+        # The FIRST pair (memory_audit.py, canonical absent ->
+        # mode-only branch) raises a non-OSError from chmod;
+        # later pairs must still heal. Injected by exec'ing the
+        # hook's embedded self-heal python with os.chmod patched
+        # (root ignores real chmod failures, so shell-level
+        # injection cannot reach this branch).
+        import contextlib
+        import io
+        tools = self.home / "workspace/memory-tools"
+        first = tools / "memory_audit.py"
+        first.write_text("tool\n"); first.chmod(0o660)
+        scripts = self.home / "hooks/scripts"; scripts.mkdir(parents=True)
+        later = scripts / "memory-snapshot-daily.sh"
+        later.write_text("hook\n"); later.chmod(0o660)
+        hook = (HOOKS / "memory-pending-push-watch.sh").read_text(
+            encoding="utf8")
+        start = hook.index("self_heal_scripts()")
+        code = hook[hook.index("\n", hook.index("<<'PYEOF'", start)) + 1:]
+        code = code[:code.index("\nPYEOF")]
+        real_chmod = os.chmod
+        def boom(path, mode, *a, **kw):
+            if str(path).endswith("memory_audit.py"):
+                raise RuntimeError("injected chmod failure")
+            return real_chmod(path, mode, *a, **kw)
+        out = io.StringIO()
+        argv = ["self-heal", str(self.home)]
+        with mock.patch.object(os, "chmod", boom), \
+                mock.patch.object(os, "environ",
+                                  {**os.environ, "DRY": "0"}), \
+                mock.patch("sys.argv", argv), \
+                contextlib.redirect_stdout(out):
+            exec(compile(code, "self-heal", "exec"), {"__name__": "__main__"})
+        result = json.loads(out.getvalue())
+        self.assertTrue(any("memory_audit.py" in e
+                            and "injected" in e
+                            for e in result["errors"]), result)
+        self.assertIn("hooks/scripts/memory-snapshot-daily.sh",
+                      result["healed"])
+        self.assertEqual(later.stat().st_mode & 0o777, 0o444)
+        self.assertEqual(first.stat().st_mode & 0o777, 0o660)
+
+    def test_self_heal_corrupt_stamp_blocks_missing_stamp_allows(self):
+        # Stamp exists but corrupt + repo commit unknown: content
+        # overwrite refused (fail-closed), mode still healed.
+        # Stamp genuinely absent (pre-stamp) + unknown repo:
+        # overwrite allowed, as before.
+        repo = self.home / "workspace/custom-repo"
+        (repo / "space/hooks").mkdir(parents=True)
+        (repo / "space/hooks/memory-snapshot-daily.sh") \
+            .write_text("repo\n")
+        tools = self.home / "workspace/memory-tools"
+        stamp = tools / "scheme-version.json"
+        scripts = self.home / "hooks/scripts"; scripts.mkdir(parents=True)
+        deployed = scripts / "memory-snapshot-daily.sh"
+        env = {"MEMORY_REPO_DIR": str(repo)}
+        for corrupt in ("{broken json", "[1,2]", "x" * 70000):
+            stamp.write_text(corrupt)
+            deployed.write_text("deployed\n"); deployed.chmod(0o660)
+            self.run_hook("memory-pending-push-watch", **env)
+            self.assertEqual(deployed.read_text(), "deployed\n", corrupt[:20])
+            self.assertEqual(deployed.stat().st_mode & 0o777, 0o444)
+            payload = self.last_payload("log", "self-heal")
+            self.assertTrue(any("corrupt" in e
+                                for e in payload["errors"]), payload)
+        # Symlink stamp: not followed, treated corrupt.
+        stamp.unlink()
+        real = tools / "real-stamp.json"
+        real.write_text(json.dumps({"version": 1, "commit": "a" * 40}))
+        stamp.symlink_to(real)
+        deployed.write_text("deployed\n"); deployed.chmod(0o660)
+        self.run_hook("memory-pending-push-watch", **env)
+        self.assertEqual(deployed.read_text(), "deployed\n")
+        # Missing stamp: pre-stamp deployment heals content.
+        stamp.unlink(); real.unlink()
+        deployed.write_text("deployed\n"); deployed.chmod(0o660)
+        self.run_hook("memory-pending-push-watch", **env)
+        self.assertEqual(deployed.read_text(), "repo\n")
+        self.assertEqual(deployed.stat().st_mode & 0o777, 0o444)
+        self.assertEqual(self.events("wake"), [])
 
     def test_fingerprint_covers_docs_and_backups(self):
         # Fingerprint scope = collector inventory, not just
