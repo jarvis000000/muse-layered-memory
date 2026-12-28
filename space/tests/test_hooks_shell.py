@@ -402,6 +402,35 @@ class PendingPushChangeTest(HookShellTest):
         self.assertEqual(len(json.loads(snap.read_text())["files"]), 9)
         self.assertEqual(self.events("wake"), [])
 
+    def test_self_heals_drifted_deployed_scripts(self):
+        # Old snapshot content bulk-written over a deployed script
+        # at mode 660 (444 bypassed via shell) is repaired
+        # repo->deployed + chmod 444 within one poll, no AI wake.
+        repo_hooks = (self.home
+                      / "workspace/muse-layered-memory/space/hooks")
+        repo_hooks.mkdir(parents=True)
+        (repo_hooks / "memory-snapshot-daily.sh").write_text("new\n")
+        scripts = self.home / "hooks/scripts"
+        scripts.mkdir(parents=True)
+        deployed = scripts / "memory-snapshot-daily.sh"
+        deployed.write_text("old stale\n")
+        deployed.chmod(0o660)
+        variant = scripts / "memory-snapshot-daily-2.sh"
+        variant.write_text("old stale\n")
+        variant.chmod(0o660)
+        self.run_hook("memory-pending-push-watch")
+        self.assertEqual(deployed.read_text(), "new\n")
+        self.assertEqual(deployed.stat().st_mode & 0o777, 0o444)
+        self.assertEqual(variant.read_text(), "new\n")
+        self.assertEqual(variant.stat().st_mode & 0o777, 0o444)
+        self.assertEqual(self.events("wake"), [])
+        payload = self.last_payload("log", "self-healed")
+        self.assertIn("hooks/scripts/memory-snapshot-daily.sh",
+                      payload["healed"])
+        # Clean deployment: next poll heals nothing, stays silent.
+        self.run_hook("memory-pending-push-watch")
+        self.assertEqual(self.events("wake"), [])
+
     def test_fingerprint_covers_docs_and_backups(self):
         # Fingerprint scope = collector inventory, not just
         # L0+memory: a docs change (real collector importable via

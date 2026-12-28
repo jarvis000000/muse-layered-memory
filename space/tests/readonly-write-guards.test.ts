@@ -167,6 +167,26 @@ describe("actions.ts wiring (source pins)", () => {
     // getWriteQueueBatch never hands readonly ops to the agent.
     expect(ACTIONS).toContain("cancelReadonlyWriteOps(ctx, flushingRows)");
     expect(ACTIONS).toContain("本批操作全部指向只读脚本/工具文件，已取消");
+    // Stock readonly ops are purged on space open and on sync,
+    // not only at flush time.
+    expect(ACTIONS).toContain("async function purgeReadonlyWriteOps(");
+    const overview = ACTIONS.slice(
+      ACTIONS.indexOf("async function loadOverview("),
+      ACTIONS.indexOf("async function loadOverview(") + 1200,
+    );
+    expect(overview).toContain("await purgeReadonlyWriteOps(ctx);");
+    expect(overview.indexOf("purgeReadonlyWriteOps")).toBeLessThan(
+      overview.indexOf("maybeFlushStrandedWriteQueue"),
+    );
+    const refresh = ACTIONS.slice(ACTIONS.indexOf("refreshMemory: defineAction("));
+    expect(refresh).toContain("await purgeReadonlyWriteOps(ctx);");
+    expect(refresh.indexOf("purgeReadonlyWriteOps")).toBeLessThan(
+      refresh.indexOf("maybeFlushStrandedWriteQueue"),
+    );
+    // Dispatch prompt shell red line: no chmod/cp/mv/redirect over
+    // deployed scripts; drift is the self-heal hook's job.
+    expect(ACTIONS).toContain("【shell 红线】禁止用 shell 对部署脚本做任何写操作");
+    expect(ACTIONS).toContain("pending-push 钩子每分钟纯脚本自愈");
   });
 
   test("2. dispatch prompt: readonly never fallback, permission L0-only", () => {

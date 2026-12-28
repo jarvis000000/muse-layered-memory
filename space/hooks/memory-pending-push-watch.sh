@@ -46,6 +46,10 @@ done
 # already-collected file. The hourly snapshot hook is the backstop
 # collect. First run only baselines. Collect failure retries next
 # minute and wakes at most once per day.
+# Deployed-script self-heal: every minute, deployed hook/tool
+# scripts drifting from the repo source (content or 444 mode) are
+# repaired repo->deployed pure-script, no AI wake (see
+# self_heal_scripts below).
 
 MIRROR="$HOME/workspace/memory-tools/pending-push.json"
 STATE_DIR="${HATCH_HOOK_STATE_DIR:-$HOME/hooks/state/memory-pending-push-watch}"
@@ -290,6 +294,106 @@ EOF
   return 0
 }
 
+# Deployed-script self-heal (zero AI, every minute): a dispatched
+# agent with shell access can chmod 660 and bulk-rewrite old
+# snapshot script contents over the deployment despite the 444
+# seal (observed repeatedly, same-second batch). Prompt wording
+# alone cannot stop that, so this hook repairs it within a
+# minute: any deployed hook/tool script (incl. "-2" registration
+# copies and ts-spaces fallback copies, when present) that differs
+# from the repo source ($MEMORY_REPO_DIR, default
+# ~/workspace/muse-layered-memory) is atomically replaced
+# repo->deployed and chmod 444; mode-only drift is chmod 444.
+# With no repo clone, content cannot be verified, but mode drift
+# is still healed to 444. Never wakes AI; failures only log and
+# retry next minute. Atomic rename (not in-place copy) so
+# replacing this very hook script mid-run cannot corrupt the
+# running bash (it keeps reading the old inode).
+self_heal_scripts() {
+  local result healed
+  result="$(DRY="$DRY" python3 - "$HOME" <<'PYEOF' 2>/dev/null || echo '{"healed":[],"errors":["self-heal crashed"]}'
+import hashlib, json, os, sys, tempfile
+home = sys.argv[1]
+dry = os.environ.get("DRY") == "1"
+repo = os.environ.get("MEMORY_REPO_DIR") or os.path.join(
+    home, "workspace/muse-layered-memory")
+hooks = ["side-chat-memory-daily-cleanup", "memory-architecture-audit",
+         "memory-pending-push-watch", "memory-snapshot-daily",
+         "memory-repo-update-check"]
+pairs = [
+    ("workspace/memory-tools/memory_audit.py", "tools/memory_audit.py"),
+    ("workspace/memory-tools/apply_write_queue.py",
+     "space/tools/apply_write_queue.py"),
+    ("workspace/memory-tools/collect_memory_snapshot.py",
+     "space/tools/collect_memory_snapshot.py"),
+    ("workspace/memory-tools/backup_retention.py",
+     "space/tools/backup_retention.py"),
+    ("workspace/memory-tools/find_duplicates.py",
+     "tools/find_duplicates.py"),
+    ("workspace/memory-tools/check_update.py", "tools/check_update.py"),
+    ("workspace/memory-tools/evidence_log.py", "tools/evidence_log.py"),
+] + [(f"hooks/scripts/{h}.sh", f"space/hooks/{h}.sh") for h in hooks] \
+  + [(f"hooks/scripts/{h}-2.sh", f"space/hooks/{h}.sh") for h in hooks] \
+  + [(f"workspace/ts-spaces/memory-manager/tools/{n}.py",
+      f"space/tools/{n}.py")
+     for n in ("collect_memory_snapshot", "backup_retention",
+               "apply_write_queue")]
+healed, errors = [], []
+def digest(p):
+    with open(p, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+for rel, repo_rel in pairs:
+    deployed = os.path.join(home, rel)
+    if not os.path.isfile(deployed) or os.path.islink(deployed):
+        continue
+    canonical = os.path.join(repo, repo_rel)
+    try:
+        mode = os.stat(deployed).st_mode & 0o777
+        differs = (os.path.isfile(canonical)
+                   and os.path.realpath(deployed)
+                   != os.path.realpath(canonical)
+                   and digest(deployed) != digest(canonical))
+        if not differs and mode == 0o444:
+            continue
+        if dry:
+            healed.append(rel)
+            continue
+        if differs:
+            with open(canonical, "rb") as f:
+                data = f.read()
+            fd, tmp = tempfile.mkstemp(
+                dir=os.path.dirname(deployed),
+                prefix=".self-heal-", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+                os.chmod(tmp, 0o444)
+                os.replace(tmp, deployed)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        else:
+            os.chmod(deployed, 0o444)
+        healed.append(rel)
+    except OSError as e:
+        errors.append(f"{rel}: {e}")
+print(json.dumps({"healed": healed, "errors": errors}))
+PYEOF
+)"
+  healed="$(printf '%s' "$result" | jq -r '.healed | length' 2>/dev/null || echo 0)"
+  case "$healed" in ''|*[!0-9]*) healed=0 ;; esac
+  if [ "$healed" -gt 0 ]; then
+    log "deployed scripts self-healed repo->deployed" "$result" || true
+  elif printf '%s' "$result" | jq -e '.errors | length > 0' >/dev/null 2>&1; then
+    log "deployed script self-heal failed (retry next minute)" "$result" || true
+  fi
+  return 0
+}
+
+self_heal_scripts
 check_memory_changes
 
 if [ ! -f "$MIRROR" ]; then

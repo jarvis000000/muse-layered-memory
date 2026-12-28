@@ -229,7 +229,13 @@ deployed/snapshot version. Deployed hook/tool scripts are `chmod 444`
 read-only (hooks run via platform bash, tools via `python3 <path>` —
 no execute bit needed); sync order is chmod 644 → copy repo source →
 chmod 444, audit/bootstrap verify mode 444, and a 444/permission error
-on a script is never worked around by chmodding it writable.
+on a script is never worked around by chmodding it writable. Shell
+writes to deployed scripts (chmod/cp/mv/rm/redirect) are equally
+forbidden; drift is repaired by the pending-push hook's per-minute
+pure-script self-heal (repo->deployed atomic sync + chmod 444, mode
+heal even without a clone, no AI wake) — never hand-fix scripts.
+Stock readonly write-queue ops are purged (terminal cancel) on space
+open and on sync, not only at flush.
 
 ### 3. Guard files and standing rules
 
