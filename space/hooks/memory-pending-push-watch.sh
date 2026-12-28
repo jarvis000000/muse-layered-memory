@@ -322,7 +322,7 @@ EOF
 self_heal_scripts() {
   local result healed
   result="$(DRY="$DRY" python3 - "$HOME" <<'PYEOF' 2>/dev/null || echo '{"healed":[],"errors":["self-heal crashed"],"skipped":[]}'
-import hashlib, json, os, re, subprocess, sys, tempfile, time
+import hashlib, json, os, re, stat, subprocess, sys, tempfile, time
 home = sys.argv[1]
 dry = os.environ.get("DRY") == "1"
 # Stamp acceptance unified with TS/Python repoDir resolution:
@@ -350,8 +350,11 @@ def _stamp():
         _stamp_corrupt = True
         return {}
     try:
-        if os.path.islink(path) or lst.st_size > 64 * 1024:
-            raise ValueError("stamp symlink/oversize")
+        # S_ISREG on the lstat: symlink/FIFO/directory/socket
+        # stamps are corrupt and must never be open()ed (a FIFO
+        # open would block the minute poll forever).
+        if not stat.S_ISREG(lst.st_mode) or lst.st_size > 64 * 1024:
+            raise ValueError("stamp non-regular/oversize")
         with open(path, encoding="utf8") as f:
             data = json.load(f)
         if not isinstance(data, dict):

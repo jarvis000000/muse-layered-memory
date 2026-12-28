@@ -67,6 +67,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -549,6 +550,22 @@ def audit(home, repo_dir, now=None):
                     "boolean enabled)")
         except (ValueError, OSError) as e:
             warnings.append(f"evidence-card.json unparseable: {e}")
+    praise_file = tools_dir / "praise-memory.json"
+    if not praise_file.is_file():
+        notes.append("praise-memory.json absent (praise memory off "
+                     "by default; not a warning)")
+    else:
+        try:
+            praise = json.loads(praise_file.read_text(encoding="utf8"))
+            if not isinstance(praise, dict) \
+                    or praise.get("version") != 1 \
+                    or isinstance(praise.get("version"), bool) \
+                    or not isinstance(praise.get("enabled"), bool):
+                warnings.append(
+                    "praise-memory.json invalid (need version=1 and "
+                    "boolean enabled)")
+        except (ValueError, OSError) as e:
+            warnings.append(f"praise-memory.json unparseable: {e}")
     return warnings, notes
 
 
@@ -595,7 +612,9 @@ def main(argv=None):
             stamp_path = (home / "workspace/memory-tools"
                           / "scheme-version.json")
             lst = stamp_path.lstat()
-            if not stamp_path.is_symlink() and lst.st_size <= 64 * 1024:
+            # S_ISREG on the lstat (symlink/FIFO/dir never
+            # open()ed: a FIFO open would block the audit).
+            if stat.S_ISREG(lst.st_mode) and lst.st_size <= 64 * 1024:
                 stamp = json.loads(stamp_path.read_text(encoding="utf8"))
                 repo_dir = stamp.get("repoDir") if isinstance(stamp, dict) else None
                 if isinstance(repo_dir, str) and repo_dir:

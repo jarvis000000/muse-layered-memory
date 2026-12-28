@@ -265,11 +265,20 @@ describe("state-type payloads carry unique settingId/setAt (source pin)", () => 
     expect(body).toContain("setAt: new Date().toISOString()");
   });
   test("evidence-card / praise-memory / inventory-scope payloads stay unique", () => {
-    for (const fn of ["enqueueEvidenceCardSetting", "enqueuePraiseMemorySetting", "enqueueInventoryScopeSetting"]) {
+    for (const fn of ["enqueueEvidenceCardSetting", "enqueueInventoryScopeSetting"]) {
       const start = ACTIONS.indexOf(`async function ${fn}`);
       expect(start).toBeGreaterThan(-1);
       const body = ACTIONS.slice(start, start + 1200);
       expect(body).toContain("settingId: crypto.randomUUID()");
     }
+    // Praise-memory op construction lives in praiseMemorySetting.ts
+    // (payload shape behaviour-tested in praise-memory-setting
+    // tests); actions only mints the fresh identity per toggle.
+    const start = ACTIONS.indexOf("async function enqueuePraiseMemorySetting");
+    expect(start).toBeGreaterThan(-1);
+    const body = ACTIONS.slice(start, start + 1200);
+    expect(body).toContain("buildPraiseMemorySettingOp(");
+    expect(body).toContain("crypto.randomUUID()");
+    expect(body).toContain("new Date().toISOString()");
   });
 });

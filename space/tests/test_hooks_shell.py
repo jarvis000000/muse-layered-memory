@@ -119,7 +119,7 @@ class HookShellTest(unittest.TestCase):
         env.update(env_extra)
         proc = subprocess.run(
             ["bash", str(HOOKS / f"{name}.sh")],
-            capture_output=True, text=True, env=env)
+            capture_output=True, text=True, env=env, timeout=30)
         self.assertEqual(proc.returncode, 0,
                          f"{name}: stdout={proc.stdout} stderr={proc.stderr}")
         return proc
@@ -542,6 +542,26 @@ class PendingPushChangeTest(HookShellTest):
         self.run_hook("memory-pending-push-watch",
                       MEMORY_REPO_DIR="~/workspace/muse-layered-memory-aaaaaaaaaaaa")
         self.assertEqual(deployed.read_text(), "stale\n")
+        # "~root/..." repoDir is literal under home, never
+        # expanduser: the canonical source exists only at the
+        # literal home/~root/... path, so content heal landing
+        # proves literal resolution; an expanduser regression
+        # (/root/...) finds no source and leaves "drift".
+        literal = self.home / "~root/workspace/custom-repo"
+        (literal / "space/hooks").mkdir(parents=True)
+        (literal / "space/hooks/memory-snapshot-daily.sh") \
+            .write_text("literal\n")
+        (tools / "scheme-version.json").write_text(json.dumps({
+            "version": 1, "source": "archive",
+            "repoDir": "~root/workspace/custom-repo"}))
+        deployed.chmod(0o644); deployed.write_text("drift\n")
+        # Self-heal backup names are second-resolution: clear the
+        # previous heal's backup so this heal (same second) does
+        # not collide with it and error out instead of healing.
+        for bak in (tools / "backups").glob("self-heal-*.bak"):
+            bak.unlink()
+        self.run_hook("memory-pending-push-watch")
+        self.assertEqual(deployed.read_text(), "literal\n")
 
     def test_self_heal_no_clone_mode_only(self):
         scripts = self.home / "hooks/scripts"; scripts.mkdir(parents=True)
@@ -687,15 +707,43 @@ class PendingPushChangeTest(HookShellTest):
             self.assertTrue(any("corrupt" in e
                                 for e in payload["errors"]), payload)
         # Symlink stamp: not followed, treated corrupt.
+        # Discriminating target: a stamp with NO commit — if the
+        # symlink were followed, stamp_commit would be unknown
+        # and the guard would ALLOW the overwrite (like the
+        # missing-stamp case below); corrupt treatment blocks
+        # it. (A target carrying a known commit cannot tell the
+        # two apart here: known stamp + unknown repo commit is
+        # fail-closed either way.)
         stamp.unlink()
         real = tools / "real-stamp.json"
-        real.write_text(json.dumps({"version": 1, "commit": "a" * 40}))
+        real.write_text(json.dumps({"version": 1}))
         stamp.symlink_to(real)
         deployed.write_text("deployed\n"); deployed.chmod(0o660)
         self.run_hook("memory-pending-push-watch", **env)
         self.assertEqual(deployed.read_text(), "deployed\n")
+        self.assertEqual(deployed.stat().st_mode & 0o777, 0o444)
+        # FIFO/directory stamp: non-regular (S_ISREG on lstat),
+        # never open()ed — opening a FIFO would block the poll
+        # (run_hook timeout turns that regression into a
+        # failure); treated corrupt, content blocked, mode fixed.
+        stamp.unlink()
+        for kind in ("fifo", "dir"):
+            if kind == "fifo":
+                os.mkfifo(stamp)
+            else:
+                stamp.mkdir()
+            try:
+                deployed.write_text("deployed\n"); deployed.chmod(0o660)
+                self.run_hook("memory-pending-push-watch", **env)
+            finally:
+                if kind == "fifo":
+                    stamp.unlink()
+                else:
+                    stamp.rmdir()
+            self.assertEqual(deployed.read_text(), "deployed\n", kind)
+            self.assertEqual(deployed.stat().st_mode & 0o777, 0o444, kind)
         # Missing stamp: pre-stamp deployment heals content.
-        stamp.unlink(); real.unlink()
+        real.unlink()
         deployed.write_text("deployed\n"); deployed.chmod(0o660)
         self.run_hook("memory-pending-push-watch", **env)
         self.assertEqual(deployed.read_text(), "repo\n")

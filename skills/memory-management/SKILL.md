@@ -67,11 +67,13 @@ index/reference errors, ask before splitting/merging content. Exit codes:
 incomplete, e.g. no repo clone so deployed-vs-repo hashes were skipped) —
 degraded is never reported as clean.
 
-## Evidence rule (汇报必须给证据)
+## Load-skill-first hard rule
 
 HARD RULE: before ANY memory work (write/edit/delete/organize/audit/
 evidence report), load this skill first and follow its scheme; without
 loading it, do not start. AGENTS summaries never substitute for it.
+
+## Evidence rule (汇报必须给证据)
 
 After any memory write/edit/delete: main reply keeps only the conclusion;
 evidence (each changed file's full path, line number, key sentence;
@@ -101,11 +103,14 @@ named authorization. This skill covers the memory scheme only.
 
 ## Praise memory (夸奖记忆, opt-in, OFF by default)
 
-- Switch: state file `~/workspace/memory-tools/praise-memory.json`.
-  Missing file, or `enabled` not `true`, means OFF. Deployment and
-  ordinary work never create this file — not even with
-  `enabled=false`; only the user explicitly turning praise memory on
-  creates it (as `{"enabled": true}`).
+- Switch: state file `~/workspace/memory-tools/praise-memory.json`
+  is the single effective source (space toggle = desired state,
+  effective only once flushed to this file; until then the old file
+  governs). Missing file, or `enabled` not `true`, means OFF.
+  Deployment never pre-creates it; toggling in the space atomically
+  writes `{"version":1,"enabled":true|false,"updatedAt":...}` via
+  the write queue (OFF also writes `enabled=false`). Chat requests
+  to toggle go through the space switch, never direct file edits.
 - When ON and the user explicitly praises/表扬 something, record only
   the praised part in `~/memory/topics/praise-memory.md`: what was
   praised, the practice that earned it, the scenario, the user's

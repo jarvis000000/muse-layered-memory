@@ -26,6 +26,7 @@ memory-snapshot.json
 pending-push.json
 restriction-whitelist.json
 evidence-card.json
+praise-memory.json
 inventory-scope.json
 scheme-version.json
 retention-config.json

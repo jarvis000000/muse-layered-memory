@@ -397,6 +397,68 @@ class CollectorTest(unittest.TestCase):
         ok, output, _w, _d = collector.run_audit()
         self.assertIs(ok, True, output)
 
+    def test_run_audit_tilde_user_repo_dir_literal_under_home(self):
+        # repoDir "~root/..." is a plain relative path under the
+        # collector HOME, never expanduser: the fake audit only
+        # passes when --repo is the literal home/~root/... path,
+        # so an expanduser regression (/root/...) fails here.
+        tools = self.home / "workspace/memory-tools"
+        tools.mkdir(parents=True, exist_ok=True)
+        (tools / "scheme-version.json").write_text(json.dumps({
+            "version": 1, "commit": "a" * 40,
+            "repoDir": "~root/workspace/archive-repo"}))
+        (tools / "memory_audit.py").write_text(
+            "import os, sys\n"
+            f"home = {str(self.home)!r}\n"
+            "repo = home + '/~root/workspace/archive-repo'\n"
+            "ok = (sys.argv[1:] == ['--home', home, '--repo', repo]\n"
+            "      and os.environ.get('MEMORY_REPO_DIR') == repo)\n"
+            "print('OK: literal' if ok else 'wrong repo ' + repr(sys.argv))\n"
+            "sys.exit(0 if ok else 3)\n")
+        ok, output, _w, _d = collector.run_audit()
+        self.assertIs(ok, True, output)
+
+    def test_run_audit_nonregular_stamp_not_opened(self):
+        # FIFO/directory stamp: rejected by S_ISREG on the lstat
+        # without open() (a FIFO open would block forever), audit
+        # falls back to the default clone path. Subprocess with a
+        # timeout so a regression fails instead of hanging.
+        tools = self.home / "workspace/memory-tools"
+        tools.mkdir(parents=True, exist_ok=True)
+        (tools / "memory_audit.py").write_text(
+            "import os, sys\n"
+            f"home = {str(self.home)!r}\n"
+            "ok = (sys.argv[1:] == ['--home', home, '--repo',\n"
+            "       home + '/workspace/muse-layered-memory'])\n"
+            "print('OK: fallback' if ok else 'wrong repo ' + repr(sys.argv))\n"
+            "sys.exit(0 if ok else 3)\n")
+        stamp = tools / "scheme-version.json"
+        driver = (
+            "import importlib.util, json, sys\n"
+            f"spec = importlib.util.spec_from_file_location('c', {str(TOOLS / 'collect_memory_snapshot.py')!r})\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(mod)\n"
+            f"mod.HOME = {str(self.home)!r}\n"
+            "print(json.dumps(mod.run_audit()[0]))\n")
+        for kind in ("fifo", "dir"):
+            if kind == "fifo":
+                os.mkfifo(stamp)
+            else:
+                stamp.mkdir()
+            try:
+                proc = subprocess.run(
+                    [sys.executable, "-c", driver],
+                    capture_output=True, text=True, timeout=20)
+            finally:
+                if kind == "fifo":
+                    stamp.unlink()
+                else:
+                    stamp.rmdir()
+            self.assertEqual(proc.returncode, 0,
+                             f"{kind}: {proc.stdout} {proc.stderr}")
+            self.assertEqual(json.loads(proc.stdout.strip()), True,
+                             f"{kind}: {proc.stdout}")
+
 
 class RetentionTest(unittest.TestCase):
     def setUp(self):

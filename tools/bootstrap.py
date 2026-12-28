@@ -146,6 +146,11 @@ def inventory(home, repo):
           or "先加载" in agents_text,
           "按 GUIDE §2.2 补硬规则（记忆工作动手前必须先加载 "
           "memory-management skill，未加载不得动手）")
+    check("AGENTS.md 夸奖记忆规则 (praise memory)",
+          "praise memory" in agents_lower
+          or "夸奖记忆" in agents_text,
+          "按 GUIDE §2.2 补夸奖记忆默认关规则（状态文件 "
+          "praise-memory.json 为唯一生效源，落盘才生效）")
     check("AGENTS.md 旁聊不记忆规则 (side-chat-no-memory:v1)",
           "side-chat-no-memory:v1" in agents_text,
           "按 GUIDE §2.3 粘贴规则节（改前备份）")

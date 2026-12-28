@@ -4945,8 +4945,15 @@ function AboutPanel({
     refetchOnMount: "always",
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
+    // While the desired state is still queued, poll so the chip
+    // flips 待落盘 -> 已生效 when the op lands, without a reload.
+    refetchInterval: (q) => (q.state.data?.pendingFlush ? 6000 : false),
   });
-  const praiseEnabled = praiseQuery.data?.enabled ?? false;
+  // Desired state only: until the praise op lands in the home file
+  // the old file governs, so the UI never shows a bare 当前：开/关.
+  const praiseEnabled =
+    praiseQuery.data?.desiredEnabled ?? praiseQuery.data?.enabled ?? false;
+  const praisePending = praiseQuery.data?.pendingFlush ?? false;
   const praiseToggle = useMutation({
     mutationFn: (enabled: boolean) => api.setPraiseMemorySetting({ enabled }),
     onSuccess: (r) => {
@@ -4955,7 +4962,9 @@ function AboutPanel({
       setError(r.ok ? "" : r.error || "夸奖记忆开关同步失败。");
       setNotice(
         r.ok
-          ? `夸奖记忆已${r.enabled ? "开启（明确夸奖时记录被夸内容）" : "关闭（不记录夸奖）"}，同步到本机 praise-memory.json 已入写队列（待落盘 ${r.writeQueue.total} 项），离开空间时统一落盘。`
+          ? r.pendingFlush
+            ? `夸奖记忆期望：${r.desiredEnabled ? "开" : "关"}（待落盘，落盘后生效），同步到本机 praise-memory.json 已入写队列，离开空间时统一落盘。`
+            : `夸奖记忆期望：${r.desiredEnabled ? "开（明确夸奖时记录被夸内容）" : "关（不记录夸奖）"}，已生效。`
           : "",
       );
     },
@@ -5265,7 +5274,7 @@ function AboutPanel({
           <div className="flex flex-wrap items-center gap-2">
             <Tip
               label="夸奖记忆开关说明"
-              text="开启后，你明确夸奖时 Muse 会把被夸的内容记录进记忆（夸了什么、哪件事做得好），以后照着这个标准做事；关闭时不记录夸奖。默认关闭。开关在空间内立即生效并持久保存，同时经写队列同步到本机 ~/workspace/memory-tools/praise-memory.json（离开空间时统一落盘，顶部显示待落盘/落盘失败项数，失败保留重试）。"
+              text="开启后，你明确夸奖时 Muse 会把被夸的内容记录进记忆（夸了什么、哪件事做得好），以后照着这个标准做事；关闭时不记录夸奖。默认关闭。开关先在空间内保存，经写队列落盘到本机 ~/workspace/memory-tools/praise-memory.json 后才对 Muse 生效（离开空间时统一落盘，顶部显示待落盘/落盘失败项数，失败保留重试）。"
             >
               <h3 className="font-serif-cn text-base font-semibold">夸奖记忆</h3>
             </Tip>
@@ -5279,9 +5288,9 @@ function AboutPanel({
             >
               {praiseQuery.isPending
                 ? "正在读取…"
-                : praiseEnabled
-                  ? "当前：开（记录被夸内容）"
-                  : "当前：关（不记录）"}
+                : praisePending
+                  ? `期望：${praiseEnabled ? "开" : "关"}（待落盘，落盘后生效）`
+                  : `期望：${praiseEnabled ? "开" : "关"}（已生效）`}
             </span>
             <button
               type="button"

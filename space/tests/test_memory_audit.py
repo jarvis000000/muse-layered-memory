@@ -152,8 +152,16 @@ class AuditHealthTest(unittest.TestCase):
             with contextlib.redirect_stdout(out):
                 rc = audit_mod.main(["--home", str(self.home)])
         self.assertEqual(rc, 2, out.getvalue())  # degraded, not pass
-        # ~user repoDir: relative under home (absent -> degraded),
-        # even though a matching repo exists at the ~/ path.
+        # ~user repoDir: plain relative path under home, never
+        # expanduser. Discriminating fixture: a matching repo at
+        # the LITERAL home/~root/... path passes (rc 0); an
+        # expanduser regression would resolve to /root/... (absent
+        # -> degraded rc 2) and fail this assertion. (The old
+        # fixture had no repo at either location, so both
+        # behaviours degraded and the test could not tell them
+        # apart.)
+        self._matching_repo(
+            self.home / "~root/workspace/muse-layered-memory-aaaaaaaaaaaa")
         (tools / "scheme-version.json").unlink()
         (tools / "scheme-version.json").write_text(json.dumps({
             "version": 1, "commit": "a" * 40,
@@ -164,7 +172,40 @@ class AuditHealthTest(unittest.TestCase):
             os.environ.pop("MEMORY_TOOLS_HOME", None)
             with contextlib.redirect_stdout(out):
                 rc = audit_mod.main(["--home", str(self.home)])
-        self.assertEqual(rc, 2, out.getvalue())
+        self.assertEqual(rc, 0, out.getvalue())
+
+    def test_nonregular_stamp_not_opened_falls_back_default(self):
+        # FIFO/directory stamp: S_ISREG on the lstat rejects it
+        # without open() (opening a FIFO would block forever).
+        # Treated as no stamp -> default clone path, where a
+        # matching repo makes the audit pass. Run in a subprocess
+        # with a timeout so a regression fails instead of hanging
+        # the suite.
+        import os
+        import subprocess
+        import sys
+        self._matching_repo(self.home / "workspace/muse-layered-memory")
+        tools = self.home / "workspace/memory-tools"
+        stamp = tools / "scheme-version.json"
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("MEMORY_")}
+        for kind in ("fifo", "dir"):
+            if kind == "fifo":
+                os.mkfifo(stamp)
+            else:
+                stamp.mkdir()
+            try:
+                proc = subprocess.run(
+                    [sys.executable, str(REPO / "tools/memory_audit.py"),
+                     "--home", str(self.home)],
+                    capture_output=True, text=True, env=env, timeout=20)
+            finally:
+                if kind == "fifo":
+                    stamp.unlink()
+                else:
+                    stamp.rmdir()
+            self.assertEqual(proc.returncode, 0,
+                             f"{kind}: {proc.stdout} {proc.stderr}")
 
     def test_writable_deployed_script_warns_444(self):
         # 444 is the hard seal against stale-snapshot bulk

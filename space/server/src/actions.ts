@@ -38,6 +38,13 @@ import {
   snapshotRefusalReport,
   updateCheckClaimHolder,
 } from "./serverLogic";
+import {
+  buildPraiseMemorySettingOp,
+  praisePendingStatus,
+  runGetPraiseMemorySetting,
+  runSetPraiseMemorySetting,
+  type PraisePendingStatus,
+} from "./praiseMemorySetting";
 
 // Owner-only memory management. The space runtime cannot read the owner's
 // home files directly (live privileged read returns empty; the privileged
@@ -3296,28 +3303,62 @@ async function enqueueEvidenceCardSetting(
    against the first landed OFF). */
 
 const PRAISE_MEMORY_STATE_KEY = "praise_memory_enabled";
-const PRAISE_MEMORY_FILE = "~/workspace/memory-tools/praise-memory.json";
+/** Unreconciled marker: "1" while a desired-state change failed to
+ * enqueue, so no queue op exists and get/poll must keep reporting
+ * 待落盘 instead of deriving 已生效 from an empty queue. Cleared
+ * on the next successful enqueue (queue status then governs). */
+const PRAISE_MEMORY_ENQUEUE_FAILED_KEY = "praise_memory_enqueue_failed";
 
 async function loadPraiseMemoryEnabled(ctx: Ctx): Promise<boolean> {
   const raw = await appStateGet(ctx, PRAISE_MEMORY_STATE_KEY);
   return parseBoolSettingEnabled(raw, false); // default OFF = do not record
 }
 
+/**
+ * Pending marker for the praise toggle display: latest active
+ * praise-memory-setting op (pending/flushing/failed) in the write
+ * queue. The UI must show 期望：开/关（待落盘，落盘后生效）while
+ * this is non-empty — app_state alone is only the desired state,
+ * the home file governs until the op lands.
+ */
+async function loadPraisePendingStatus(
+  ctx: Ctx,
+): Promise<PraisePendingStatus> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select({ status: schema.writeQueue.status })
+    .from(schema.writeQueue)
+    .where(
+      and(
+        eq(schema.writeQueue.kind, "praise-memory-setting"),
+        inArray(schema.writeQueue.status, ["pending", "flushing", "failed"]),
+      ),
+    )
+    .orderBy(desc(schema.writeQueue.id))
+    .limit(20);
+  const fromQueue = praisePendingStatus(rows);
+  if (fromQueue !== "") return fromQueue;
+  // No active op: only "landed" if no earlier enqueue failure left
+  // the desired state unreconciled with the home file.
+  const marker = await appStateGet(ctx, PRAISE_MEMORY_ENQUEUE_FAILED_KEY);
+  return marker === "1" ? "enqueue-failed" : "";
+}
+
 async function enqueuePraiseMemorySetting(
   ctx: Ctx,
   enabled: boolean,
 ): Promise<WriteQueueSummary> {
-  return enqueueWriteOp(ctx, {
-    kind: "praise-memory-setting",
-    dedupeKey: "praise-memory-setting",
-    payload: {
-      version: 1,
+  // Op shape/summary: praiseMemorySetting.buildPraiseMemorySettingOp
+  // (behaviour-tested); settingId/setAt stay freshly minted here so
+  // every toggle payload is unique (see that module).
+  return enqueueWriteOp(
+    ctx,
+    buildPraiseMemorySettingOp(
       enabled,
-      settingId: crypto.randomUUID(),
-      setAt: new Date().toISOString(),
-    },
-    summary: `同步夸奖记忆开关到 ${PRAISE_MEMORY_FILE}（${enabled ? "开：明确夸奖时记录被夸内容" : "关：不记录夸奖"}）`,
-  });
+      crypto.randomUUID(),
+      new Date().toISOString(),
+    ),
+  );
 }
 
 /* ---------------- 盘点范围管理 ----------------
@@ -6697,64 +6738,65 @@ export const Actions = {
   }),
 
   getPraiseMemorySetting: defineAction({
-    description: "读取「夸奖记忆开关」当前状态：enabled=true=用户明确夸奖时把被夸内容记录进记忆，false（默认）=不记录夸奖。状态持久化在空间 app_state；开关变更另经写队列同步到本机 ~/workspace/memory-tools/praise-memory.json，返回的 writeQueue 显示同步是否待落盘/落盘失败（失败保留重试、界面可见）。仅用户可见。",
+    description: "读取「夸奖记忆开关」期望状态与落盘对账：desiredEnabled/enabled 是空间 app_state 里的期望状态（true=明确夸奖时记录被夸内容，false 默认=不记录），pendingFlush/pendingStatus 查写队列里待落盘的 praise-memory-setting op（pending/flushing/failed）；pendingFlush=true 时期望尚未落盘到本机 ~/workspace/memory-tools/praise-memory.json、未生效，Muse 仍按旧文件执行，界面须显示「期望：开/关（待落盘，落盘后生效）」，无待落盘 op 才显示已生效。仅用户可见。",
     request: z.object({}),
     response: z.object({
       ok: z.boolean(),
       enabled: z.boolean(),
+      desiredEnabled: z.boolean(),
+      pendingFlush: z.boolean(),
+      pendingStatus: z.enum(["", "pending", "flushing", "failed", "enqueue-failed"]),
       writeQueue: writeQueueOut,
       error: z.string(),
     }),
     async handler(ctx) {
-      if (!isOwner(ctx)) {
-        return { ok: false, enabled: false, writeQueue: EMPTY_WRITE_QUEUE, error: "只有用户能查看夸奖记忆开关。" };
-      }
-      return {
-        ok: true,
-        enabled: await loadPraiseMemoryEnabled(ctx),
-        writeQueue: await loadWriteQueueSummary(ctx),
-        error: "",
-      };
+      // Behaviour (owner gate, default OFF): praiseMemorySetting
+      // runner, behaviour-tested with injected effects.
+      return runGetPraiseMemorySetting({
+        owner: isOwner(ctx),
+        emptyWriteQueue: EMPTY_WRITE_QUEUE,
+        loadEnabled: () => loadPraiseMemoryEnabled(ctx),
+        loadPendingStatus: () => loadPraisePendingStatus(ctx),
+        loadWriteQueue: () => loadWriteQueueSummary(ctx),
+      });
     },
   }),
 
   setPraiseMemorySetting: defineAction({
-    description: "设置「夸奖记忆开关」：enabled=true=用户明确夸奖时记录被夸内容，false=不记录（默认）。先持久化到空间 app_state 立即生效，再把同步到本机 ~/workspace/memory-tools/praise-memory.json 入写队列（praise-memory-setting op，最新状态合并、离开空间/滞留超时/页面不在时统一批量落盘，与证据卡片开关同一确定性通道）；返回 writeQueue 供界面显示待落盘/失败，落盘失败保留在队列重试、不静默。仅用户可触发。",
+    description: "设置「夸奖记忆开关」：enabled=true=用户明确夸奖时记录被夸内容，false=不记录（默认）。先持久化到空间 app_state（期望状态），再把同步到本机 ~/workspace/memory-tools/praise-memory.json 入写队列；本机文件是唯一生效状态源，落盘前 Muse 仍按旧文件执行（praise-memory-setting op，最新状态合并、离开空间/滞留超时/页面不在时统一批量落盘，与证据卡片开关同一确定性通道）；返回 desiredEnabled+pendingFlush/pendingStatus 供界面对账显示（待落盘时显示「期望：开/关（待落盘，落盘后生效）」、无待落盘 op 才显示已生效；入队失败 pendingStatus=enqueue-failed），落盘失败保留在队列重试、不静默。仅用户可触发。",
     request: z.object({
       enabled: z.boolean(),
     }),
     response: z.object({
       ok: z.boolean(),
       enabled: z.boolean(),
+      desiredEnabled: z.boolean(),
+      pendingFlush: z.boolean(),
+      pendingStatus: z.enum(["", "pending", "flushing", "failed", "enqueue-failed"]),
       writeQueue: writeQueueOut,
       error: z.string(),
     }),
     async handler(ctx, args) {
-      if (!isOwner(ctx)) {
-        return { ok: false, enabled: false, writeQueue: EMPTY_WRITE_QUEUE, error: "只有用户能修改夸奖记忆开关。" };
-      }
-      await appStateSet(ctx, PRAISE_MEMORY_STATE_KEY, args.enabled ? "1" : "0");
-      try {
-        await enqueuePraiseMemorySetting(ctx, args.enabled);
-      } catch (e) {
-        // Setting persisted in the space but the home-file sync could
-        // not even enqueue: say so, never claim it landed.
-        return {
-          ok: false,
-          enabled: args.enabled,
-          writeQueue: await loadWriteQueueSummary(ctx),
-          error: `开关已在空间内保存，但同步到 ${PRAISE_MEMORY_FILE} 入队失败：${e instanceof Error ? e.message : String(e)}`,
-        };
-      }
-      // Nobody in the space -> land now; in-space it batches to leave
-      // (queue status stays visible either way).
-      await maybeAutoFlushWriteQueue(ctx);
-      return {
-        ok: true,
-        enabled: args.enabled,
-        writeQueue: await loadWriteQueueSummary(ctx),
-        error: "",
-      };
+      // Behaviour (owner gate, persist -> enqueue -> auto-flush,
+      // enqueue-failure honesty): praiseMemorySetting runner,
+      // behaviour-tested with injected effects.
+      return runSetPraiseMemorySetting(
+        {
+          owner: isOwner(ctx),
+          emptyWriteQueue: EMPTY_WRITE_QUEUE,
+          persist: (enabled) =>
+            appStateSet(ctx, PRAISE_MEMORY_STATE_KEY, enabled ? "1" : "0"),
+          enqueue: (enabled) => enqueuePraiseMemorySetting(ctx, enabled),
+          markEnqueueFailed: () =>
+            appStateSet(ctx, PRAISE_MEMORY_ENQUEUE_FAILED_KEY, "1"),
+          clearEnqueueFailed: () =>
+            appStateSet(ctx, PRAISE_MEMORY_ENQUEUE_FAILED_KEY, "0"),
+          maybeAutoFlush: () => maybeAutoFlushWriteQueue(ctx),
+          loadPendingStatus: () => loadPraisePendingStatus(ctx),
+          loadWriteQueue: () => loadWriteQueueSummary(ctx),
+        },
+        args.enabled,
+      );
     },
   }),
 

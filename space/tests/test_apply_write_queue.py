@@ -77,7 +77,7 @@ class ApplyWriteQueueTest(unittest.TestCase):
         if dry_run:
             cmd.append("--dry-run")
         proc = subprocess.run(cmd, input=json.dumps(ops), capture_output=True,
-                              text=True,
+                              text=True, timeout=30,
                               env={**os.environ,
                                    "MEMORY_WRITE_QUEUE_TOKEN": "tok"})
         receipt = json.loads(proc.stdout.strip().splitlines()[-1])
@@ -139,6 +139,59 @@ class ApplyWriteQueueTest(unittest.TestCase):
         self.assertEqual(code, 0, r)
         self.assertTrue(r["audit"]["ran"], r)
         self.assertTrue(r["audit"]["ok"], r)
+
+    def test_audit_stamp_acceptance_symlink_tilde_user_nonregular(self):
+        # Stamp acceptance in apply's audit repo resolution:
+        # symlink/FIFO/directory stamps are never followed/opened
+        # (S_ISREG on the lstat; a FIFO open would block the
+        # flush — run_ops timeout turns that regression into a
+        # failure) and fall back to the default clone path;
+        # repoDir "~root/..." is literal under --home, never
+        # expanduser. The fake audit only passes on the exact
+        # expected --repo, so following a symlink stamp or
+        # expanding ~user fails the case.
+        tools = self.home / "workspace/memory-tools"
+        stamp = tools / "scheme-version.json"
+        target = self.home / "memory/topics/a.md"
+        home = str(self.home)
+        cases = []
+        real = tools / "real-stamp.json"
+        real.write_text(json.dumps({
+            "version": 1, "commit": "a" * 40,
+            "repoDir": "~/workspace/muse-layered-memory-aaaaaaaaaaaa"}))
+        cases.append(("symlink", home + "/workspace/muse-layered-memory",
+                      lambda: stamp.symlink_to(real), stamp.unlink))
+        cases.append(("tilde-user", home + "/~root/workspace/archive-repo",
+                      lambda: stamp.write_text(json.dumps({
+                          "version": 1, "commit": "a" * 40,
+                          "repoDir": "~root/workspace/archive-repo"})),
+                      stamp.unlink))
+        cases.append(("fifo", home + "/workspace/muse-layered-memory",
+                      lambda: os.mkfifo(stamp), stamp.unlink))
+        cases.append(("dir", home + "/workspace/muse-layered-memory",
+                      stamp.mkdir, stamp.rmdir))
+        current = "old\n"
+        target.write_text(current, encoding="utf8")
+        for name, repo, setup, teardown in cases:
+            (tools / "memory_audit.py").write_text(
+                "import os, sys\n"
+                f"home = {home!r}\n"
+                f"repo = {repo!r}\n"
+                "ok = (sys.argv[1:] == ['--home', home, '--repo', repo]\n"
+                "      and os.environ.get('MEMORY_REPO_DIR') == repo)\n"
+                "print('\\nOK: repo' if ok else 'wrong repo ' + repr(sys.argv))\n"
+                "sys.exit(0 if ok else 3)\n")
+            setup()
+            try:
+                nxt = "new\n" if current == "old\n" else "old\n"
+                code, r = self.run_ops(
+                    [self.save_op("~/memory/topics/a.md", nxt,
+                                  sha(current))])
+                current = nxt
+            finally:
+                teardown()
+            self.assertEqual(code, 0, f"{name}: {r}")
+            self.assertTrue(r["audit"]["ok"], f"{name}: {r}")
 
     def test_backup_failure_aborts(self):
         target = self.home / "memory/topics/a.md"

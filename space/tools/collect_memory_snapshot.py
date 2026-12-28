@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import unicodedata
@@ -1286,7 +1287,9 @@ def run_audit():
         _stamp_path = os.path.join(
             HOME, "workspace/memory-tools/scheme-version.json")
         _lst = os.lstat(_stamp_path)
-        if not os.path.islink(_stamp_path) and _lst.st_size <= 64 * 1024:
+        # S_ISREG on the lstat (symlink/FIFO/dir never open()ed:
+        # a FIFO open would block the collect forever).
+        if stat.S_ISREG(_lst.st_mode) and _lst.st_size <= 64 * 1024:
             with open(_stamp_path, encoding="utf8") as f:
                 _stamp = json.load(f)
             _rd = _stamp.get("repoDir") if isinstance(_stamp, dict) else None

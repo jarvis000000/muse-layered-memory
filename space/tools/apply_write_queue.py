@@ -177,6 +177,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import subprocess
 import sys
 import unicodedata
@@ -1956,7 +1957,9 @@ class Applier:
             _stamp_path = (self.home / "workspace/memory-tools"
                            / "scheme-version.json")
             _lst = _stamp_path.lstat()
-            if not _stamp_path.is_symlink() and _lst.st_size <= 64 * 1024:
+            # S_ISREG on the lstat (symlink/FIFO/dir never
+            # open()ed: a FIFO open would block the flush).
+            if stat.S_ISREG(_lst.st_mode) and _lst.st_size <= 64 * 1024:
                 _stamp = json.loads(_stamp_path.read_text(encoding="utf8"))
                 _rd = _stamp.get("repoDir") if isinstance(_stamp, dict) else None
                 if isinstance(_rd, str) and _rd:
