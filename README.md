@@ -31,6 +31,7 @@ Everything below is implemented and tested in this repo (Python + TypeScript con
 | Record/activate gate | Before writing or acting on memory, check for duplicates/conflicts; show conflicts to the user, merge only with permission |
 | Evidence rule | Main reply keeps only the conclusion; evidence (path + line + key sentence, deletions: re-check) is logged via evidence_log.py with one memory.item navigation card, never inlined (toggle off = one-line brief) — "saved" alone is not completion |
 | Per-chat evidence log | `evidence_log.py` appends to `~/memory/evidence-<chat>.md` (two-level titles, newest on top); the reply attaches ONE native navigation card (`memory.item`) — no iframe cards, no anchors. Toggle in the space About card; logs older than 7 days auto-cleaned |
+| Praise memory (opt-in, default off) | About-card toggle (default off) synced via write queue to switch `~/workspace/memory-tools/praise-memory.json` (missing = off, never created by deployment); when the user turns it on, explicit praise is recorded — praised content/practice/scenario/verbatim words/date, nothing inflated, small talk excluded, side-chat praise only with explicit named authorization — in `~/memory/topics/praise-memory.md` (file + `MEMORY.md` route created on first write), read before similar tasks, writes via evidence log + navigation card (guide §1.9) |
 
 ### Guards (script-only, zero AI when clean)
 
@@ -59,7 +60,7 @@ Seven tools deploy to `~/workspace/memory-tools/`: `memory_audit.py`, `collect_m
 
 ### Management space
 
-Panel-style file manager (36 actions) mirroring the whole structure:
+Panel-style file manager (38 actions) mirroring the whole structure:
 
 | Feature | What it does |
 |---|---|
@@ -181,7 +182,7 @@ This project acknowledges and thanks the [LINUX DO](https://linux.do/) community
 
 ### 特色功能全表
 
-以下均为本仓库已实现并有测试覆盖的功能（Python + TypeScript 契约测试、钩子 shell 测试），细节见指南。
+以下均为本仓库已实现并有测试覆盖的功能（Python + TypeScript 契约测试、钩子 shell 测试）；细节见指南。
 
 #### 记忆模型
 
@@ -194,6 +195,7 @@ This project acknowledges and thanks the [LINUX DO](https://linux.do/) community
 | 记录/激活冲突门 | 写入或激活记忆前查重复/冲突；冲突先给用户看，经允许才合并 |
 | 证据规则 | 正文只留结论；证据（完整路径+行号+关键原句，删除给复查结果）经 evidence_log.py 记流水并附一张 memory.item 导航卡，禁止内联铺证据（开关关时一行简述），只说「记好了」不算完成 |
 | 本对话证据流水 | `evidence_log.py` 写 `~/memory/evidence-<对话>.md`（两层标题、最新置顶），汇报附一张原生导航卡片直达；不用 iframe 卡片、不用锚点。空间「关于」可开关，超 7 天自动清理 |
+| 夸奖记忆（opt-in，默认关） | About 卡开关（默认关，经写队列同步）：开关 `~/workspace/memory-tools/praise-memory.json`（不存在即关，部署不创建）；用户开启后，明确夸奖才记录——被夸内容/做法/场景/原话/日期，只记被夸部分不夸大、客套寒暄不记、旁聊夸奖需明确授权——记入 `~/memory/topics/praise-memory.md`（首次写入建文件+MEMORY.md 路由），同类任务先读照做，写入走证据流水+导航卡（指南 §1.9） |
 
 #### 守卫（纯脚本，干净时零 AI）
 
@@ -222,7 +224,7 @@ This project acknowledges and thanks the [LINUX DO](https://linux.do/) community
 
 #### 记忆管理空间
 
-面板型文件管理（36 个 action）镜像整个结构：
+面板型文件管理（38 个 action）镜像整个结构：
 
 | 功能 | 说明 |
 |---|---|

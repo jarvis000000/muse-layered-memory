@@ -202,7 +202,7 @@ describe("simplified update model (source pins)", () => {
     expect(collector).toContain("已忽略损坏的 .git，回退版本戳比对");
   });
 
-  test("action count is 36", () => {
-    expect(actions.split("defineAction({").length - 1).toBe(36);
+  test("action count is 38", () => {
+    expect(actions.split("defineAction({").length - 1).toBe(38);
   });
 });

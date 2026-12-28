@@ -21,12 +21,14 @@ import {
 import * as schema from "./schema";
 import {
   AUDIT_SLICE_CAPS,
+  boolSettingReceiptNoteOk,
   decideUpdateCheckClaim,
   fingerprintUpToDate,
   isOlderCapturedAt,
   isValidCapturedAt,
   mergeDeleteBackupsPayload,
   parseAuditStateMirror,
+  parseBoolSettingEnabled,
   parseCapturedAtMs,
   pickWriteQueueLastError,
   planAuditMirrorCasWrite,
@@ -723,6 +725,11 @@ type WriteOpKind =
   // (apply_write_queue.py handler: op_evidence_card_setting; receipt
   // note must contain evidence-card.json + enabled=true|false).
   | "evidence-card-setting"
+  // 夸奖记忆开关同步：payload {version:1, enabled:boolean,
+  // settingId, setAt} -> ~/workspace/memory-tools/praise-memory.json
+  // (apply_write_queue.py handler: op_praise_memory_setting; receipt
+  // note must contain praise-memory.json + enabled=true|false).
+  | "praise-memory-setting"
   // 盘点范围同步：payload {version:1, entries:[effective scope],
   // added, removedDefaults, settingId, setAt} ->
   // ~/workspace/memory-tools/inventory-scope.json (receipt note must
@@ -1170,6 +1177,7 @@ const WRITE_OP_KIND_LABELS: Record<string, string> = {
   "whitelist-sync": "白名单同步",
   "pending-mirror": "待推送镜像同步",
   "evidence-card-setting": "证据卡片开关同步",
+  "praise-memory-setting": "夸奖记忆开关同步",
   "inventory-scope-setting": "盘点范围同步",
   "save-file": "保存文件",
   "delete-file": "删除文件",
@@ -1237,6 +1245,8 @@ function writeQueuePreviewTarget(row: WriteOpRow): string {
       return "~/workspace/memory-tools/pending-push.json";
     case "evidence-card-setting":
       return "~/workspace/memory-tools/evidence-card.json";
+    case "praise-memory-setting":
+      return "~/workspace/memory-tools/praise-memory.json";
     case "inventory-scope-setting":
       return "~/workspace/memory-tools/inventory-scope.json";
     default:
@@ -1449,7 +1459,7 @@ async function enqueueWriteOp(
     // rewrite). An older identical done row must NOT dedupe: an
     // A -> B -> A rollback reproduces the old A payload exactly
     // while B is on disk, and swallowing it leaves UI and disk
-    // split. Setting-type payloads (evidence-card /
+    // split. Setting-type payloads (evidence-card / praise-memory /
     // inventory-scope / hook-toggle) additionally carry a unique
     // settingId/setAt, so their rollbacks never hash-collide at
     // all. Exceptions: save-file/delete-file/delete-lines never
@@ -1532,7 +1542,7 @@ function writeFlushMessage(
   return [
     `「记忆管理」空间有 ${ops.length} 项写操作需要落盘到用户真实 home。不要给用户发聊天消息，不要询问用户。严格按三步机械执行，不要逐条判断内容：`,
     `第一步（取数）：调用 getWriteQueueBatch 动作，参数 batchId=${batchId}、token=${token}，取回本批 ops 数组（opId/kind/summary/payloadJson）。归属校验在服务端：batchId+token 必须与本批 flushing 操作匹配且未超 12 分钟，否则服务端拒绝取数。`,
-    `第二步（喂脚本落盘）：先用 mktemp 建临时文件并 chmod 600（ops 可能含文件全文，绝不写进可预测路径或宽权限文件）：OPS_FILE=$(mktemp /tmp/memory-write-queue-XXXXXX.json) && chmod 600 "$OPS_FILE"，把第一步返回的 ops JSON 原样写入 "$OPS_FILE"（内容为 {"ops": [...]} 或 ops 数组本身），再运行：MEMORY_WRITE_QUEUE_TOKEN=${token} python3 ~/workspace/memory-tools/apply_write_queue.py --batch ${batchId} --ops "$OPS_FILE"（token 只走环境变量、绝不进 argv，进程列表任何人可读；脚本不自己取数，只读 --ops 文件；--batch 与 token 只是回执标识，不做归属校验）。不要自行解析/增删 ops，不要逐条手动执行。临时文件用完必须删除：脚本运行结束（无论成功、失败还是走第二步半兜底）后立即 rm -f "$OPS_FILE"，不要把 ops 内容留在 /tmp；删除失败要在回执 summary 里如实说明。`,
+    `第二步（喂脚本落盘）：先用 mktemp 建临时文件并 chmod 600（ops 可能含文件全文，绝不写进可预测路径或宽权限文件）：OPS_FILE=$(mktemp /tmp/memory-write-queue-XXXXXX.json) && chmod 600 "$OPS_FILE"，把第一步返回的 ops JSON 原样写入 "$OPS_FILE"（内容为 {"ops": [...]} 或 ops 数组本身），再运行：MEMORY_WRITE_QUEUE_TOKEN=${token} python3 ~/workspace/memory-tools/apply_write_queue.py --batch ${batchId} --ops "$OPS_FILE"（token 只走环境变量、绝不进 argv，进程列表任何人可读；脚本不自己取数，只读 --ops 文件；--batch 与 token 只是回执标识，不做归属校验）。不要自行解析/增删 ops，不要逐条手动执行。其中 praise-memory-setting（夸奖记忆开关）由脚本原子写 ~/workspace/memory-tools/praise-memory.json（{version:1,enabled,updatedAt}），回执 note 须含 praise-memory.json 与 enabled=true/false 且与载荷一致，不要用文件工具手动改写该文件。临时文件用完必须删除：脚本运行结束（无论成功、失败还是走第二步半兜底）后立即 rm -f "$OPS_FILE"，不要把 ops 内容留在 /tmp；删除失败要在回执 summary 里如实说明。`,
     "第二步半（受保护文件兜底，仅限 L0 白名单文件的权限失败项）：【只读红线】执行类脚本/工具文件（~/hooks/scripts/*.sh 含 -2 副本、~/workspace/memory-tools/*.py、ts-spaces 空间副本 tools、~/workspace/side-chat-memory-guard/ 守卫、~/memory/evidence-*.md 证据流水）永不用文件工具兜底、永不从空间快照内容回写磁盘、永不从快照/ts-spaces 空间副本/备份恢复脚本——这类 op 本不该出现在本批（服务端入队/派发前已拒绝取消），万一出现或脚本以只读为由拒绝，保持 ok=false 失败回执并在 summary 说明只读不可落盘，绝不改 ok=true；部署脚本只能从仓库源码同步到 ~/hooks/scripts 与 ~/workspace/memory-tools 并 chmod 444 只读，审计 drift 修复方向固定 repo→deployed；只读脚本文件工具也禁止写，444 报错不要 chmod 放宽绕写；shell 同样禁止（chmod/chown/cp/mv/rm/重定向/sed -i 改部署脚本一律不许），drift 交 pending-push 钩子每分钟自愈，你不要亲自动手。【兜底范围】permission 兜底仅限 L0 白名单文件（~/MEMORY.md、~/IDENTITY.md、~/USER.md、~/SOUL.md、~/AGENTS.md、~/HEARTBEAT.md、~/TOOLS.md、~/PROACTIVE_PREFERENCES.md、~/workspace/system/system_prompt.md）：脚本回执中 ok=false 且 errorCode=\"permission\"（或 error 含 Operation not permitted / EPERM / EACCES）且目标在该白名单内的 save-file/delete-lines/delete-file 项，是 L0 常驻等受保护文件（root 所有、脚本写不进去）——这类直接用你的文件工具（muse.write/muse.edit/muse.read 等）落盘，不要绕；白名单外的 permission 失败一律不兜底、保持失败回执：①先核对当前文件 hash 与该 op 的 baseHash 一致（或当前内容已是目标内容则按 no-op 回执），不一致即冲突、不得强写、保持失败回执；②把原文件备份到 ~/workspace/memory-tools/backups/，备份名用「<相对路径，/ 换成 __>.<YYYYMMDD-HHMMSS-ffffff>.pre-edit.bak」（delete-file 用 .pre-delete.bak；cp 可读即可，备份失败就不要写）；③用文件工具写目标内容（save-file 写 payload 的 content；delete-lines 按 payload.stages 逐阶段核对：当前文件 hash 须等于该 stage 的 baseHash 才删其 items 指定处数（含从属 quote/claim/来源子行）且删后 hash 须等于 afterHash，当前 hash 已等于 afterHash 或目标行已不存在且上下文（prev/next 相邻）匹配已删状态时按已删除过 no-op 回执、绝不删第二处相同行，hash 既非 baseHash 也非已删状态即冲突、保持失败回执不得强删；delete-file 删除文件）；④回读验证内容/hash 与目标一致；⑤该项回执改 ok=true，note 必须含 backups/<相对路径，/ 换成 __>.<YYYYMMDD-HHMMSS-ffffff>.pre-edit.bak（delete-file 用 .pre-delete.bak；服务端对 L0 文件强制校验该时间戳备份名格式与源文件对应，写 backups/随便一个名字.bak 会被标失败保留重试；新建文件无原文件可备份时 note 含「新建」并说明原文件已不存在，no-op 时明说已是目标内容/文件已不存在/无匹配行）。errorCode=\"conflict\" 或其他失败一律不兜底、保持失败。兜底改动了记忆文件时补跑 python3 ~/workspace/memory-tools/memory_audit.py 并把结果并入回执 audit。",
     "第三步（回执）：把脚本输出的 JSON 传给 saveWriteQueueResult 动作（batchId、token 用上面的值，results/summary/audit 用脚本输出值；第二步半兜底成功的项在 results 里改为 ok=true 并填含 backups/<备份名>.bak 的 note，其余原样）逐项回执；服务端再次校验 batchId+token 归属与 12 分钟时效。脚本整体失败（非零退出且无 JSON 输出）时如实回传：把失败原因原样写进 saveWriteQueueResult 的 summary、results 传空数组，不要声称成功。",
     `最后确认临时文件 "$OPS_FILE" 已删除（rm -f），再通过 saveTaskResult 写回任务记录（runId=${runId}，sessionId=${sessionId}，token=${token}，summary 一句话写清脚本回执的成功/失败项数与审计结果；临时文件删除失败也要写进 summary）。`,
@@ -3238,8 +3248,7 @@ const EVIDENCE_CARD_FILE = "~/workspace/memory-tools/evidence-card.json";
 
 async function loadEvidenceCardEnabled(ctx: Ctx): Promise<boolean> {
   const raw = await appStateGet(ctx, EVIDENCE_CARD_STATE_KEY);
-  if (raw === "") return true; // default ON = navigation card
-  return raw === "1" || raw === "true";
+  return parseBoolSettingEnabled(raw, true); // default ON = navigation card
 }
 
 async function enqueueEvidenceCardSetting(
@@ -3256,6 +3265,58 @@ async function enqueueEvidenceCardSetting(
       setAt: new Date().toISOString(),
     },
     summary: `同步记忆证据卡片开关到 ${EVIDENCE_CARD_FILE}（${enabled ? "开：附导航卡片" : "关：一行简版证据"}）`,
+  });
+}
+
+/* ---------------- 夸奖记忆开关 ----------------
+   Owner setting: when ON, an explicit compliment from the owner is
+   recorded (what was praised) into memory; when OFF (the default)
+   compliments are not recorded. The space-side source of truth is
+   app_state (praise_memory_enabled, "1"/"0", absent = OFF); every
+   change is ALSO synced to the real home file
+   ~/workspace/memory-tools/praise-memory.json through the write
+   queue (same deterministic channel as evidence-card-setting:
+   dedupeKey merge = latest state wins, batched flush on leave /
+   stranded / page-inactive auto-flush, failure stays queued and
+   visible in the queue status — never a silent direct write, the
+   privileged FS is a sandbox). The agent reads praise-memory.json
+   (absent file = OFF, matching the default) to decide whether an
+   explicit compliment gets recorded. Op contract with
+   apply_write_queue.py:
+     kind: "praise-memory-setting"
+     payload: {version:1, enabled:boolean, settingId, setAt}
+     apply: atomically write praise-memory.json as
+       {"version":1,"enabled":<bool>,"updatedAt":<UTC ISO8601>}
+       then read back and verify enabled matches;
+     receipt note must contain "praise-memory.json" and
+       "enabled=true" / "enabled=false" matching the payload
+       (validated in saveWriteQueueResult; dry-run notes rejected).
+   settingId/setAt make every payload unique (same toggle-skip
+   reason as evidence-card-setting: OFF->ON->OFF must not dedupe
+   against the first landed OFF). */
+
+const PRAISE_MEMORY_STATE_KEY = "praise_memory_enabled";
+const PRAISE_MEMORY_FILE = "~/workspace/memory-tools/praise-memory.json";
+
+async function loadPraiseMemoryEnabled(ctx: Ctx): Promise<boolean> {
+  const raw = await appStateGet(ctx, PRAISE_MEMORY_STATE_KEY);
+  return parseBoolSettingEnabled(raw, false); // default OFF = do not record
+}
+
+async function enqueuePraiseMemorySetting(
+  ctx: Ctx,
+  enabled: boolean,
+): Promise<WriteQueueSummary> {
+  return enqueueWriteOp(ctx, {
+    kind: "praise-memory-setting",
+    dedupeKey: "praise-memory-setting",
+    payload: {
+      version: 1,
+      enabled,
+      settingId: crypto.randomUUID(),
+      setAt: new Date().toISOString(),
+    },
+    summary: `同步夸奖记忆开关到 ${PRAISE_MEMORY_FILE}（${enabled ? "开：明确夸奖时记录被夸内容" : "关：不记录夸奖"}）`,
   });
 }
 
@@ -4326,7 +4387,7 @@ export const Actions = {
   }),
 
   saveWriteQueueResult: defineAction({
-    description: "落盘派发第三步（回执）：被唤醒的 Muse 把 apply_write_queue.py 输出的 JSON 原样传回（batchId+token 归属校验在服务端，12 分钟过期；results 每项 {opId, ok, error, note}，summary/audit 为脚本原值）。results 必须覆盖本批全部 opId，漏项保持落盘中不置完成。回执契约（与脚本侧统一，服务端校验防造假）：save-file/delete-file/delete-lines 实际改动时 note 必须含 backups/<合法备份名>；delete-backups 的 note 必须含「已删备份 X 个」计数（另有已不存在/保留本批新备份计数时一并计入，合计须与载荷 names 去重后条数一致），且 note 中所列每个 .bak 名都必须在载荷 names 内（部分名字已不存在按已不存在计数、不算失败）；无操作回执须明说已是目标内容/文件已不存在/无匹配行等 no-op 文案；save-file 新建文件回执须含「新建」标记；涉及 L0 常驻文件的回执加强校验：note 须含 backups/<相对路径，/ 换成 __>.<YYYYMMDD-HHMMSS-…>.pre-edit.bak 形式的时间戳备份名且与该文件对应（delete-file 用 .pre-delete.bak），随便一个 .bak 名不合规标失败；evidence-card-setting 回执 note 须含 evidence-card.json 与 enabled=true/false 且与载荷一致；inventory-scope-setting 回执 note 须含 inventory-scope.json 与 entries=<条目数> 且与载荷 entries 长度一致；whitelist-sync 回执 note 须含 restriction-whitelist.json 与 entries=<条目数> 且与载荷一致，并含旧文件 backups/<备份名> 或新建标记；pending-mirror 回执 note 须含 pending-push.json 与 count=<N>、ids=<N> 且与载荷一致；hook-toggle 回执 note 须含 hooks/definitions/<hookId>.json 与 enabled=true/false 且与载荷一致。指向只读脚本/工具文件（hooks/scripts/*.sh 含 -2、workspace/memory-tools/*.py、ts-spaces 副本、守卫、证据流水）的 save-file/delete-file/delete-lines 操作 ok=true 回执一律拒绝并终态取消、永不重试（落盘脚本本就拒绝这类目标，成功回执必为伪造/误报）。伪造的裸 ok=true（无可验证证据）一律拒绝、保留队列重试。缺失/不合规按失败保留重试；ok=false 保留在队列重试。不要假装成功。",
+    description: "落盘派发第三步（回执）：被唤醒的 Muse 把 apply_write_queue.py 输出的 JSON 原样传回（batchId+token 归属校验在服务端，12 分钟过期；results 每项 {opId, ok, error, note}，summary/audit 为脚本原值）。results 必须覆盖本批全部 opId，漏项保持落盘中不置完成。回执契约（与脚本侧统一，服务端校验防造假）：save-file/delete-file/delete-lines 实际改动时 note 必须含 backups/<合法备份名>；delete-backups 的 note 必须含「已删备份 X 个」计数（另有已不存在/保留本批新备份计数时一并计入，合计须与载荷 names 去重后条数一致），且 note 中所列每个 .bak 名都必须在载荷 names 内（部分名字已不存在按已不存在计数、不算失败）；无操作回执须明说已是目标内容/文件已不存在/无匹配行等 no-op 文案；save-file 新建文件回执须含「新建」标记；涉及 L0 常驻文件的回执加强校验：note 须含 backups/<相对路径，/ 换成 __>.<YYYYMMDD-HHMMSS-…>.pre-edit.bak 形式的时间戳备份名且与该文件对应（delete-file 用 .pre-delete.bak），随便一个 .bak 名不合规标失败；evidence-card-setting 回执 note 须含 evidence-card.json 与 enabled=true/false 且与载荷一致；praise-memory-setting 回执 note 须含 praise-memory.json 与 enabled=true/false 且与载荷一致；inventory-scope-setting 回执 note 须含 inventory-scope.json 与 entries=<条目数> 且与载荷 entries 长度一致；whitelist-sync 回执 note 须含 restriction-whitelist.json 与 entries=<条目数> 且与载荷一致，并含旧文件 backups/<备份名> 或新建标记；pending-mirror 回执 note 须含 pending-push.json 与 count=<N>、ids=<N> 且与载荷一致；hook-toggle 回执 note 须含 hooks/definitions/<hookId>.json 与 enabled=true/false 且与载荷一致。指向只读脚本/工具文件（hooks/scripts/*.sh 含 -2、workspace/memory-tools/*.py、ts-spaces 副本、守卫、证据流水）的 save-file/delete-file/delete-lines 操作 ok=true 回执一律拒绝并终态取消、永不重试（落盘脚本本就拒绝这类目标，成功回执必为伪造/误报）。伪造的裸 ok=true（无可验证证据）一律拒绝、保留队列重试。缺失/不合规按失败保留重试；ok=false 保留在队列重试。不要假装成功。",
     request: z.object({
       batchId: z.string().min(1).max(100),
       token: z.string().min(1).max(100),
@@ -4575,23 +4636,14 @@ export const Actions = {
           return noopNote.test(note);
         });
       };
-      // Evidence-card setting receipt: note must prove the target file
-      // and the exact state landed (enabled=true|false matching the
-      // payload); a bare ok or a dry-run note never lands the op.
-      const evidenceNoteOk = (op: WriteOpRow, note: string): boolean => {
-        if (!note.trim() || /dry-?run/i.test(note)) return false;
-        let enabled: unknown;
-        try {
-          enabled = (JSON.parse(op.payloadJson) as { enabled?: unknown }).enabled;
-        } catch {
-          return false;
-        }
-        if (typeof enabled !== "boolean") return false;
-        return (
-          note.includes("evidence-card.json") &&
-          note.includes(`enabled=${enabled}`)
-        );
-      };
+      // Boolean setting receipts (evidence-card / praise-memory):
+      // note must prove the target file and the exact state landed
+      // (enabled=true|false matching the payload); a bare ok or a
+      // dry-run note never lands the op.
+      const evidenceNoteOk = (op: WriteOpRow, note: string): boolean =>
+        boolSettingReceiptNoteOk(op.payloadJson, note, "evidence-card.json");
+      const praiseNoteOk = (op: WriteOpRow, note: string): boolean =>
+        boolSettingReceiptNoteOk(op.payloadJson, note, "praise-memory.json");
       // Inventory-scope receipt: note must prove the target file and
       // the exact entry count landed (entries=<N> matching payload).
       const inventoryScopeNoteOk = (op: WriteOpRow, note: string): boolean => {
@@ -4707,6 +4759,11 @@ export const Actions = {
           return evidenceNoteOk(op, note)
             ? null
             : "证据卡片开关回执不符合契约（note 须含 evidence-card.json 与 enabled=true/false 且与载荷一致，dry-run 不算落盘）";
+        }
+        if (kind === "praise-memory-setting") {
+          return praiseNoteOk(op, note)
+            ? null
+            : "夸奖记忆开关回执不符合契约（note 须含 praise-memory.json 与 enabled=true/false 且与载荷一致，dry-run 不算落盘）";
         }
         if (kind === "inventory-scope-setting") {
           return inventoryScopeNoteOk(op, note)
@@ -6625,6 +6682,68 @@ export const Actions = {
           enabled: args.enabled,
           writeQueue: await loadWriteQueueSummary(ctx),
           error: `开关已在空间内保存，但同步到 ${EVIDENCE_CARD_FILE} 入队失败：${e instanceof Error ? e.message : String(e)}`,
+        };
+      }
+      // Nobody in the space -> land now; in-space it batches to leave
+      // (queue status stays visible either way).
+      await maybeAutoFlushWriteQueue(ctx);
+      return {
+        ok: true,
+        enabled: args.enabled,
+        writeQueue: await loadWriteQueueSummary(ctx),
+        error: "",
+      };
+    },
+  }),
+
+  getPraiseMemorySetting: defineAction({
+    description: "读取「夸奖记忆开关」当前状态：enabled=true=用户明确夸奖时把被夸内容记录进记忆，false（默认）=不记录夸奖。状态持久化在空间 app_state；开关变更另经写队列同步到本机 ~/workspace/memory-tools/praise-memory.json，返回的 writeQueue 显示同步是否待落盘/落盘失败（失败保留重试、界面可见）。仅用户可见。",
+    request: z.object({}),
+    response: z.object({
+      ok: z.boolean(),
+      enabled: z.boolean(),
+      writeQueue: writeQueueOut,
+      error: z.string(),
+    }),
+    async handler(ctx) {
+      if (!isOwner(ctx)) {
+        return { ok: false, enabled: false, writeQueue: EMPTY_WRITE_QUEUE, error: "只有用户能查看夸奖记忆开关。" };
+      }
+      return {
+        ok: true,
+        enabled: await loadPraiseMemoryEnabled(ctx),
+        writeQueue: await loadWriteQueueSummary(ctx),
+        error: "",
+      };
+    },
+  }),
+
+  setPraiseMemorySetting: defineAction({
+    description: "设置「夸奖记忆开关」：enabled=true=用户明确夸奖时记录被夸内容，false=不记录（默认）。先持久化到空间 app_state 立即生效，再把同步到本机 ~/workspace/memory-tools/praise-memory.json 入写队列（praise-memory-setting op，最新状态合并、离开空间/滞留超时/页面不在时统一批量落盘，与证据卡片开关同一确定性通道）；返回 writeQueue 供界面显示待落盘/失败，落盘失败保留在队列重试、不静默。仅用户可触发。",
+    request: z.object({
+      enabled: z.boolean(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      enabled: z.boolean(),
+      writeQueue: writeQueueOut,
+      error: z.string(),
+    }),
+    async handler(ctx, args) {
+      if (!isOwner(ctx)) {
+        return { ok: false, enabled: false, writeQueue: EMPTY_WRITE_QUEUE, error: "只有用户能修改夸奖记忆开关。" };
+      }
+      await appStateSet(ctx, PRAISE_MEMORY_STATE_KEY, args.enabled ? "1" : "0");
+      try {
+        await enqueuePraiseMemorySetting(ctx, args.enabled);
+      } catch (e) {
+        // Setting persisted in the space but the home-file sync could
+        // not even enqueue: say so, never claim it landed.
+        return {
+          ok: false,
+          enabled: args.enabled,
+          writeQueue: await loadWriteQueueSummary(ctx),
+          error: `开关已在空间内保存，但同步到 ${PRAISE_MEMORY_FILE} 入队失败：${e instanceof Error ? e.message : String(e)}`,
         };
       }
       // Nobody in the space -> land now; in-space it batches to leave

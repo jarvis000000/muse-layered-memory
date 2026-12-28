@@ -202,6 +202,7 @@ export const writeQueue = sqliteTable("write_queue", {
       "hook-toggle",
       "delete-backups",
       "evidence-card-setting",
+      "praise-memory-setting",
       "inventory-scope-setting",
     ],
   }).notNull(),

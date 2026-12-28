@@ -264,8 +264,8 @@ describe("state-type payloads carry unique settingId/setAt (source pin)", () => 
     expect(body).toContain("settingId: crypto.randomUUID()");
     expect(body).toContain("setAt: new Date().toISOString()");
   });
-  test("evidence-card / inventory-scope payloads stay unique", () => {
-    for (const fn of ["enqueueEvidenceCardSetting", "enqueueInventoryScopeSetting"]) {
+  test("evidence-card / praise-memory / inventory-scope payloads stay unique", () => {
+    for (const fn of ["enqueueEvidenceCardSetting", "enqueuePraiseMemorySetting", "enqueueInventoryScopeSetting"]) {
       const start = ACTIONS.indexOf(`async function ${fn}`);
       expect(start).toBeGreaterThan(-1);
       const body = ACTIONS.slice(start, start + 1200);

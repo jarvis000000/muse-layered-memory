@@ -99,6 +99,32 @@ Side chats are no-memory by default; organizing/auditing the scheme itself is
 authorized work, but side-chat content is not recorded without explicit
 named authorization. This skill covers the memory scheme only.
 
+## Praise memory (夸奖记忆, opt-in, OFF by default)
+
+- Switch: state file `~/workspace/memory-tools/praise-memory.json`.
+  Missing file, or `enabled` not `true`, means OFF. Deployment and
+  ordinary work never create this file — not even with
+  `enabled=false`; only the user explicitly turning praise memory on
+  creates it (as `{"enabled": true}`).
+- When ON and the user explicitly praises/表扬 something, record only
+  the praised part in `~/memory/topics/praise-memory.md`: what was
+  praised, the practice that earned it, the scenario, the user's
+  verbatim words, and the date. First write creates that file and its
+  single routing row in `~/MEMORY.md` in the same change.
+- Never inflate: record what was actually praised, nothing beyond it.
+  Polite small talk /客套寒暄 (thanks, greetings, routine politeness)
+  is not praise and is never recorded.
+- Side chats: praise there is recorded only with the user's explicit
+  named authorization for that content; the side-chat no-memory
+  default is unchanged, and the switch alone never authorizes
+  side-chat recording.
+- Use: before a similar task, read `~/memory/topics/praise-memory.md`
+  (via its MEMORY.md route) and follow the praised practice.
+- Writes follow the evidence rule above: evidence via
+  `evidence_log.py append` plus ONE `memory.item` navigation card
+  (toggle off = one-line brief, still append); main reply keeps only
+  the conclusion.
+
 待推送队列必须有定时检查才成立：纯脚本钩子每分钟读待推送镜像文件（条数/id），空静默零AI，有待推送才唤醒AI领取完整发主聊天并 markPushed 回执。不要用AI定时检查；skill 本身不会让主聊天定时读队列。
 
 审视清单：盘点全部唤醒AI入口（定时+事件触发），逐个问脚本能否实现；能脚本直写/直删的绝不唤醒AI（如白名单同步、文件增删、计数更新）。
@@ -251,7 +277,8 @@ open and on sync, not only at flush.
 - `~/AGENTS.md` carries the layered-memory core rules (index-only
   `MEMORY.md`, layered loading/no duplicate indexing, topic-first
   writes, duplicate/conflict gate, evidence rule + evidence-log
-  navigation card) and the side-chat no-memory section with the literal marker
+  navigation card, praise-memory default-off rule — deployment
+  creates no `praise-memory.json`) and the side-chat no-memory section with the literal marker
   `side-chat-no-memory:v1` (the cleanup hook checks for it; missing
   marker wakes as rule_missing).
 - Space slug is `memory-manager` (49 hard-coded occurrences, guide

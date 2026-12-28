@@ -4936,6 +4936,33 @@ function AboutPanel({
       setError(e instanceof Error ? e.message : "证据卡片开关设置失败，请重试。"),
   });
 
+  // 夸奖记忆开关：app_state 持久化（默认关=不记录夸奖），变更经写队列
+  // 同步到本机 ~/workspace/memory-tools/praise-memory.json；开启后用户
+  // 明确夸奖时记录被夸内容。writeQueue 状态随返回原地更新。
+  const praiseQuery = useQuery({
+    queryKey: ["praise-memory-setting"],
+    queryFn: () => api.getPraiseMemorySetting({}),
+    refetchOnMount: "always",
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  });
+  const praiseEnabled = praiseQuery.data?.enabled ?? false;
+  const praiseToggle = useMutation({
+    mutationFn: (enabled: boolean) => api.setPraiseMemorySetting({ enabled }),
+    onSuccess: (r) => {
+      queryClient.setQueryData(["praise-memory-setting"], r);
+      patchWriteQueue(queryClient, r.writeQueue);
+      setError(r.ok ? "" : r.error || "夸奖记忆开关同步失败。");
+      setNotice(
+        r.ok
+          ? `夸奖记忆已${r.enabled ? "开启（明确夸奖时记录被夸内容）" : "关闭（不记录夸奖）"}，同步到本机 praise-memory.json 已入写队列（待落盘 ${r.writeQueue.total} 项），离开空间时统一落盘。`
+          : "",
+      );
+    },
+    onError: (e) =>
+      setError(e instanceof Error ? e.message : "夸奖记忆开关设置失败，请重试。"),
+  });
+
   const applyAbout = (next: About) => {
     queryClient.setQueryData(["about"], next);
     // Surface the new wake run in 任务记录 without reloading the page.
@@ -5231,6 +5258,53 @@ function AboutPanel({
           {(evidenceQuery.data?.error || evidenceQuery.isError) && (
             <p role="alert" className="mt-2 text-sm text-[var(--accent)]">
               {evidenceQuery.data?.error || "证据卡片开关读取失败，请重试。"}
+            </p>
+          )}
+        </div>
+        <div className={`${CARD} mt-2 px-3 py-3`}>
+          <div className="flex flex-wrap items-center gap-2">
+            <Tip
+              label="夸奖记忆开关说明"
+              text="开启后，你明确夸奖时 Muse 会把被夸的内容记录进记忆（夸了什么、哪件事做得好），以后照着这个标准做事；关闭时不记录夸奖。默认关闭。开关在空间内立即生效并持久保存，同时经写队列同步到本机 ~/workspace/memory-tools/praise-memory.json（离开空间时统一落盘，顶部显示待落盘/落盘失败项数，失败保留重试）。"
+            >
+              <h3 className="font-serif-cn text-base font-semibold">夸奖记忆</h3>
+            </Tip>
+            <span
+              className={CHIP}
+              role="status"
+              style={{
+                background: "var(--surface-alt)",
+                color: praiseEnabled ? "var(--ok)" : "var(--dim)",
+              }}
+            >
+              {praiseQuery.isPending
+                ? "正在读取…"
+                : praiseEnabled
+                  ? "当前：开（记录被夸内容）"
+                  : "当前：关（不记录）"}
+            </span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={praiseEnabled}
+              aria-label="夸奖记忆开关"
+              disabled={praiseQuery.isPending || praiseToggle.isPending}
+              onClick={() => praiseToggle.mutate(!praiseEnabled)}
+              className={`${BTN_GHOST} ml-auto disabled:opacity-50`}
+            >
+              {praiseToggle.isPending
+                ? "保存中…"
+                : praiseEnabled
+                  ? "关闭（不记录）"
+                  : "开启（记录被夸内容）"}
+            </button>
+          </div>
+          <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
+            默认关闭。开启后明确夸奖时记录被夸内容；变更同步到本机 ~/workspace/memory-tools/praise-memory.json，走写队列统一落盘；待落盘/落盘失败见顶部队列状态，失败会保留重试。
+          </p>
+          {(praiseQuery.data?.error || praiseQuery.isError) && (
+            <p role="alert" className="mt-2 text-sm text-[var(--accent)]">
+              {praiseQuery.data?.error || "夸奖记忆开关读取失败，请重试。"}
             </p>
           )}
         </div>

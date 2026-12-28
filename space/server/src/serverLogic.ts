@@ -589,3 +589,43 @@ export function snapshotRefusalReport(
     ? { capturedAt: existing.capturedAt, totalFiles: existing.files.length }
     : { capturedAt: "", totalFiles: 0 };
 }
+
+/* ---------------- boolean owner settings (evidence-card / praise) ---- */
+
+/**
+ * Parse a boolean owner setting persisted in app_state as "1"/"0"
+ * (legacy "true" also accepted). An absent value ("" — never set)
+ * falls back to the setting's own default: evidence-card defaults
+ * ON, praise-memory defaults OFF, so the default is a parameter,
+ * never hard-coded here. Any other stored value reads as OFF.
+ */
+export function parseBoolSettingEnabled(
+  raw: string,
+  defaultEnabled: boolean,
+): boolean {
+  if (raw === "") return defaultEnabled;
+  return raw === "1" || raw === "true";
+}
+
+/**
+ * Receipt contract for boolean setting ops (evidence-card-setting /
+ * praise-memory-setting): the ok=true note must prove the target
+ * file and the exact state landed ("<file>" + "enabled=true|false"
+ * matching the payload); a bare ok, a dry-run note, a corrupt
+ * payload, or a non-boolean payload enabled never lands the op.
+ */
+export function boolSettingReceiptNoteOk(
+  payloadJson: string,
+  note: string,
+  fileName: string,
+): boolean {
+  if (!note.trim() || /dry-?run/i.test(note)) return false;
+  let enabled: unknown;
+  try {
+    enabled = (JSON.parse(payloadJson) as { enabled?: unknown }).enabled;
+  } catch {
+    return false;
+  }
+  if (typeof enabled !== "boolean") return false;
+  return note.includes(fileName) && note.includes(`enabled=${enabled}`);
+}

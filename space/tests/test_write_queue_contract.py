@@ -951,7 +951,8 @@ class PermissionFallbackContractTest(unittest.TestCase):
 
 
 class SettingOpsContractTest(unittest.TestCase):
-    """evidence-card-setting + inventory-scope-setting ops and the
+    """evidence-card-setting + praise-memory-setting +
+    inventory-scope-setting ops and the
     collector/apply shared inventory-scope.json format. Temp home
     only; collector.HOME is pointed at the same temp home."""
 
@@ -986,6 +987,11 @@ class SettingOpsContractTest(unittest.TestCase):
     def evidence_op(self, **over):
         payload = {**self.SETTING, "enabled": True, **over}
         return {"opId": 1, "kind": "evidence-card-setting",
+                "payloadJson": payload}
+
+    def praise_op(self, **over):
+        payload = {**self.SETTING, "enabled": False, **over}
+        return {"opId": 1, "kind": "praise-memory-setting",
                 "payloadJson": payload}
 
     def scope_op(self, added, removed, **over):
@@ -1070,6 +1076,52 @@ class SettingOpsContractTest(unittest.TestCase):
         self.assertIn("enabled=false", note)
         self.assertFalse((self.home / "workspace/memory-tools"
                           / "evidence-card.json").exists())
+
+    # --- praise-memory-setting (default OFF, mirrors evidence) ---
+    def test_praise_memory_write_and_note(self):
+        for enabled in (False, True):
+            code, r = self.run_ops([self.praise_op(enabled=enabled)])
+            self.assertEqual(code, 0, r)
+            note = r["results"][0]["note"]
+            self.assertIn("praise-memory.json", note)
+            self.assertIn(f"enabled={str(enabled).lower()}", note)
+            self.assertNotIn("dry-run", note)
+            data = json.loads((self.home / "workspace/memory-tools"
+                               / "praise-memory.json").read_text())
+            self.assertEqual(set(data),
+                             {"version", "enabled", "updatedAt"})
+            self.assertEqual(data["version"], 1)
+            self.assertIs(data["enabled"], enabled)
+            self.assertTrue(data["updatedAt"].endswith("Z"))
+        # The evidence-card file is untouched by a praise op.
+        self.assertFalse((self.home / "workspace/memory-tools"
+                          / "evidence-card.json").exists())
+
+    def test_praise_memory_strict_validation(self):
+        bad_payloads = [
+            {"enabled": 1}, {"enabled": 0}, {"enabled": "false"},
+            {"enabled": None}, {"version": 2}, {"version": True},
+            {"version": "1"}, {"settingId": ""}, {"settingId": 3},
+            {"setAt": "not-a-date"}, {"setAt": ""},
+        ]
+        for over in bad_payloads:
+            code, r = self.run_ops([self.praise_op(**over)])
+            self.assertEqual(code, 1, (over, r))
+            self.assertFalse(r["results"][0]["ok"], over)
+        # No file is created by a rejected op (absent file = OFF).
+        self.assertFalse((self.home / "workspace/memory-tools"
+                          / "praise-memory.json").exists())
+
+    def test_praise_memory_dry_run(self):
+        code, r = self.run_ops([self.praise_op(enabled=True)],
+                               dry_run=True)
+        self.assertEqual(code, 0, r)
+        note = r["results"][0]["note"]
+        self.assertTrue(note.startswith("dry-run"), note)
+        self.assertIn("praise-memory.json", note)
+        self.assertIn("enabled=true", note)
+        self.assertFalse((self.home / "workspace/memory-tools"
+                          / "praise-memory.json").exists())
 
     # --- inventory-scope-setting op (legacy string format) ---
     def test_scope_write_normalizes_and_counts(self):

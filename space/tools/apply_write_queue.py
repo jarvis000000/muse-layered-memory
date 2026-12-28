@@ -139,7 +139,13 @@ Safety contract (shared with the space server):
     evidence-card-setting {version:1, enabled:bool, settingId, setAt}
     atomically writes ~/workspace/memory-tools/evidence-card.json as
     {"version":1,"enabled":bool,"updatedAt":UTC ISO8601} (note names
-    evidence-card.json + enabled=true|false); inventory-scope-setting
+    evidence-card.json + enabled=true|false); praise-memory-setting
+    (same payload shape, default OFF: record what was praised only
+    when the owner explicitly compliments) atomically writes
+    ~/workspace/memory-tools/praise-memory.json in the same
+    {"version":1,"enabled":bool,"updatedAt":UTC ISO8601} shape (note
+    names praise-memory.json + enabled=true|false);
+    inventory-scope-setting
     accepts the server payload {version:1,
     entries:[{path,kind,source,label,readonly}], added:[{path,kind}],
     removedDefaults:[defaultId...], settingId, setAt} (legacy
@@ -528,6 +534,7 @@ def safe_rel(raw):
 # directory, never wildcards/scripts/guard/secret paths.
 SCOPE_REL = "workspace/memory-tools/inventory-scope.json"
 EVIDENCE_CARD_REL = "workspace/memory-tools/evidence-card.json"
+PRAISE_MEMORY_REL = "workspace/memory-tools/praise-memory.json"
 # Directories that may never enter/leave the scope: executable scripts
 # and their guard files stay read-only display, always inventoried.
 SCOPE_FORBIDDEN_DIRS = (
@@ -1276,24 +1283,36 @@ class Applier:
             .encode())
         return json.loads(target.read_text(encoding="utf8"))
 
-    def op_evidence_card_setting(self, p):
-        self.validate_setting_payload(p, "evidence-card-setting")
+    def op_bool_setting(self, p, kind, rel, label):
+        """Shared boolean setting op (evidence-card / praise-memory):
+        strict payload validation, atomic {version:1, enabled,
+        updatedAt} write, read-back verify, receipt note naming the
+        file + enabled=true|false for the server contract."""
+        self.validate_setting_payload(p, kind)
         enabled = p.get("enabled")
         # Strict bool: isinstance(1, bool) is False, so int 0/1 and
         # "true" are all rejected here.
         if not isinstance(enabled, bool):
-            raise OpError("evidence-card-setting 需要布尔 enabled")
+            raise OpError(f"{kind} 需要布尔 enabled")
         enabled_str = "true" if enabled else "false"
         if self.dry_run:
-            return (f"dry-run：将写 ~/{EVIDENCE_CARD_REL} "
+            return (f"dry-run：将写 ~/{rel} "
                     f"enabled={enabled_str}（no-op，未写入）")
         payload = {"version": 1, "enabled": enabled,
                    "updatedAt": utc_now_iso()}
-        back = self.write_setting_file(EVIDENCE_CARD_REL, payload)
+        back = self.write_setting_file(rel, payload)
         if back != payload:
-            raise OpError("evidence-card.json 回读验证不一致")
-        return (f"证据卡片开关已写 ~/{EVIDENCE_CARD_REL} "
+            raise OpError(f"{rel.rsplit('/', 1)[-1]} 回读验证不一致")
+        return (f"{label}已写 ~/{rel} "
                 f"enabled={enabled_str}")
+
+    def op_evidence_card_setting(self, p):
+        return self.op_bool_setting(
+            p, "evidence-card-setting", EVIDENCE_CARD_REL, "证据卡片开关")
+
+    def op_praise_memory_setting(self, p):
+        return self.op_bool_setting(
+            p, "praise-memory-setting", PRAISE_MEMORY_REL, "夸奖记忆开关")
 
     def op_inventory_scope_setting(self, p):
         self.validate_setting_payload(p, "inventory-scope-setting")
@@ -2004,6 +2023,7 @@ class Applier:
             "whitelist-sync": self.op_whitelist_sync,
             "pending-mirror": self.op_pending_mirror,
             "evidence-card-setting": self.op_evidence_card_setting,
+            "praise-memory-setting": self.op_praise_memory_setting,
             "inventory-scope-setting": self.op_inventory_scope_setting,
             "save-file": self.op_save_file,
             "delete-file": self.op_delete_file,

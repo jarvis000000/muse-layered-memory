@@ -58,6 +58,7 @@ L3 每日流水（搜索召回）     ~/memory/YYYY-MM-DD.md
 - **素材库详情**：提示词/素材条目详情放 `~/memory/materials/<id>.md`（详情层），由素材库主题文件（L2 索引）按标签/条目路由；L1 只路由到素材库索引，**不得把每个素材详情再单独索引进 MEMORY.md**。新增素材：详情进 `materials/`、素材库索引加一行带标签，MEMORY.md 不动。
 - **项目工作区文件**：任务数据、表格、脚本状态放 `~/workspace/`，它们是工作文件不是记忆；L2 主题文件只记入口与口径，行动前读工作区最新文件，不凭记忆快照。
 - **派生文件**（如 alignment synthesis）：不是事实源，只作行为校准；与 L1/L2 冲突时以更新、更接近来源的记录为准。
+- **夸奖记忆**（opt-in，默认关，§1.9）：开关状态文件 `~/workspace/memory-tools/praise-memory.json`（不存在即关，部署不创建）；用户开启后，明确夸奖才记入 L2 主题文件 `~/memory/topics/praise-memory.md` 并在 L1 路由，首次写入时建文件+路由。没开启就不建文件、不记录。
 
 ### 1.3 MEMORY.md 纯索引规范（核心）
 
@@ -108,6 +109,17 @@ L3 每日流水（搜索召回）     ~/memory/YYYY-MM-DD.md
 4. MEMORY.md 重写为纯路由索引。
 5. 同步执行层三处：`~/AGENTS.md` 核心规则（§2.2）、架构规范文件 `~/memory/topics/memory-architecture.md`、审计脚本（§3.1），防止以后写回正文。
 6. 跑审计脚本验证：索引体量、无正文泄漏、引用存在、主题全部被路由。
+
+### 1.9 夸奖记忆（opt-in，默认关）
+
+开关在空间 About 卡（默认关，经写队列同步到状态文件）；记录靠 AGENTS 核心规则（§2.2）+ memory-management skill 执行。
+
+- **开关默认关**：状态文件 `~/workspace/memory-tools/praise-memory.json`；文件不存在、或 `enabled` 不为 `true`，即为关。部署与日常工作**不创建**该文件——连 `enabled=false` 的文件也不建；只有用户明确要求开启时才创建（内容 `{"enabled": true}`）。用户要求关闭时把 `enabled` 改回非 `true` 或删除该文件，之后不再记录。
+- **开启后记录**：用户明确夸奖/表扬时，把被夸的内容、被夸的做法、场景、用户原话、日期记入 `~/memory/topics/praise-memory.md`；首次写入时同批创建该文件，并在 `~/MEMORY.md` 加且只加一条路由行（如「夸奖记忆：被夸做法，同类任务先读 | `~/memory/topics/praise-memory.md`」）。
+- **只记被夸部分**：不夸大、不延伸成用户没夸过的结论；客套寒暄（道谢、问候、例行礼貌）不算夸奖，不记。
+- **旁聊**：旁聊里的夸奖只有用户明确授权命名该内容才记；旁聊默认不记忆不变，开关开启本身不构成旁聊授权。
+- **使用**：做同类任务前先经 MEMORY.md 路由打开夸奖记忆记录，照被夸的做法做；与用户当次明确要求冲突时以当次要求为准（§1.7）。
+- **写入汇报**：走证据流水 + 导航卡（§1.5、§2.2 证据规则）：证据经 `evidence_log.py append` 入本对话流水并附一张 `memory.item` 导航卡，正文只留结论。
 
 ---
 
@@ -162,6 +174,7 @@ Full design: `~/memory/topics/memory-architecture.md` — open it before changin
 - Duplicate/conflict gate on record & activation: before writing a new memory entry, and when activating/opening memory for a task, check the target topic file and related routed files for duplicates and conflicts (same fact stated twice, contradictory values/rules, or an entry conflicting with the user's current explicit requirement). Semantic duplicates/conflicts cannot be found by static scanning; they surface only when memory is loaded/activated, so this gate lives in the agent rules, not a script. If a clear duplicate or conflict is found, do not silently add or act on it: show the user the conflicting entries (file/line) and ask; only after the user allows it, delete/merge the duplicate or superseded entry (backup first, update in place, keep one canonical entry). If the user declines, keep both and note the conflict. The restriction-copy whitelist only excludes entries from scans; it never exempts an entry from this gate — a whitelisted entry that duplicates/conflicts on activation is still shown to the user and, with permission, deleted/merged like any other, and once modified or deleted it leaves the whitelist (stale whitelist hashes are pruned, not kept).
 - When a routing row's scenario matches the current task, open that file before acting; never make detail decisions from the index alone.
 - Side-chat authorization rules still govern every layer; secrets never enter any memory layer.
+- Praise memory (opt-in, OFF by default): state file `~/workspace/memory-tools/praise-memory.json`; missing file or `enabled` not `true` means off — never create the file (not even with `enabled=false`) unless the user explicitly turns it on. When on and the user explicitly praises something, record only the praised part — what was praised, the practice, the scenario, the user's verbatim words, and the date — in `~/memory/topics/praise-memory.md`, creating that file and its single `MEMORY.md` routing row on first write; never inflate it, and polite small talk is not praise. Praise in a side chat is recorded only with the user's explicit named authorization (side-chat no-memory default unchanged). Before a similar task, read the record and follow the praised practice. Writes follow the evidence rule (evidence log + navigation card).
 - Audit with `~/workspace/memory-tools/memory_audit.py` (script-only): index size/content leakage, broken references, unrouted topic files, index/directory mismatch, detail-layer files routed from `MEMORY.md`, duplicate routing. The memory management space mirrors this structure for click-to-open/edit, wake-Muse actions, and memory cleanup/audit task trigger records.
 ```
 
@@ -354,7 +367,7 @@ python3 ~/workspace/memory-tools/evidence_log.py list             # 输出 JSON 
 - **时区**：全部 Asia/Shanghai 口径——钩子正式时刻（清理 00:30、审计 01:10、快照每小时采集且维护 02:20 后每日一次、更新检查每天首次轮询）均为 Asia/Shanghai 墙钟；时间戳存储统一 UTC（ISO8601 Z），界面与文档展示统一换算 Asia/Shanghai，不混用本地时区猜测。
 - **备份管理与保留策略**：每次覆盖/删除前自动备份到 `~/workspace/memory-tools/backups/`（备份失败中止该操作、不动原文件），备份名保留 Unicode 原名 + 微秒后缀防同秒覆盖。左侧「记忆备份」卡列出全部备份（来源文件、时间、大小、数量与总大小），支持只读预览、多选/单条删除、清空全部、一键恢复到原文件（原文件还在时恢复前先再备份当前文件；原文件已删除时按上「base=不存在」重建），删除/清空/恢复先弹确认、真实作用于备份目录，文件名白名单防越界。**自动保留清理默认关闭（opt-in）**：快照钩子每日维护（02:20 后）跑 `backup_retention.py`，但默认只报告「本会删几份」、不删任何备份；只有用户显式启用（`~/workspace/memory-tools/retention-config.json` 写 `{"enabled": true, "keep": 5, "maxAgeDays": 30}`，或环境变量 `MEMORY_RETENTION_ENABLED=1`，或手动 `--enable`）后才真删：按来源分组每源留最近 5 份、超 30 天清理、每源最新一份永不删；只碰备份目录内备份形状的文件名，记忆文件本身永不被保留策略触碰。删用户的备份永不做静默默认。备份清单随快照同步进空间。
 
-Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，共 36 个；新增/改名 action 必须同批更新本表）：
+Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，共 38 个；新增/改名 action 必须同批更新本表）：
 
 | action | 作用 |
 |---|---|
@@ -387,6 +400,8 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 | `markPushed` | 主代理推送回执（成功显示已推送与时间，失败保留待重试） |
 | `getEvidenceCardSetting` | 读证据导航卡片开关（关于区） |
 | `setEvidenceCardSetting` | 写证据卡片开关并入写队列同步 `evidence-card.json` |
+| `getPraiseMemorySetting` | 读夸奖记忆开关（关于区，默认关） |
+| `setPraiseMemorySetting` | 写夸奖记忆开关并入写队列同步 `praise-memory.json` |
 | `getInventoryScope` | 读盘点范围（默认条目/已移除默认/自定义条目） |
 | `setInventoryScope` | 保存盘点范围全量清单并入写队列同步 `inventory-scope.json`；删默认需确认；删自定义保留 7 天校验窗口 |
 | `getAbout` | 「关于」卡片数据：打开时读本地版本戳自动刷新覆盖旧状态；仓库/克隆路径、本地/远端版本、检查状态、更新检查钩子启停与上次正式检查；不唤醒 AI、不联网 |
@@ -515,7 +530,8 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 ## 6. 验收清单
 
 - [ ] MEMORY.md 纯索引 <4000 字，审计脚本退出码 0 已验证干净才算通过（或无克隆降级退出码 2、告警 0、仅哈希比对跳过：不阻塞部署，但不算通过、明确不报干净），主题全部被路由。
-- [ ] AGENTS.md 含分层核心规则（逐层加载/不重复索引、证据规则、证据流水+导航卡片）与 side-chat-no-memory:v1 标记（`tools/bootstrap.py` 逐项盘点，缺项只报告、经同意备份后合并，不整文件覆盖）。
+- [ ] AGENTS.md 含分层核心规则（逐层加载/不重复索引、证据规则、证据流水+导航卡片、夸奖记忆默认关规则 §1.9）与 side-chat-no-memory:v1 标记（`tools/bootstrap.py` 逐项盘点，缺项只报告、经同意备份后合并，不整文件覆盖）。
+- [ ] 夸奖记忆默认关：部署后 `~/workspace/memory-tools/praise-memory.json` 不存在（未被创建、更没有预置 `enabled=false`），`~/memory/topics/praise-memory.md` 与其 MEMORY.md 路由也不预建；只有用户明确开启后才建开关文件，首次记录夸奖时才建主题文件+路由（§1.9）。
 - [ ] `memory-management` skill 已安装到 `~/workspace/custom-skills/memory-management/SKILL.md` 且能被加载（空间唤醒派发引用此路径，未装则整理/审计协议不存在）。只建空间、未装 skill = 未部署完成。
 - [ ] 全部钩子已按 §3.6 注册表注册并启用（id/间隔/完整 prompt 齐全），平台 dry_run 正常（shell 直跑报 HATCH_HOOK_RUNTIME missing 是预期，不算验证），日志有自动轮询与正式扫描记录，载荷不含记忆原文。钩子脚本文件存在于仓库不等于已注册启用，必须在平台钩子列表里实测到。空间 slug 为 `memory-manager`、经平台流水线构建（§4.9）；skill 的 slug 占位已在空间建好后替换为 `memory-manager`；bootstrap 待办清零；审计验收最后跑，退出码口径与上一项一致：0 已验证干净才算通过，或无克隆降级 2（告警 0、仅哈希比对跳过）不阻塞部署但不算通过、不报干净。
 - [ ] 空间 getOverview 返回真实数据（文件数、审计、钩子时间与日志一致），非空、非误报成功；分类与该用户实际层一致，无空分类、无业务预设。

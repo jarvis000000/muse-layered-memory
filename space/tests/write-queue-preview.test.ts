@@ -67,6 +67,8 @@ function previewTarget(kind: string, payload: Record<string, unknown>): string {
       return "~/workspace/memory-tools/pending-push.json";
     case "evidence-card-setting":
       return "~/workspace/memory-tools/evidence-card.json";
+    case "praise-memory-setting":
+      return "~/workspace/memory-tools/praise-memory.json";
     case "inventory-scope-setting":
       return "~/workspace/memory-tools/inventory-scope.json";
     default:
@@ -91,6 +93,7 @@ describe("write-queue preview target derivation (mirror)", () => {
     expect(previewTarget("whitelist-sync", { entries: [] })).toContain("restriction-whitelist.json");
     expect(previewTarget("pending-mirror", { count: 1 })).toContain("pending-push.json");
     expect(previewTarget("evidence-card-setting", { enabled: true })).toContain("evidence-card.json");
+    expect(previewTarget("praise-memory-setting", { enabled: false })).toContain("praise-memory.json");
     expect(previewTarget("inventory-scope-setting", { entries: [] })).toContain("inventory-scope.json");
     expect(previewTarget("hook-toggle", { hookId: "memory-architecture-audit" })).toBe(
       "~/hooks/definitions/memory-architecture-audit.json",
@@ -118,12 +121,12 @@ describe("listWriteQueue action (source pinned)", () => {
       expect(ACTIONS).toContain(field);
     }
   });
-  test("action count stays in sync with the guides (36)", () => {
+  test("action count stays in sync with the guides (38)", () => {
     const count = (ACTIONS.match(/^ {2}[a-zA-Z]+: defineAction\(\{/gm) ?? []).length;
-    expect(count).toBe(36);
-    expect(GUIDE_ZH).toContain("共 36 个");
+    expect(count).toBe(38);
+    expect(GUIDE_ZH).toContain("共 38 个");
     expect(GUIDE_ZH).toContain("`listWriteQueue`");
-    expect(GUIDE_EN).toContain("Actions (36,");
+    expect(GUIDE_EN).toContain("Actions (38,");
     expect(GUIDE_EN).toContain("`listWriteQueue`");
   });
 });
