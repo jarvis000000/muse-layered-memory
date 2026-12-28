@@ -212,7 +212,7 @@ Full design: `~/memory/topics/memory-architecture.md` — open it before changin
 
 ### 3.1 审计程序 ~/workspace/memory-tools/memory_audit.py
 
-原文在仓库 `tools/memory_audit.py`（唯一原文，整文件部署到 `~/workspace/memory-tools/memory_audit.py`，不要从指南节选拼）。检查分两组：①架构：MEMORY.md 体量（>4000 字告警）、正文泄漏行（非路由的长散文行）、引用路径存在、每个主题文件至少被路由一次、路由集合与 topics 目录一致、索引中引用到的 L0/可选层文件存在（人物/群组索引仅在索引引用时才检查）；②部署健康：5 个钩子定义文件存在且可解析（`~/hooks/definitions/<id>.json`；enabled=false 是用户合法停用、只记 note 不告警，enabled 缺失/非布尔才告警）、私有目录（memory-tools/backups/守卫目录）权限恰为 700（创建方即 700：钩子 mkdir -m 700、apply/evidence_log 私有目录创建，不事后告警新部署）、部署脚本/钩子/skill 与仓库版 sha256 一致（仓库路径 `$MEMORY_REPO_DIR`，默认 `~/workspace/muse-layered-memory`；仓库缺失时跳过并注明，不假装通过）、快照新鲜度（`memory-snapshot.json` 的 `capturedAt` 在 26 小时内）与权限（须 600，组/其他可读告警——快照含记忆全文）；部署 skill 与仓库版比对先做 slug 归一化（仓库版 `<your-space-slug>` 占位与部署版真实 slug 视为一致、多处 slug 必须相同，其余漂移仍告警）、`restriction-whitelist.json` 存在且可解析、`pending-push.json` 可解析。退出码 0 已验证干净、1 有告警（每条 `- ...` 一行）、2 降级（无告警但验证不完整，如无克隆跳过部署哈希比对，明确不算干净）。
+原文在仓库 `tools/memory_audit.py`（唯一原文，整文件部署到 `~/workspace/memory-tools/memory_audit.py`，不要从指南节选拼）。检查分两组：①架构：MEMORY.md 体量（>4000 字告警）、正文泄漏行（非路由的长散文行）、引用路径存在、每个主题文件至少被路由一次、路由集合与 topics 目录一致、索引中引用到的 L0/可选层文件存在（人物/群组索引仅在索引引用时才检查）；②部署健康：5 个钩子定义文件存在且可解析（`~/hooks/definitions/<id>.json`；enabled=false 是用户合法停用、只记 note 不告警，enabled 缺失/非布尔才告警）、私有目录（memory-tools/backups/守卫目录）权限恰为 700（创建方即 700：钩子 mkdir -m 700、apply/evidence_log 私有目录创建，不事后告警新部署）、部署脚本/钩子/skill 与仓库版 sha256 一致（仓库路径 `$MEMORY_REPO_DIR`，默认 `~/workspace/muse-layered-memory`；仓库缺失时跳过并注明，不假装通过）、快照新鲜度（`memory-snapshot.json` 的 `capturedAt` 在 26 小时内）与权限（须 600，组/其他可读告警——快照含记忆全文）；部署 skill 与仓库版比对先做 slug 归一化（仓库版 `<your-space-slug>` 占位与部署版真实 slug 视为一致、多处 slug 必须相同，其余漂移仍告警）、`restriction-whitelist.json` 存在且可解析、`pending-push.json` 可解析。退出码 0 已验证干净、1 有告警（每条 `- ...` 一行）、2 降级（无告警但验证不完整，如无克隆仅跳过部署哈希比对；不阻塞部署，但明确不算通过、不算干净）。
 
 ### 3.2 钩子一：旁聊每日清理 side-chat-memory-daily-cleanup
 
@@ -243,7 +243,7 @@ Full design: `~/memory/topics/memory-architecture.md` — open it before changin
 - 干净静默；有告警且为新/变化告警才唤醒（同一告警 7 天内不重复提醒）；载荷只含告警类型与位置，不含记忆原文。
 - 唤醒后 Muse 处理要点：先重跑审计复核；机械问题（索引缺失、路径写错）可直接修并回读验证；拆分长条目/移动内容不擅自删改，先向用户汇报告警、影响与修复方案等确认；汇报只说类型、数量、位置。
 
-脚本原文：仓库 `space/hooks/memory-architecture-audit.sh`（整文件部署）。契约要点：审计退出码 0=已验证干净、1 且带 `- ...` 告警行=有告警、2 且带 `DEGRADED:` 行=降级（无告警但验证不完整，如无克隆跳过部署哈希比对；钩子记录 degraded、不写干净，无克隆是默认常态故静默不唤醒）；其余（退出码 ≥3、退出 2 无 DEGRADED 行、退出 1 无告警行、审计脚本缺失、输出含「错误:」）一律是执行失败，与告警分开报告唤醒，不许把脚本坏了报成「有告警」或静默。
+脚本原文：仓库 `space/hooks/memory-architecture-audit.sh`（整文件部署）。契约要点：审计退出码 0=已验证干净、1 且带 `- ...` 告警行=有告警、2 且带 `DEGRADED:` 行=降级（无告警但验证不完整，如无克隆仅跳过部署哈希比对，不算通过；钩子记录 degraded、不写干净，无克隆是默认常态故静默不唤醒）；其余（退出码 ≥3、退出 2 无 DEGRADED 行、退出 1 无告警行、审计脚本缺失、输出含「错误:」）一律是执行失败，与告警分开报告唤醒，不许把脚本坏了报成「有告警」或静默。
 
 ### 3.4 每日更新检查 memory-repo-update-check（第 5 个钩子）— 简化模型：只比对不同
 
@@ -307,7 +307,7 @@ python3 ~/workspace/memory-tools/evidence_log.py list             # 输出 JSON 
 `memory-architecture-audit`：
 
 ```text
-记忆架构审计钩子发现告警或执行失败（payload 只含告警类型与位置）。执行前先读 ~/workspace/custom-skills/memory-management/SKILL.md 与 ~/memory/topics/memory-architecture.md。先重跑 ~/workspace/memory-tools/memory_audit.py 复核：退出 0 为已验证干净、退出 1 且带「- ...」行才是有告警、退出 2 且带 DEGRADED 行是降级（无克隆跳过哈希比对，不算干净也不算告警），其余（退出 ≥3、退出 2 无 DEGRADED 行、退出 1 无告警行、脚本缺失、输出含「错误:」）是执行失败，与告警分开报告并修复脚本/依赖，不要把脚本坏了报成有告警或静默。机械问题（索引缺失、路径写错）可直接修并回读验证；拆分长条目/移动内容不擅自删改，先向用户汇报告警、影响与修复方案等确认。汇报只说类型、数量、位置。
+记忆架构审计钩子发现告警或执行失败（payload 只含告警类型与位置）。执行前先读 ~/workspace/custom-skills/memory-management/SKILL.md 与 ~/memory/topics/memory-architecture.md。先重跑 ~/workspace/memory-tools/memory_audit.py 复核：退出 0 为已验证干净、退出 1 且带「- ...」行才是有告警、退出 2 且带 DEGRADED 行是降级（无克隆仅跳过哈希比对，不算通过、不算干净也不算告警），其余（退出 ≥3、退出 2 无 DEGRADED 行、退出 1 无告警行、脚本缺失、输出含「错误:」）是执行失败，与告警分开报告并修复脚本/依赖，不要把脚本坏了报成有告警或静默。机械问题（索引缺失、路径写错）可直接修并回读验证；拆分长条目/移动内容不擅自删改，先向用户汇报告警、影响与修复方案等确认。汇报只说类型、数量、位置。
 ```
 
 `memory-pending-push-watch`：
@@ -466,7 +466,7 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 
 - **slug 必须就是 `memory-manager`**。源码里该 slug 在运行代码中共 49 处硬编码（`space/tools/collect_memory_snapshot.py` 18 处、`space/tools/apply_write_queue.py` 10 处、`space/server/src/pathPolicy.ts` 9 处、`space/server/src/privileged.ts` 6 处、`tools/memory_audit.py` 4 处、`space/server/src/actions.ts` 1 处、`space/hooks/memory-snapshot-daily.sh` 1 处），另有 `space/space.json` 的 `slug`、`space/package.json` 的包名与测试里的引用。它们大多是 `~/workspace/ts-spaces/memory-manager/tools/...` 形式的已部署空间路径：平台把空间源码部署到 `~/workspace/ts-spaces/<slug>/`，slug 不是 `memory-manager` 时这些路径全部指空，快照 fallback、盘点清单、审计哈希校验会一起失效。**不要**只改 `space.json` 就换 slug；真要换 slug 必须把上述全部硬编码 + 测试 + 本指南引用同批替换并重跑全部测试，那是改代码的工程，不是部署选项。skill 里的 `<your-space-slug>` 占位同理，部署定版值就是 `memory-manager`（替换时机见 §5）。
 - **构建路径只有平台流水线**：把 `space/` 源码交给 Muse 平台的空间构建/更新流水线（建造者按 `space/space.json`：`slug=memory-manager`、`runtime=typescript`、`platformVersion=33`、`entry=client/dist/index.html`），由平台装依赖、构建 client（`space/client/build.mjs` 只是转调 SDK 的 `buildClient()`，打包配置归 SDK 所有）并部署 server actions。**不要**把在本机 shell 里跑 `bun run build` 当部署步骤：`space/package.json` 里虽有 `build`/`build:client`/`build:server` 脚本定义，但 client 产物只能由平台流水线构建发布，本机手动 build 不会把空间上线，缺 SDK 时还会直接失败。本地可跑的只有检查类命令：`bun run typecheck`（client+server 类型检查）与 `bun run test` / `python3 -m unittest discover -s space/tests`（需先在宿主机装好依赖）。
-- **SDK 版本与来源**：`space/package.json` 依赖 `@hatch/space-sdk` 写的是宿主机绝对路径 `file:/opt/hatch/skills/spaces/ts-runtime/dist/space-sdk.tgz`，没有 semver 版本号；该 tarball 内的实际版本为 **0.21.1**（宿主机现行版，`space/bun.lock` 记录其 sha512 完整性哈希）。也就是说 SDK 只存在于 Muse 宿主机、版本随宿主机走，公开 CI 与他人机器装不上（CI 对 install/typecheck/build 容错跳过并打 warning，见文末「构建可复现」）。复刻时不要去 npm 找同名包替代；构建后把平台实际用的 SDK 版本记进部署记录，SDK 大版本变化时先跑 typecheck+测试再更新空间。
+- **SDK 版本与来源**：`space/package.json` 依赖 `@hatch/space-sdk` 写的是宿主机绝对路径 `file:/opt/hatch/skills/spaces/ts-runtime/dist/space-sdk.tgz`，没有 semver 版本号；该 tarball 内的实际版本为 **0.21.1**（宿主机现行版，`space/bun.lock` 记录其 sha512 完整性哈希）。也就是说 SDK 只存在于 Muse 宿主机、版本随宿主机走，公开 CI（远端 main 当前无 `.github/`、CI 未生效，见文末「构建可复现」）与他人机器装不上（workflow 推送生效后，CI 对 install/typecheck/build 容错跳过并打 warning）。复刻时不要去 npm 找同名包替代；构建后把平台实际用的 SDK 版本记进部署记录，SDK 大版本变化时先跑 typecheck+测试再更新空间。
 
 ### 4.10 token 用途绑定与平台鉴权假设
 
@@ -494,7 +494,7 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 
 ## 5. 给复用者 Muse 的建造指令（可直接粘贴）
 
-> **先说清一个实测坑：只建空间不算部署完成。** 本仓库的 skill、钩子脚本、审计程序都是文件和说明，没有任何自安装机制；用 `space/` 源码建出空间，不会自动安装 `memory-management` skill，不会自动注册/启用 5 个钩子（旁聊清理、架构审计、待推送检查、快照采集、每日更新检查），不会部署七个工具脚本，也不会把规则写进 `AGENTS.md`。如果用户只说「创建一个记忆空间」，得到的是一个空间壳子：唤醒整理引用的 skill 路径不存在、定时任务卡后面没有钩子、快照采集不会自己跑，却很容易误以为部署完了。部署必须走完下面第 0 步加五步，且以 §6 验收清单为完成门：skill 未装、钩子未注册启用并 dry-run 验证、审计未通过、规则未进 `AGENTS.md`，任何一项缺失都不许报告部署完成，只能报告「空间已建、方案未装完」并列出缺项。
+> **先说清一个实测坑：只建空间不算部署完成。** 本仓库的 skill、钩子脚本、审计程序都是文件和说明，没有任何自安装机制；用 `space/` 源码建出空间，不会自动安装 `memory-management` skill，不会自动注册/启用 5 个钩子（旁聊清理、架构审计、待推送检查、快照采集、每日更新检查），不会部署七个工具脚本，也不会把规则写进 `AGENTS.md`。如果用户只说「创建一个记忆空间」，得到的是一个空间壳子：唤醒整理引用的 skill 路径不存在、定时任务卡后面没有钩子、快照采集不会自己跑，却很容易误以为部署完了。部署必须走完下面第 0 步加五步，且以 §6 验收清单为完成门：skill 未装、钩子未注册启用并 dry-run 验证、审计未通过（唯一例外：无克隆降级退出码 2、告警 0、仅哈希比对跳过——不阻塞部署，但不算通过、不报干净）、规则未进 `AGENTS.md`，任何一项缺失都不许报告部署完成，只能报告「空间已建、方案未装完」并列出缺项。
 
 ```text
 请按附件《Muse 通用分层记忆方案》为我部署整套记忆系统，先做第 0 步再分五步，每步实测验证再汇报，审计验收放最后一步。方案是通用的，不要预设我的业务：主题划分按我实际的生活与工作来，可选层（人物页等）我没需求就不要建。空间 slug 必须用 memory-manager（源码 49 处硬编码，见 §4.9），不要自创 slug。
@@ -504,7 +504,7 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 2. 部署七脚本到 ~/workspace/memory-tools/（memory_audit.py、find_duplicates.py、check_update.py、evidence_log.py 来自仓库 tools/；collect_memory_snapshot.py、backup_retention.py、apply_write_queue.py 来自 space/tools/，全部整文件复制后 `chmod 444` 只读；以 `python3 <路径>` 运行、不需执行位），按 §3.5 的七条安全验证命令逐个实测（find_duplicates.py 无 --help、只做 py_compile，不要直接运行验证）。
 3. 部署守卫与钩子：建 ~/workspace/side-chat-memory-guard/README.md 与 authorized-hashes.txt；5 个钩子按 §3.6 注册表逐个注册启用——脚本整文件复制到 ~/hooks/scripts/<id>.sh 并 `chmod 444` 只读、poll_interval_secs 与完整 prompt 照表粘贴；逐个走平台 hook dry_run 验证（普通 shell 直跑报 HATCH_HOOK_RUNTIME missing 是预期、不是故障，不要改脚本）；在平台钩子列表核对 enabled 与上次/下次触发。时刻均为 Asia/Shanghai。
 4. 创建「记忆管理」空间：slug 固定 memory-manager，经平台空间构建流水线用 space/ 源码构建（不要在本机跑 bun run build 当部署，client 只能平台构建，见 §4.9），规格严格按 §4。建好后做首次手动同步快照，确认空间显示真实文件数（点击同步先比指纹：不一致导入脚本快照、缺失/失败当场重采，失败明示不静默）；把快照范围与密钥排除口径（§4.11/§4.12）向我说明，尤其密钥命名文件排除与「判定只看路径名不扫内容」这一条。
-5. 收尾与验收（顺序固定，审计最后）：空间建好、slug 确定为 memory-manager 之后，才把 skill 装到 ~/workspace/custom-skills/memory-management/SKILL.md 并把其中 <your-space-slug> 占位替换为 memory-manager（提前替换会与实际空间对不上；多处 slug 必须一致）；原子写版本戳 ~/workspace/memory-tools/scheme-version.json，格式 {"version":1,"commit":"<第 0 步查到的 SHA>","deployedAt":"<当前 ISO8601 时间>","source":"archive"}（克隆部署写 "clone"，commit 写克隆 HEAD）；再跑一次 `python3 tools/bootstrap.py` 对照待办清零；最后跑审计验收 `python3 ~/workspace/memory-tools/memory_audit.py` 要求退出码 0（无克隆部署为降级 2、仅哈希比对跳过时如实报降级不报干净，退出 1 告警必须处理），并按 §6 清单逐项实测（getOverview 真实数据、落盘链一笔含 L0 文件工具兜底、关于卡片版本与版本戳一致）；把空间入口发我，请我亲自点击验证。证据规矩此后生效：记忆写入汇报给文件路径+行号+关键原句，经 evidence_log.py 入本对话流水并附导航卡片（见下）。
+5. 收尾与验收（顺序固定，审计最后）：空间建好、slug 确定为 memory-manager 之后，才把 skill 装到 ~/workspace/custom-skills/memory-management/SKILL.md 并把其中 <your-space-slug> 占位替换为 memory-manager（提前替换会与实际空间对不上；多处 slug 必须一致）；原子写版本戳 ~/workspace/memory-tools/scheme-version.json，格式 {"version":1,"commit":"<第 0 步查到的 SHA>","deployedAt":"<当前 ISO8601 时间>","source":"archive"}（克隆部署写 "clone"，commit 写克隆 HEAD）；再跑一次 `python3 tools/bootstrap.py` 对照待办清零；最后跑审计验收 `python3 ~/workspace/memory-tools/memory_audit.py` 要求退出码 0 已验证干净才算通过（无克隆部署降级退出码 2、告警 0、仅哈希比对跳过时不阻塞部署，但不算通过、如实报降级不报干净；退出 1 告警必须处理），并按 §6 清单逐项实测（getOverview 真实数据、落盘链一笔含 L0 文件工具兜底、关于卡片版本与版本戳一致）；把空间入口发我，请我亲自点击验证。证据规矩此后生效：记忆写入汇报给文件路径+行号+关键原句，经 evidence_log.py 入本对话流水并附导航卡片（见下）。
 ```
 
 建造空间时给建造者的补充数据要求：把真实文件清单（分组、路径、大小、修改时间）、5 个钩子的启用状态/脚本路径/上次自动触发/上次正式扫描与结果（读日志核实，Asia/Shanghai）写进建造要求，明确「以本机实时读取为准，不要编造」。
@@ -513,10 +513,10 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 
 ## 6. 验收清单
 
-- [ ] MEMORY.md 纯索引 <4000 字，审计脚本退出码 0（或无克隆降级 2 且仅哈希比对跳过、明确不报干净），主题全部被路由。
+- [ ] MEMORY.md 纯索引 <4000 字，审计脚本退出码 0 已验证干净才算通过（或无克隆降级退出码 2、告警 0、仅哈希比对跳过：不阻塞部署，但不算通过、明确不报干净），主题全部被路由。
 - [ ] AGENTS.md 含分层核心规则（逐层加载/不重复索引、证据规则、证据流水+导航卡片）与 side-chat-no-memory:v1 标记（`tools/bootstrap.py` 逐项盘点，缺项只报告、经同意备份后合并，不整文件覆盖）。
 - [ ] `memory-management` skill 已安装到 `~/workspace/custom-skills/memory-management/SKILL.md` 且能被加载（空间唤醒派发引用此路径，未装则整理/审计协议不存在）。只建空间、未装 skill = 未部署完成。
-- [ ] 全部钩子已按 §3.6 注册表注册并启用（id/间隔/完整 prompt 齐全），平台 dry_run 正常（shell 直跑报 HATCH_HOOK_RUNTIME missing 是预期，不算验证），日志有自动轮询与正式扫描记录，载荷不含记忆原文。钩子脚本文件存在于仓库不等于已注册启用，必须在平台钩子列表里实测到。空间 slug 为 `memory-manager`、经平台流水线构建（§4.9）；skill 的 slug 占位已在空间建好后替换为 `memory-manager`；bootstrap 待办清零；审计验收是最后跑的且退出码 0。
+- [ ] 全部钩子已按 §3.6 注册表注册并启用（id/间隔/完整 prompt 齐全），平台 dry_run 正常（shell 直跑报 HATCH_HOOK_RUNTIME missing 是预期，不算验证），日志有自动轮询与正式扫描记录，载荷不含记忆原文。钩子脚本文件存在于仓库不等于已注册启用，必须在平台钩子列表里实测到。空间 slug 为 `memory-manager`、经平台流水线构建（§4.9）；skill 的 slug 占位已在空间建好后替换为 `memory-manager`；bootstrap 待办清零；审计验收最后跑，退出码口径与上一项一致：0 已验证干净才算通过，或无克隆降级 2（告警 0、仅哈希比对跳过）不阻塞部署但不算通过、不报干净。
 - [ ] 空间 getOverview 返回真实数据（文件数、审计、钩子时间与日志一致），非空、非误报成功；分类与该用户实际层一致，无空分类、无业务预设。
 - [ ] 文件点击进详情、编辑保存回原文件且有备份、system_prompt 等记忆文本可编辑且标注可能被恢复、执行类脚本只读不可保存、密钥路径读写被拒；备份卡能列出真实备份，预览/恢复/删除/清空经确认后真实生效且列表刷新。
 - [ ] 双搜索框同时生效且真过滤列表；正文命中标记与详情高亮定位正常。
@@ -546,7 +546,7 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 8. 把某个用户的业务结构当通用方案照抄（人物管理、运营层、固定主题清单）→ 核心只保留逐层记忆，其余按新用户实际需求增减。
 9. 授权正则否定词优先：`用户[^，。；]*授权` 会匹配「用户未授权」，否定词（未授权/没有授权/未经授权）必须最先检查并直接判未授权；状态文件字段进 Python 一律走 sys.argv 传参，禁止字符串拼接进 `python3 -c` 代码。
 10. 历史/统计按每次发送计数、恢复只恢复单条 → 以 session_id 为基准建模：发送是会话下的轮次，历史与统计按会话，恢复恢复整段会话。
-11. 落盘只靠离开事件 → 页面被杀/keepalive 丢失时队列永远滞留；滞留超 2 分钟轮询落盘兜底（refreshMemory mode=auto 预留外部定时调用、默认无调用方，被调用时强制落盘）。自动刷新导入失败静默 → 快照悄悄变旧；失败必须持久化显示并唤醒兜底。回执 note 不校验 → 假成功；note 契约（backups/<name>.bak / 新建标记 / no-op 文案）服务端校验，缺失按失败重试。恢复已删除文件用 sha256("") 当 base → 与空文件混淆被拒重建；base 必须是「不存在」（baseHash="" + 标记）。删重复行用「全文无此行」校验 → 副本语义下假失败/假成功；按出现次数回读计数。路由指向静态清单外还以为会收录 → 三边清单（pathPolicy/采集器/落盘脚本）不一致或清单外一律不收，扩清单三边同批改。check_update 读旧 origin/main、做祖先/分叉判定、或把 inconclusive/needs_deploy_stamp 报成有更新/已最新 → 都是误报；只比对不同，无法判定就明说。空间按钮直接 pull → 沙箱无凭据、绕过本地改动备份；按钮只转交预填指令到主聊天，按 §8 执行。L0 常驻文件（root 所有）指望落盘脚本写 → Operation not permitted、队列反复重试；脚本回执 errorCode=permission，派发改走文件工具直接落盘（备份+回读+note 契约不变），冲突 errorCode=conflict 永不强写。备份保留默认自动删 → 删用户备份成静默默认；默认关只报告，opt-in 显式启用才删。`*.tsbuildinfo` / `.tsbuildinfo.*` 已 gitignore（新生成的构建产物不入仓），但存量被跟踪的副本（如 `space/server/.tsbuildinfo.server`）与远端旧副本不会自动消失，快照式推送不支持删除文件——取消跟踪/远端删除需单独操作（`git rm --cached`、有删除权限的凭据/网页端），不要以为加了 gitignore 就等于没了。
+11. 落盘只靠离开事件 → 页面被杀/keepalive 丢失时队列永远滞留；滞留超 2 分钟轮询落盘兜底（refreshMemory mode=auto 预留外部定时调用、默认无调用方，被调用时强制落盘）。自动刷新导入失败静默 → 快照悄悄变旧；失败必须持久化显示并唤醒兜底。回执 note 不校验 → 假成功；note 契约（backups/<name>.bak / 新建标记 / no-op 文案）服务端校验，缺失按失败重试。恢复已删除文件用 sha256("") 当 base → 与空文件混淆被拒重建；base 必须是「不存在」（baseHash="" + 标记）。删重复行用「全文无此行」校验 → 副本语义下假失败/假成功；按出现次数回读计数。路由指向静态清单外还以为会收录 → 三边清单（pathPolicy/采集器/落盘脚本）不一致或清单外一律不收，扩清单三边同批改。check_update 读旧 origin/main、做祖先/分叉判定、或把 inconclusive/needs_deploy_stamp 报成有更新/已最新 → 都是误报；只比对不同，无法判定就明说。空间按钮直接 pull → 沙箱无凭据、绕过本地改动备份；按钮只转交预填指令到主聊天，按 §8 执行。L0 常驻文件（root 所有）指望落盘脚本写 → Operation not permitted、队列反复重试；脚本回执 errorCode=permission，派发改走文件工具直接落盘（备份+回读+note 契约不变），冲突 errorCode=conflict 永不强写。备份保留默认自动删 → 删用户备份成静默默认；默认关只报告，opt-in 显式启用才删。`*.tsbuildinfo` / `*.tsbuildinfo.*` / `.tsbuildinfo.*` 已 gitignore，且存量跟踪副本 `space/client/.tsbuildinfo.client` 与 `space/server/.tsbuildinfo.server` 已从仓库删除/取消跟踪（`git ls-files` 无 tsbuildinfo）；加 gitignore 本身不会删存量跟踪副本，这两份是单独删除的，不要以为加了 gitignore 就等于没了，也不要把本地 ignored 的生成文件重新 add/提交。
 12. 只建空间就以为部署完成 → 仓库文件不会自安装：skill、钩子、审计脚本、AGENTS 规则都是独立部署步骤，空间建好只是第 0 步加五步之一；以 §6 清单为完成门，缺项只许报告「空间已建、方案未装完」。
 
 ---
@@ -563,9 +563,9 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 4. **增量部署（只部署变更部分）**：工具脚本同步到 `~/workspace/memory-tools/`、钩子脚本同步到 `~/hooks/scripts/`（同步顺序固定：`chmod 644` 目标 → 复制仓库源码 → `chmod 444` 只读；ts-spaces 旧副本同批更新或删除，防遮蔽）并确认注册/启用状态不变（新钩子要注册启用 + dry-run）；skill 同步到 `~/workspace/custom-skills/memory-management/SKILL.md` 并保留本地 slug 替换；空间源码同步到已部署空间副本（保留本地 slug/名称替换）并按平台方式重建/更新空间；`AGENTS.md` 规则变更只合并规则段、不整文件覆盖用户自己的规则。未变更的部分不重装、不重启。
 5. **不覆盖记忆数据**：部署只动代码/脚本/钩子/skill/指南，绝不覆盖 `~/MEMORY.md`、`~/memory/**`、L0 文件、备份目录、白名单/授权哈希/基线、盘点范围与证据开关等用户数据与状态；指南模板与用户实际文件冲突时以用户文件为准、只报告差异。
 6. **更新版本戳**：部署成功后原子写 `~/workspace/memory-tools/scheme-version.json`，格式固定 `{"version":1,"commit":"<远端SHA>","deployedAt":"<当前 ISO8601 时间>","source":"archive"}`（克隆部署写 "clone"；source 只能是这两个字面值之一，不要把说明文字写进值里）；旧格式版本戳就此迁移为规范格式。
-7. **验证**：跑仓库测试（`space` 下 `bun run typecheck` 与 `bun test tests/`、`python3 -m unittest discover -s space/tests`）、审计 `memory_audit.py`（退出码 0；无克隆降级 2 只接受「仅哈希比对跳过」且不报干净）、七脚本逐个可运行、5 个钩子逐个 dry-run、复跑 `check_update.py` 确认本地与远端已相同（或说明本地领先的提交）、空间 `getAbout` 显示已是最新、`getOverview` 实测真实数据。任一失败先用第 2 步备份回滚被覆盖文件并如实报告，不带病宣称完成。
+7. **验证**：跑仓库测试（`space` 下 `bun run typecheck` 与 `bun test tests/`、`python3 -m unittest discover -s space/tests`）、审计 `memory_audit.py`（退出码 0 已验证干净才算通过；无克隆降级 2 只接受告警 0 且「仅哈希比对跳过」，不阻塞更新收尾但不算通过、不报干净）、七脚本逐个可运行、5 个钩子逐个 dry-run、复跑 `check_update.py` 确认本地与远端已相同（或说明本地领先的提交）、空间 `getAbout` 显示已是最新、`getOverview` 实测真实数据。任一失败先用第 2 步备份回滚被覆盖文件并如实报告，不带病宣称完成。
 8. **回滚**：代码回滚用 `git revert` 合并提交或切回更新前 commit 后按第 4 步反向增量部署旧版脚本/钩子/skill（用第 2 步备份恢复已部署文件）；钩子异常先停用对应钩子再回滚；记忆数据从未被部署触碰，无需回滚，若误触用备份目录恢复并报告。回滚后重跑第 7 步并报告回滚到哪个版本、哪些文件恢复。
-9. **汇报与推送**：汇报更新前/后版本、备份位置、merge/部署了什么、冲突与保留本地改动的清单、记忆数据未动、版本戳已更新、测试与审计结果。本地合并提交如需推送等用户另行确认，不自行推送；不要假设 `.github/workflows/ci.yml` 已在远端（先 `git ls-files .github/workflows/ci.yml` 核对本地、再看远端分支/Actions）；推送 workflow 文件可能因 token 无 workflow 权限被拒——被拒时保留本地文件、改用有权限凭据或网页提交，并到远端 Actions 确认真实 run 后才宣称 CI 生效（文件在仓库里不等于远端 CI 已运行）；`*.tsbuildinfo` / `*.tsbuildinfo.*` / `.tsbuildinfo.*` 已 gitignore 且存量副本已取消跟踪（`git rm --cached`，本地文件保留），新生成的不提交。
+9. **汇报与推送**：汇报更新前/后版本、备份位置、merge/部署了什么、冲突与保留本地改动的清单、记忆数据未动、版本戳已更新、测试与审计结果。本地合并提交如需推送等用户另行确认，不自行推送；CI 现状：本地跟踪 `.github/workflows/ci.yml`，但远端 main 无 `.github/`（无该 workflow），远端 CI 未生效、无真实 run，不要宣称 CI 已运行（复核：`git ls-files .github/workflows/ci.yml` 看本地、远端分支/Actions 看远端）；推送 workflow 文件可能因 token 无 workflow 权限被拒——被拒时保留本地文件、改用有权限凭据或网页提交，推送后到远端 Actions 确认真实 run 后才宣称 CI 生效；tsbuildinfo（`*.tsbuildinfo` / `*.tsbuildinfo.*` / `.tsbuildinfo.*`）已 gitignore，存量跟踪副本 `space/client/.tsbuildinfo.client` 与 `space/server/.tsbuildinfo.server` 已从仓库删除/取消跟踪（`git ls-files` 无 tsbuildinfo），本地 ignored 生成文件勿重新提交。
 
 ### 空间源码与 skill 复用
 
@@ -576,9 +576,9 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 
 - 依赖锁定：`space/bun.lock` 已随仓库提交（在 Muse 宿主机上 `cd space && bun install --lockfile-only` 生成）；换机/更新依赖后重新生成并同批提交。注意 lockfile 里 `@hatch/space-sdk` 一条记录的是宿主机绝对路径（见下），其余依赖版本由 lockfile 锁定。
 - `@hatch/space-sdk` 绝对路径依赖：`space/package.json` 里是 `file:/opt/hatch/skills/spaces/ts-runtime/dist/space-sdk.tgz`（无 semver；tarball 内实际版本 0.21.1，lockfile 记其 sha512，见 §4.9），只在 Muse 宿主机上存在，公开 CI 与他人机器上装不上。替换办法（二选一，不要把大文件擅自 vendor 进仓库前先确认体积与授权）：①vendored——把 tarball 放到仓库内如 `space/vendor/space-sdk.tgz`，依赖改相对路径 `file:./vendor/space-sdk.tgz`，并在 CI 恢复真实 install/typecheck/build；②相对路径指向本机 SDK 拷贝——把 tarball 拷到克隆旁固定位置，依赖改 `file:../space-sdk.tgz` 之类相对路径。改完重跑 `bun install --lockfile-only` 更新 lockfile。
-- 常用脚本（`space/package.json`，以其实际脚本为准）：类型检查统一用 `bun run typecheck`（在 `space/` 下跑；脚本内部是对 client 与 server 两套 tsconfig 跑 `bun x tsc --noEmit`，只查类型不产出）——不要裸跑 `tsc`/`bunx tsc` 或只查一套 tsconfig，口径与 CI 的 typecheck 步骤一致；`bun run test` = `bun test tests/`（pathPolicy 行为单测 import 服务端模块，actions/client/privileged 以源码钉子覆盖）。`build`/`build:client`/`build:server` 脚本定义虽在 package.json 里，但**不是部署命令**：client 只能由平台空间流水线构建发布（§4.9），本机跑 build 不上线、缺 SDK 还会失败，不要写进部署/更新步骤。
-- CI：不要假设 `.github/workflows/ci.yml` 已随仓库发布到远端——本地是否跟踪用 `git ls-files .github/workflows/ci.yml` 核对，远端是否有文件/真实 run 看远端分支与 Actions 页；该 workflow 跑 Python unittest（`space/tests`，测试已随仓库跟踪、每次必跑，无测试文件即失败而非跳过）、shipped Python 工具语法检查、TS 单测；install/typecheck/build 在 SDK tarball 不可用的环境里容错跳过并打 warning（不是假绿），宿主机或 vendored 后自动真跑。注意：推送 `.github/workflows/` 下文件可能受 workflow 权限限制（token 无 workflow scope 时远端拒绝该文件），文件在仓库里不等于 CI 已在远端运行——推送后必须到远端 Actions 确认有真实 run 才能宣称 CI 生效；被拒时保留本地文件，改用有 workflow 权限的凭据或网页端提交，不要删文件假装没这回事。
-- 构建产物不入仓：根 `.gitignore` 覆盖 `node_modules/`、`.bun-cache/`、`dist/`、`*.tsbuildinfo`、`*.tsbuildinfo.*`、`.tsbuildinfo.*`，新生成的 tsbuildinfo 不会被跟踪（本地生成文件，勿提交）；存量副本 `space/client/.tsbuildinfo.client` 与 `space/server/.tsbuildinfo.server` 已 `git rm --cached` 取消跟踪（只取消跟踪不删本地文件）；`space/server/.generated/` 是构建生成物（可重建）已入 `.gitignore`，但存量文件仍被 git 跟踪，待构建流水线能在 CI 重建后再 `git rm --cached` 取消跟踪。
+- 常用脚本（`space/package.json`，以其实际脚本为准）：类型检查统一用 `bun run typecheck`（在 `space/` 下跑；脚本内部是对 client 与 server 两套 tsconfig 跑 `bun x tsc --noEmit`，只查类型不产出）——不要裸跑 `tsc`/`bunx tsc` 或只查一套 tsconfig，口径与 workflow 的 typecheck 步骤一致（远端 CI 当前未生效，见下）；`bun run test` = `bun test tests/`（pathPolicy 行为单测 import 服务端模块，actions/client/privileged 以源码钉子覆盖）。`build`/`build:client`/`build:server` 脚本定义虽在 package.json 里，但**不是部署命令**：client 只能由平台空间流水线构建发布（§4.9），本机跑 build 不上线、缺 SDK 还会失败，不要写进部署/更新步骤。
+- CI 现状：本地跟踪 `.github/workflows/ci.yml`，但远端 main 无 `.github/`（无该 workflow），远端 CI 未生效、无真实 run，不要宣称 CI 已运行（复核：`git ls-files .github/workflows/ci.yml` 看本地跟踪，远端分支与 Actions 页看远端文件/真实 run）；该 workflow（推送生效后）跑 Python unittest（`space/tests`，测试已随仓库跟踪、每次必跑，无测试文件即失败而非跳过）、shipped Python 工具语法检查、TS 单测；install/typecheck/build 在 SDK tarball 不可用的环境里容错跳过并打 warning（不是假绿），宿主机或 vendored 后自动真跑。注意：推送 `.github/workflows/` 下文件可能受 workflow 权限限制（token 无 workflow scope 时远端拒绝该文件），文件在仓库里不等于 CI 已在远端运行——推送后必须到远端 Actions 确认有真实 run 才能宣称 CI 生效；被拒时保留本地文件，改用有 workflow 权限的凭据或网页端提交，不要删文件假装没这回事。
+- 构建产物不入仓：根 `.gitignore` 覆盖 `node_modules/`、`.bun-cache/`、`dist/`、`*.tsbuildinfo`、`*.tsbuildinfo.*`、`.tsbuildinfo.*`，新生成的 tsbuildinfo 不会被跟踪（本地生成文件，勿提交）；存量跟踪副本 `space/client/.tsbuildinfo.client` 与 `space/server/.tsbuildinfo.server` 已从仓库删除/取消跟踪（`git ls-files` 无 tsbuildinfo；本地 ignored 生成文件保留与否不影响仓库，勿重新提交）；`space/server/.generated/` 是构建生成物（可重建）已入 `.gitignore`，但存量文件仍被 git 跟踪，待构建流水线能在 CI 重建后再 `git rm --cached` 取消跟踪。
 - `space/client/src/App.tsx` 体量拆分评估（后置，不强拆）：单文件数千行，含面板/详情/备份/白名单/弹窗等全部视图与大量共享状态（导航栈、热合并、写队列补丁）。强拆需先抽共享 hooks 与类型、逐视图迁移并逐项回归移动端与热更新行为，风险与收益不成比例；结论是后置——待下一次大改 UI 时按视图分文件（panel/detail/backup/whitelist/dialog）顺带拆，本轮只做小改（flush 去重、只读口径文案）。
 
 ## 性能与 token 优化

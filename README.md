@@ -38,7 +38,7 @@ Everything below is implemented and tested in this repo (Python + TypeScript con
 |---|---|
 | Side-chat no-memory | Daily script scan for unauthorized side-chat memory; wakes the agent only with candidates. Retention only via shared whitelist (cyrb53 full-line hash, same algorithm in space and hook), authorized hashes, or baseline — inline authorization wording never passes |
 | Restriction whitelist | Space UI to review restriction-wording hits, whitelist lines, delete lines; sync is content-addressed and idempotent, anti-wipe guard rejects empty-export overwrites while user-initiated deletions (force/all) pass |
-| Architecture audit | `memory_audit.py`: index purity, routing completeness, deployed-vs-repo drift (repo→deployed direction), hook definitions enabled/parseable, snapshot freshness, directory permissions; honest in no-clone mode (missing pieces fail; no clone = explicit DEGRADED exit 2, never false-clean) |
+| Architecture audit | `memory_audit.py`: index purity, routing completeness, deployed-vs-repo drift (repo→deployed direction), hook definitions enabled/parseable, snapshot freshness, directory permissions; honest in no-clone mode (missing pieces fail; no clone = explicit DEGRADED exit 2, zero warnings, only the hash check skipped — does not block deployment, but is not a pass and never false-clean) |
 | Duplicate detection | `find_duplicates.py` script-first candidates (exact + high-similarity); AI only confirms merges |
 | Bootstrap inventory | `tools/bootstrap.py` read-only done/to-do inventory before deployment; show the list and get owner confirmation before changing anything |
 | Hook registry | Guide §3.6 tables all five hooks: id, interval, timeout, formal time, full wake prompt, platform `dry_run` (plain-shell `HATCH_HOOK_RUNTIME missing` is expected) |
@@ -132,7 +132,7 @@ Management: "Memory Manager" space (full-stack web artifact, slug memory-manager
 
 Hand [GUIDE.zh-CN.md](GUIDE.zh-CN.md) (or [GUIDE.en.md](GUIDE.en.md)) to your Muse to **quickly replicate the complete memory space** — space, five hooks, seven tools, skill and rules, verified end to end. Deployment order (guide §5): check remote SHA first → download archive → `bootstrap.py` inventory (confirm the done/to-do list) → organize memory → seven tools → five hooks (register + enable + dry-run) → space → skill + deploy stamp → audit acceptance last.
 
-> **Warning: creating the space alone is not a deployment.** Nothing self-installs. A space-only install looks complete but is not: wake-Muse references a skill that does not exist, task cards have no hooks behind them, snapshot collection never runs. Deployment is complete only when the skill is installed, all five hooks are registered/enabled/dry-run verified, the seven tools run, the audit passes (or, in the ordinary no-clone deployment, reports degraded/验证不完整 with zero warnings — never counted as a pass, but not a deployment blocker), the first manual sync shows real file counts, the write-queue chain lands a real edit (including an L0 file via the file-tool fallback) with a valid receipt, the About card matches the clone HEAD or deploy-stamp commit, and the rules are in `AGENTS.md` (guide §6 acceptance checklist).
+> **Warning: creating the space alone is not a deployment.** Nothing self-installs. A space-only install looks complete but is not: wake-Muse references a skill that does not exist, task cards have no hooks behind them, snapshot collection never runs. Deployment is complete only when the skill is installed, all five hooks are registered/enabled/dry-run verified, the seven tools run, the audit passes (or, in the ordinary no-clone deployment, reports degraded/验证不完整 (exit 2, zero warnings, only the hash check skipped) — never counted as a pass or reported clean, but not a deployment blocker), the first manual sync shows real file counts, the write-queue chain lands a real edit (including an L0 file via the file-tool fallback) with a valid receipt, the About card matches the clone HEAD or deploy-stamp commit, and the rules are in `AGENTS.md` (guide §6 acceptance checklist).
 
 Space specifics: slug must be `memory-manager` (hard-coded in 49 places; renaming is a code change, guide §4.9); the client is built only by the Muse platform pipeline (local `bun run build` ships nothing); `@hatch/space-sdk` comes from the host tarball (actual version 0.21.1, host-only). Typecheck: `bun run typecheck` under `space/`.
 
@@ -142,7 +142,7 @@ Space specifics: slug must be `memory-manager` (hard-coded in 49 places; renamin
 - Config/hook/cron files are metadata-only in snapshots; snapshot file is chmod 600, private dirs 700.
 - Write-queue token travels via environment, never argv; ops file is mktemp 600; tokens are purpose-bound (kind whitelist + run/session).
 - The space sandbox holds no repo credentials; updates run in the main chat after user confirmation.
-- CI: do not assume `.github/workflows/ci.yml` is on the remote — verify with `git ls-files .github/workflows/ci.yml` locally and check the remote branch/Actions tab; pushing workflow files may need workflow-scoped permission, and CI counts as live only once a real Actions run is seen. tsbuildinfo (`*.tsbuildinfo`, `*.tsbuildinfo.*`, `.tsbuildinfo.*`) is gitignored and untracked (legacy copies removed from the index with `git rm --cached`, local files kept).
+- CI current status: `.github/workflows/ci.yml` is tracked locally, but remote main has no `.github/` at all (no such workflow), so remote CI is not live and has no real run — never claim CI is running (re-verify with `git ls-files .github/workflows/ci.yml` locally and the remote branch/Actions tab); pushing workflow files may need workflow-scoped permission, and CI counts as live only once a real Actions run is seen after pushing. tsbuildinfo (`*.tsbuildinfo`, `*.tsbuildinfo.*`, `.tsbuildinfo.*`) is gitignored and the legacy tracked copies (`space/client/.tsbuildinfo.client`, `space/server/.tsbuildinfo.server`) have been deleted from the repo / untracked (`git ls-files` shows no tsbuildinfo; never re-commit locally generated ignored copies).
 
 ## Docs
 
@@ -201,7 +201,7 @@ This project acknowledges and thanks the [LINUX DO](https://linux.do/) community
 |---|---|
 | 旁聊默认不记忆 | 每日纯脚本扫描疑似违规，有候选才唤醒核实；保留只认共用白名单（cyrb53 完整行 hash，空间与钩子同一算法）、授权哈希与基线，行内授权字样不放行 |
 | 限制文案白名单 | 空间界面审查命中、加白名单、删行；同步内容寻址幂等，防清空守卫拒空导出覆盖，用户主动删除（force/all）放行 |
-| 架构审计 | `memory_audit.py`：索引纯度、路由完整、部署 drift（repo→deployed 方向）、钩子定义可解析且启用、快照新鲜度、目录权限；无克隆模式诚实判定，缺件必报；无克隆为明确降级（DEGRADED，退出码 2），不假干净 |
+| 架构审计 | `memory_audit.py`：索引纯度、路由完整、部署 drift（repo→deployed 方向）、钩子定义可解析且启用、快照新鲜度、目录权限；无克隆模式诚实判定，缺件必报；无克隆为明确降级（DEGRADED，退出码 2、告警 0、仅哈希比对跳过），不阻塞部署但不算通过、不假干净 |
 | 重复检测 | `find_duplicates.py` 脚本先出候选（精确+高相似），AI 只确认合并 |
 | Bootstrap 盘点 | `tools/bootstrap.py` 只读盘点已就位/待办，动手前先发清单经用户确认 |
 | 钩子注册表 | 指南 §3.6 全表：5 钩子 id/间隔/超时/正式时刻/完整 prompt/平台 dry_run（shell 直跑报 `HATCH_HOOK_RUNTIME missing` 是预期） |
@@ -293,7 +293,7 @@ L3 每日流水（搜索召回）     ~/memory/YYYY-MM-DD.md
 
 把 [GUIDE.zh-CN.md](GUIDE.zh-CN.md) 交给你的 Muse，即可**快速复刻完整的记忆空间**——空间、五钩子、七脚本、skill 与守则一并落地并端到端验收。部署步序（指南 §5）：先查远端 SHA→下载归档→bootstrap 盘点（清单确认）→整理记忆→七脚本→五钩子（注册+启用+dry-run）→空间→skill+版本戳→审计验收放最后。
 
-> **注意：只建空间不算部署完成。** 没有任何自安装机制。只装空间看起来像装完了，其实没有：唤醒整理引用的 skill 不存在、定时任务卡后面没有钩子、快照采集不会自己跑。skill 装好、5 钩子注册启用并 dry-run 验证、七脚本可运行、审计通过（无克隆的普通部署为降级/验证不完整、告警 0，不算通过但不阻塞部署）、首次手动同步显示真实文件数、落盘链真实落一笔（含 L0 走文件工具兜底）且回执合法、关于卡片与克隆 HEAD 或版本戳一致、规则写进 `AGENTS.md`，才算部署完成（指南 §6 验收清单）。
+> **注意：只建空间不算部署完成。** 没有任何自安装机制。只装空间看起来像装完了，其实没有：唤醒整理引用的 skill 不存在、定时任务卡后面没有钩子、快照采集不会自己跑。skill 装好、5 钩子注册启用并 dry-run 验证、七脚本可运行、审计通过（无克隆的普通部署为降级/验证不完整、退出码 2、告警 0、仅哈希比对跳过，不算通过、不报干净，但不阻塞部署）、首次手动同步显示真实文件数、落盘链真实落一笔（含 L0 走文件工具兜底）且回执合法、关于卡片与克隆 HEAD 或版本戳一致、规则写进 `AGENTS.md`，才算部署完成（指南 §6 验收清单）。
 
 空间须知：slug 必须 `memory-manager`（49 处硬编码，改名是代码工程，指南 §4.9）；client 只能由 Muse 平台流水线构建（本机 `bun run build` 上不了线）；`@hatch/space-sdk` 来自宿主机 tarball（实际版本 0.21.1）。类型检查在 `space/` 下跑 `bun run typecheck`。
 
@@ -303,7 +303,7 @@ L3 每日流水（搜索召回）     ~/memory/YYYY-MM-DD.md
 - config/钩子/cron 文件快照只带元数据；快照文件 chmod 600、私有目录 700。
 - 写队列 token 走环境变量不进 argv；ops 文件 mktemp 600；token 用途绑定（kind 白名单+run/session）。
 - 空间沙箱不持有仓库凭据；更新在主聊天经用户确认后执行。
-- CI：不要假设 `.github/workflows/ci.yml` 已在远端——先用 `git ls-files .github/workflows/ci.yml` 核对本地跟踪、再看远端分支/Actions；推送 workflow 可能需要 workflow 权限，远端 Actions 有真实 run 才算生效。tsbuildinfo（`*.tsbuildinfo`、`*.tsbuildinfo.*`、`.tsbuildinfo.*`）已 gitignore 且取消跟踪（存量副本已 `git rm --cached`，本地文件保留）。
+- CI 现状：本地跟踪 `.github/workflows/ci.yml`，但远端 main 无 `.github/`（无该 workflow），远端 CI 未生效、无真实 run，不要宣称 CI 已运行（复核：`git ls-files .github/workflows/ci.yml` 核对本地跟踪、远端分支/Actions 看远端）；推送 workflow 可能需要 workflow 权限，推送后远端 Actions 有真实 run 才算生效。tsbuildinfo（`*.tsbuildinfo`、`*.tsbuildinfo.*`、`.tsbuildinfo.*`）已 gitignore，存量跟踪副本（`space/client/.tsbuildinfo.client`、`space/server/.tsbuildinfo.server`）已从仓库删除/取消跟踪（`git ls-files` 无 tsbuildinfo；本地 ignored 生成文件勿重新提交）。
 
 ### 文档索引
 

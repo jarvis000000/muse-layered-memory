@@ -2023,16 +2023,88 @@ export function SyncBanner({
 export const AUDIT_DIALOG_Z_INDEX = 50;
 export const CONFIRM_DIALOG_Z_INDEX = 70;
 
-/** Whether the audit dialog stays open for a warning count: once
-    warnings clear to zero the dialog closes instead of leaving a
-    「审计告警（0 条）」 empty state. */
-export function auditDialogStaysOpen(open: boolean, warningCount: number): boolean {
-  return open && warningCount > 0;
+/** Whether the audit dialog stays open: it stays while warnings OR
+    degraded reasons remain (degraded-only included, and one side
+    clearing while the other remains keeps it open); once both clear
+    to zero the dialog closes instead of leaving a 「审计告警（0 条）」
+    empty state. */
+export function auditDialogStaysOpen(
+  open: boolean,
+  warningCount: number,
+  degradedCount = 0,
+): boolean {
+  return open && warningCount + degradedCount > 0;
 }
 
-/* 审计告警弹窗：告警不在页面内联展示，点头部「审计告警 N 条」
-   徽标打开，逐条列出告警详情，关闭按钮/点遮罩关闭。 */
-export function AuditWarningsDialog({
+/** Badge / dialog / Tip wording for the audit state. Warnings and
+    degraded (验证不完整) can coexist: every surface then names both
+    （告警 N 条 + 验证不完整） instead of the warning count hiding the
+    incomplete verification. Warnings/degraded also win over a stale
+    auditOk=true, so the badge never reads 「审计通过」 while the
+    dialog still has items. */
+export function auditStatusCopy(
+  auditOk: boolean | null,
+  warningCount: number,
+  degradedCount: number,
+): {
+  badgeText: string;
+  badgeAriaLabel: string;
+  dialogTitle: string;
+  dialogAriaLabel: string;
+  dialogCloseLabel: string;
+  tipText: string;
+} {
+  const hasWarnings = warningCount > 0;
+  const hasDegraded = degradedCount > 0;
+  const tipBase =
+    "记忆架构审计的最近结果：「审计通过」表示 MEMORY.md 路由与主题文件结构符合方案（索引只路由、正文在主题文件、引用不失效）。";
+  const tipTail =
+    "点「运行审计」可重新执行，机械性问题直接修复、涉及拆分/移动内容的汇报告警等你确认。";
+  if (hasWarnings && hasDegraded) {
+    return {
+      badgeText: `审计告警 ${warningCount} 条 · 验证不完整`,
+      badgeAriaLabel: `查看审计告警与验证不完整详情，共 ${warningCount} 条告警`,
+      dialogTitle: `审计告警（${warningCount} 条）· 验证不完整（降级）`,
+      dialogAriaLabel: "审计告警与验证不完整详情",
+      dialogCloseLabel: "关闭审计告警与验证不完整详情",
+      tipText: `${tipBase}当前有 ${warningCount} 条告警，且验证不完整（降级）：点徽标弹窗逐条查看告警与降级原因；降级表示部分检查没做完，不算审计通过。${tipTail}`,
+    };
+  }
+  if (hasDegraded) {
+    return {
+      badgeText: "审计验证不完整",
+      badgeAriaLabel: "查看审计验证不完整详情",
+      dialogTitle: "审计验证不完整（降级）",
+      dialogAriaLabel: "审计验证不完整详情",
+      dialogCloseLabel: "关闭审计验证不完整详情",
+      tipText: `${tipBase}当前告警 0 条，但验证不完整（降级）：点徽标弹窗查看降级原因；部分检查没做完，不算审计通过。${tipTail}`,
+    };
+  }
+  if (hasWarnings) {
+    return {
+      badgeText: `审计告警 ${warningCount} 条`,
+      badgeAriaLabel: `查看审计告警详情，共 ${warningCount} 条`,
+      dialogTitle: `审计告警（${warningCount} 条）`,
+      dialogAriaLabel: "审计告警详情",
+      dialogCloseLabel: "关闭审计告警",
+      tipText: `${tipBase}当前有 ${warningCount} 条告警：点徽标弹窗逐条查看。${tipTail}`,
+    };
+  }
+  return {
+    badgeText:
+      auditOk === true ? "审计通过" : auditOk === false ? "审计未通过" : "审计未知",
+    badgeAriaLabel: "查看审计详情",
+    dialogTitle: "审计告警（0 条）",
+    dialogAriaLabel: "审计告警详情",
+    dialogCloseLabel: "关闭审计告警",
+    tipText: `${tipBase}有告警或验证不完整时点徽标弹窗逐条查看。${tipTail}`,
+  };
+}
+
+/* 审计告警/验证不完整弹窗：告警与降级原因不在页面内联展示，点头部
+   徽标打开，逐条列出详情，关闭按钮/点遮罩关闭。内容组件不带
+   portal，便于行为测试直接渲染；AuditWarningsDialog 只负责 portal。 */
+export function AuditWarningsDialogContent({
   warnings,
   degradedReasons = [],
   snapshotAt,
@@ -2047,10 +2119,12 @@ export function AuditWarningsDialog({
   onRefresh: () => void;
   onClose: () => void;
 }) {
-  // Warnings cleared while open: render nothing (the parent also
-  // resets its open state), never a 0条 empty dialog.
+  // Warnings and degraded reasons both cleared while open: render
+  // nothing (the parent also resets its open state), never a 0条
+  // empty dialog.
   if (warnings.length === 0 && degradedReasons.length === 0) return null;
-  return createPortal(
+  const copy = auditStatusCopy(null, warnings.length, degradedReasons.length);
+  return (
     <div
       className="fixed inset-0 flex items-end justify-center bg-black/45 sm:items-center sm:p-4"
       style={{ zIndex: AUDIT_DIALOG_Z_INDEX }}
@@ -2059,13 +2133,13 @@ export function AuditWarningsDialog({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="审计告警详情"
+        aria-label={copy.dialogAriaLabel}
         className="flex max-h-[85dvh] w-full max-w-lg flex-col rounded-t-lg border border-[var(--border)] bg-[var(--bg)] shadow-xl sm:rounded-lg"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between px-4 pt-4">
-          <p className="text-base font-medium md:text-sm">{warnings.length > 0 ? `审计告警（${warnings.length} 条）` : "审计验证不完整（降级）"}</p>
-          <button type="button" onClick={onClose} aria-label="关闭审计告警" className="rounded px-2 py-1 text-sm text-[var(--dim)]" style={{ minHeight: 0 }}>关闭</button>
+          <p className="text-base font-medium md:text-sm">{copy.dialogTitle}</p>
+          <button type="button" onClick={onClose} aria-label={copy.dialogCloseLabel} className="rounded px-2 py-1 text-sm text-[var(--dim)]" style={{ minHeight: 0 }}>关闭</button>
         </div>
         <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-4 py-3">
           <ul className="flex flex-col gap-2">
@@ -2074,8 +2148,16 @@ export function AuditWarningsDialog({
                 告警 0 条，但验证不完整（例如无仓库克隆，未做部署哈希比对），不算审计通过。部署克隆或按指南处理后重新审计。
               </li>
             )}
+            {warnings.length > 0 && degradedReasons.length > 0 && (
+              <li className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm break-words">
+                除告警外，验证也不完整（降级）：标注「验证不完整（降级）」的条目是没做完的检查原因，不算审计通过。部署克隆或按指南处理后重新审计。
+              </li>
+            )}
             {degradedReasons.map((w, i) => (
-              <li key={`d-${i}-${w}`} className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm break-words">{w}</li>
+              <li key={`d-${i}-${w}`} className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm break-words">
+                <span className="font-medium">验证不完整（降级）：</span>
+                {w}
+              </li>
             ))}
             {warnings.map((w, i) => (
               <li key={`${i}-${w}`} className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm break-words text-[var(--accent)]">{w}</li>
@@ -2094,9 +2176,22 @@ export function AuditWarningsDialog({
           </span>
         </div>
       </div>
-    </div>,
-    document.body,
+    </div>
   );
+}
+
+export function AuditWarningsDialog(props: {
+  warnings: string[];
+  degradedReasons?: string[];
+  snapshotAt: string;
+  refreshing: boolean;
+  onRefresh: () => void;
+  onClose: () => void;
+}) {
+  if (props.warnings.length === 0 && (props.degradedReasons?.length ?? 0) === 0) {
+    return null;
+  }
+  return createPortal(<AuditWarningsDialogContent {...props} />, document.body);
 }
 
 export type RefreshMemorySource = "sync-button" | "audit-dialog" | "force-confirm";
@@ -2149,24 +2244,22 @@ function OverviewPanel({
   });
 
   const [auditOpen, setAuditOpen] = useState(false);
-  // Warnings cleared (re-audit/poll) while the dialog is open: close
-  // it and reset the open state, so no 0条 empty dialog lingers and
-  // a later new warning does not spontaneously reopen it.
+  // Warnings and degraded reasons both cleared (re-audit/poll) while
+  // the dialog is open: close it and reset the open state, so no 0条
+  // empty dialog lingers and a later new warning does not
+  // spontaneously reopen it. One side clearing while the other
+  // remains (e.g. warnings fixed, still degraded) keeps it open.
   useEffect(() => {
-    if (!auditDialogStaysOpen(auditOpen, data.auditWarnings.length + (data.auditDegradedReasons?.length ?? 0))) {
+    if (!auditDialogStaysOpen(auditOpen, data.auditWarnings.length, data.auditDegradedReasons?.length ?? 0)) {
       setAuditOpen(false);
     }
   }, [auditOpen, data.auditWarnings.length, data.auditDegradedReasons?.length]);
-  const auditText =
-    data.auditOk === true
-      ? "审计通过"
-      : data.auditWarnings.length > 0
-        ? `审计告警 ${data.auditWarnings.length} 条`
-        : (data.auditDegradedReasons?.length ?? 0) > 0
-          ? "审计验证不完整"
-          : data.auditOk === false
-            ? "审计未通过"
-            : "审计未知";
+  const auditCopy = auditStatusCopy(
+    data.auditOk,
+    data.auditWarnings.length,
+    data.auditDegradedReasons?.length ?? 0,
+  );
+  const auditText = auditCopy.badgeText;
   const wakeBtns: Array<{ kind: WakeKind; short: string; full: string }> = [
     { kind: "organize", short: "整理记忆", full: "整理记忆" },
     { kind: "modify", short: "修改记忆", full: "修改记忆" },
@@ -2187,17 +2280,12 @@ function OverviewPanel({
       {/* Row 1: title + audit + hook scans + snapshot time, one line. */}
       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
         <h1 className="font-serif-cn text-lg font-semibold leading-tight">记忆案卷</h1>
-        <Tip
-          label="记忆架构审计"
-          text="记忆架构审计的最近结果：「审计通过」表示 MEMORY.md 路由与主题文件结构符合方案（索引只路由、正文在主题文件、引用不失效）；有告警时点徽标弹窗逐条查看。点「运行审计」可重新执行，机械性问题直接修复、涉及拆分/移动内容的汇报告警等你确认。"
-          mobileNote="none"
-          bare
-        >
+        <Tip label="记忆架构审计" text={auditCopy.tipText} mobileNote="none" bare>
           {data.auditWarnings.length > 0 || (data.auditDegradedReasons?.length ?? 0) > 0 ? (
             <button
               type="button"
               onClick={() => setAuditOpen(true)}
-              aria-label={data.auditWarnings.length > 0 ? `查看审计告警详情，共 ${data.auditWarnings.length} 条` : "查看审计验证不完整详情"}
+              aria-label={auditCopy.badgeAriaLabel}
               className={`${CHIP} underline decoration-dotted underline-offset-2`}
               style={{ color: "var(--accent)", background: "var(--surface-alt)", minHeight: 0 }}
             >
@@ -2354,7 +2442,7 @@ function OverviewPanel({
           onConfirm={() => sync.mutate("force-confirm")}
         />
       )}
-      {auditDialogStaysOpen(auditOpen, data.auditWarnings.length + (data.auditDegradedReasons?.length ?? 0)) && (
+      {auditDialogStaysOpen(auditOpen, data.auditWarnings.length, data.auditDegradedReasons?.length ?? 0) && (
         <AuditWarningsDialog
           warnings={data.auditWarnings}
           degradedReasons={data.auditDegradedReasons ?? []}

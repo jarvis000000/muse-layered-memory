@@ -19,6 +19,7 @@ import {
   normalizeManagedPath,
   type EffectiveScopeEntry,
 } from "./pathPolicy";
+import { auditVerdictFromRun, parseCapturedAtMs } from "./serverLogic";
 
 // Live, zero-AI READ access to the user's memory files and the memory
 // hooks on this machine. Paths are whitelist-checked here (pathPolicy.ts
@@ -579,14 +580,19 @@ async function runAudit(home: string): Promise<{ ok: boolean | null; output: str
           resolve({ ok: null, output: "审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）", warnings: [], degradedReasons: [] });
           return;
         }
-        const warnings = output
-          .split("\n")
-          .map((l) => l.trim())
-          .filter((l) => l.startsWith("- "))
-          .map((l) => l.slice(2));
-        const degradedReasons = output.split("\n").map((l) => l.trim())
-          .filter((l) => l.startsWith("WARNING:") || l.startsWith("DEGRADED:"));
-        resolve({ ok: !err, output, warnings, degradedReasons });
+        // Same verdict as the collector's run_audit, never exit-code
+        // alone: exit 0 + WARNING/DEGRADED or "- " warning lines, a
+        // degraded exit 2, and exit 0 with no OK conclusion are all
+        // ok=false (degraded reasons separate from warnings).
+        const exitCode =
+          err === null ? 0 : typeof err.code === "number" ? err.code : null;
+        const verdict = auditVerdictFromRun(exitCode, output);
+        resolve({
+          ok: verdict.ok,
+          output,
+          warnings: verdict.warnings,
+          degradedReasons: verdict.degradedReasons,
+        });
       },
     );
   });
@@ -1302,19 +1308,6 @@ async function listManagedFiles(
     dailyCount: daily.length,
     peopleCount: people.filter((n) => n !== "INDEX.md").length,
   };
-}
-
-/** Parse a snapshot capturedAt: UTC ISO8601 with Z (current), or the
-    legacy "YYYY/MM/DD HH:mm:ss" Asia/Shanghai wall time. NaN if neither. */
-function parseCapturedAtMs(value: string): number {
-  if (!value) return Number.NaN;
-  if (value.includes("T")) return Date.parse(value);
-  const m = /^(\d{4})\/(\d{2})\/(\d{2}) (\d{2}):(\d{2}):(\d{2})$/.exec(value);
-  if (!m) return Number.NaN;
-  return (
-    Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6])) -
-    8 * 3600_000
-  );
 }
 
 function parseCollectedHooks(raw: unknown) {

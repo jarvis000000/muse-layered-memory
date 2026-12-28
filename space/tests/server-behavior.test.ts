@@ -4,11 +4,13 @@
 // are imported and exercised, not grepped for.
 import { describe, expect, test } from "bun:test";
 import {
+  auditVerdictFromRun,
   decideUpdateCheckClaim,
   fingerprintUpToDate,
   mergeDeleteBackupsPayload,
   parseAuditStateMirror,
   pickWriteQueueLastError,
+  planAuditMirrorRefresh,
   planRefreshMemory,
   resolveAuditState,
   updateCheckClaimHolder,
@@ -236,5 +238,254 @@ describe("evidence filename charset unified incl. combining marks", () => {
     }
     expect(isEvidenceLogPath("~/memory/topics/evidence-a.md")).toBe(false);
     expect(isEvidenceLogPath("~/memory/evidence-a.txt")).toBe(false);
+  });
+});
+
+describe("parseAuditStateMirror: all four fields present and typed", () => {
+  const full = {
+    auditOk: true,
+    auditWarnings: ["w"],
+    auditDegradedReasons: ["WARNING: x"],
+    capturedAt: "2026-12-28T01:00:00Z",
+  };
+  test("complete mirror parses, auditOk null is legitimate", () => {
+    expect(parseAuditStateMirror(JSON.stringify(full))).toEqual(full);
+    expect(
+      parseAuditStateMirror(JSON.stringify({ ...full, auditOk: null })),
+    ).toEqual({ ...full, auditOk: null });
+  });
+  test("any single missing field is corrupt, not defaulted", () => {
+    for (const field of Object.keys(full)) {
+      const partial: Record<string, unknown> = { ...full };
+      delete partial[field];
+      expect(parseAuditStateMirror(JSON.stringify(partial))).toBeNull();
+    }
+    // Legacy mirror predating auditDegradedReasons backfills instead
+    // of reporting 告警 0 / 验证完整 from defaulted fields.
+    const snap = {
+      auditOk: false,
+      auditWarnings: ["drift x"],
+      auditDegradedReasons: ["DEGRADED: hashes skipped"],
+      capturedAt: "2026-12-28T00:00:00Z",
+    };
+    const legacy = JSON.stringify({
+      auditOk: true,
+      auditWarnings: [],
+      capturedAt: "2026-12-28T01:00:00Z",
+    });
+    expect(resolveAuditState(legacy, snap)).toEqual({
+      state: snap,
+      backfill: true,
+    });
+  });
+  test("any single wrongly-typed field is corrupt", () => {
+    for (const bad of [
+      { ...full, auditOk: "yes" },
+      { ...full, auditOk: 1 },
+      { ...full, auditWarnings: "w" },
+      { ...full, auditWarnings: [1] },
+      { ...full, auditDegradedReasons: null },
+      { ...full, auditDegradedReasons: [{}] },
+      { ...full, capturedAt: 123 },
+      { ...full, capturedAt: null },
+    ]) {
+      expect(parseAuditStateMirror(JSON.stringify(bad))).toBeNull();
+    }
+  });
+});
+
+describe("auditVerdictFromRun: collector parity, never exit-code alone", () => {
+  test("exit 0 + OK conclusion + no warning/degraded lines is the only pass", () => {
+    expect(auditVerdictFromRun(0, "OK: memory architecture clean")).toEqual({
+      ok: true,
+      warnings: [],
+      degradedReasons: [],
+    });
+    expect(
+      auditVerdictFromRun(0, "checked 12 files\nOK: clean"),
+    ).toEqual({ ok: true, warnings: [], degradedReasons: [] });
+  });
+  test("exit 0 + WARNING/DEGRADED lines: ok=false, warnings stay empty", () => {
+    for (const line of ["WARNING: no clone", "DEGRADED: hashes skipped"]) {
+      expect(auditVerdictFromRun(0, `${line}\nOK: clean`)).toEqual({
+        ok: false,
+        warnings: [],
+        degradedReasons: [line],
+      });
+    }
+  });
+  test("exit 0 + warning lines: ok=false with inconsistency warning appended", () => {
+    const v = auditVerdictFromRun(0, "- drift x\nOK: clean");
+    expect(v.ok).toBe(false);
+    expect(v.warnings[0]).toBe("drift x");
+    expect(v.warnings).toHaveLength(2);
+    expect(v.warnings[1]).toContain("exit 0 但输出含告警行");
+  });
+  test("exit 2 degraded: ok=false, reasons separate from warnings", () => {
+    expect(
+      auditVerdictFromRun(2, "WARNING: no clone\nDEGRADED: hashes skipped"),
+    ).toEqual({
+      ok: false,
+      warnings: [],
+      degradedReasons: ["WARNING: no clone", "DEGRADED: hashes skipped"],
+    });
+    // Exit 2 with real warnings too is a failure, warnings reported.
+    const v = auditVerdictFromRun(2, "- drift x\nDEGRADED: hashes skipped");
+    expect(v.ok).toBe(false);
+    expect(v.warnings[0]).toBe("drift x");
+    expect(v.warnings.at(-1)).toContain("审计执行失败（exit 2）");
+    expect(v.degradedReasons).toEqual(["DEGRADED: hashes skipped"]);
+    // Exit 2 without degraded lines is a plain failure.
+    expect(auditVerdictFromRun(2, "boom").ok).toBe(false);
+  });
+  test("exit 0 with no OK conclusion is not a pass", () => {
+    for (const output of ["", "all good", "OK", "checked files"]) {
+      const v = auditVerdictFromRun(0, output);
+      expect(v.ok).toBe(false);
+      expect(v.warnings.at(-1)).toContain("无 OK 结论");
+    }
+  });
+  test("exit 1 with warnings reports them; other exits fail", () => {
+    expect(auditVerdictFromRun(1, "- drift x\n- drift y")).toEqual({
+      ok: false,
+      warnings: ["drift x", "drift y"],
+      degradedReasons: [],
+    });
+    expect(
+      auditVerdictFromRun(1, "- drift x\nDEGRADED: hashes skipped"),
+    ).toEqual({
+      ok: false,
+      warnings: ["drift x"],
+      degradedReasons: ["DEGRADED: hashes skipped"],
+    });
+    for (const [code, output] of [
+      [1, "no warnings here"],
+      [3, "traceback"],
+      [null, "partial output"],
+    ] as const) {
+      const v = auditVerdictFromRun(code, output);
+      expect(v.ok).toBe(false);
+      expect(v.warnings.at(-1)).toContain("审计执行失败");
+    }
+  });
+});
+
+describe("planAuditMirrorRefresh: latest-row content, caps, notOlder", () => {
+  const latest = {
+    capturedAt: "2026-12-28T01:00:00Z",
+    auditOk: false,
+    auditOutput: "old output",
+    auditWarnings: ["old"],
+    auditDegradedReasons: [] as string[],
+    hooks: [{ id: "a", lastFormalAt: "old" }],
+    files: [{ path: "~/MEMORY.md", content: "concurrent edit" }],
+    marker: "landed-after-import-start",
+  };
+  const collected = {
+    auditOk: true,
+    auditWarnings: [] as string[],
+    auditDegradedReasons: [] as string[],
+    auditOutput: "OK: clean",
+    capturedAt: "2026-12-28T02:00:00Z",
+    hooks: [{ id: "a", lastFormalAt: "new" }],
+  };
+  test("merge keeps latest snapshot content, replaces hooks + audit slice", () => {
+    const plan = planAuditMirrorRefresh(latest, collected);
+    expect(plan.action).toBe("apply");
+    if (plan.action !== "apply") throw new Error("unreachable");
+    expect(plan.mirror).toEqual({
+      auditOk: true,
+      auditWarnings: [],
+      auditDegradedReasons: [],
+      capturedAt: "2026-12-28T02:00:00Z",
+    });
+    expect(plan.merged).toEqual({
+      ...latest,
+      hooks: collected.hooks,
+      auditOk: true,
+      auditWarnings: [],
+      auditDegradedReasons: [],
+      auditOutput: "OK: clean",
+      capturedAt: "2026-12-28T02:00:00Z",
+    });
+    // The concurrent edit that landed after import start survives:
+    // merged content is the latest row's, not the import-start read.
+    expect(plan.merged?.marker).toBe("landed-after-import-start");
+    expect(plan.merged?.files).toEqual(latest.files);
+  });
+  test("notOlder is judged against the latest snapshot", () => {
+    // Newer than an import-start read would be, older than latest.
+    const stale = { ...collected, capturedAt: "2026-12-28T00:30:00Z" };
+    expect(planAuditMirrorRefresh(latest, stale).action).toBe("skip-older");
+    // Equal capturedAt still applies (unchanged-collect path).
+    expect(
+      planAuditMirrorRefresh(latest, {
+        ...collected,
+        capturedAt: latest.capturedAt,
+      }).action,
+    ).toBe("apply");
+    // Legacy Shanghai wall-time latest compares as an instant.
+    const legacyLatest = { ...latest, capturedAt: "2026/12/28 09:00:00" };
+    expect(
+      planAuditMirrorRefresh(legacyLatest, {
+        ...collected,
+        capturedAt: "2026-12-28T01:00:00Z",
+      }).action,
+    ).toBe("apply");
+    expect(
+      planAuditMirrorRefresh(legacyLatest, {
+        ...collected,
+        capturedAt: "2026-12-28T00:59:59Z",
+      }).action,
+    ).toBe("skip-older");
+  });
+  test("hooks unchanged or empty: mirror only, snapshot untouched", () => {
+    for (const hooks of [latest.hooks, []]) {
+      const plan = planAuditMirrorRefresh(latest, { ...collected, hooks });
+      expect(plan.action).toBe("apply");
+      if (plan.action !== "apply") throw new Error("unreachable");
+      expect(plan.merged).toBeNull();
+      expect(plan.mirror.capturedAt).toBe(collected.capturedAt);
+    }
+  });
+  test("over-cap slice is truncated to snapshot-schema caps", () => {
+    const plan = planAuditMirrorRefresh(latest, {
+      ...collected,
+      auditOk: false,
+      auditWarnings: Array.from({ length: 150 }, () => "w".repeat(600)),
+      auditDegradedReasons: Array.from({ length: 30 }, () => "d".repeat(600)),
+      auditOutput: "o".repeat(25_000),
+      hooks: Array.from({ length: 12 }, (_, i) => ({ id: `h${i}` })),
+    });
+    expect(plan.action).toBe("apply");
+    if (plan.action !== "apply") throw new Error("unreachable");
+    expect(plan.mirror.auditWarnings).toHaveLength(100);
+    expect(plan.mirror.auditWarnings[0]).toHaveLength(500);
+    expect(plan.mirror.auditDegradedReasons).toHaveLength(20);
+    expect(plan.mirror.auditDegradedReasons[0]).toHaveLength(500);
+    expect(plan.merged?.auditWarnings).toEqual(plan.mirror.auditWarnings);
+    expect(plan.merged?.auditDegradedReasons).toEqual(
+      plan.mirror.auditDegradedReasons,
+    );
+    expect(plan.merged?.auditOutput).toHaveLength(20_000);
+    expect(plan.merged?.hooks).toHaveLength(10);
+    // The truncated mirror is itself a legal four-field mirror.
+    expect(parseAuditStateMirror(JSON.stringify(plan.mirror))).toEqual(
+      plan.mirror,
+    );
+  });
+  test("empty auditOutput keeps latest; untruncatable capturedAt rejects", () => {
+    const plan = planAuditMirrorRefresh(latest, {
+      ...collected,
+      auditOutput: "",
+    });
+    expect(plan.action).toBe("apply");
+    if (plan.action !== "apply") throw new Error("unreachable");
+    expect(plan.merged?.auditOutput).toBe("old output");
+    for (const capturedAt of ["", "2026-12-28T02:00:00Z".padEnd(41, "x")]) {
+      expect(
+        planAuditMirrorRefresh(latest, { ...collected, capturedAt }).action,
+      ).toBe("reject");
+    }
   });
 });

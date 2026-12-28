@@ -20,11 +20,14 @@ import {
 } from "./pathPolicy";
 import * as schema from "./schema";
 import {
+  AUDIT_SLICE_CAPS,
   decideUpdateCheckClaim,
   fingerprintUpToDate,
   mergeDeleteBackupsPayload,
   parseAuditStateMirror,
+  parseCapturedAtMs,
   pickWriteQueueLastError,
+  planAuditMirrorRefresh,
   planRefreshMemory,
   resolveAuditState,
   updateCheckClaimHolder,
@@ -452,10 +455,20 @@ function makeSnapshotSchema() {
   dailyCount: z.number().int().min(0),
   peopleCount: z.number().int().min(0),
   auditOk: z.boolean().nullable(),
-  auditOutput: z.string().max(20_000),
-  auditWarnings: z.array(z.string().max(500)).max(100),
-  auditDegradedReasons: z.array(z.string().max(500)).max(20).default([]),
-  hooks: z.array(hookOut.omit({ desiredEnabled: true })).max(10),
+  // Audit-slice caps shared with planAuditMirrorRefresh truncation
+  // (serverLogic AUDIT_SLICE_CAPS) so a mirror refresh can never
+  // merge a slice this schema would reject on the next load.
+  auditOutput: z.string().max(AUDIT_SLICE_CAPS.auditOutputChars),
+  auditWarnings: z
+    .array(z.string().max(AUDIT_SLICE_CAPS.auditWarningChars))
+    .max(AUDIT_SLICE_CAPS.auditWarnings),
+  auditDegradedReasons: z
+    .array(z.string().max(AUDIT_SLICE_CAPS.auditDegradedReasonChars))
+    .max(AUDIT_SLICE_CAPS.auditDegradedReasons)
+    .default([]),
+  hooks: z
+    .array(hookOut.omit({ desiredEnabled: true }))
+    .max(AUDIT_SLICE_CAPS.hooks),
   // Older snapshots predate backup management; default keeps them valid
   // until the next sync pushes the real backup list.
   backups: z
@@ -463,7 +476,7 @@ function makeSnapshotSchema() {
     .max(1000)
     .default([]),
   backupDir: z.string().max(200).default(BACKUP_DIR),
-  capturedAt: z.string().min(1).max(40),
+  capturedAt: z.string().min(1).max(AUDIT_SLICE_CAPS.capturedAtChars),
   // Collector content fingerprint (path+contentHash+size set);
   // legacy snapshots predate it and default to "" (unknown, never
   // treated as fingerprint-equal).
@@ -595,20 +608,6 @@ async function updateSnapshotOptimistic(
     if (await casWriteSnapshot(ctx, row.stateJson, row.snapshot)) return "ok";
   }
   return "conflict";
-}
-
-/** Parse a capturedAt instant: UTC ISO8601 with Z (current storage /
-    transport format), or the legacy "YYYY/MM/DD HH:mm:ss"
-    Asia/Shanghai wall time from older snapshots. NaN if neither. */
-function parseCapturedAtMs(capturedAt: string): number {
-  if (!capturedAt) return Number.NaN;
-  if (capturedAt.includes("T")) return Date.parse(capturedAt);
-  const m = /^(\d{4})\/(\d{2})\/(\d{2}) (\d{2}):(\d{2}):(\d{2})$/.exec(capturedAt);
-  if (!m) return Number.NaN;
-  return (
-    Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6])) -
-    8 * 3600_000
-  );
 }
 
 function snapshotAgeMs(capturedAt: string): number {
@@ -1934,7 +1933,7 @@ async function storeSnapshot(
     throw new Error("快照写入冲突：并发写入后重试仍未成功，请重新同步。");
   }
   const prune = await pruneStaleWhitelist(ctx, parsed);
-  const summary = `MEMORY.md ${parsed.memoryChars} 字 · 盘点文件 ${parsed.files.length} 个 · 分类 ${parsed.groupOrder.length} 类 · 主题 ${parsed.topicCount} · 每日流水 ${parsed.dailyCount} · 人物 ${parsed.peopleCount} · 记忆备份 ${parsed.backups.length} 个 · 审计${parsed.auditOk === true ? "干净告警 0" : parsed.auditWarnings.length > 0 ? `告警 ${parsed.auditWarnings.length}` : parsed.auditDegradedReasons.length > 0 ? "验证不完整（降级），告警 0" : parsed.auditOk === false ? "未通过，告警 0" : "未知"} · ${parsed.hooks.map((h) => `${h.name}上次正式扫描 ${h.lastFormalAt || "无"}`).join("；")}${prune.pruned > 0 ? ` · 已清理失效白名单 ${prune.pruned} 条（白名单同步已入写队列，离开空间时统一落盘）` : ""} · 快照采集于 ${fmtCapturedAt(parsed.capturedAt)}（Asia/Shanghai）`;
+  const summary = `MEMORY.md ${parsed.memoryChars} 字 · 盘点文件 ${parsed.files.length} 个 · 分类 ${parsed.groupOrder.length} 类 · 主题 ${parsed.topicCount} · 每日流水 ${parsed.dailyCount} · 人物 ${parsed.peopleCount} · 记忆备份 ${parsed.backups.length} 个 · 审计${parsed.auditWarnings.length > 0 ? `告警 ${parsed.auditWarnings.length}${parsed.auditDegradedReasons.length > 0 ? "，验证不完整（降级）" : ""}` : parsed.auditOk === true && parsed.auditDegradedReasons.length === 0 ? "干净告警 0" : parsed.auditDegradedReasons.length > 0 ? "验证不完整（降级），告警 0" : parsed.auditOk === false ? "未通过，告警 0" : "未知"} · ${parsed.hooks.map((h) => `${h.name}上次正式扫描 ${h.lastFormalAt || "无"}`).join("；")}${prune.pruned > 0 ? ` · 已清理失效白名单 ${prune.pruned} 条（白名单同步已入写队列，离开空间时统一落盘）` : ""} · 快照采集于 ${fmtCapturedAt(parsed.capturedAt)}（Asia/Shanghai）`;
   await db
     .insert(schema.meta)
     .values({ id: 1, snapshot: summary, refreshedAt: parsed.capturedAt })
@@ -2013,34 +2012,45 @@ async function importCollectedSnapshot(
     // never regressing it to an older collect.
     const refreshAuditMirror = async () => {
       if (!stored) return;
-      const capturedMs = parseCapturedAtMs(result.capturedAt);
-      const storedMs = parseCapturedAtMs(stored.capturedAt);
-      const notOlder =
-        Number.isFinite(capturedMs) && Number.isFinite(storedMs)
-          ? capturedMs >= storedMs
-          : result.capturedAt >= stored.capturedAt;
-      if (!notOlder) return;
-      await appStateSet(ctx, "audit_state", JSON.stringify({
-        auditOk: result.auditOk, auditWarnings: result.auditWarnings, auditDegradedReasons: result.auditDegradedReasons,
-        capturedAt: result.capturedAt,
-      }));
       // Hook records ride along too: logs are excluded from the
       // fingerprint, so a fingerprint-equal short-circuit must still
       // refresh stored hooks or 上次正式扫描 freezes at the old value.
-      if (result.hooks.length > 0 &&
-          JSON.stringify(result.hooks) !== JSON.stringify(stored.hooks)) {
+      // Every attempt re-reads the LATEST row and plans against its
+      // parsed content, so the CAS baseline (row.stateJson), the
+      // merged content, and the notOlder comparison all describe the
+      // same snapshot — merging onto `stored` (read before the
+      // privileged collect) under a fresh row's CAS baseline would
+      // silently clobber any concurrent store/edit in between.
+      for (let attempt = 0; attempt < 2; attempt++) {
         const row = await loadSnapshotRow(ctx);
-        if (row) {
-          const merged = { ...stored, hooks: result.hooks,
-            auditOk: result.auditOk, auditWarnings: result.auditWarnings,
-            auditDegradedReasons: result.auditDegradedReasons,
-            auditOutput: result.auditOutput || stored.auditOutput,
-            capturedAt: result.capturedAt };
-          if (await casWriteSnapshot(ctx, row.stateJson, merged)) {
-            await bumpSnapshotVersion(ctx, result.capturedAt);
+        if (!row?.snapshot) return;
+        const plan = planAuditMirrorRefresh(row.snapshot, result);
+        // Older than the newest stored snapshot, or an untruncatable
+        // over-cap capturedAt: leave mirror and snapshot at the
+        // latest slice instead of regressing / persisting illegal data.
+        if (plan.action !== "apply") return;
+        if (plan.merged) {
+          // Over-cap text/list fields were truncated by the planner;
+          // anything still schema-illegal rejects the whole refresh
+          // (no snapshot write, no mirror write) rather than landing
+          // a snapshot the next load would refuse.
+          const validated = validateSnapshotData(
+            plan.merged,
+            await loadEffectiveScopeEntries(ctx),
+          );
+          if (!validated.ok) return;
+          if (!(await casWriteSnapshot(ctx, row.stateJson, validated.snapshot))) {
+            continue; // lost race: re-plan against the newest row
           }
+          await appStateSet(ctx, "audit_state", JSON.stringify(plan.mirror));
+          await bumpSnapshotVersion(ctx, result.capturedAt);
+          return;
         }
+        await appStateSet(ctx, "audit_state", JSON.stringify(plan.mirror));
+        return;
       }
+      // CAS lost twice: the concurrent writer's snapshot + mirror
+      // stand; the next open/sync re-refreshes from the newest collect.
     };
     if (fingerprintUpToDate(result.fingerprint, stored?.fingerprint, !!opts.force) && stored) {
       await refreshAuditMirror();

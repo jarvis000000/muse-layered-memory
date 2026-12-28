@@ -5,10 +5,12 @@ import { renderToString } from "react-dom/server";
 import {
   AUDIT_DIALOG_Z_INDEX,
   AuditWarningsDialog,
+  AuditWarningsDialogContent,
   CONFIRM_DIALOG_Z_INDEX,
   ConfirmDialog,
   TaskDetailDialog,
   auditDialogStaysOpen,
+  auditStatusCopy,
   groupSessions,
   patchOverviewFromRunsPoll,
   refreshMemoryArgs,
@@ -18,6 +20,7 @@ import {
 } from "../client/src/App.tsx";
 
 const actions = readFileSync(new URL("../server/src/actions.ts", import.meta.url), "utf8");
+const privileged = readFileSync(new URL("../server/src/privileged.ts", import.meta.url), "utf8");
 
 function makeRun(partial: Partial<Run>): Run {
   return {
@@ -50,6 +53,32 @@ describe("audit badge freshness", () => {
   test("getRuns carries audit slice (server)", () => {
     expect(actions).toContain('appStateSet(ctx, "audit_state"');
     expect(actions).toContain("auditDegradedReasons: z.array(z.string()),\n      snapshotAt: z.string(),");
+  });
+  test("refreshAuditMirror merges latest row content under its own CAS baseline", () => {
+    // Behaviour of the planner itself is covered in
+    // server-behavior.test.ts; this pins the wiring: plan against
+    // the fresh row's parsed snapshot (never the import-start
+    // `stored`), validate the merged candidate, CAS-write the
+    // validated snapshot against that same row, mirror after CAS.
+    const start = actions.indexOf("const refreshAuditMirror");
+    const segment = actions.slice(
+      start,
+      actions.indexOf("if (fingerprintUpToDate", start),
+    );
+    expect(segment).toContain("planAuditMirrorRefresh(row.snapshot, result)");
+    expect(segment).not.toContain("{ ...stored, hooks: result.hooks");
+    expect(segment).toContain("validateSnapshotData(");
+    expect(segment).toContain("plan.merged,");
+    expect(segment).toContain(
+      "casWriteSnapshot(ctx, row.stateJson, validated.snapshot)",
+    );
+    expect(segment.indexOf("casWriteSnapshot")).toBeLessThan(
+      segment.indexOf('appStateSet(ctx, "audit_state"'),
+    );
+  });
+  test("privileged runAudit uses the collector-parity verdict, not exit code", () => {
+    expect(privileged).toContain("auditVerdictFromRun(exitCode, output)");
+    expect(privileged).not.toContain("ok: !err");
   });
   test("client poll patch clears fixed warnings, keeps cache identity when unchanged", () => {
     const cached = {
@@ -117,6 +146,102 @@ describe("audit dialog re-audit refresh", () => {
       }),
     );
     expect(html).toBe("");
+  });
+});
+
+describe("audit degraded path (验证不完整）", () => {
+  const renderDialog = (warnings: string[], degradedReasons: string[]) =>
+    renderToString(
+      React.createElement(AuditWarningsDialogContent, {
+        warnings,
+        degradedReasons,
+        snapshotAt: "12/28 09:00",
+        refreshing: false,
+        onRefresh: () => {},
+        onClose: () => {},
+      }),
+    );
+
+  test("degraded-only dialog renders with degraded title/aria/close labels", () => {
+    const html = renderDialog([], ["无仓库克隆，未做部署哈希比对"]);
+    expect(html).toContain('role="dialog"');
+    expect(html).toContain('aria-label="审计验证不完整详情"');
+    expect(html).toContain("审计验证不完整（降级）");
+    expect(html).toContain('aria-label="关闭审计验证不完整详情"');
+    expect(html).toContain("告警 0 条，但验证不完整");
+    // Degraded reason is labelled as such, not a bare list item.
+    expect(html).toContain("验证不完整（降级）：</span>无仓库克隆，未做部署哈希比对");
+    expect(html).not.toContain("审计告警（");
+    expect(html).not.toContain('aria-label="关闭审计告警"');
+  });
+
+  test("degraded-only keeps the dialog open; clearing both closes it", () => {
+    // Degraded-only: no warnings, dialog still stays open.
+    expect(auditDialogStaysOpen(true, 0, 2)).toBe(true);
+    // Warnings fixed but still degraded (and vice versa): stays open.
+    expect(auditDialogStaysOpen(true, 0, 1)).toBe(true);
+    expect(auditDialogStaysOpen(true, 1, 0)).toBe(true);
+    // Both cleared: closes; never-open stays closed either way.
+    expect(auditDialogStaysOpen(true, 0, 0)).toBe(false);
+    expect(auditDialogStaysOpen(false, 0, 2)).toBe(false);
+    expect(auditDialogStaysOpen(false, 2, 2)).toBe(false);
+    // Both-empty content renders nothing, degraded-only renders.
+    expect(renderDialog([], [])).toBe("");
+    expect(renderDialog([], ["降级原因"])).not.toBe("");
+  });
+
+  test("warnings + degraded coexist: badge/title/aria/Tip name both", () => {
+    const copy = auditStatusCopy(false, 2, 1);
+    expect(copy.badgeText).toBe("审计告警 2 条 · 验证不完整");
+    expect(copy.badgeAriaLabel).toBe("查看审计告警与验证不完整详情，共 2 条告警");
+    expect(copy.dialogTitle).toBe("审计告警（2 条）· 验证不完整（降级）");
+    expect(copy.dialogAriaLabel).toBe("审计告警与验证不完整详情");
+    expect(copy.dialogCloseLabel).toBe("关闭审计告警与验证不完整详情");
+    expect(copy.tipText).toContain("当前有 2 条告警，且验证不完整（降级）");
+    expect(copy.tipText).toContain("不算审计通过");
+    // A stale auditOk=true must not hide either side.
+    expect(auditStatusCopy(true, 2, 1).badgeText).toBe("审计告警 2 条 · 验证不完整");
+    expect(auditStatusCopy(true, 0, 1).badgeText).toBe("审计验证不完整");
+    expect(auditStatusCopy(true, 3, 0).badgeText).toBe("审计告警 3 条");
+  });
+
+  test("coexisting dialog labels degraded items apart from warnings", () => {
+    const html = renderDialog(["路由引用失效：x.md"], ["无仓库克隆，未做部署哈希比对"]);
+    expect(html).toContain("审计告警（1 条）· 验证不完整（降级）");
+    expect(html).toContain('aria-label="审计告警与验证不完整详情"');
+    expect(html).toContain('aria-label="关闭审计告警与验证不完整详情"');
+    expect(html).toContain("除告警外，验证也不完整（降级）");
+    expect(html).toContain("验证不完整（降级）：</span>无仓库克隆，未做部署哈希比对");
+    // The warning itself carries no degraded label.
+    expect(html).not.toContain("验证不完整（降级）：</span>路由引用失效");
+    expect(html).toContain("路由引用失效：x.md");
+    expect(html).not.toContain("告警 0 条");
+  });
+
+  test("single-state wording unchanged: warnings-only, degraded-only, clean", () => {
+    const warningsOnly = auditStatusCopy(false, 3, 0);
+    expect(warningsOnly.badgeText).toBe("审计告警 3 条");
+    expect(warningsOnly.badgeAriaLabel).toBe("查看审计告警详情，共 3 条");
+    expect(warningsOnly.dialogTitle).toBe("审计告警（3 条）");
+    expect(warningsOnly.dialogAriaLabel).toBe("审计告警详情");
+    expect(warningsOnly.dialogCloseLabel).toBe("关闭审计告警");
+    expect(warningsOnly.tipText).toContain("当前有 3 条告警");
+    expect(warningsOnly.tipText).not.toContain("验证不完整（降级）");
+
+    const degradedOnly = auditStatusCopy(false, 0, 1);
+    expect(degradedOnly.badgeText).toBe("审计验证不完整");
+    expect(degradedOnly.badgeAriaLabel).toBe("查看审计验证不完整详情");
+    expect(degradedOnly.dialogTitle).toBe("审计验证不完整（降级）");
+    expect(degradedOnly.tipText).toContain("当前告警 0 条，但验证不完整（降级）");
+
+    expect(auditStatusCopy(true, 0, 0).badgeText).toBe("审计通过");
+    expect(auditStatusCopy(false, 0, 0).badgeText).toBe("审计未通过");
+    expect(auditStatusCopy(null, 0, 0).badgeText).toBe("审计未知");
+
+    const html = renderDialog(["唯一告警"], []);
+    expect(html).toContain('aria-label="审计告警详情"');
+    expect(html).toContain('aria-label="关闭审计告警"');
+    expect(html).not.toContain("验证不完整");
   });
 });
 

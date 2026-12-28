@@ -182,44 +182,43 @@ export function parseAuditStateMirror(
     return null;
   }
   const p = parsed as Record<string, unknown>;
-  // {} / {"foo":1} carry none of the mirror fields: corrupt, not a
-  // legitimate empty state — backfill from the snapshot instead of
-  // blanking the badge to 审计未知.
-  if (!("auditOk" in p) && !("auditWarnings" in p) &&
-      !("auditDegradedReasons" in p) && !("capturedAt" in p)) {
+  // All four fields must be present AND correctly typed. A partial
+  // mirror ({}, {"foo":1}, or a legacy mirror predating
+  // auditDegradedReasons) is corrupt, not a legitimate empty state:
+  // defaulting the missing fields would blank the badge to 审计未知 /
+  // 告警 0 while the stored snapshot still carries the real slice,
+  // so callers backfill (and rewrite the mirror) instead.
+  if (
+    !("auditOk" in p) ||
+    !("auditWarnings" in p) ||
+    !("auditDegradedReasons" in p) ||
+    !("capturedAt" in p)
+  ) {
     return null;
   }
-  if (p.auditDegradedReasons !== undefined &&
-      (!Array.isArray(p.auditDegradedReasons) ||
-        !p.auditDegradedReasons.every((w) => typeof w === "string"))) {
+  if (p.auditOk !== null && typeof p.auditOk !== "boolean") {
     return null;
   }
   if (
-    p.auditOk !== undefined &&
-    p.auditOk !== null &&
-    typeof p.auditOk !== "boolean"
+    !Array.isArray(p.auditWarnings) ||
+    !p.auditWarnings.every((w) => typeof w === "string")
   ) {
     return null;
   }
   if (
-    p.auditWarnings !== undefined &&
-    (!Array.isArray(p.auditWarnings) ||
-      !p.auditWarnings.every((w) => typeof w === "string"))
+    !Array.isArray(p.auditDegradedReasons) ||
+    !p.auditDegradedReasons.every((w) => typeof w === "string")
   ) {
     return null;
   }
-  if (p.capturedAt !== undefined && typeof p.capturedAt !== "string") {
+  if (typeof p.capturedAt !== "string") {
     return null;
   }
   return {
-    auditOk: typeof p.auditOk === "boolean" ? p.auditOk : null,
-    auditWarnings: Array.isArray(p.auditWarnings)
-      ? (p.auditWarnings as string[])
-      : [],
-    auditDegradedReasons: Array.isArray(p.auditDegradedReasons)
-      ? (p.auditDegradedReasons as string[])
-      : [],
-    capturedAt: typeof p.capturedAt === "string" ? p.capturedAt : "",
+    auditOk: p.auditOk as boolean | null,
+    auditWarnings: p.auditWarnings as string[],
+    auditDegradedReasons: p.auditDegradedReasons as string[],
+    capturedAt: p.capturedAt,
   };
 }
 
@@ -239,4 +238,217 @@ export function resolveAuditState(
     state: { auditOk: null, auditWarnings: [], auditDegradedReasons: [], capturedAt: "" },
     backfill: false,
   };
+}
+
+/* ---------------- audit run verdict (collector parity) ---------------- */
+
+export interface AuditRunVerdict {
+  ok: boolean;
+  warnings: string[];
+  degradedReasons: string[];
+}
+
+/**
+ * Verdict for one memory_audit.py run, identical to the collector's
+ * run_audit (tools/collect_memory_snapshot.py) so the live privileged
+ * read and the script-collected snapshot can never disagree on the
+ * badge. Exit code alone is NOT the verdict:
+ * - exit 0 with "- " warning lines: inconsistent, not a pass;
+ * - exit 0 with WARNING:/DEGRADED: lines (legacy audit predating the
+ *   degraded exit code) or exit 2 with degraded lines and no
+ *   warnings: verification incomplete — ok=false, warnings stay
+ *   empty (告警 0), reasons ride in degradedReasons;
+ * - exit 0 with no "OK:" conclusion line (empty/truncated/wrong
+ *   script deployed): not a pass;
+ * - any other exit (incl. exit 1 without warnings, exit 2 with
+ *   warnings, or a spawn/timeout failure with output): failed.
+ * Only exit 0 + OK conclusion + no warning/degraded lines is ok, and
+ * exit 1 with warnings reports those warnings as-is.
+ * `exitCode` is null when the process produced output but no numeric
+ * exit status (killed / spawn error); callers keep their own
+ * ok=null handling for "script missing / no output at all".
+ */
+export function auditVerdictFromRun(
+  exitCode: number | null,
+  output: string,
+): AuditRunVerdict {
+  const lines = output.split("\n").map((l) => l.trim());
+  const warnings = lines
+    .filter((l) => l.startsWith("- "))
+    .map((l) => l.slice(2));
+  const degradedReasons = lines.filter(
+    (l) => l.startsWith("WARNING:") || l.startsWith("DEGRADED:"),
+  );
+  if (exitCode === 0 && warnings.length > 0) {
+    return {
+      ok: false,
+      warnings: [
+        ...warnings,
+        "错误：审计 exit 0 但输出含告警行，结论不一致，未报通过",
+      ],
+      degradedReasons,
+    };
+  }
+  if (exitCode === 2 && degradedReasons.length > 0 && warnings.length === 0) {
+    return { ok: false, warnings: [], degradedReasons };
+  }
+  if (exitCode === 0 && degradedReasons.length > 0) {
+    return { ok: false, warnings: [], degradedReasons };
+  }
+  if (exitCode === 0 && !`\n${output}`.includes("\nOK:")) {
+    const tail = output ? output.split("\n").at(-1)!.slice(0, 300) : "无输出";
+    return {
+      ok: false,
+      warnings: [
+        ...warnings,
+        `错误：审计 exit 0 但无 OK 结论（${tail}），未报通过`,
+      ],
+      degradedReasons,
+    };
+  }
+  if (
+    (exitCode !== 0 && exitCode !== 1) ||
+    (exitCode === 1 && warnings.length === 0)
+  ) {
+    const tail = output
+      ? output.split("\n").at(-1)!.slice(0, 300)
+      : `exit ${exitCode}`;
+    return {
+      ok: false,
+      warnings: [
+        ...warnings,
+        `错误：审计执行失败（exit ${exitCode ?? "未知"}）：${tail}`,
+      ],
+      degradedReasons,
+    };
+  }
+  return { ok: exitCode === 0, warnings, degradedReasons };
+}
+
+/* ---------------- audit mirror refresh planning ---------------- */
+
+/** Parse a capturedAt instant: UTC ISO8601 with Z (current storage /
+    transport format), or the legacy "YYYY/MM/DD HH:mm:ss"
+    Asia/Shanghai wall time from older snapshots. NaN if neither. */
+export function parseCapturedAtMs(capturedAt: string): number {
+  if (!capturedAt) return Number.NaN;
+  if (capturedAt.includes("T")) return Date.parse(capturedAt);
+  const m = /^(\d{4})\/(\d{2})\/(\d{2}) (\d{2}):(\d{2}):(\d{2})$/.exec(capturedAt);
+  if (!m) return Number.NaN;
+  return (
+    Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6])) -
+    8 * 3600_000
+  );
+}
+
+/**
+ * Snapshot-schema caps for the audit slice + hooks (actions.ts
+ * makeSnapshotSchema reads these same numbers). The collected slice
+ * crossing the privileged channel is unbounded, so a refresh must
+ * truncate to these caps before anything is mirrored or merged into
+ * the stored snapshot — never persist a snapshot its own schema
+ * would reject on the next load.
+ */
+export const AUDIT_SLICE_CAPS = {
+  auditOutputChars: 20_000,
+  auditWarnings: 100,
+  auditWarningChars: 500,
+  auditDegradedReasons: 20,
+  auditDegradedReasonChars: 500,
+  capturedAtChars: 40,
+  hooks: 10,
+} as const;
+
+/** The audit slice + hook records of one script collect. */
+export interface CollectedAuditSlice {
+  auditOk: boolean | null;
+  auditWarnings: string[];
+  auditDegradedReasons: string[];
+  auditOutput: string;
+  capturedAt: string;
+  hooks: unknown[];
+}
+
+export type AuditMirrorRefreshPlan<TSnapshot> =
+  | { action: "skip-older" | "reject"; reason: string }
+  | { action: "apply"; mirror: AuditStateMirror; merged: TSnapshot | null };
+
+/**
+ * Plan one audit-mirror refresh against the LATEST stored snapshot
+ * (parsed from the same row the caller CAS-writes against, so the
+ * CAS baseline and the merged content can never diverge: merging
+ * onto a snapshot read before the privileged collect would clobber
+ * any concurrent store/edit that landed in between).
+ *
+ * - notOlder is judged against the latest snapshot, never the one
+ *   read at import start: a collect older than the newest stored
+ *   snapshot must not regress the mirror or the snapshot.
+ * - Text/list fields over the schema caps are truncated; a
+ *   capturedAt that is empty or over the cap cannot be truncated
+ *   without corrupting the instant, so the whole refresh is
+ *   rejected (mirror and snapshot both stay at the latest slice).
+ * - `merged` is the latest snapshot with hooks + audit slice +
+ *   capturedAt replaced, present only when the collected hooks
+ *   actually differ (empty collected hooks never overwrite); the
+ *   caller still runs it through validateSnapshotData and writes
+ *   the validated result, so nothing schema-illegal is persisted.
+ *   Mirror-only applies (hooks unchanged) keep the stored snapshot
+ *   untouched, as before.
+ */
+export function planAuditMirrorRefresh<
+  TSnapshot extends { capturedAt: string; auditOutput: string; hooks: unknown[] },
+>(
+  latest: TSnapshot,
+  collected: CollectedAuditSlice,
+): AuditMirrorRefreshPlan<TSnapshot> {
+  if (
+    !collected.capturedAt ||
+    collected.capturedAt.length > AUDIT_SLICE_CAPS.capturedAtChars
+  ) {
+    return {
+      action: "reject",
+      reason: `采集 capturedAt 为空或超过 ${AUDIT_SLICE_CAPS.capturedAtChars} 字上限`,
+    };
+  }
+  const capturedMs = parseCapturedAtMs(collected.capturedAt);
+  const latestMs = parseCapturedAtMs(latest.capturedAt);
+  const notOlder =
+    Number.isFinite(capturedMs) && Number.isFinite(latestMs)
+      ? capturedMs >= latestMs
+      : collected.capturedAt >= latest.capturedAt;
+  if (!notOlder) {
+    return {
+      action: "skip-older",
+      reason: `采集 ${collected.capturedAt} 旧于已存快照 ${latest.capturedAt}`,
+    };
+  }
+  const auditWarnings = collected.auditWarnings
+    .slice(0, AUDIT_SLICE_CAPS.auditWarnings)
+    .map((w) => w.slice(0, AUDIT_SLICE_CAPS.auditWarningChars));
+  const auditDegradedReasons = collected.auditDegradedReasons
+    .slice(0, AUDIT_SLICE_CAPS.auditDegradedReasons)
+    .map((w) => w.slice(0, AUDIT_SLICE_CAPS.auditDegradedReasonChars));
+  const mirror: AuditStateMirror = {
+    auditOk: collected.auditOk,
+    auditWarnings,
+    auditDegradedReasons,
+    capturedAt: collected.capturedAt,
+  };
+  const hooks = collected.hooks.slice(0, AUDIT_SLICE_CAPS.hooks);
+  const hooksDiffer =
+    hooks.length > 0 &&
+    JSON.stringify(hooks) !== JSON.stringify(latest.hooks);
+  if (!hooksDiffer) return { action: "apply", mirror, merged: null };
+  const merged = {
+    ...latest,
+    hooks,
+    auditOk: collected.auditOk,
+    auditWarnings,
+    auditDegradedReasons,
+    auditOutput: collected.auditOutput
+      ? collected.auditOutput.slice(0, AUDIT_SLICE_CAPS.auditOutputChars)
+      : latest.auditOutput,
+    capturedAt: collected.capturedAt,
+  } as TSnapshot;
+  return { action: "apply", mirror, merged };
 }

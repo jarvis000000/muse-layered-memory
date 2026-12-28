@@ -156,7 +156,11 @@ describe("audit warnings dialog UI (source pinned)", () => {
   test("warnings not inline; badge opens dialog, clean shows 审计通过", () => {
     expect(APP).toContain("AuditWarningsDialog");
     expect(APP).toContain("查看审计告警详情");
-    expect(APP).toContain('aria-label="审计告警详情"');
+    // Dialog aria-label follows state via auditStatusCopy (warnings /
+    // degraded / both); actual labels are behavior-tested in
+    // audit-refresh-and-dialog-scroll.test.ts.
+    expect(APP).toContain("aria-label={copy.dialogAriaLabel}");
+    expect(APP).toContain('"审计告警与验证不完整详情"');
     expect(APP).toContain('"审计通过"');
     expect(APP).not.toContain("data.auditWarnings.map((w) => (\n            <li key={w}>");
   });
