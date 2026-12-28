@@ -12,6 +12,8 @@ import os
 import json
 import tempfile
 import unittest
+import subprocess
+import sys
 import urllib.error
 from pathlib import Path
 from unittest import mock
@@ -451,10 +453,40 @@ class StampAcceptanceTest(unittest.TestCase):
         self.assertIn("regular file", bs_err)
 
     def test_fifo_stamp_rejected_without_blocking(self):
+        # Subprocess with timeout: a regression that open()s the
+        # FIFO must fail this test, not hang the whole suite.
         os.mkfifo(self.stamp)
+        code = "\n".join([
+            "import importlib.util",
+            "from pathlib import Path",
+            "def load(n, p):",
+            "    s = importlib.util.spec_from_file_location(n, p)",
+            "    m = importlib.util.module_from_spec(s)",
+            "    s.loader.exec_module(m)",
+            "    return m",
+            f"cu = load('cu', {str(REPO / 'tools' / 'check_update.py')!r})",
+            f"bs = load('bs', {str(REPO / 'tools' / 'bootstrap.py')!r})",
+            f"print(cu.read_stamp(Path({str(self.stamp)!r}))[0],"
+            f" bs.read_stamp(Path({str(self.home)!r}))[0])",
+        ])
+        out = subprocess.run([sys.executable, "-c", code],
+                             capture_output=True, text=True, timeout=10)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.strip(), "None None")
+
+    def test_invalid_utf8_stamp_rejected_not_raised(self):
+        self.stamp.write_bytes(b"{\xff\xfe invalid utf-8")
         (cu, cu_err), (bs, bs_err) = self.read_both()
-        self.assertIsNone(cu, cu_err)
-        self.assertIsNone(bs, bs_err)
+        self.assertIsNone(cu)
+        self.assertIsNone(bs)
+        self.assertIn("UTF-8", cu_err)
+        self.assertIn("UTF-8", bs_err)
+        # check_update must surface needs_deploy_stamp, not silent
+        # inconclusive; bootstrap inventory must not traceback.
+        with mock.patch.object(check_update, "remote_main",
+                               return_value=(REMOTE_SHA, "")):
+            result = check_update._check_archive(self.stamp)
+        self.assertTrue(result["needs_deploy_stamp"], result)
 
     def test_oversize_and_directory_stamp_rejected(self):
         write_stamp(self.stamp, padding="x" * (70 * 1024))

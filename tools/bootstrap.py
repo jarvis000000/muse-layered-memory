@@ -98,6 +98,8 @@ def read_stamp(home):
         return None, "missing"
     except OSError as exc:
         return None, f"unreadable: {exc}"
+    except UnicodeDecodeError:
+        return None, "not valid UTF-8"
     try:
         stamp = json.loads(text)
     except ValueError:

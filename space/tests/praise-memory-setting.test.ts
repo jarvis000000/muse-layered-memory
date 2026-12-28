@@ -196,7 +196,7 @@ describe("praise-memory wiring (source pinned)", () => {
     expect(APP).toContain("重试同步");
     expect(APP).toContain("读取失败，状态未知");
     expect(APP).toContain("重新读取");
-    expect(APP).toContain("q.state.dataUpdateCount < 50");
+    expect(APP).toContain("Date.now() - praisePollBaseline.current < 5 * 60 * 1000");
     expect(APP).not.toContain("q.state.data?.pendingFlush ? 6000");
     expect(APP).not.toContain("当前：开（记录被夸内容）");
     expect(APP).not.toContain("当前：关（不记录）");
@@ -298,6 +298,24 @@ describe("runGetPraiseMemorySetting (behaviour)", () => {
       pendingFlush: true,
       pendingStatus: "pending",
     });
+  });
+  test("legacy bare value auto-migrates on read", async () => {
+    const migrated: string[] = [];
+    const r = await runGetPraiseMemorySetting({
+      owner: true,
+      emptyWriteQueue: empty,
+      loadDesired: async () => parsePraiseDesiredState("1"),
+      migrateLegacy: async (legacy) => {
+        migrated.push(String(legacy.enabled));
+        return { enabled: legacy.enabled, settingId: "mig-1", present: true };
+      },
+      loadPendingStatus: async (desired) =>
+        praiseReconciliation(desired,
+          [{ status: "pending", payloadJson: JSON.stringify({ enabled: true, settingId: "mig-1" }) }], false),
+      loadWriteQueue: async () => empty,
+    });
+    expect(migrated).toEqual(["true"]);
+    expect(r).toMatchObject({ ok: true, enabled: true, pendingStatus: "pending" });
   });
 });
 
@@ -466,6 +484,11 @@ describe("praiseReconciliation (behaviour)", () => {
       expect(praiseReconciliation(desired(false, "s1"), [row(st, false, "s1")], false)).toBe(st);
     }
     expect(praiseReconciliation(desired(true, "s2"), [row("pending", true, "s1")], false)).toBe("unconfirmed");
+    // Stale active row for OLD settingId must not mask new done proof.
+    for (const st of ["pending", "flushing", "failed"]) {
+      expect(praiseReconciliation(desired(true, "s2"),
+        [row(st, false, "s1"), row("done", true, "s2")], false)).toBe("");
+    }
     expect(praiseReconciliation(desired(true, "s1"), [{ status: "pending", payloadJson: "{corrupt" }], false)).toBe("unconfirmed");
   });
   test("never toggled default OFF is landed; done ON contradicts it", () => {

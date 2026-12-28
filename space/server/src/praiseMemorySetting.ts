@@ -61,9 +61,10 @@ export function buildPraiseMemorySettingOp(
  * in that queue state. "enqueue-failed" = desired persisted but
  * enqueue threw (marker persisted). "unconfirmed" = anything
  * else: persist/enqueue crash window, legacy desired state with
- * no settingId, an active/done op for a different settingId, or
- * a manually edited home file — landed is never inferred from
- * the mere absence of queue rows/marker. */
+ * no settingId, an active/done op for a different settingId, or a crash window.
+ * NOTE: landed proves the file was written at done time; the
+ * space cannot read the home file, so a manual edit AFTER that
+ * receipt is not detected here (audit checks shape only). */
 export type PraisePendingStatus =
   | ""
   | "pending"
@@ -152,25 +153,31 @@ export function praiseReconciliation(
   rows: ReadonlyArray<PraiseQueueRow>,
   enqueueFailedMarker: boolean,
 ): PraisePendingStatus {
-  const active = rows.find(
-    (r) => r.status === "pending" || r.status === "flushing" || r.status === "failed",
-  );
-  if (active) {
-    const payload = rowPayload(active);
-    if (
+  const isActive = (r: PraiseQueueRow) =>
+    r.status === "pending" || r.status === "flushing" || r.status === "failed";
+  const matchesDesired = (r: PraiseQueueRow) => {
+    const payload = rowPayload(r);
+    return !!(
       desired.settingId &&
       payload &&
       payload.settingId === desired.settingId &&
       payload.enabled === desired.enabled
-    ) {
-      return active.status as PraisePendingStatus;
-    }
-    // An op for some other (older/newer) state is in flight; the
-    // desired state itself is not queued — never call it pending
-    // (it will not land by itself) nor landed.
+    );
+  };
+  // Active op FOR the desired settingId governs first.
+  const activeDesired = rows.find((r) => isActive(r) && matchesDesired(r));
+  if (activeDesired) return activeDesired.status as PraisePendingStatus;
+  // Done proof next: a stale active row for an OLD settingId must
+  // not mask it (caller cancels such superseded rows so a retry
+  // cannot write the old value back).
+  const done = rows.find((r) => r.status === "done" && matchesDesired(r))
+    ?? rows.find((r) => r.status === "done");
+  const activeOther = rows.find(isActive);
+  if (activeOther && !(done && matchesDesired(done))) {
+    // An op for some other state is in flight and desired has no
+    // done proof — never pending (won't land by itself), never landed.
     return "unconfirmed";
   }
-  const done = rows.find((r) => r.status === "done");
   if (desired.settingId) {
     const payload = done ? rowPayload(done) : null;
     if (
@@ -256,6 +263,12 @@ export interface GetPraiseMemorySettingDeps<Q> {
     desired: PraiseDesiredState,
   ) => Promise<PraisePendingStatus>;
   loadWriteQueue: () => Promise<Q>;
+  /** Auto-migrate legacy bare "1"/"0" desired state: persist JSON
+   * {enabled, settingId} + enqueue same-state sync, return new
+   * desired. Without it legacy users sit at unconfirmed forever. */
+  migrateLegacy?: (
+    desired: PraiseDesiredState,
+  ) => Promise<PraiseDesiredState>;
 }
 
 /** getPraiseMemorySetting: owner-only; non-owner reads nothing. */
@@ -271,7 +284,15 @@ export async function runGetPraiseMemorySetting<Q>(
       "只有用户能查看夸奖记忆开关。",
     );
   }
-  const desired = await deps.loadDesired();
+  let desired = await deps.loadDesired();
+  if (desired.present && !desired.settingId && deps.migrateLegacy) {
+    try {
+      desired = await deps.migrateLegacy(desired);
+    } catch {
+      // Migration failed: keep legacy desired (unconfirmed + retry
+      // button in UI), never claim landed.
+    }
+  }
   return result(
     true,
     desired.enabled,

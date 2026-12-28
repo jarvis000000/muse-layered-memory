@@ -224,6 +224,8 @@ def read_stamp(stamp_path):
         return None, f"deploy stamp missing: {stamp_path}"
     except OSError as exc:
         return None, f"deploy stamp unreadable: {exc}"
+    except UnicodeDecodeError:
+        return None, f"deploy stamp is not valid UTF-8: {stamp_path}"
     try:
         stamp = json.loads(text)
     except ValueError:

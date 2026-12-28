@@ -3282,7 +3282,7 @@ async function enqueueEvidenceCardSetting(
    Owner setting: when ON, an explicit compliment from the owner is
    recorded (what was praised) into memory; when OFF (the default)
    compliments are not recorded. The space-side source of truth is
-   app_state (praise_memory_enabled, "1"/"0", absent = OFF); every
+   app_state (praise_memory_enabled, JSON {enabled,settingId}, absent = OFF; legacy bare "1"/"0" auto-migrated on read); every
    change is ALSO synced to the real home file
    ~/workspace/memory-tools/praise-memory.json through the write
    queue (same deterministic channel as evidence-card-setting:
@@ -3326,10 +3326,12 @@ async function loadPraiseDesiredState(
  * enqueue-failed marker. 已生效 ("") requires proof — a done
  * op carrying the desired settingId — never inferred from an
  * empty queue (persist/enqueue crash window, legacy desired
- * state, manual home-file edits all read 未确认/unconfirmed).
+ * state read 未确认/unconfirmed).
  * When that proof exists, a stale enqueue-failed marker is
  * cleared here (op done supersedes it), so it cannot stick
- * the display at 待落盘 forever.
+ * the display at 待落盘 forever. Landed proves the write at
+ * done time only: the space cannot read the home file, so a
+ * manual edit after that receipt is NOT detected here.
  */
 async function loadPraisePendingStatus(
   ctx: Ctx,
@@ -3338,6 +3340,7 @@ async function loadPraisePendingStatus(
   const db = ctx.db<typeof schema>();
   const rows = await db
     .select({
+      id: schema.writeQueue.id,
       status: schema.writeQueue.status,
       payloadJson: schema.writeQueue.payloadJson,
     })
@@ -3348,6 +3351,22 @@ async function loadPraisePendingStatus(
   const marker =
     (await appStateGet(ctx, PRAISE_MEMORY_ENQUEUE_FAILED_KEY)) === "1";
   const status = praiseReconciliation(desired, rows, marker);
+  if (status === "" && desired.settingId) {
+    // Done proof for desired: cancel superseded active rows for
+    // OLD settingIds so a later flush/retry cannot write the old
+    // value back over the landed state. Best-effort.
+    for (const r of rows) {
+      if (r.status !== "pending" && r.status !== "failed") continue;
+      let sid: unknown;
+      try { sid = (JSON.parse(r.payloadJson) as { settingId?: unknown }).settingId; } catch { sid = undefined; }
+      if (sid === desired.settingId) continue;
+      try {
+        await db.update(schema.writeQueue)
+          .set({ status: "cancelled", error: "superseded by newer praise setting", updatedAt: new Date() })
+          .where(eq(schema.writeQueue.id, r.id));
+      } catch { /* display already correct from done proof */ }
+    }
+  }
   if (status === "" && marker) {
     // Done proof supersedes the stale marker; clear best-effort
     // (a failed clear only re-derives "" next read, same proof).
@@ -6775,6 +6794,15 @@ export const Actions = {
         loadDesired: () => loadPraiseDesiredState(ctx),
         loadPendingStatus: (desired) => loadPraisePendingStatus(ctx, desired),
         loadWriteQueue: () => loadWriteQueueSummary(ctx),
+        migrateLegacy: async (legacy) => {
+          const settingId = crypto.randomUUID();
+          await appStateSet(ctx, PRAISE_MEMORY_STATE_KEY,
+            serializePraiseDesiredState(legacy.enabled, settingId));
+          await enqueuePraiseMemorySetting(ctx, legacy.enabled, settingId);
+          try { await appStateSet(ctx, PRAISE_MEMORY_ENQUEUE_FAILED_KEY, "0"); } catch { /* queue governs */ }
+          await maybeAutoFlushWriteQueue(ctx);
+          return { enabled: legacy.enabled, settingId, present: true };
+        },
       });
     },
   }),

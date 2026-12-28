@@ -29,7 +29,10 @@ def deploy_all(home):
     (home / "workspace/memory-tools").chmod(0o700)
 
 
-class AuditHealthTest(unittest.TestCase):
+class AuditHealthFixture:
+    """setUp/tearDown only; not a TestCase so subclasses do not
+    re-run parent tests."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
@@ -59,6 +62,8 @@ class AuditHealthTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+
+class AuditHealthTest(AuditHealthFixture, unittest.TestCase):
     def test_clean_without_repo_downgrades_hash_skip(self):
         # No clone: existence is verified, hash comparison is
         # skipped and the conclusion downgraded with an explicit
@@ -476,7 +481,7 @@ class LayeredRoutingTest(unittest.TestCase):
         self.assertTrue(any("duplicate routing" in w for w in warnings))
 
 
-class PraiseMemoryAuditTest(AuditHealthTest):
+class PraiseMemoryAuditTest(AuditHealthFixture, unittest.TestCase):
     """praise-memory.json audit branches: absent=note, invalid /
     unparseable=warning, valid=silent. (Inherits the clean-home
     fixture; each test writes only the praise file.)"""

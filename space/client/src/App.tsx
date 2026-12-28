@@ -4939,6 +4939,11 @@ function AboutPanel({
   // 夸奖记忆开关：app_state 持久化（默认关=不记录夸奖），变更经写队列
   // 同步到本机 ~/workspace/memory-tools/praise-memory.json；开启后用户
   // 明确夸奖时记录被夸内容。writeQueue 状态随返回原地更新。
+  // Poll cap is per pending cycle (5 min): baseline timestamp is
+  // reset whenever status leaves pending/flushing (effect below),
+  // so a long-mounted panel does not exhaust the cap forever.
+  const praisePollBaseline = useRef(0);
+  const praisePrevEnabled = useRef<boolean | null>(null);
   const praiseQuery = useQuery({
     queryKey: ["praise-memory-setting"],
     queryFn: () => api.getPraiseMemorySetting({}),
@@ -4952,7 +4957,7 @@ function AboutPanel({
     refetchInterval: (q) => {
       const st = q.state.data?.pendingStatus;
       return (st === "pending" || st === "flushing") &&
-        q.state.dataUpdateCount < 50
+        Date.now() - praisePollBaseline.current < 5 * 60 * 1000
         ? 6000
         : false;
     },
@@ -4961,6 +4966,16 @@ function AboutPanel({
   // the old file governs, so the UI never shows a bare 当前：开/关.
   const praiseEnabled =
     praiseQuery.data?.desiredEnabled ?? praiseQuery.data?.enabled ?? false;
+  useEffect(() => {
+    const st = praiseQuery.data?.pendingStatus;
+    if (
+      (st !== "pending" && st !== "flushing") ||
+      praisePrevEnabled.current !== praiseEnabled
+    ) {
+      praisePollBaseline.current = Date.now();
+      praisePrevEnabled.current = praiseEnabled;
+    }
+  }, [praiseQuery.data?.pendingStatus, praiseQuery.dataUpdatedAt, praiseEnabled]);
   const praiseStatus = praiseQuery.data?.pendingStatus ?? "";
   // Read failure / ok=false: state is unknown, never 已生效.
   const praiseUnknown =

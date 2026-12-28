@@ -114,8 +114,12 @@ named authorization. This skill covers the memory scheme only.
   Space reconciliation: desired state + settingId persist as one
   app_state value, the queue op carries the same settingId, and
   "effective" shows only when a done op matches it (or never
-  toggled); failed/enqueue-failed/unconfirmed show distinctly
-  with retry, read failure shows state unknown.
+  toggled) and proves the write at done time only — a later
+  manual edit of the home file is not detected (audit checks
+  shape only); pending/flushing poll without retry,
+  failed/enqueue-failed/unconfirmed show distinctly with retry,
+  read failure shows state unknown; legacy bare "1"/"0"
+  desired state auto-migrates on first read.
 - When ON and the user explicitly praises/表扬 something, record only
   the praised part in `~/memory/topics/praise-memory.md`: what was
   praised, the practice that earned it, the scenario, the user's
@@ -171,7 +175,9 @@ following must be done and verified; report any missing piece as
   index size / content leakage / broken references / unrouted topics /
   index-directory consistency, plus deployment health (five hook
   definitions exist, deployed-vs-repo sha256 match, snapshot freshness
-  within 26h, whitelist/pending-push JSON parse). Exit 0 clean,
+  within 26h, whitelist/pending-push JSON parse,
+  praise-memory.json shape (version=1 + boolean enabled;
+  absent = off, note only)). Exit 0 clean,
   1 warnings.
 - `space/tools/collect_memory_snapshot.py` →
   `~/workspace/memory-tools/collect_memory_snapshot.py` (snapshot
