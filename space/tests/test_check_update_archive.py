@@ -166,8 +166,8 @@ class ArchiveCheckTest(unittest.TestCase):
                 return self
             def __exit__(self, *exc):
                 return False
-            def read(self):
-                return body
+            def read(self, size=-1):
+                return body if size < 0 else body[:size]
 
         seen = {}
         def urlopen(req, timeout=None):

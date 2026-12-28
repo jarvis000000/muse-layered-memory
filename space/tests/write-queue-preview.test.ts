@@ -108,7 +108,12 @@ describe("listWriteQueue action (source pinned)", () => {
     expect(start).toBeGreaterThan(-1);
     const block = ACTIONS.slice(start, ACTIONS.indexOf("flushWriteQueue: defineAction({", start));
     expect(block).toContain("isOwner(ctx)");
-    expect(block).toContain('r.status !== "done"');
+    // Done excluded in the query itself (non-done statuses only),
+    // so done history cannot push pending ops out of the window;
+    // limit+1 fetch reports truncation via capped.
+    expect(block).toContain("inArray(schema.writeQueue.status, [");
+    expect(block).toContain(".limit(501)");
+    expect(block).toContain("capped");
     // Latest first so newest pending never falls off the 500 limit
     // behind done history; reversed back to enqueue order for display.
     expect(block).toContain(".orderBy(desc(schema.writeQueue.id))");

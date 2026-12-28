@@ -13,6 +13,17 @@ for tool in date jq python3; do
     exit 0
   fi
 done
+# Internal budget well under the registered script_timeout_secs
+# (300): a hung audit must fail as an execution failure (wake +
+# hourly retry), never be killed silently by the platform timeout.
+run_limited() {
+  local secs="$1"; shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout -k 5 "$secs" "$@"
+  else
+    "$@"
+  fi
+}
 
 # Memory architecture daily audit. Polls hourly, formally scans once
 # per Asia/Shanghai calendar day after 01:10. Script-only, zero AI
@@ -20,7 +31,9 @@ done
 # warnings re-remind at most every 7 days) or on execution failure.
 # Payload carries warning types/locations only, never memory content.
 #
-# Exit-code contract of memory_audit.py: 0 = verified clean,
+# Exit-code contract of memory_audit.py: 0 + an "OK" line and zero
+# warnings = verified clean (fail-closed: exit 0 without the OK
+# line, or with warning lines, is never recorded clean),
 # 1 = warnings (with "- ..." lines), 2 + DEGRADED line = degraded
 # (no warnings, but verification incomplete — e.g. no repo clone,
 # so deployed-vs-repo hashes were skipped; recorded as degraded,
@@ -56,7 +69,7 @@ if [ ! -f "$AUDIT" ]; then
   STATUS=2
 else
   set +e
-  OUTPUT="$(python3 "$AUDIT" 2>&1)"
+  OUTPUT="$(run_limited 240 python3 "$AUDIT" 2>&1)"
   STATUS=$?
   set -e
 fi
@@ -86,6 +99,12 @@ elif [ "$IS_DEGRADED" = "1" ] && { [ "$STATUS" -eq 2 ] || [ "$STATUS" -eq 0 ]; }
 elif [ "$STATUS" -ne 0 ] && [ "$STATUS" -ne 1 ]; then
   IS_FAILURE=1
 elif [ "$STATUS" -eq 1 ] && [ "$COUNT" -eq 0 ]; then
+  IS_FAILURE=1
+elif [ "$STATUS" -eq 0 ] && [ "$COUNT" -eq 0 ] \
+    && ! printf '%s' "$OUTPUT" | grep -Eq '^OK([:[:space:]]|$)'; then
+  # Fail-closed: exit 0 alone proves nothing (empty/garbled output,
+  # a truncated audit, a wrapper swallowing the verdict). Clean
+  # requires warnings=0 AND the audit's explicit OK line.
   IS_FAILURE=1
 fi
 

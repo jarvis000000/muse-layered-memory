@@ -273,9 +273,16 @@ describe("state-type payloads carry unique settingId/setAt (source pin)", () => 
       const next = ACTIONS.indexOf("\nasync function ", start + 1);
       return ACTIONS.slice(start, next === -1 ? undefined : next);
     };
+    // Evidence/inventory settingIds are minted by the set handler
+    // and persisted WITH the desired state (reconciliation proof),
+    // the enqueue helpers only carry that same id into the op —
+    // still unique per change, so OFF->ON->OFF cannot dedupe
+    // against the first landed OFF.
     for (const fn of ["enqueueEvidenceCardSetting", "enqueueInventoryScopeSetting"]) {
-      expect(fnBody(fn)).toContain("settingId: crypto.randomUUID()");
+      expect(fnBody(fn)).toContain("settingId");
+      expect(fnBody(fn)).toContain("setAt: new Date().toISOString()");
     }
+    expect(ACTIONS).toContain("settingId: crypto.randomUUID()");
     // Praise-memory op construction lives in praiseMemorySetting.ts
     // (payload shape + reconciliation behaviour-tested in
     // praise-memory-setting tests); the settingId is minted by

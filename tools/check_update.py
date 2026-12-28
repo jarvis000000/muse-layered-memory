@@ -84,7 +84,22 @@ def git_run(args, cwd=None, timeout=60):
     timeout, OS error); error then describes why. GIT_TERMINAL_PROMPT=0
     keeps a credential prompt from hanging the daily hook.
     """
-    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    # Sanitized environment: inherited GIT_* (GIT_DIR,
+    # GIT_CONFIG_*, GIT_SSH_COMMAND, GIT_ASKPASS, ...) can
+    # redirect the repo or execute helpers; proxy/SSL overrides
+    # can reroute ls-remote. Drop them all, pin config files to
+    # /dev/null so no local insteadOf/credential helper applies,
+    # and allow only https transport for the remote query.
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("GIT_", "LD_", "DYLD_"))
+           and k not in ("http_proxy", "https_proxy", "HTTP_PROXY",
+                         "HTTPS_PROXY", "ALL_PROXY", "all_proxy",
+                         "SSL_CERT_FILE", "SSL_CERT_DIR")}
+    env.update(GIT_TERMINAL_PROMPT="0",
+               GIT_CONFIG_NOSYSTEM="1",
+               GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_CONFIG_SYSTEM=os.devnull,
+               GIT_PROTOCOL_FROM_USER="0")
     try:
         proc = subprocess.run(
             ["git", *args], cwd=cwd, capture_output=True, text=True,
@@ -102,7 +117,11 @@ def git_run(args, cwd=None, timeout=60):
 
 def ls_remote_main():
     """Fresh remote main SHA via ls-remote, or (None, error)."""
-    rc, out, err = git_run(["ls-remote", REPO, "refs/heads/main"], timeout=60)
+    # Neutral cwd: running inside some other repo would let its
+    # local config (insteadOf, credential helpers) steer the
+    # query even with a sanitized environment.
+    rc, out, err = git_run(["ls-remote", REPO, "refs/heads/main"],
+                           cwd="/", timeout=60)
     if rc != 0 or not out:
         return None, err or "ls-remote returned no refs/heads/main"
     return out.split()[0], ""
@@ -119,7 +138,10 @@ def github_api_main(timeout=30):
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8", "replace"))
+            raw = resp.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024:
+                return None, "GitHub API response over size cap"
+            data = json.loads(raw.decode("utf-8", "replace"))
     except Exception as exc:  # noqa: BLE001 - any failure is inconclusive
         return None, f"GitHub API query failed: {exc}"
     sha = ""
@@ -327,9 +349,46 @@ def _check_clone(clone, stamp_path=None, local=None):
     return result
 
 
+def _git_dir_ok(clone):
+    """True when clone/.git is a real directory, or a gitdir
+    pointer file resolving inside the clone. A symlink .git or
+    a pointer escaping the clone is treated as broken (stamp
+    fallback), never followed to an attacker-chosen repo."""
+    git_path = clone / ".git"
+    try:
+        lst = git_path.lstat()
+    except OSError:
+        return False
+    if stat.S_ISDIR(lst.st_mode):
+        return True
+    if not stat.S_ISREG(lst.st_mode) or lst.st_size > 4096:
+        return False
+    try:
+        text = git_path.read_text(encoding="utf8").strip()
+    except (OSError, UnicodeDecodeError):
+        return False
+    if not text.startswith("gitdir:"):
+        return False
+    target = pathlib.Path(text[len("gitdir:"):].strip())
+    if not target.is_absolute():
+        target = clone / target
+    clone_real = pathlib.Path(os.path.realpath(clone))
+    target_real = pathlib.Path(os.path.realpath(target))
+    return target_real == clone_real \
+        or clone_real in target_real.parents
+
+
 def check(clone, stamp_path=None):
     stamp_path = DEFAULT_STAMP if stamp_path is None else stamp_path
-    if (clone / ".git").exists():
+    if (clone / ".git").exists() or (clone / ".git").is_symlink():
+        if not _git_dir_ok(clone):
+            result = _check_archive(stamp_path)
+            note = (f"ignored broken .git at {clone} (symlink or "
+                    "gitdir pointer escaping the clone); "
+                    "fell back to deploy stamp")
+            result["error"] = note + (
+                f"; {result['error']}" if result["error"] else "")
+            return result
         rc, local, err = git_run(["rev-parse", "HEAD"], cwd=clone,
                                  timeout=30)
         if rc == 0 and _SHA_RE.match(local or ""):

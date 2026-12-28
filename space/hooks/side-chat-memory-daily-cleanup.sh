@@ -13,6 +13,17 @@ for tool in date jq python3; do
     exit 0
   fi
 done
+# Internal budgets under the registered script_timeout_secs (300):
+# scan 180 + evidence cleanup 60, so a hung/poisoned input ends as
+# a reported failure, never a silent platform kill.
+run_limited() {
+  local secs="$1"; shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout -k 5 "$secs" "$@"
+  else
+    "$@"
+  fi
+}
 
 # Side-chat no-memory daily cleanup backstop (side-chat-no-memory:v1).
 # Polls hourly, formally scans once per Asia/Shanghai calendar day.
@@ -34,6 +45,12 @@ done
 # prefix with a whitelisted line is still a candidate.
 # Excluded whitelist hits are counted as excluded_whitelist in every
 # log payload.
+# Poison tolerance: one unreadable/oversize/non-regular/symlink-
+# escaping file, a corrupt/oversize whitelist, or a huge tree must
+# never crash or hang the whole scan — the offending file becomes
+# a scan_error candidate (type/file only) and the rest still
+# scans. Dry-run writes nothing: candidates travel on stdout, no
+# candidates file, no baseline/scan-date/state-dir creation.
 # Evidence logs (~/memory/evidence-*.md) are never scanned: they are
 # script-written流水 quoting past reports (which legitimately mention
 # side chats), not memory entries — scanning them would wake the
@@ -43,10 +60,11 @@ done
 TODAY="$(TZ=Asia/Shanghai date +%F)"
 NOW_HM="$(TZ=Asia/Shanghai date +%H%M)"
 STATE_DIR="${HATCH_HOOK_STATE_DIR:-$HOME/hooks/state/side-chat-memory-daily-cleanup}"
-mkdir -p -m 700 "$STATE_DIR"
+DRY_EARLY="${HATCH_HOOK_DRY_RUN:-0}"
+[ "$DRY_EARLY" = "1" ] || mkdir -p -m 700 "$STATE_DIR"
 LAST_SCAN_FILE="$STATE_DIR/last-scan-date"
 BASELINE_FILE="$STATE_DIR/baseline-hashes.txt"
-CANDIDATES_FILE="$STATE_DIR/candidates.json"
+LAST_FAIL_WAKE_FILE="$STATE_DIR/last-failure-wake-date"
 AUTH_FILE="$HOME/workspace/side-chat-memory-guard/authorized-hashes.txt"
 WHITELIST_FILE="$HOME/workspace/memory-tools/restriction-whitelist.json"
 DRY="${HATCH_HOOK_DRY_RUN:-0}"
@@ -65,8 +83,9 @@ fi
 BASELINE_EXISTS=0
 [ -f "$BASELINE_FILE" ] && BASELINE_EXISTS=1
 
-python3 - "$BASELINE_FILE" "$AUTH_FILE" "$WHITELIST_FILE" "$CANDIDATES_FILE" <<'PY'
-import hashlib, json, pathlib, re, struct, sys, unicodedata
+set +e
+CANDIDATES_JSON="$(run_limited 180 python3 - "$BASELINE_FILE" "$AUTH_FILE" "$WHITELIST_FILE" <<'PYEOF'
+import hashlib, json, os, pathlib, re, stat, struct, sys, unicodedata
 
 # --- Server restrictionHash mirror (actions.ts) ---
 # normalized = "<path with ~/>\n<text.trim().replace(/\s+/g, ' ')>",
@@ -202,24 +221,61 @@ def whitelist_hit(rel, text, wl_hashes, wl_by_path):
     return False
 
 
+MAX_FILE_BYTES = 8 * 1024 * 1024
+MAX_LIST_BYTES = 4 * 1024 * 1024
+MAX_FILES = 20000
+MAX_CANDIDATES = 1000
+
+
 def main(argv):
-    baseline_file, auth_file, whitelist_file, out_file = \
-        map(pathlib.Path, argv[1:5])
+    baseline_file, auth_file, whitelist_file = \
+        map(pathlib.Path, argv[1:4])
     home = pathlib.Path.home()
     home_real = home.resolve()
+    scan_errors = []
+
+    def scan_error(rel):
+        if len(scan_errors) < MAX_CANDIDATES:
+            scan_errors.append({"type": "scan_error", "file": rel,
+                                "line": 0, "hash": "scan_error"})
+
+    def read_capped(f, cap):
+        try:
+            st = os.lstat(f)
+        except OSError:
+            return None
+        if not stat.S_ISREG(st.st_mode) or st.st_size > cap:
+            return None
+        try:
+            with open(f, "rb") as fh:
+                data = fh.read(cap + 1)
+        except OSError:
+            return None
+        return data if len(data) <= cap else None
+
     known = set()
     for f in (baseline_file, auth_file):
-        if f.exists():
-            known |= {l.strip() for l in f.read_text(errors="ignore").splitlines() if l.strip()}
+        if not os.path.lexists(f):
+            continue
+        data = read_capped(f, MAX_LIST_BYTES)
+        if data is None:
+            scan_error(str(f))
+            continue
+        known |= {l.strip() for l in
+                  data.decode("utf8", "ignore").splitlines() if l.strip()}
 
     # Shared restriction whitelist: entries {hash,path,line,snippet}.
     wl_hashes, wl_by_path = set(), {}
     try:
-        wl = json.loads(whitelist_file.read_text(encoding="utf8"))
+        wl_data = read_capped(whitelist_file, MAX_LIST_BYTES)
+        if wl_data is None and os.path.lexists(whitelist_file):
+            scan_error(str(whitelist_file))
+            raise ValueError("whitelist unreadable/oversize")
+        wl = json.loads(wl_data.decode("utf8")) if wl_data else {}
         for h in wl.get("hashes", []) or []:
             if isinstance(h, str):
                 wl_hashes.add(h)
-        for e in wl.get("entries", []) or []:
+        for e in (wl.get("entries", []) or [])[:10000]:
             if not isinstance(e, dict):
                 continue
             if isinstance(e.get("hash"), str):
@@ -257,43 +313,115 @@ def main(argv):
         except (ValueError, OSError):
             return False
 
-    files = [home / "MEMORY.md"]
-    mem = home / "memory"
-    if mem.exists():
-        files += sorted(mem.rglob("*.md"))
+    def walk_md(root):
+        out = []
+        if not root.is_dir() or root.is_symlink():
+            return out
+        for dirpath, dirs, names in os.walk(root):
+            dirs[:] = sorted(
+                d for d in dirs
+                if not os.path.islink(os.path.join(dirpath, d)))
+            for name in sorted(names):
+                if name.endswith(".md"):
+                    out.append(pathlib.Path(dirpath) / name)
+                    if len(out) >= MAX_FILES:
+                        scan_error(str(root))
+                        return out
+        return out
+
+    files = [home / "MEMORY.md"] + walk_md(home / "memory")
     for f in files:
-        if not f.exists() or not contained(f):
+        if not os.path.lexists(f):
             continue
-        rel = str(f.relative_to(home))
+        try:
+            rel = str(f.relative_to(home))
+        except ValueError:
+            continue
         if is_evidence_rel(rel):
-            continue  # evidence流水: never a cleanup candidate
-        for i, line in enumerate(f.read_text(errors="ignore").splitlines(), 1):
+            continue
+        if not contained(f):
+            scan_error(rel)
+            continue
+        data = read_capped(f, MAX_FILE_BYTES)
+        if data is None:
+            scan_error(rel)
+            continue
+        text = data.decode("utf8", "ignore")
+        for i, line in enumerate(text.splitlines(), 1):
             if re.match(r"\s+- (quote|claim|sources|supersedes):", line):
-                continue  # metadata sub-line; the entry line itself is judged
+                continue
             if marker.search(line):
                 consider("memory_entry", rel, i, line)
 
     sc = home / "side-chats"
-    if sc.exists():
-        for pat in ("*/MEMORY.md", "*/memory/**/*.md"):
-            for f in sorted(sc.glob(pat)):
-                if f.stat().st_size > 0 and contained(f):
+    if sc.is_dir() and not sc.is_symlink():
+        seen_sc = set()
+        try:
+            chat_dirs = sorted(sc.iterdir())
+        except OSError:
+            chat_dirs = []
+            scan_error("side-chats")
+        for pat_root in chat_dirs:
+            if pat_root.is_symlink() or not pat_root.is_dir():
+                continue
+            cands = [pat_root / "MEMORY.md"] + walk_md(pat_root / "memory")
+            for f in cands:
+                if f in seen_sc or not os.path.lexists(f):
+                    continue
+                seen_sc.add(f)
+                try:
+                    st = os.lstat(f)
                     rel = str(f.relative_to(home))
-                    consider("side_chat_memory_file", rel, 0, f"{rel}:{f.stat().st_size}:{int(f.stat().st_mtime)}")
+                except (OSError, ValueError):
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    scan_error(rel)
+                    continue
+                if st.st_size > 0 and contained(f):
+                    consider("side_chat_memory_file", rel, 0,
+                             f"{rel}:{st.st_size}:{int(st.st_mtime)}")
 
     agents = home / "AGENTS.md"
-    rule_ok = agents.exists() and "side-chat-no-memory:v1" in agents.read_text(errors="ignore")
+    agents_data = read_capped(agents, MAX_FILE_BYTES)
+    rule_ok = agents_data is not None and \
+        b"side-chat-no-memory:v1" in agents_data
     if not rule_ok:
         candidates.append({"type": "rule_missing", "file": "AGENTS.md", "line": 0, "hash": "rule_missing"})
+    candidates.extend(scan_errors)
+    if len(candidates) > MAX_CANDIDATES:
+        candidates = candidates[:MAX_CANDIDATES]
 
-    pathlib.Path(out_file).write_text(json.dumps(
+    print(json.dumps(
         {"candidates": candidates, "all_hashes": all_hashes, "rule_ok": rule_ok,
          "excluded_whitelist": excluded[0]}, ensure_ascii=False))
 
 
 if __name__ == "__main__":
     main(sys.argv)
-PY
+PYEOF
+)"
+SCAN_STATUS=$?
+set -e
+if [ "$SCAN_STATUS" -ne 0 ] || ! printf '%s' "$CANDIDATES_JSON" | jq -e '.candidates' >/dev/null 2>&1; then
+  # Whole-scan failure (timeout/crash): wake at most once per day,
+  # record only after a successful wake, never mark today scanned
+  # so the hourly poll retries. Dry-run reports without writing.
+  PAYLOAD="$(jq -cn --arg date "$TODAY" --argjson status "$SCAN_STATUS" \
+    '{date:$date,status:$status,error:"side-chat cleanup scan failed",execution_failed:true}')"
+  log "side-chat cleanup scan failed" "$PAYLOAD"
+  if [ "$DRY" != "1" ] && [ -f "$LAST_FAIL_WAKE_FILE" ] \
+      && [ "$(cat "$LAST_FAIL_WAKE_FILE")" = "$TODAY" ]; then
+    silent "side-chat cleanup scan failed (already woken today, retrying hourly)" "$PAYLOAD"
+  elif wake "side-chat memory cleanup scan failed" "$PAYLOAD"; then
+    if [ "$DRY" != "1" ]; then
+      printf '%s' "$TODAY" > "$LAST_FAIL_WAKE_FILE" \
+        || log "side-chat cleanup failure-wake write failed" "$PAYLOAD" || true
+    fi
+  else
+    log "side-chat cleanup failure wake failed (will retry)" "$PAYLOAD" || true
+  fi
+  exit 0
+fi
 
 # Evidence-log expiry (pure script, zero AI): per-chat evidence
 # files (~/memory/evidence-<chat>.md, written by evidence_log.py)
@@ -306,7 +434,7 @@ EVIDENCE_LOG="$HOME/workspace/memory-tools/evidence_log.py"
 if [ -f "$EVIDENCE_LOG" ]; then
   EVIDENCE_ARGS="cleanup --days 7"
   [ "$DRY" = "1" ] && EVIDENCE_ARGS="$EVIDENCE_ARGS --dry-run"
-  if EVIDENCE_OUT="$(python3 "$EVIDENCE_LOG" $EVIDENCE_ARGS 2>/dev/null)"; then
+  if EVIDENCE_OUT="$(run_limited 60 python3 "$EVIDENCE_LOG" $EVIDENCE_ARGS 2>/dev/null)"; then
     EVIDENCE_DELETED="$(printf '%s' "$EVIDENCE_OUT" | jq '.deleted | length' 2>/dev/null || echo 0)"
     case "$EVIDENCE_DELETED" in ''|*[!0-9]*) EVIDENCE_DELETED=0 ;; esac
     log "evidence log cleanup" "{\"date\":\"$TODAY\",\"deleted\":$EVIDENCE_DELETED,\"dry_run\":$([ "$DRY" = "1" ] && echo true || echo false)}" || true
@@ -315,15 +443,15 @@ if [ -f "$EVIDENCE_LOG" ]; then
   fi
 fi
 
-COUNT="$(jq '.candidates | length' "$CANDIDATES_FILE")"
-RULE_OK="$(jq -r '.rule_ok' "$CANDIDATES_FILE")"
-EXCLUDED="$(jq -r '.excluded_whitelist // 0' "$CANDIDATES_FILE")"
+COUNT="$(printf '%s' "$CANDIDATES_JSON" | jq '.candidates | length')"
+RULE_OK="$(printf '%s' "$CANDIDATES_JSON" | jq -r '.rule_ok')"
+EXCLUDED="$(printf '%s' "$CANDIDATES_JSON" | jq -r '.excluded_whitelist // 0')"
 case "$EXCLUDED" in ''|*[!0-9]*) EXCLUDED=0 ;; esac
 
 if [ "$BASELINE_EXISTS" = "0" ]; then
   # First scan: pre-existing entries are baselined, never retroactively deleted.
   if [ "$DRY" != "1" ]; then
-    jq -r '.all_hashes[]' "$CANDIDATES_FILE" > "$BASELINE_FILE"
+    printf '%s' "$CANDIDATES_JSON" | jq -r '.all_hashes[]' > "$BASELINE_FILE"
     printf '%s' "$TODAY" > "$LAST_SCAN_FILE"
   fi
   log "baseline established" "{\"date\":\"$TODAY\",\"baselined\":$COUNT,\"rule_ok\":$RULE_OK,\"excluded_whitelist\":$EXCLUDED}"
@@ -331,15 +459,25 @@ if [ "$BASELINE_EXISTS" = "0" ]; then
   exit 0
 fi
 
-if [ "$DRY" != "1" ]; then
-  printf '%s' "$TODAY" > "$LAST_SCAN_FILE"
-fi
 log "daily scan" "{\"date\":\"$TODAY\",\"candidates\":$COUNT,\"rule_ok\":$RULE_OK,\"excluded_whitelist\":$EXCLUDED}"
 
 if [ "$COUNT" -gt 0 ]; then
-  PAYLOAD="$(jq -c --arg date "$TODAY" --argjson excluded_whitelist "$EXCLUDED" \
-    '{date:$date,candidates:.candidates,excluded_whitelist:$excluded_whitelist}' "$CANDIDATES_FILE")"
-  wake "side-chat memory cleanup candidates found" "$PAYLOAD"
+  PAYLOAD="$(printf '%s' "$CANDIDATES_JSON" | jq -c --arg date "$TODAY" --argjson excluded_whitelist "$EXCLUDED" \
+    '{date:$date,candidates:.candidates,excluded_whitelist:$excluded_whitelist}')"
+  # Wake first; mark today scanned only after a successful wake
+  # so a failed wake retries next hour instead of swallowing the
+  # candidates until tomorrow.
+  if wake "side-chat memory cleanup candidates found" "$PAYLOAD"; then
+    if [ "$DRY" != "1" ]; then
+      printf '%s' "$TODAY" > "$LAST_SCAN_FILE" \
+        || log "side-chat cleanup scan-date write failed" "$PAYLOAD" || true
+    fi
+  else
+    log "side-chat cleanup wake failed (will retry next poll)" "$PAYLOAD" || true
+  fi
 else
+  if [ "$DRY" != "1" ]; then
+    printf '%s' "$TODAY" > "$LAST_SCAN_FILE"
+  fi
   silent "no unauthorized side-chat memory candidates" "{\"date\":\"$TODAY\",\"candidates\":0,\"rule_ok\":$RULE_OK,\"excluded_whitelist\":$EXCLUDED}"
 fi

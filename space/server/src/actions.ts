@@ -22,9 +22,11 @@ import * as schema from "./schema";
 import {
   AUDIT_SLICE_CAPS,
   boolSettingReceiptNoteOk,
+  cappedList,
   decideUpdateCheckClaim,
   fingerprintUpToDate,
   isOlderCapturedAt,
+  isOwnerViewer,
   isValidCapturedAt,
   mergeDeleteBackupsPayload,
   parseAuditStateMirror,
@@ -34,9 +36,18 @@ import {
   planAuditMirrorCasWrite,
   planAuditMirrorRefresh,
   planRefreshMemory,
+  pushClaimable,
   resolveAuditState,
+  selectDoneRowsToPrune,
+  settingReconciliation,
+  shouldClearHookDesired,
+  snapshotContentComplete,
   snapshotRefusalReport,
   updateCheckClaimHolder,
+  updateCheckingMayOverwrite,
+  updateResultMayOverwrite,
+  whitelistPruneVerdict,
+  type SettingPendingStatus,
 } from "./serverLogic";
 import {
   buildPraiseMemorySettingOp,
@@ -83,11 +94,10 @@ import {
    batchId+token; saveImagePreview: path+token; saveSnapshot:
    SNAPSHOT_PUSH_KINDS+runId+sessionId+token). */
 function isOwner(ctx: Ctx): boolean {
-  const v = ctx.viewer;
-  if (!v) return false;
-  if (v.isOwner === true) return true;
-  // Local owner session: userId matches the space owner even if the flag lags.
-  return v.source === "local" && v.userId === v.ownerUserId;
+  // Explicit isOwner=false is authoritative (delegate-on-behalf-of
+  // a connection carries the owner's userId): never fall back to
+  // the userId heuristic then. See serverLogic.isOwnerViewer.
+  return isOwnerViewer(ctx.viewer);
 }
 
 const fileOut = z.object({
@@ -192,14 +202,19 @@ function fmtTime(d: Date | null): string {
   });
 }
 
-async function loadRuns(ctx: Ctx) {
+const RUNS_LIMIT = 500;
+
+/** Recent runs + whether older history was cut by RUNS_LIMIT
+ * (fetch one extra row so truncation is reported, never silent). */
+async function loadRunsCapped(ctx: Ctx) {
   const db = ctx.db<typeof schema>();
-  const [rows, pushes] = await Promise.all([
-    db.select().from(schema.taskRuns).orderBy(desc(schema.taskRuns.id)).limit(500),
+  const [rowsPlus, pushes] = await Promise.all([
+    db.select().from(schema.taskRuns).orderBy(desc(schema.taskRuns.id)).limit(RUNS_LIMIT + 1),
     db.select().from(schema.pendingPushes).orderBy(desc(schema.pendingPushes.id)).limit(500),
   ]);
+  const { items: rows, capped } = cappedList(rowsPlus, RUNS_LIMIT);
   const pushByRun = new Map(pushes.map((p) => [p.runId, p]));
-  return rows.map((r) => {
+  const runs = rows.map((r) => {
     const queued = pushByRun.get(r.repushOfRunId ?? r.id);
     const pushState =
       // Legacy update-main-chat handoffs are retired (copy-prompt
@@ -209,7 +224,9 @@ async function loadRuns(ctx: Ctx) {
         : r.pushedToMain === 1 || queued?.status === "pushed"
           ? ("pushed" as const)
           : queued
-            ? queued.status
+            ? queued.status === "claimed"
+              ? ("pending" as const)
+              : queued.status
             : r.status === "running"
               ? ("waiting" as const)
               : ("failed" as const);
@@ -233,6 +250,7 @@ async function loadRuns(ctx: Ctx) {
       finishedAtMs: r.finishedAt?.getTime() ?? 0,
     };
   });
+  return { runs, capped };
 }
 
 /* ---------------- 卡住任务：超时自动标记 + 手动停止 ----------------
@@ -253,8 +271,9 @@ async function expireStaleRuns(ctx: Ctx): Promise<number> {
     .where(eq(schema.taskRuns.status, "running"))
     .limit(200);
   const stale = rows.filter((r) => r.createdAt.getTime() < cutoff);
+  let expired = 0;
   for (const r of stale) {
-    await db
+    const updated = await db
       .update(schema.taskRuns)
       .set({
         status: "failed",
@@ -269,9 +288,11 @@ async function expireStaleRuns(ctx: Ctx): Promise<number> {
           eq(schema.taskRuns.id, r.id),
           eq(schema.taskRuns.status, "running"),
         ),
-      );
+      )
+      .returning({ id: schema.taskRuns.id });
+    expired += updated.length;
   }
-  return stale.length;
+  return expired;
 }
 
 /** One file in ~/workspace/memory-tools/backups/. Backups are made before
@@ -336,6 +357,8 @@ const overviewResponse = z.object({
   backupTotalBytes: z.number(),
   whitelistCount: z.number(),
   runs: z.array(runOut),
+  /** True when older task history exists beyond the runs limit. */
+  runsCapped: z.boolean().default(false),
   writeQueue: writeQueueOut,
   /** External snapshot version (agent/script storeSnapshot only, never
       the owner's own optimistic edits): the open page polls it and
@@ -371,6 +394,7 @@ const EMPTY_OVERVIEW: z.infer<typeof overviewResponse> = {
   backupTotalBytes: 0,
   whitelistCount: 0,
   runs: [],
+  runsCapped: false,
   writeQueue: EMPTY_WRITE_QUEUE,
   snapshotVersion: "",
   refreshError: "",
@@ -640,6 +664,48 @@ async function updateSnapshotOptimistic(
     if (await casWriteSnapshot(ctx, row.stateJson, row.snapshot)) return "ok";
   }
   return "conflict";
+}
+
+type SnapshotFile = Snapshot["files"][number];
+
+/**
+ * Enqueue-failure rollback for optimistic snapshot edits: restore
+ * the pre-edit file entry, but only while the snapshot still
+ * shows OUR optimistic state (content === optimisticContent, or
+ * file absent when optimisticContent is null = delete). A
+ * concurrent newer edit/store wins and is never clobbered.
+ * prevFile null = the optimistic edit created the entry.
+ */
+async function rollbackSnapshotFile(
+  ctx: Ctx,
+  path: string,
+  prevFile: SnapshotFile | null,
+  optimisticContent: string | null,
+): Promise<void> {
+  try {
+    await updateSnapshotOptimistic(ctx, (snapshot) => {
+      const idx = snapshot.files.findIndex((f) => f.path === path);
+      const current = idx >= 0 ? snapshot.files[idx] : undefined;
+      const stillOurs =
+        optimisticContent === null
+          ? !current
+          : !!current && current.content === optimisticContent;
+      if (!stillOurs) return false;
+      if (prevFile === null) {
+        snapshot.files = snapshot.files.filter((f) => f.path !== path);
+        if (path === "~/MEMORY.md") snapshot.memoryChars = 0;
+      } else if (idx >= 0) {
+        snapshot.files[idx] = prevFile;
+        if (path === "~/MEMORY.md") snapshot.memoryChars = prevFile.content.length;
+      } else {
+        snapshot.files.push(prevFile);
+        if (path === "~/MEMORY.md") snapshot.memoryChars = prevFile.content.length;
+      }
+      return true;
+    });
+  } catch {
+    // Best-effort: the error response still reports the failure.
+  }
 }
 
 function snapshotAgeMs(capturedAt: string): number {
@@ -1133,39 +1199,55 @@ async function expireStaleWriteOps(ctx: Ctx): Promise<void> {
 async function loadWriteQueueSummary(ctx: Ctx): Promise<WriteQueueSummary> {
   await expireStaleWriteOps(ctx);
   const db = ctx.db<typeof schema>();
-  const rows = await db
+  // Aggregate counts (no row cap): a 500-row window silently
+  // under-reported pending/failed once done history grew.
+  const countRows = await db
+    .select({
+      status: schema.writeQueue.status,
+      n: sql<number>`count(*)`,
+      exhausted: sql<number>`sum(case when ${schema.writeQueue.attempts} >= 3 then 1 else 0 end)`,
+    })
+    .from(schema.writeQueue)
+    .groupBy(schema.writeQueue.status);
+  const summary: WriteQueueSummary = { ...EMPTY_WRITE_QUEUE };
+  let retryExhausted = false;
+  for (const r of countRows) {
+    const n = Number(r.n);
+    if (r.status === "pending") summary.pending = n;
+    else if (r.status === "flushing") summary.flushing = n;
+    else if (r.status === "failed") {
+      summary.failed = n;
+      if (Number(r.exhausted ?? 0) > 0) retryExhausted = true;
+    }
+  }
+  // cancelled (terminal readonly refusal) is not counted as
+  // waiting/failed and never retried; its reason only surfaces via
+  // lastError when nothing failed (pickWriteQueueLastError below —
+  // a newer cancelled row must not mask an earlier failed error).
+  const [oldest] = await db
     .select()
     .from(schema.writeQueue)
+    .where(inArray(schema.writeQueue.status, ["pending", "failed"]))
+    .orderBy(schema.writeQueue.createdAt)
+    .limit(1);
+  const [latestActive] = await db
+    .select()
+    .from(schema.writeQueue)
+    .where(
+      inArray(schema.writeQueue.status, ["pending", "flushing", "failed"]),
+    )
+    .orderBy(desc(schema.writeQueue.updatedAt))
+    .limit(1);
+  const errorRows = await db
+    .select()
+    .from(schema.writeQueue)
+    .where(inArray(schema.writeQueue.status, ["failed", "cancelled"]))
     .orderBy(desc(schema.writeQueue.id))
-    .limit(500);
-  const summary: WriteQueueSummary = { ...EMPTY_WRITE_QUEUE };
-  let latest = 0;
-  let oldestWaiting = 0;
-  let retryExhausted = false;
-  for (const r of rows) {
-    if (r.status === "pending") summary.pending += 1;
-    else if (r.status === "flushing") summary.flushing += 1;
-    else if (r.status === "failed") {
-      summary.failed += 1;
-      if (r.attempts >= 3) retryExhausted = true;
-    }
-    // cancelled (terminal readonly refusal) is not counted as
-    // waiting/failed and never retried; its reason only surfaces via
-    // lastError when nothing failed (pickWriteQueueLastError below —
-    // a newer cancelled row must not mask an earlier failed error).
-    if (r.status === "pending" || r.status === "failed") {
-      const enqueued = r.createdAt.getTime();
-      if (!oldestWaiting || enqueued < oldestWaiting) oldestWaiting = enqueued;
-    }
-    if (r.status !== "done" && r.status !== "cancelled")
-      latest = Math.max(latest, r.updatedAt.getTime());
-  }
-  summary.lastError = pickWriteQueueLastError(rows);
+    .limit(50);
+  summary.lastError = pickWriteQueueLastError(errorRows);
   summary.total = summary.pending + summary.flushing + summary.failed;
-  summary.updatedAt = latest ? fmtTime(new Date(latest)) : "";
-  summary.oldestPendingAt = oldestWaiting
-    ? fmtTimeFull(new Date(oldestWaiting))
-    : "";
+  summary.updatedAt = latestActive ? fmtTime(latestActive.updatedAt) : "";
+  summary.oldestPendingAt = oldest ? fmtTimeFull(oldest.createdAt) : "";
   const waiting = summary.pending + summary.failed;
   summary.expectedFlush =
     summary.flushing > 0
@@ -1174,7 +1256,7 @@ async function loadWriteQueueSummary(ctx: Ctx): Promise<WriteQueueSummary> {
         ? ""
         : retryExhausted && summary.pending === 0
           ? "自动重试已达上限；离开空间或点「立即落盘」重试"
-          : oldestWaiting && Date.now() - oldestWaiting > WRITE_QUEUE_STRANDED_MS
+          : oldest && Date.now() - oldest.createdAt.getTime() > WRITE_QUEUE_STRANDED_MS
             ? "已滞留超过 2 分钟，轮询将后台落盘（也可点「立即落盘」）"
             : "离开空间时统一落盘；滞留超过 2 分钟将由轮询后台落盘";
   return summary;
@@ -1321,18 +1403,124 @@ async function loadPendingWriteOp(
 }
 
 /** Remove still-pending ops matching a dedupeKey (e.g. deleting a file
-    cancels its queued save). Flushing ops are never cancelled. */
-async function cancelPendingWriteOps(ctx: Ctx, dedupeKey: string): Promise<void> {
+    cancels its queued save). Flushing ops are never cancelled: the
+    DELETE carries the status guard, so a row claimed to flushing
+    between the select and the delete survives. Returns the rows
+    actually removed (save/delete rollback restores them when the
+    follow-up enqueue fails). */
+async function cancelPendingWriteOps(
+  ctx: Ctx,
+  dedupeKey: string,
+): Promise<WriteOpRow[]> {
   const db = ctx.db<typeof schema>();
   const rows = await db
     .select()
     .from(schema.writeQueue)
-    .where(eq(schema.writeQueue.dedupeKey, dedupeKey))
+    .where(
+      and(
+        eq(schema.writeQueue.dedupeKey, dedupeKey),
+        inArray(schema.writeQueue.status, ["pending", "failed"]),
+      ),
+    )
     .limit(50);
+  const removed: WriteOpRow[] = [];
   for (const r of rows) {
-    if (r.status === "pending" || r.status === "failed") {
-      await db.delete(schema.writeQueue).where(eq(schema.writeQueue.id, r.id));
+    const gone = await db
+      .delete(schema.writeQueue)
+      .where(
+        and(
+          eq(schema.writeQueue.id, r.id),
+          inArray(schema.writeQueue.status, ["pending", "failed"]),
+        ),
+      )
+      .returning({ id: schema.writeQueue.id });
+    if (gone.length > 0) removed.push(r);
+  }
+  return removed;
+}
+
+/** Restore ops removed by cancelPendingWriteOps (enqueue-failure
+ * rollback). A row whose dedupeKey meanwhile gained a new active
+ * op is not resurrected over it (unique index would refuse). */
+async function restoreCancelledWriteOps(
+  ctx: Ctx,
+  rows: WriteOpRow[],
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  for (const r of rows) {
+    try {
+      await db.insert(schema.writeQueue).values({
+        kind: r.kind,
+        dedupeKey: r.dedupeKey,
+        payloadJson: r.payloadJson,
+        payloadHash: r.payloadHash,
+        summary: r.summary,
+        status: r.status === "failed" ? "failed" : "pending",
+        attempts: r.attempts,
+        error: r.error,
+        createdAt: r.createdAt,
+        updatedAt: new Date(),
+      });
+    } catch {
+      // A newer active op for the key stands; it wins.
     }
+  }
+}
+
+const dedupeIndexEnsuredFor = new Set<string>();
+
+/**
+ * DB-level dedupe constraint: one active (pending/failed) op per
+ * dedupeKey (partial unique index, declared in schema.ts). Created
+ * at runtime too, so existing deployments get it without waiting
+ * for a migration. Pre-existing duplicate active rows (the race
+ * this prevents) are collapsed first — newest per key wins, the
+ * same latest-state rule enqueue applies — then the index lands.
+ * Best-effort: if creation still fails, enqueue's conflict-retry
+ * below keeps behaviour correct and the next enqueue retries.
+ */
+async function ensureWriteQueueDedupeIndex(ctx: Ctx): Promise<void> {
+  const key = ctx.slug || "default";
+  if (dedupeIndexEnsuredFor.has(key)) return;
+  const db = ctx.db<typeof schema>();
+  const create = () =>
+    db.run(
+      sql`CREATE UNIQUE INDEX IF NOT EXISTS write_queue_active_dedupe_key ON write_queue (dedupe_key) WHERE status IN ('pending', 'failed')`,
+    );
+  try {
+    await create();
+    dedupeIndexEnsuredFor.add(key);
+    return;
+  } catch {
+    // Likely duplicate active rows from the pre-index race.
+  }
+  try {
+    const active = await db
+      .select({ id: schema.writeQueue.id, dedupeKey: schema.writeQueue.dedupeKey })
+      .from(schema.writeQueue)
+      .where(inArray(schema.writeQueue.status, ["pending", "failed"]))
+      .orderBy(desc(schema.writeQueue.id))
+      .limit(2000);
+    const seen = new Set<string>();
+    for (const r of active) {
+      if (!seen.has(r.dedupeKey)) {
+        seen.add(r.dedupeKey);
+        continue;
+      }
+      await db
+        .delete(schema.writeQueue)
+        .where(
+          and(
+            eq(schema.writeQueue.id, r.id),
+            inArray(schema.writeQueue.status, ["pending", "failed"]),
+          ),
+        );
+    }
+    await create();
+    dedupeIndexEnsuredFor.add(key);
+  } catch {
+    // Leave unensured; next enqueue retries. The conflict-retry in
+    // enqueueWriteOp still resolves races without the index.
   }
 }
 
@@ -1366,6 +1554,42 @@ async function cancelPendingWriteOps(ctx: Ctx, dedupeKey: string): Promise<void>
  * B flushing + A again must land after B).
  */
 async function enqueueWriteOp(
+  ctx: Ctx,
+  op: { kind: WriteOpKind; dedupeKey: string; payload: unknown; summary: string },
+): Promise<WriteQueueSummary> {
+  // Central readonly guard FIRST, before any DB work (including
+  // dedupe-index creation): a readonly-target op is refused
+  // without touching the queue at all. enqueueWriteOpOnce repeats
+  // the check as defense in depth.
+  const readonlyTargets = readonlyWriteTargets(
+    op.kind,
+    op.payload,
+    op.dedupeKey,
+  );
+  if (readonlyTargets.length > 0) {
+    throw new Error(readonlyWriteError(readonlyTargets));
+  }
+  await ensureWriteQueueDedupeIndex(ctx);
+  // Race resolution: a concurrent enqueue for the same dedupeKey
+  // either inserted first (unique-index conflict here) or replaced
+  // the active row first (guarded update matches 0 rows, signalled
+  // as ENQUEUE_RACE). Either way re-read and re-decide against the
+  // winner instead of leaving duplicate active rows or clobbering
+  // the newer payload with a stale-read decision.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await enqueueWriteOpOnce(ctx, op);
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      const race =
+        message === "ENQUEUE_RACE" ||
+        /unique|constraint/i.test(message);
+      if (!race || attempt >= 2) throw e;
+    }
+  }
+}
+
+async function enqueueWriteOpOnce(
   ctx: Ctx,
   op: { kind: WriteOpKind; dedupeKey: string; payload: unknown; summary: string },
 ): Promise<WriteQueueSummary> {
@@ -1454,7 +1678,10 @@ async function enqueueWriteOp(
     // Identical state already queued: keep the original op (and
     // its enqueue time) instead of replacing it in place.
   } else if (existing) {
-    await db
+    // Guarded replace: only over the exact row state we decided
+    // against. A concurrent replace/flush-claim changes
+    // payloadHash/status and this matches 0 rows -> re-decide.
+    const replaced = await db
       .update(schema.writeQueue)
       .set({
         kind,
@@ -1467,7 +1694,15 @@ async function enqueueWriteOp(
         token: "",
         updatedAt: now,
       })
-      .where(eq(schema.writeQueue.id, existing.id));
+      .where(
+        and(
+          eq(schema.writeQueue.id, existing.id),
+          inArray(schema.writeQueue.status, ["pending", "failed"]),
+          eq(schema.writeQueue.payloadHash, existing.payloadHash),
+        ),
+      )
+      .returning({ id: schema.writeQueue.id });
+    if (replaced.length === 0) throw new Error("ENQUEUE_RACE");
   } else if (!flushingSame) {
     // Nothing queued and the flushing op (if any) is a different
     // state. A different flushing state means the disk is about to
@@ -1522,15 +1757,36 @@ async function enqueueWriteOp(
       });
     }
   }
-  // Prune old done rows so the queue table stays small (keep latest 100).
-  const doneRows = await db
-    .select({ id: schema.writeQueue.id })
-    .from(schema.writeQueue)
-    .where(eq(schema.writeQueue.status, "done"))
-    .orderBy(desc(schema.writeQueue.id))
-    .limit(300);
-  for (const r of doneRows.slice(100)) {
-    await db.delete(schema.writeQueue).where(eq(schema.writeQueue.id, r.id));
+  // Prune old done rows so the queue table stays small (keep
+  // latest 100) — but never the latest done row per setting/sync
+  // dedupeKey: that row is the landed proof praise/evidence/
+  // inventory reconciliation and whitelist dedupe read, and 100
+  // unrelated landings must not erase it. Best-effort: a prune
+  // failure must not fail an enqueue that already landed in the
+  // queue (callers would roll back a queued op).
+  try {
+    const doneRows = await db
+      .select({
+        id: schema.writeQueue.id,
+        kind: schema.writeQueue.kind,
+        dedupeKey: schema.writeQueue.dedupeKey,
+      })
+      .from(schema.writeQueue)
+      .where(eq(schema.writeQueue.status, "done"))
+      .orderBy(desc(schema.writeQueue.id))
+      .limit(1000);
+    for (const id of selectDoneRowsToPrune(doneRows, 100)) {
+      await db
+        .delete(schema.writeQueue)
+        .where(
+          and(
+            eq(schema.writeQueue.id, id),
+            eq(schema.writeQueue.status, "done"),
+          ),
+        );
+    }
+  } catch {
+    // Next enqueue prunes again.
   }
   return loadWriteQueueSummary(ctx);
 }
@@ -1807,7 +2063,12 @@ async function flushWriteQueue(
           summary: `唤醒 Muse 落盘失败：${result.error}。${claimed.length} 项写操作已保留在队列重试。`,
           finishedAt: new Date(),
         })
-        .where(eq(schema.taskRuns.id, run.id));
+        .where(
+            and(
+              eq(schema.taskRuns.id, run.id),
+              eq(schema.taskRuns.status, "running"),
+            ),
+          );
     }
     return {
       ok: false,
@@ -2050,7 +2311,14 @@ async function startSnapshotRefresh(ctx: Ctx, reason: string, force = false) {
     .orderBy(desc(schema.taskRuns.id))
     .limit(5);
   const active = running.find((r) => r.status === "running");
-  if (active) return { ok: true, runId: active.id, deduped: true };
+  // A force recollect is NOT deduped away by a running non-force
+  // refresh: the owner explicitly asked to bypass fingerprint
+  // verdicts, and the running collect may settle for upToDate.
+  // Only an already-running FORCE refresh satisfies it. The
+  // collector flock serializes the actual collects.
+  if (active && (!force || active.input.includes("强制"))) {
+    return { ok: true, runId: active.id, deduped: true };
+  }
   const token = crypto.randomUUID();
   const sessionId = crypto.randomUUID();
   const [run] = await db
@@ -2072,7 +2340,12 @@ async function startSnapshotRefresh(ctx: Ctx, reason: string, force = false) {
     await db
       .update(schema.taskRuns)
       .set({ status: "failed", summary: `唤醒 Muse 失败：${result.error}`, finishedAt: new Date() })
-      .where(eq(schema.taskRuns.id, run.id));
+      .where(
+        and(
+          eq(schema.taskRuns.id, run.id),
+          eq(schema.taskRuns.status, "running"),
+        ),
+      );
   }
   return { ok: result.ok, runId: run.id, deduped: false };
 }
@@ -2380,16 +2653,18 @@ async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>>
   // keep batching until the owner leaves again.
   await maybeFlushStrandedWriteQueue(ctx);
   const db = ctx.db<typeof schema>();
-  const [desiredRows, metaRows, runs, snapshot, whitelistRows, writeQueue, initialSnapshotVersion] =
+  const [desiredRows, metaRows, runsResult, snapshot, whitelistRows, writeQueue, initialSnapshotVersion] =
     await Promise.all([
       db.select().from(schema.hookDesired),
       db.select().from(schema.meta).where(eq(schema.meta.id, 1)),
-      loadRuns(ctx),
+      loadRunsCapped(ctx),
       loadSnapshot(ctx),
       db.select({ hash: schema.restrictionWhitelist.hash }).from(schema.restrictionWhitelist),
       loadWriteQueueSummary(ctx),
       snapshotVersionOf(ctx),
     ]);
+  const runs = runsResult.runs;
+  const runsCapped = runsResult.capped;
   // Open-triggered freshness: the snapshot hook collects hourly (pure
   // script, zero AI), but the isolated space cannot read that file, so
   // on open/overview load a snapshot older than 30 minutes auto-syncs:
@@ -2527,6 +2802,7 @@ async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>>
       backupTotalBytes: snapshot.backups.reduce((sum, b) => sum + b.sizeBytes, 0),
       whitelistCount,
       runs,
+      runsCapped,
       writeQueue,
       snapshotVersion,
       refreshError,
@@ -2565,6 +2841,7 @@ async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>>
         backupTotalBytes: live.backups.reduce((sum, b) => sum + b.sizeBytes, 0),
         whitelistCount,
         runs,
+        runsCapped,
         writeQueue,
         snapshotVersion,
         refreshError,
@@ -2585,6 +2862,7 @@ async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>>
     isOwner: true,
     whitelistCount,
     runs,
+    runsCapped,
     writeQueue,
     snapshotVersion,
     refreshError,
@@ -2844,8 +3122,7 @@ async function startWake(
     const rows = await db
       .select()
       .from(schema.restrictionWhitelist)
-      .orderBy(desc(schema.restrictionWhitelist.addedAt))
-      .limit(2000);
+      .orderBy(desc(schema.restrictionWhitelist.addedAt));
     whitelistNote = `【空间最新白名单】共 ${rows.length} 条（空间 DB 当前状态，与 restriction-whitelist.json 取并集排除；hash 为主判据：cyrb53 双种子、输入为「~/路径\\n空白折叠后的完整行文本」，与钩子侧同一算法；snippet 为完整行文本、仅作展示与归一化比对，绝不截断）：${JSON.stringify(rows.map((r) => ({ hash: r.hash, path: r.path, line: r.lineNo, snippet: r.snippet })))}`;
   }
   const [run] = await db
@@ -2871,7 +3148,12 @@ async function startWake(
     await db
       .update(schema.taskRuns)
       .set({ status: "failed", summary: `唤醒 Muse 失败：${result.error}`, finishedAt: new Date() })
-      .where(eq(schema.taskRuns.id, run.id));
+      .where(
+        and(
+          eq(schema.taskRuns.id, run.id),
+          eq(schema.taskRuns.status, "running"),
+        ),
+      );
   }
   return { runId: run.id, sessionId: sid, ok: result.ok };
 }
@@ -3005,11 +3287,13 @@ async function enqueueWhitelistSync(
   writeQueue: WriteQueueSummary;
 }> {
   const db = ctx.db<typeof schema>();
+  // ALL rows, never a limit() prefix: exporting a truncated
+  // whitelist would silently drop confirmed entries from the hook
+  // file (and trip the anti-wipe guard at best).
   const rows = await db
     .select()
     .from(schema.restrictionWhitelist)
-    .orderBy(desc(schema.restrictionWhitelist.addedAt))
-    .limit(2000);
+    .orderBy(desc(schema.restrictionWhitelist.addedAt));
   // Full line text, never truncated: the hook matches by hash
   // (primary) or by path + whitespace-normalized snippet, and a
   // 500-char slice silently broke long lines on the hook side.
@@ -3037,7 +3321,9 @@ async function enqueueWhitelistSync(
       (parseInt(contentHash.slice(0, 12), 16) %
         (10 * 365.25 * 24 * 3600_000)),
   ).toISOString();
-  const writeQueue = await enqueueWriteOp(ctx, {
+  let writeQueue: WriteQueueSummary;
+  try {
+    writeQueue = await enqueueWriteOp(ctx, {
     kind: "whitelist-sync",
     dedupeKey: "whitelist-sync",
     payload: {
@@ -3048,7 +3334,20 @@ async function enqueueWhitelistSync(
       ...(opts?.all ? { all: true } : {}),
     },
     summary: `同步限制文案白名单到旁聊钩子文件（共 ${rows.length} 条）`,
-  });
+    });
+  } catch (e) {
+    // DB state changed but the hook-file sync never queued: say so
+    // (syncOk=false) instead of throwing past callers that already
+    // mutated the whitelist; the next list/scan re-enqueues.
+    return {
+      syncOk: false,
+      syncError: `白名单已在空间内更新，但同步到 restriction-whitelist.json 入队失败：${e instanceof Error ? e.message : String(e)}`,
+      whitelistCount: rows.length,
+      writeQueue: await loadWriteQueueSummary(ctx).catch(
+        () => EMPTY_WRITE_QUEUE,
+      ),
+    };
+  }
   return { syncOk: true, syncError: "", whitelistCount: rows.length, writeQueue };
 }
 
@@ -3076,7 +3375,7 @@ async function pruneStaleWhitelist(
 ): Promise<{ pruned: number; migrated: number; syncOk: boolean; syncError: string }> {
   if (!snapshot) return { pruned: 0, migrated: 0, syncOk: true, syncError: "" };
   const db = ctx.db<typeof schema>();
-  const rows = await db.select().from(schema.restrictionWhitelist).limit(2000);
+  const rows = await db.select().from(schema.restrictionWhitelist);
   if (rows.length === 0) return { pruned: 0, migrated: 0, syncOk: true, syncError: "" };
 
   const filesByPath = new Map<string, Snapshot["files"]>();
@@ -3106,16 +3405,98 @@ async function pruneStaleWhitelist(
   type LiveLine = { fullHash: string; text: string; lineNo: number };
   const liveByPath = new Map<
     string,
-    { hashes: Set<string>; legacy: Map<string, LiveLine>; truncated: boolean }
+    { hashes: Set<string>; legacy: Map<string, LiveLine>; complete: boolean }
   >();
+  // Unlanded writes + landed deletes per path (prune guard): a
+  // pending/flushing/failed save/delete/delete-lines means the
+  // snapshot shows the optimistic edit while the real file still
+  // holds the confirmed line; a done delete-file is the only
+  // proof a missing file was really deleted through the space.
+  const unlandedPaths = new Set<string>();
+  const landedDeleteAt = new Map<string, number>();
+  {
+    // Two bounded queries instead of one capped scan: active
+    // writes (dedupe-bounded, never truncated — a missed unlanded
+    // path could prune a confirmed record) and done delete-file
+    // proofs for exactly the whitelisted paths.
+    const whitelistPaths = [...new Set(rows.map((r) => r.path))];
+    const [activeRows, landedRows] = await Promise.all([
+      db
+        .select()
+        .from(schema.writeQueue)
+        .where(
+          and(
+            inArray(schema.writeQueue.kind, [
+              "save-file",
+              "delete-file",
+              "delete-lines",
+            ]),
+            inArray(schema.writeQueue.status, [
+              "pending",
+              "flushing",
+              "failed",
+            ]),
+          ),
+        ),
+      whitelistPaths.length > 0
+        ? db
+            .select()
+            .from(schema.writeQueue)
+            .where(
+              and(
+                eq(schema.writeQueue.kind, "delete-file"),
+                eq(schema.writeQueue.status, "done"),
+                inArray(
+                  schema.writeQueue.dedupeKey,
+                  whitelistPaths.map((path) => `delete-file:${path}`),
+                ),
+              ),
+            )
+            .orderBy(desc(schema.writeQueue.id))
+            .limit(whitelistPaths.length * 4)
+        : Promise.resolve([]),
+    ]);
+    const queueRows = [...activeRows, ...landedRows];
+    for (const q of queueRows) {
+      let payload: Record<string, unknown> = {};
+      try {
+        payload = JSON.parse(q.payloadJson) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const paths: string[] = [];
+      if (typeof payload.path === "string") paths.push(payload.path);
+      for (const stage of Array.isArray(payload.stages) ? payload.stages : []) {
+        const sp = (stage as Record<string, unknown>)?.path;
+        if (typeof sp === "string") paths.push(sp);
+      }
+      for (const item of Array.isArray(payload.items) ? payload.items : []) {
+        const ip = (item as Record<string, unknown>)?.path;
+        if (typeof ip === "string") paths.push(ip);
+      }
+      if (q.status === "pending" || q.status === "flushing" || q.status === "failed") {
+        for (const path of paths) unlandedPaths.add(path);
+      } else if (q.status === "done" && q.kind === "delete-file") {
+        const at = (q.appliedAt ?? q.updatedAt).getTime();
+        for (const path of paths) {
+          if (at > (landedDeleteAt.get(path) ?? 0)) landedDeleteAt.set(path, at);
+        }
+      }
+    }
+  }
   for (const path of new Set(rows.map((r) => r.path))) {
     const files = filesByPath.get(path);
     if (!files) continue;
     const hashes = new Set<string>();
     const legacy = new Map<string, LiveLine>();
-    let truncated = false;
+    let complete = true;
     for (const f of files) {
-      if (f.truncated) truncated = true;
+      // Incomplete carried content (truncated flag, chars beyond
+      // content, contentHash mismatch) cannot prove a line gone.
+      const carriedHash = /^[0-9a-f]{64}$/.test(f.contentHash)
+        ? await sha256Hex(f.content)
+        : undefined;
+      if (!snapshotContentComplete({ ...f, carriedHash })) complete = false;
       const lines = f.content.split("\n");
       for (let i = 0; i < lines.length; i++) {
         const text = (lines[i] ?? "").trim();
@@ -3133,20 +3514,20 @@ async function pruneStaleWhitelist(
         }
       }
     }
-    liveByPath.set(path, { hashes, legacy, truncated });
+    liveByPath.set(path, { hashes, legacy, complete });
   }
 
   const stale: typeof rows = [];
   const migrations: Array<{ fromHash: string; to: LiveLine }> = [];
   for (const r of rows) {
     const live = liveByPath.get(r.path);
-    if (!live) {
-      stale.push(r); // file no longer in the snapshot
-      continue;
-    }
-    if (live.hashes.has(r.hash)) continue; // 原文行还在，仍有效
-    const legacyHit = live.legacy.get(r.hash);
+    const linePresent = !!live && live.hashes.has(r.hash);
+    if (linePresent) continue; // 原文行还在，仍有效
+    const legacyHit = live?.legacy.get(r.hash);
     if (
+      live &&
+      live.complete &&
+      !unlandedPaths.has(r.path) &&
       legacyHit &&
       r.snippet.length > 0 &&
       legacyHit.text.startsWith(r.snippet)
@@ -3154,9 +3535,19 @@ async function pruneStaleWhitelist(
       migrations.push({ fromHash: r.hash, to: legacyHit });
       continue;
     }
-    // Truncated snapshot cannot prove staleness (the line may sit in
-    // the part that was not carried in): keep unmatched records.
-    if (!live.truncated) stale.push(r);
+    // Guarded prune (serverLogic.whitelistPruneVerdict): missing
+    // file / incomplete content / unlanded write never deletes a
+    // confirmed record; only a complete present file without the
+    // line, or a landed space delete, proves staleness.
+    const verdict = whitelistPruneVerdict({
+      linePresent: false,
+      filePresent: !!live,
+      contentComplete: live?.complete ?? false,
+      hasUnlandedWrite: unlandedPaths.has(r.path),
+      hasLandedDelete:
+        (landedDeleteAt.get(r.path) ?? 0) >= r.addedAt.getTime(),
+    });
+    if (verdict === "prune-stale") stale.push(r);
   }
 
   let migrated = 0;
@@ -3288,7 +3679,12 @@ async function enqueuePendingPush(
     await db
       .update(schema.taskRuns)
       .set({ pushError: "" })
-      .where(eq(schema.taskRuns.id, run.id));
+      .where(
+        and(
+          eq(schema.taskRuns.id, run.id),
+          eq(schema.taskRuns.pushError, run.pushError),
+        ),
+      );
   }
   return row;
 }
@@ -3343,16 +3739,120 @@ async function enqueuePendingMirror(ctx: Ctx): Promise<WriteQueueSummary> {
    while the file currently holds OFF). */
 
 const EVIDENCE_CARD_STATE_KEY = "evidence_card_enabled";
+const EVIDENCE_CARD_ENQUEUE_FAILED_KEY = "evidence_card_enqueue_failed";
 const EVIDENCE_CARD_FILE = "~/workspace/memory-tools/evidence-card.json";
 
-async function loadEvidenceCardEnabled(ctx: Ctx): Promise<boolean> {
-  const raw = await appStateGet(ctx, EVIDENCE_CARD_STATE_KEY);
-  return parseBoolSettingEnabled(raw, true); // default ON = navigation card
+interface EvidenceDesiredState {
+  enabled: boolean;
+  settingId: string | null;
+  present: boolean;
+}
+
+/** Desired state persisted as ONE JSON value {enabled,settingId}
+ * (absent = ON default, never toggled; legacy bare "1"/"0" has no
+ * settingId and is unconfirmed until migrated on read — same
+ * reconciliation contract as praise). */
+function parseEvidenceDesiredState(raw: string): EvidenceDesiredState {
+  if (!raw) return { enabled: true, settingId: null, present: false };
+  try {
+    const v: unknown = JSON.parse(raw);
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      const o = v as Record<string, unknown>;
+      if (typeof o.enabled === "boolean") {
+        return {
+          enabled: o.enabled,
+          settingId:
+            typeof o.settingId === "string" && o.settingId
+              ? o.settingId
+              : null,
+          present: true,
+        };
+      }
+    }
+  } catch {
+    // legacy bare value below
+  }
+  return {
+    enabled: parseBoolSettingEnabled(raw, true),
+    settingId: null,
+    present: true,
+  };
+}
+
+async function loadEvidenceDesiredState(
+  ctx: Ctx,
+): Promise<EvidenceDesiredState> {
+  return parseEvidenceDesiredState(
+    await appStateGet(ctx, EVIDENCE_CARD_STATE_KEY),
+  );
+}
+
+/**
+ * Queue rows reconciliation needs: every ACTIVE row of the kind
+ * plus the LATEST done row, fetched separately so a pile of
+ * cancelled/done history can never bury the landed proof past a
+ * limit() (the done-prune also protects that row — see
+ * selectDoneRowsToPrune).
+ */
+async function loadSettingQueueRows(
+  ctx: Ctx,
+  kind: WriteOpKind,
+): Promise<Array<{ id: number; status: string; payloadJson: string }>> {
+  const db = ctx.db<typeof schema>();
+  const cols = {
+    id: schema.writeQueue.id,
+    status: schema.writeQueue.status,
+    payloadJson: schema.writeQueue.payloadJson,
+  };
+  const [active, done] = await Promise.all([
+    db
+      .select(cols)
+      .from(schema.writeQueue)
+      .where(
+        and(
+          eq(schema.writeQueue.kind, kind),
+          inArray(schema.writeQueue.status, ["pending", "flushing", "failed"]),
+        ),
+      )
+      .orderBy(desc(schema.writeQueue.id))
+      .limit(50),
+    db
+      .select(cols)
+      .from(schema.writeQueue)
+      .where(
+        and(
+          eq(schema.writeQueue.kind, kind),
+          eq(schema.writeQueue.status, "done"),
+        ),
+      )
+      .orderBy(desc(schema.writeQueue.id))
+      .limit(1),
+  ]);
+  return [...active, ...done];
+}
+
+async function loadEvidencePendingStatus(
+  ctx: Ctx,
+  desired: EvidenceDesiredState,
+): Promise<SettingPendingStatus> {
+  const rows = await loadSettingQueueRows(ctx, "evidence-card-setting");
+  const marker =
+    (await appStateGet(ctx, EVIDENCE_CARD_ENQUEUE_FAILED_KEY)) === "1";
+  const status = settingReconciliation(desired, rows, marker);
+  if (status === "" && marker) {
+    try {
+      await appStateSet(ctx, EVIDENCE_CARD_ENQUEUE_FAILED_KEY, "0");
+    } catch {
+      // display already correct from the done proof
+    }
+  }
+  return status;
 }
 
 async function enqueueEvidenceCardSetting(
   ctx: Ctx,
   enabled: boolean,
+  settingId: string,
 ): Promise<WriteQueueSummary> {
   return enqueueWriteOp(ctx, {
     kind: "evidence-card-setting",
@@ -3360,7 +3860,7 @@ async function enqueueEvidenceCardSetting(
     payload: {
       version: 1,
       enabled,
-      settingId: crypto.randomUUID(),
+      settingId,
       setAt: new Date().toISOString(),
     },
     summary: `同步记忆证据卡片开关到 ${EVIDENCE_CARD_FILE}（${enabled ? "开：附导航卡片" : "关：一行简版证据"}）`,
@@ -3426,17 +3926,7 @@ async function loadPraisePendingStatus(
   ctx: Ctx,
   desired: PraiseDesiredState,
 ): Promise<PraisePendingStatus> {
-  const db = ctx.db<typeof schema>();
-  const rows = await db
-    .select({
-      id: schema.writeQueue.id,
-      status: schema.writeQueue.status,
-      payloadJson: schema.writeQueue.payloadJson,
-    })
-    .from(schema.writeQueue)
-    .where(eq(schema.writeQueue.kind, "praise-memory-setting"))
-    .orderBy(desc(schema.writeQueue.id))
-    .limit(50);
+  const rows = await loadSettingQueueRows(ctx, "praise-memory-setting");
   const marker =
     (await appStateGet(ctx, PRAISE_MEMORY_ENQUEUE_FAILED_KEY)) === "1";
   const status = praiseReconciliation(desired, rows, marker);
@@ -3520,6 +4010,9 @@ interface RetiredCustomEntry {
 interface InventoryScopeState {
   added: CustomScopeEntry[];
   removedDefaults: string[];
+  /** settingId binding this desired state to its sync op (""
+   * = legacy/absent, unconfirmed until migrated on read). */
+  settingId: string;
   /** Just-deleted custom entries kept in the validation scope for
       RETIRED_CUSTOM_WINDOW_MS (not synced to the collector). */
   retiredCustom: RetiredCustomEntry[];
@@ -3529,9 +4022,11 @@ interface InventoryScopeState {
 const EMPTY_INVENTORY_SCOPE: InventoryScopeState = {
   added: [],
   removedDefaults: [],
+  settingId: "",
   retiredCustom: [],
   updatedAt: "",
 };
+const INVENTORY_SCOPE_ENQUEUE_FAILED_KEY = "inventory_scope_enqueue_failed";
 
 async function loadInventoryScopeState(
   ctx: Ctx,
@@ -3563,6 +4058,8 @@ async function loadInventoryScopeState(
               typeof e.removedAtMs === "number",
           )
         : [],
+      settingId:
+        typeof parsed.settingId === "string" ? parsed.settingId : "",
       updatedAt: String(parsed.updatedAt ?? ""),
     };
   } catch {
@@ -3587,17 +4084,70 @@ const inventoryScopeOut = z.object({
   entriesCount: z.number(),
   updatedAt: z.string(),
   needsConfirm: z.boolean(),
+  /** Desired scope not yet proven landed in inventory-scope.json. */
+  pendingFlush: z.boolean().default(false),
+  pendingStatus: z
+    .enum(["", "pending", "flushing", "failed", "enqueue-failed", "unconfirmed"])
+    .default(""),
   writeQueue: writeQueueOut,
   error: z.string(),
 });
 type InventoryScopeOut = z.infer<typeof inventoryScopeOut>;
 
+async function loadInventoryPendingStatus(
+  ctx: Ctx,
+  state: InventoryScopeState,
+): Promise<SettingPendingStatus> {
+  const rows = await loadSettingQueueRows(ctx, "inventory-scope-setting");
+  const marker =
+    (await appStateGet(ctx, INVENTORY_SCOPE_ENQUEUE_FAILED_KEY)) === "1";
+  const present =
+    !!state.updatedAt ||
+    state.added.length > 0 ||
+    state.removedDefaults.length > 0;
+  const status = settingReconciliation(
+    { settingId: state.settingId || null, present },
+    rows,
+    marker,
+  );
+  if (status === "" && marker) {
+    try {
+      await appStateSet(ctx, INVENTORY_SCOPE_ENQUEUE_FAILED_KEY, "0");
+    } catch {
+      // display already correct from the done proof
+    }
+  }
+  return status;
+}
+
 async function inventoryScopeResponse(
   ctx: Ctx,
   state: InventoryScopeState,
-  extra: { ok: boolean; needsConfirm?: boolean; error?: string },
+  extra: {
+    ok: boolean;
+    needsConfirm?: boolean;
+    error?: string;
+    /** Non-owner: no defaults, no state, no queue counts. */
+    redact?: boolean;
+  },
 ): Promise<InventoryScopeOut> {
+  if (extra.redact) {
+    return {
+      ok: false,
+      defaults: [],
+      added: [],
+      removedDefaults: [],
+      entriesCount: 0,
+      updatedAt: "",
+      needsConfirm: false,
+      pendingFlush: false,
+      pendingStatus: "",
+      writeQueue: EMPTY_WRITE_QUEUE,
+      error: extra.error ?? "",
+    };
+  }
   const removed = new Set(state.removedDefaults);
+  const pendingStatus = await loadInventoryPendingStatus(ctx, state);
   return {
     ok: extra.ok,
     defaults: DEFAULT_INVENTORY_SCOPE.map((e) => ({
@@ -3614,6 +4164,8 @@ async function inventoryScopeResponse(
       .length,
     updatedAt: state.updatedAt,
     needsConfirm: extra.needsConfirm ?? false,
+    pendingFlush: pendingStatus !== "",
+    pendingStatus,
     writeQueue: await loadWriteQueueSummary(ctx),
     error: extra.error ?? "",
   };
@@ -3632,20 +4184,24 @@ async function enqueueInventoryScopeSetting(
       entries,
       added: state.added,
       removedDefaults: state.removedDefaults,
-      settingId: crypto.randomUUID(),
+      settingId: state.settingId || crypto.randomUUID(),
       setAt: new Date().toISOString(),
     },
     summary: `同步盘点范围到 ${INVENTORY_SCOPE_FILE}（有效条目 ${entries.length} 条：自定义 ${state.added.length}、删除默认 ${state.removedDefaults.length}；下次采集生效）`,
   });
 }
 
+/** Outstanding pushes (pending/failed/claimed, never pushed or
+ * legacy update-main-chat): the mirror set. listPendingPushes
+ * claims from this set; a claimed row stays in the mirror until
+ * its receipt lands so a dead claimer is re-woken after expiry. */
 async function claimablePushes(ctx: Ctx): Promise<PendingPushRow[]> {
   const db = ctx.db<typeof schema>();
   const rows = await db
     .select()
     .from(schema.pendingPushes)
     .orderBy(schema.pendingPushes.id)
-    .limit(100);
+    .limit(500);
   // Legacy update-main-chat rows (queued by the removed auto-
   // dispatch handoff) are never claimable: the mirror excludes
   // them, the hook stays silent for them, and the owner updates by
@@ -3706,7 +4262,12 @@ async function sweepPendingPushes(ctx: Ctx) {
             ),
             updatedAt: new Date(),
           })
-          .where(eq(schema.pendingPushes.id, p.id));
+          .where(
+            and(
+              eq(schema.pendingPushes.id, p.id),
+              inArray(schema.pendingPushes.status, ["pending", "failed"]),
+            ),
+          );
       }
     }
     // Mirror enqueue only when the queue actually changed this sweep.
@@ -3916,6 +4477,8 @@ interface RepoUpdateState {
   status: string;
   lastCheckedAt: string;
   message: string;
+  /** Run that claimed/resulted this state (overwrite guard). */
+  checkRunId?: number;
 }
 
 const EMPTY_REPO_UPDATE: RepoUpdateState = {
@@ -3989,6 +4552,8 @@ async function loadRepoUpdateState(ctx: Ctx): Promise<RepoUpdateState> {
       schemeCommit,
       schemeDeployedAt: String(parsed.schemeDeployedAt ?? ""),
       schemeSource: String(parsed.schemeSource ?? ""),
+      checkRunId:
+        typeof parsed.checkRunId === "number" ? parsed.checkRunId : undefined,
       status,
       lastCheckedAt: String(parsed.lastCheckedAt ?? ""),
       message: String(parsed.message ?? ""),
@@ -3998,11 +4563,30 @@ async function loadRepoUpdateState(ctx: Ctx): Promise<RepoUpdateState> {
   }
 }
 
-async function saveRepoUpdateState(
+/**
+ * CAS read-modify-write of repo_update_state: every writer
+ * (check starter stamping "checking", result receipt, stamp
+ * refresh, spawn-failure cleanup) recomputes from the FRESHEST
+ * persisted state and lands only if it did not move underneath —
+ * an unconditional set let a slow starter overwrite a fast
+ * check's result (stuck at checking) and a stamp refresh clobber
+ * a concurrent verdict. mutate returns null to leave state as-is.
+ */
+async function mutateRepoUpdateState(
   ctx: Ctx,
-  state: RepoUpdateState,
-): Promise<void> {
-  await appStateSet(ctx, "repo_update_state", JSON.stringify(state));
+  mutate: (prev: RepoUpdateState) => RepoUpdateState | null,
+): Promise<RepoUpdateState> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const raw = await appStateGet(ctx, "repo_update_state");
+    const prev = await loadRepoUpdateState(ctx);
+    const next = mutate(prev);
+    if (!next) return prev;
+    if (JSON.stringify(next) === JSON.stringify(prev)) return prev;
+    if (await appStateCasSet(ctx, "repo_update_state", raw, JSON.stringify(next))) {
+      return next;
+    }
+  }
+  return loadRepoUpdateState(ctx);
 }
 
 function shortVersion(v: string): string {
@@ -4036,37 +4620,60 @@ async function refreshRepoStateFromStamp(
   try {
     const stamp = await ctx.executePrivileged(Contracts.readSchemeVersion, {});
     if (!stamp.ok || !stamp.commit) return state;
-    const next: RepoUpdateState = {
-      ...state,
-      schemeVersion: stamp.version || 1,
-      schemeCommit: stamp.commit,
-      schemeDeployedAt: stamp.deployedAt,
-      schemeSource: stamp.source,
-      needsDeployStamp: false,
-    };
-    if (state.cloneExists !== true) {
-      next.localVersion = stamp.commit;
-      if (state.remoteVersion) {
-        const same = shaEqualVersion(stamp.commit, state.remoteVersion);
-        next.updateAvailable = !same;
-        if (state.status !== "checking") {
-          next.status = same ? "up-to-date" : "update-available";
-          next.message = same
-            ? "本地版本戳已更新，与上次检查的远端版本相同，已是最新。"
-            : "本地版本戳已更新，与上次检查的远端版本仍不同，有更新。";
+    // Recompute from the freshest persisted state under CAS: the
+    // `state` argument may predate a concurrent check result.
+    return await mutateRepoUpdateState(ctx, (prev) => {
+      const next: RepoUpdateState = {
+        ...prev,
+        schemeVersion: stamp.version || 1,
+        schemeCommit: stamp.commit,
+        schemeDeployedAt: stamp.deployedAt,
+        schemeSource: stamp.source,
+        needsDeployStamp: false,
+      };
+      if (prev.cloneExists !== true) {
+        next.localVersion = stamp.commit;
+        if (prev.remoteVersion) {
+          const same = shaEqualVersion(stamp.commit, prev.remoteVersion);
+          next.updateAvailable = !same;
+          if (prev.status !== "checking") {
+            next.status = same ? "up-to-date" : "update-available";
+            next.message = same
+              ? "本地版本戳已更新，与上次检查的远端版本相同，已是最新。"
+              : "本地版本戳已更新，与上次检查的远端版本仍不同，有更新。";
+          }
+        } else if (prev.status === "needs-deploy-stamp") {
+          next.status = "unknown";
+          next.message = "";
         }
-      } else if (state.status === "needs-deploy-stamp") {
-        next.status = "unknown";
-        next.message = "";
       }
-    }
-    if (JSON.stringify(next) !== JSON.stringify(state)) {
-      await saveRepoUpdateState(ctx, next);
-    }
-    return next;
+      return next;
+    });
   } catch {
     return state;
   }
+}
+
+/** Non-owner About: empty shell, no real version/hook/run state
+ * (and no stamp refresh side effect). checkUpdate used to return
+ * loadAbout(ctx) here, leaking the owner's real About state. */
+function emptyAbout(error: string): AboutOut {
+  return {
+    repo: ABOUT_REPO, repoUrl: ABOUT_REPO_URL,
+    clonePath: ABOUT_CLONE_PATH,
+    checkScript: UPDATE_CHECK_SCRIPT, localVersion: "",
+    remoteVersion: "", updateAvailable: null,
+    cloneExists: null, needsDeployStamp: false,
+    mode: "normal" as const,
+    schemeVersion: 0, schemeCommit: "", schemeDeployedAt: "",
+    schemeSource: "",
+    schemeVersionFile: SCHEME_VERSION_FILE,
+    status: "unknown", statusText: "尚未检查过",
+    lastCheckedAt: "", message: "", hookEnabled: null,
+    hookLastFormalAt: "", hookLastFormalResult: "",
+    hookNextFormalAt: "", latestRunId: 0,
+    error,
+  };
 }
 
 async function loadAbout(ctx: Ctx): Promise<AboutOut> {
@@ -4187,7 +4794,6 @@ async function startUpdateCheckWake(ctx: Ctx): Promise<{
   const holder = updateCheckClaimHolder(await runningIds());
   if (holder !== null) return reuse(holder);
 
-  const state = await loadRepoUpdateState(ctx);
   const token = crypto.randomUUID();
   const sessionId = crypto.randomUUID();
   let run: typeof schema.taskRuns.$inferSelect | undefined;
@@ -4252,12 +4858,22 @@ async function startUpdateCheckWake(ctx: Ctx): Promise<{
             summary: `唤醒 Muse 失败：${detail}`,
             finishedAt: new Date(),
           })
-          .where(eq(schema.taskRuns.id, run.id));
-        await saveRepoUpdateState(ctx, {
-          ...state,
-          status: "failed",
-          message: `唤醒 Muse 失败：${detail}`,
-        });
+          .where(
+              and(
+                eq(schema.taskRuns.id, run.id),
+                eq(schema.taskRuns.status, "running"),
+              ),
+            );
+        await mutateRepoUpdateState(ctx, (prev) =>
+          run && updateCheckingMayOverwrite(prev, run.id)
+            ? {
+                ...prev,
+                status: "failed",
+                message: `唤醒 Muse 失败：${detail}`,
+                checkRunId: run.id,
+              }
+            : null,
+        );
       } catch {
         // Cleanup itself failed: still report the spawn failure.
       }
@@ -4270,7 +4886,14 @@ async function startUpdateCheckWake(ctx: Ctx): Promise<{
       status: "failed",
     };
   }
-  await saveRepoUpdateState(ctx, { ...state, status: "checking", message: "" });
+  // Stamp checking under CAS + guard: a fast check may already
+  // have receipted its result before this stamp lands — never
+  // overwrite that verdict back to checking.
+  await mutateRepoUpdateState(ctx, (prev) =>
+    updateCheckingMayOverwrite(prev, run.id)
+      ? { ...prev, status: "checking", message: "", checkRunId: run.id }
+      : null,
+  );
   return {
     ok: true,
     runId: run.id,
@@ -4359,6 +4982,7 @@ export const Actions = {
     request: z.object({}),
     response: z.object({
       runs: z.array(runOut),
+      runsCapped: z.boolean().default(false),
       writeQueue: writeQueueOut,
       snapshotVersion: z.string(),
       auditOk: z.boolean().nullable(),
@@ -4368,15 +4992,15 @@ export const Actions = {
     }),
     async handler(ctx) {
       if (!isOwner(ctx)) {
-        return { runs: [], writeQueue: EMPTY_WRITE_QUEUE, snapshotVersion: "", auditOk: null, auditWarnings: [], auditDegradedReasons: [], snapshotAt: "" };
+        return { runs: [], runsCapped: false, writeQueue: EMPTY_WRITE_QUEUE, snapshotVersion: "", auditOk: null, auditWarnings: [], auditDegradedReasons: [], snapshotAt: "" };
       }
       await touchPageSeen(ctx);
       await expireStaleRuns(ctx);
       // P0-3: stranded (>2 min) write ops land in the background from
       // this poll, even while the page stays open.
       await maybeFlushStrandedWriteQueue(ctx);
-      const [runs, writeQueue, snapshotVersion] = await Promise.all([
-        loadRuns(ctx),
+      const [runsResult, writeQueue, snapshotVersion] = await Promise.all([
+        loadRunsCapped(ctx),
         loadWriteQueueSummary(ctx),
         snapshotVersionOf(ctx),
       ]);
@@ -4412,7 +5036,7 @@ export const Actions = {
       const auditWarnings = auditState.auditWarnings;
       const auditDegradedReasons = auditState.auditDegradedReasons;
       const snapshotAt = fmtCapturedAt(auditState.capturedAt);
-      return { runs, writeQueue, snapshotVersion, auditOk, auditWarnings, auditDegradedReasons, snapshotAt };
+      return { runs: runsResult.runs, runsCapped: runsResult.capped, writeQueue, snapshotVersion, auditOk, auditWarnings, auditDegradedReasons, snapshotAt };
     },
   }),
 
@@ -4422,27 +5046,35 @@ export const Actions = {
     request: z.object({}),
     response: z.object({
       items: z.array(writeQueuePreviewItemOut),
+      capped: z.boolean().default(false),
       writeQueue: writeQueueOut,
       error: z.string(),
     }),
     async handler(ctx) {
       if (!isOwner(ctx)) {
-        return { items: [], writeQueue: EMPTY_WRITE_QUEUE, error: "只有用户能查看落盘预览。" };
+        return { items: [], capped: false, writeQueue: EMPTY_WRITE_QUEUE, error: "只有用户能查看落盘预览。" };
       }
       await expireStaleWriteOps(ctx);
       const db = ctx.db<typeof schema>();
-      // Latest first, then reverse back to enqueue order: ascending +
-      // limit(500) hid the newest pending ops behind done history.
-      const rows = await db
+      // Non-done only, newest 501: done history can no longer push
+      // pending ops out of the preview window, and capped tells
+      // the page the list is truncated instead of silently short.
+      const fetched = await db
         .select()
         .from(schema.writeQueue)
+        .where(
+          inArray(schema.writeQueue.status, [
+            "pending",
+            "flushing",
+            "failed",
+            "cancelled",
+          ]),
+        )
         .orderBy(desc(schema.writeQueue.id))
-        .limit(500);
-      const items = rows
-        .filter((r) => r.status !== "done")
-        .reverse()
-        .map(writeQueuePreviewItem);
-      return { items, writeQueue: await loadWriteQueueSummary(ctx), error: "" };
+        .limit(501);
+      const { items: rows, capped } = cappedList(fetched, 500);
+      const items = [...rows].reverse().map(writeQueuePreviewItem);
+      return { items, capped, writeQueue: await loadWriteQueueSummary(ctx), error: "" };
     },
   }),
 
@@ -4966,8 +5598,7 @@ export const Actions = {
             ? readonlyWriteError(readonlyTargets)
             : null;
         if (result.ok && !problem) {
-          done += 1;
-          await db
+          const landed = await db
             .update(schema.writeQueue)
             .set({
               status: "done",
@@ -4983,29 +5614,77 @@ export const Actions = {
                 eq(schema.writeQueue.status, "flushing"),
                 eq(schema.writeQueue.batchId, args.batchId),
               ),
-            );
-          // Hook toggle landed: clear the recorded desired state so the
-          // page never shows a phantom 待生效 afterwards.
-          if (op.kind === "hook-toggle") {
+            )
+            .returning({ id: schema.writeQueue.id });
+          if (landed.length > 0) done += 1;
+          // Hook toggle landed: clear the recorded desired state
+          // so the page never shows a phantom 待生效 afterwards —
+          // but only if it is still THIS toggle's desired state.
+          // A re-toggle while flushing (newer desired + queued op
+          // behind) must keep its 待生效.
+          if (op.kind === "hook-toggle" && landed.length > 0) {
             try {
-              const payload = JSON.parse(op.payloadJson) as { hookId?: string };
-              if (payload.hookId) {
-                await db
-                  .delete(schema.hookDesired)
+              const payload = JSON.parse(op.payloadJson) as {
+                hookId?: string;
+                enabled?: boolean;
+              };
+              if (payload.hookId && typeof payload.enabled === "boolean") {
+                const [desiredRow] = await db
+                  .select()
+                  .from(schema.hookDesired)
                   .where(eq(schema.hookDesired.hookId, payload.hookId));
+                const activeToggles = await db
+                  .select({ id: schema.writeQueue.id })
+                  .from(schema.writeQueue)
+                  .where(
+                    and(
+                      eq(
+                        schema.writeQueue.dedupeKey,
+                        `hook-toggle:${payload.hookId}`,
+                      ),
+                      inArray(schema.writeQueue.status, [
+                        "pending",
+                        "flushing",
+                        "failed",
+                      ]),
+                    ),
+                  )
+                  .limit(10);
+                if (
+                  shouldClearHookDesired({
+                    desiredEnabled: desiredRow
+                      ? desiredRow.desiredEnabled === 1
+                      : null,
+                    landedEnabled: payload.enabled,
+                    activeToggleOps: activeToggles.filter(
+                      (t) => t.id !== op.id,
+                    ).length,
+                  })
+                ) {
+                  await db
+                    .delete(schema.hookDesired)
+                    .where(
+                      and(
+                        eq(schema.hookDesired.hookId, payload.hookId),
+                        eq(
+                          schema.hookDesired.desiredEnabled,
+                          payload.enabled ? 1 : 0,
+                        ),
+                      ),
+                    );
+                }
               }
             } catch {
               // Payload parse failure never blocks the receipt.
             }
           }
         } else {
-          failed += 1;
           if (problem) {
             problems.push(
               `opId=${op.id}（${op.kind}）${problem}，未置已落盘`,
             );
           }
-          await db
+          const failedRows = await db
             .update(schema.writeQueue)
             .set({
               // Readonly ops are cancelled terminally (never
@@ -5028,7 +5707,9 @@ export const Actions = {
                 eq(schema.writeQueue.status, "flushing"),
                 eq(schema.writeQueue.batchId, args.batchId),
               ),
-            );
+            )
+            .returning({ id: schema.writeQueue.id });
+          if (failedRows.length > 0) failed += 1;
         }
       }
       // Missing opIds stay flushing (never silently done) until a
@@ -5167,11 +5848,13 @@ export const Actions = {
         args.createIfMissing &&
         (await loadPendingWriteOp(ctx, `delete-file:${path}`)) !== null;
       let baseContent: string | null = null;
+      let prevFile: SnapshotFile | null = null;
       let recreated = false;
       let modifiedAt = "";
       let abortError = "";
       const outcome = await updateSnapshotOptimistic(ctx, (snapshot) => {
         baseContent = null;
+        prevFile = null;
         recreated = false;
         modifiedAt = "";
         abortError = "";
@@ -5207,6 +5890,11 @@ export const Actions = {
         }
         baseContent = file.content;
         modifiedAt = file.modifiedAt;
+        // Pre-edit entry for enqueue-failure rollback (null when
+        // this save recreated the entry).
+        prevFile = recreated
+          ? null
+          : (JSON.parse(JSON.stringify(file)) as SnapshotFile);
         file.content = args.content;
         file.chars = args.content.length;
         file.sizeBytes = new TextEncoder().encode(args.content).length;
@@ -5236,6 +5924,9 @@ export const Actions = {
       // the intermediate queued version) and must NOT cancel the
       // queued delete-file, or the inherited base would not match
       // the file still on disk.
+      let cancelledDeletes: WriteOpRow[] = [];
+      let writeQueue: WriteQueueSummary;
+      try {
       const pendingSave = await loadPendingWriteOp(ctx, `save-file:${path}`);
       let inheritedBaseHash: string | null = null;
       if (pendingSave) {
@@ -5256,9 +5947,9 @@ export const Actions = {
         : (inheritedBaseHash ?? (await sha256Hex(baseContent)));
       const newHash = await sha256Hex(args.content);
       if (!baseIsMissing) {
-        await cancelPendingWriteOps(ctx, `delete-file:${path}`);
+        cancelledDeletes = await cancelPendingWriteOps(ctx, `delete-file:${path}`);
       }
-      const writeQueue = await enqueueWriteOp(ctx, {
+      writeQueue = await enqueueWriteOp(ctx, {
         kind: "save-file",
         dedupeKey: `save-file:${path}`,
         payload: {
@@ -5274,6 +5965,20 @@ export const Actions = {
         },
         summary: `保存文件 ${path}`,
       });
+      } catch (e) {
+        // Atomicity: the optimistic snapshot edit must not stand
+        // without its queue op (UI would show content that never
+        // lands and a later snapshot store would silently revert
+        // it). Roll the snapshot back and restore any queued
+        // delete this save cancelled.
+        await rollbackSnapshotFile(ctx, path, prevFile, args.content);
+        await restoreCancelledWriteOps(ctx, cancelledDeletes);
+        return {
+          ok: false, ...noBackup, sizeBytes: 0, modifiedAt: "", note: "",
+          error: `保存入队失败，已回滚空间快照、未保存：${e instanceof Error ? e.message : String(e)}`,
+          writeQueue: await loadWriteQueueSummary(ctx).catch(() => EMPTY_WRITE_QUEUE),
+        };
+      }
       return {
         ok: true,
         ...noBackup,
@@ -5287,7 +5992,7 @@ export const Actions = {
   }),
 
   deleteFile: defineAction({
-    description: "删除盘点范围内的一个文件：路径先经管理范围校验，立即从空间快照移除、列表原地更新不刷新，真实删除入写队列（payload 带 baseHash 版本核对：落盘时文件已被改动或 baseHash 缺失即冲突保留、不删新版）——用户离开空间/页面隐藏时统一批量唤醒 Muse 运行 apply_write_queue.py 落盘（先备份到 ~/workspace/memory-tools/backups/、备份失败中止删除、删后回读验证，备份可在「记忆备份」里恢复）。同步清理该文件扫描缓存与失效白名单（白名单同步同样入队）。界面删除前必须二次确认。返回 writeQueue 供界面显示待落盘项数。",
+    description: "删除盘点范围内的一个文件：路径先经管理范围校验，立即从空间快照移除、列表原地更新不刷新，真实删除入写队列（payload 带 baseHash 版本核对：落盘时文件已被改动或 baseHash 缺失即冲突保留、不删新版）——用户离开空间/页面隐藏时统一批量唤醒 Muse 运行 apply_write_queue.py 落盘（先备份到 ~/workspace/memory-tools/backups/、备份失败中止删除、删后回读验证，备份可在「记忆备份」里恢复）。该文件失效白名单在删除落盘后由扫描/同步自动清理（删除未落盘前不清理，防冲突失败误删确认记录）。界面删除前必须二次确认。返回 writeQueue 供界面显示待落盘项数。",
     request: z.object({ path: z.string().min(1).max(300) }),
     response: z.object({
       ok: z.boolean(),
@@ -5322,12 +6027,15 @@ export const Actions = {
         return { ok: false, ...noBackup, prunedWhitelist: 0, note: "", error: removedErr, writeQueue: await loadWriteQueueSummary(ctx) };
       }
       let afterDelete: Snapshot | null = null;
-      const deleted: { file: Snapshot["files"][number] | null } = {
+      const deleted: { file: SnapshotFile | null } = {
         file: null,
       };
       const outcome = await updateSnapshotOptimistic(ctx, (snapshot) => {
         afterDelete = null;
-        deleted.file = snapshot.files.find((f) => f.path === path) ?? null;
+        const found = snapshot.files.find((f) => f.path === path) ?? null;
+        deleted.file = found
+          ? (JSON.parse(JSON.stringify(found)) as SnapshotFile)
+          : null;
         if (!deleted.file) return false;
         snapshot.files = snapshot.files.filter((f) => f.path !== path);
         if (path === "~/MEMORY.md") snapshot.memoryChars = 0;
@@ -5345,51 +6053,73 @@ export const Actions = {
         };
       }
       const db = ctx.db<typeof schema>();
+      let cancelledSaves: WriteOpRow[] = [];
+      let writeQueue: WriteQueueSummary;
+      try {
+        // Version the owner saw, for the apply script's delete check:
+        // a queued save's baseHash is the true on-disk version (the
+        // snapshot content is only the queued edit); else the
+        // collector's full-content hash; else hash the snapshot
+        // content when it is not truncated. No verifiable version ->
+        // baseHash "" and the script conflicts instead of deleting
+        // sight unseen (resync, then delete again).
+        let baseHash = "";
+        const pendingSave = await loadPendingWriteOp(ctx, `save-file:${path}`);
+        if (pendingSave) {
+          try {
+            const prev = JSON.parse(pendingSave.payloadJson) as {
+              baseHash?: unknown;
+            };
+            if (typeof prev.baseHash === "string" && prev.baseHash) {
+              baseHash = prev.baseHash;
+            }
+          } catch {
+            // fall through to snapshot version below
+          }
+        }
+        if (!baseHash && deleted.file) {
+          if (/^[0-9a-f]{64}$/.test(deleted.file.contentHash)) {
+            baseHash = deleted.file.contentHash;
+          } else if (!deleted.file.truncated) {
+            baseHash = await sha256Hex(deleted.file.content);
+          }
+        }
+        // Deleting cancels any queued save for this file.
+        cancelledSaves = await cancelPendingWriteOps(ctx, `save-file:${path}`);
+        writeQueue = await enqueueWriteOp(ctx, {
+          kind: "delete-file",
+          dedupeKey: `delete-file:${path}`,
+          payload: { path, baseHash },
+          summary: `删除文件 ${path}（落盘前先备份）`,
+        });
+      } catch (e) {
+        // Atomicity: restore the optimistic removal and any queued
+        // save the delete cancelled; nothing was deleted.
+        await rollbackSnapshotFile(ctx, path, deleted.file, null);
+        await restoreCancelledWriteOps(ctx, cancelledSaves);
+        return {
+          ok: false, ...noBackup, prunedWhitelist: 0, note: "",
+          error: `删除入队失败，已回滚空间快照、未删除：${e instanceof Error ? e.message : String(e)}`,
+          writeQueue: await loadWriteQueueSummary(ctx).catch(() => EMPTY_WRITE_QUEUE),
+        };
+      }
+      // Scan cache + whitelist cleanup are DEFERRED until the
+      // delete actually lands: pruning whitelist records now (file
+      // only optimistically gone) would destroy confirmed entries
+      // if the delete conflicts/fails on disk. After landing, the
+      // next scan/list/snapshot-store prune sees the done
+      // delete-file proof and cleans up then. The scan cache row
+      // is dropped now only as a rescan hint (content-hash keyed,
+      // harmless if the delete never lands).
       await db
         .delete(schema.restrictionScanCache)
-        .where(eq(schema.restrictionScanCache.path, path));
-      // Version the owner saw, for the apply script's delete check:
-      // a queued save's baseHash is the true on-disk version (the
-      // snapshot content is only the queued edit); else the
-      // collector's full-content hash; else hash the snapshot
-      // content when it is not truncated. No verifiable version ->
-      // baseHash "" and the script conflicts instead of deleting
-      // sight unseen (resync, then delete again).
-      let baseHash = "";
-      const pendingSave = await loadPendingWriteOp(ctx, `save-file:${path}`);
-      if (pendingSave) {
-        try {
-          const prev = JSON.parse(pendingSave.payloadJson) as {
-            baseHash?: unknown;
-          };
-          if (typeof prev.baseHash === "string" && prev.baseHash) {
-            baseHash = prev.baseHash;
-          }
-        } catch {
-          // fall through to snapshot version below
-        }
-      }
-      if (!baseHash && deleted.file) {
-        if (/^[0-9a-f]{64}$/.test(deleted.file.contentHash)) {
-          baseHash = deleted.file.contentHash;
-        } else if (!deleted.file.truncated) {
-          baseHash = await sha256Hex(deleted.file.content);
-        }
-      }
-      // Deleting cancels any queued save for this file.
-      await cancelPendingWriteOps(ctx, `save-file:${path}`);
-      const prune = await pruneStaleWhitelist(ctx, afterDelete);
-      const writeQueue = await enqueueWriteOp(ctx, {
-        kind: "delete-file",
-        dedupeKey: `delete-file:${path}`,
-        payload: { path, baseHash },
-        summary: `删除文件 ${path}（落盘前先备份）`,
-      });
+        .where(eq(schema.restrictionScanCache.path, path))
+        .catch(() => undefined);
       return {
         ok: true,
         ...noBackup,
-        prunedWhitelist: prune.pruned,
-        note: `已从空间移除并入写队列（待落盘 ${writeQueue.total} 项），离开空间时统一落盘删除真实文件，删除前先备份、可在「记忆备份」恢复。`,
+        prunedWhitelist: 0,
+        note: `已从空间移除并入写队列（待落盘 ${writeQueue.total} 项），离开空间时统一落盘删除真实文件，删除前先备份、可在「记忆备份」恢复；该文件白名单记录在删除落盘后自动清理。`,
         error: "",
         writeQueue,
       };
@@ -5664,10 +6394,16 @@ export const Actions = {
         return { ok: false, deleted: [], failed: invalidNames, note: "", error: "没有选中要删除的备份（或备份名不合法）。", writeQueue: await loadWriteQueueSummary(ctx) };
       }
       let targets: string[] = [];
+      let removedBackups: Snapshot["backups"] = [];
       const outcome = await updateSnapshotOptimistic(ctx, (snapshot) => {
         targets = args.all
           ? snapshot.backups.map((b) => b.name)
           : names.filter((n) => snapshot.backups.some((b) => b.name === n));
+        removedBackups = JSON.parse(
+          JSON.stringify(
+            snapshot.backups.filter((b) => targets.includes(b.name)),
+          ),
+        ) as Snapshot["backups"];
         snapshot.backups = args.all
           ? []
           : snapshot.backups.filter((b) => !targets.includes(b.name));
@@ -5691,16 +6427,35 @@ export const Actions = {
       // merged (same pending threshold as delete-lines): a name that
       // already failed preflight would poison every retry of the new
       // deletion, so the fresh payload replaces the failed row alone.
-      const existing = await loadPendingWriteOp(ctx, "delete-backups");
-      const payload = mergeDeleteBackupsPayload(existing, targets, args.all);
-      const writeQueue = await enqueueWriteOp(ctx, {
-        kind: "delete-backups",
-        dedupeKey: "delete-backups",
-        payload,
-        summary: payload.all
-          ? "清空全部记忆备份"
-          : `删除 ${payload.names.length} 个记忆备份`,
-      });
+      let writeQueue: WriteQueueSummary;
+      try {
+        const existing = await loadPendingWriteOp(ctx, "delete-backups");
+        const payload = mergeDeleteBackupsPayload(existing, targets, args.all);
+        writeQueue = await enqueueWriteOp(ctx, {
+          kind: "delete-backups",
+          dedupeKey: "delete-backups",
+          payload,
+          summary: payload.all
+            ? "清空全部记忆备份"
+            : `删除 ${payload.names.length} 个记忆备份`,
+        });
+      } catch (e) {
+        // Roll the optimistic removal back: backups stay listed.
+        try {
+          await updateSnapshotOptimistic(ctx, (snapshot) => {
+            const present = new Set(snapshot.backups.map((b) => b.name));
+            const restore = removedBackups.filter((b) => !present.has(b.name));
+            if (restore.length === 0) return false;
+            snapshot.backups = [...snapshot.backups, ...restore];
+            return true;
+          });
+        } catch { /* error response still reports the failure */ }
+        return {
+          ok: false, deleted: [], failed: targets, note: "",
+          error: `删除备份入队失败，已回滚空间快照、未删除：${e instanceof Error ? e.message : String(e)}`,
+          writeQueue: await loadWriteQueueSummary(ctx).catch(() => EMPTY_WRITE_QUEUE),
+        };
+      }
       return {
         ok: true,
         deleted: targets,
@@ -5801,6 +6556,10 @@ export const Actions = {
         return { ok: false, enabled: null, note: "", error: "只有用户能启停记忆钩子。", writeQueue: EMPTY_WRITE_QUEUE };
       }
       const db = ctx.db<typeof schema>();
+      const [prevDesired] = await db
+        .select()
+        .from(schema.hookDesired)
+        .where(eq(schema.hookDesired.hookId, args.hookId));
       // Record desired state (cleared on flush receipt) and patch the
       // stored snapshot so the card flips immediately in place.
       await db
@@ -5811,26 +6570,77 @@ export const Actions = {
           set: { desiredEnabled: args.enabled ? 1 : 0, requestedAt: new Date() },
         });
       let hookName = "";
+      let prevEnabled: boolean | null = null;
+      let hookFound = false;
       await updateSnapshotOptimistic(ctx, (snapshot) => {
         const hook = snapshot.hooks.find((h) => h.id === args.hookId);
         if (!hook) return false;
+        hookFound = true;
         hookName = hook.name;
+        prevEnabled = hook.enabled;
         hook.enabled = args.enabled;
         return true;
       });
-      const writeQueue = await enqueueWriteOp(ctx, {
-        kind: "hook-toggle",
-        dedupeKey: `hook-toggle:${args.hookId}`,
-        // settingId/setAt: off -> on rollback must not hash-collide
-        // with the earlier done "on" op and get deduped away.
-        payload: {
-          hookId: args.hookId,
-          enabled: args.enabled,
-          settingId: crypto.randomUUID(),
-          setAt: new Date().toISOString(),
-        },
-        summary: `${args.enabled ? "启用" : "停用"}钩子 ${hookName || args.hookId}`,
-      });
+      let writeQueue: WriteQueueSummary;
+      try {
+        writeQueue = await enqueueWriteOp(ctx, {
+          kind: "hook-toggle",
+          dedupeKey: `hook-toggle:${args.hookId}`,
+          // settingId/setAt: off -> on rollback must not hash-collide
+          // with the earlier done "on" op and get deduped away.
+          payload: {
+            hookId: args.hookId,
+            enabled: args.enabled,
+            settingId: crypto.randomUUID(),
+            setAt: new Date().toISOString(),
+          },
+          summary: `${args.enabled ? "启用" : "停用"}钩子 ${hookName || args.hookId}`,
+        });
+      } catch (e) {
+        // Roll desired state + snapshot card back: no phantom
+        // 待生效 for an op that never queued. Only undo our own
+        // desired value (a concurrent toggle wins).
+        try {
+          if (prevDesired) {
+            await db
+              .update(schema.hookDesired)
+              .set({
+                desiredEnabled: prevDesired.desiredEnabled,
+                requestedAt: prevDesired.requestedAt,
+              })
+              .where(
+                and(
+                  eq(schema.hookDesired.hookId, args.hookId),
+                  eq(schema.hookDesired.desiredEnabled, args.enabled ? 1 : 0),
+                ),
+              );
+          } else {
+            await db
+              .delete(schema.hookDesired)
+              .where(
+                and(
+                  eq(schema.hookDesired.hookId, args.hookId),
+                  eq(schema.hookDesired.desiredEnabled, args.enabled ? 1 : 0),
+                ),
+              );
+          }
+          if (hookFound) {
+            await updateSnapshotOptimistic(ctx, (snapshot) => {
+              const hook = snapshot.hooks.find((h) => h.id === args.hookId);
+              if (!hook || hook.enabled !== args.enabled) return false;
+              hook.enabled = prevEnabled;
+              return true;
+            });
+          }
+        } catch { /* error response still reports the failure */ }
+        return {
+          ok: false,
+          enabled: prevEnabled,
+          note: "",
+          error: `钩子启停入队失败，已回滚期望状态、未生效：${e instanceof Error ? e.message : String(e)}`,
+          writeQueue: await loadWriteQueueSummary(ctx).catch(() => EMPTY_WRITE_QUEUE),
+        };
+      }
       return {
         ok: true,
         enabled: args.enabled,
@@ -5867,8 +6677,9 @@ export const Actions = {
           (args.runId !== undefined && r.id === args.runId) ||
           (!!args.sessionId && (r.sessionId || `legacy-${r.id}`) === args.sessionId),
       );
+      let stopped = 0;
       for (const r of targets) {
-        await db
+        const updated = await db
           .update(schema.taskRuns)
           .set({
             status: "cancelled",
@@ -5878,9 +6689,16 @@ export const Actions = {
             token: "",
             finishedAt: new Date(),
           })
-          .where(eq(schema.taskRuns.id, r.id));
+          .where(
+            and(
+              eq(schema.taskRuns.id, r.id),
+              eq(schema.taskRuns.status, "running"),
+            ),
+          )
+          .returning({ id: schema.taskRuns.id });
+        stopped += updated.length;
       }
-      return { ok: true, stopped: targets.length, error: "" };
+      return { ok: true, stopped, error: "" };
     },
   }),
 
@@ -5925,14 +6743,25 @@ export const Actions = {
         return { ok: false };
       }
       const now = new Date();
-      await db
+      // Guarded transition: a stop/timeout landing between the
+      // read above and this write wins; the late result neither
+      // resurrects the run nor queues a push.
+      const transitioned = await db
         .update(schema.taskRuns)
         .set({
           status: args.failed ? "failed" : "done",
           summary: args.summary,
           finishedAt: now,
         })
-        .where(eq(schema.taskRuns.id, args.runId));
+        .where(
+          and(
+            eq(schema.taskRuns.id, args.runId),
+            eq(schema.taskRuns.status, "running"),
+            eq(schema.taskRuns.token, args.token),
+          ),
+        )
+        .returning({ id: schema.taskRuns.id });
+      if (transitioned.length === 0) return { ok: false };
       // Checked 「结论推送到主聊天」: queue the conclusion for the main
       // agent (the only channel that can actually send) and wake it to
       // check the queue. A legacy repush turn queues its original run's
@@ -6241,6 +7070,7 @@ export const Actions = {
       pruneSyncOk: z.boolean(),
       pruneSyncError: z.string(),
       whitelistCount: z.number(),
+      capped: z.boolean().default(false),
       writeQueue: writeQueueOut,
       error: z.string(),
     }),
@@ -6248,6 +7078,7 @@ export const Actions = {
       if (!isOwner(ctx))
         return {
           items: [],
+          capped: false,
           prunedWhitelist: 0,
           pruneSyncOk: true,
           pruneSyncError: "",
@@ -6269,12 +7100,17 @@ export const Actions = {
             }
           : await enqueueWhitelistSync(ctx);
       const db = ctx.db<typeof schema>();
-      const rows = await db
+      const fetched = await db
         .select()
         .from(schema.restrictionWhitelist)
         .orderBy(desc(schema.restrictionWhitelist.addedAt))
-        .limit(2000);
+        .limit(2001);
+      const { items: rows, capped } = cappedList(fetched, 2000);
+      const [countRow] = await db
+        .select({ n: sql<number>`count(*)` })
+        .from(schema.restrictionWhitelist);
       return {
+        capped,
         items: rows.map((r) => ({
           hash: r.hash,
           path: r.path,
@@ -6285,7 +7121,7 @@ export const Actions = {
         prunedWhitelist: prune.pruned,
         pruneSyncOk: sync.syncOk,
         pruneSyncError: sync.syncError,
-        whitelistCount: rows.length,
+        whitelistCount: Number(countRow?.n ?? rows.length),
         writeQueue: sync.writeQueue,
         error: "",
       };
@@ -6590,11 +7426,6 @@ export const Actions = {
         };
       }
       const db = ctx.db<typeof schema>();
-      for (const path of byPath.keys()) {
-        await db
-          .delete(schema.restrictionScanCache)
-          .where(eq(schema.restrictionScanCache.path, path));
-      }
       // Hash the captured before/after contents (the optimistic
       // callback is sync; captures reset per CAS attempt, so these
       // are exactly the contents that landed in the snapshot).
@@ -6681,12 +7512,43 @@ export const Actions = {
         }
       }
       const items = stages.flatMap((s) => s.items);
-      const writeQueue = await enqueueWriteOp(ctx, {
-        kind: "delete-lines",
-        dedupeKey: "delete-lines",
-        payload: { version: 2, items, stages },
-        summary: `删除限制文案 ${items.length} 条（涉及 ${new Set(items.map((i) => i.path)).size} 个文件，baseHash+上下文哈希校验，落盘前逐文件备份）`,
-      });
+      let writeQueue: WriteQueueSummary;
+      try {
+        writeQueue = await enqueueWriteOp(ctx, {
+          kind: "delete-lines",
+          dedupeKey: "delete-lines",
+          payload: { version: 2, items, stages },
+          summary: `删除限制文案 ${items.length} 条（涉及 ${new Set(items.map((i) => i.path)).size} 个文件，baseHash+上下文哈希校验，落盘前逐文件备份）`,
+        });
+      } catch (e) {
+        // Roll every optimistic line deletion back (only where the
+        // snapshot still shows our after-content).
+        for (const draft of stageDrafts) {
+          try {
+            await updateSnapshotOptimistic(ctx, (snapshot) => {
+              const file = snapshot.files.find((f) => f.path === draft.path);
+              if (!file || file.content !== draft.after) return false;
+              file.content = draft.before;
+              file.chars = draft.before.length;
+              file.sizeBytes = new TextEncoder().encode(draft.before).length;
+              file.contentHash = "";
+              if (draft.path === "~/MEMORY.md") snapshot.memoryChars = draft.before.length;
+              return true;
+            });
+          } catch { /* continue restoring other files */ }
+        }
+        return {
+          ok: false, ...empty,
+          error: `删除限制文案入队失败，已回滚空间快照、未删除：${e instanceof Error ? e.message : String(e)}`,
+          writeQueue: await loadWriteQueueSummary(ctx).catch(() => EMPTY_WRITE_QUEUE),
+        };
+      }
+      for (const path of byPath.keys()) {
+        await db
+          .delete(schema.restrictionScanCache)
+          .where(eq(schema.restrictionScanCache.path, path))
+          .catch(() => undefined);
+      }
       return {
         ok: true,
         deleted,
@@ -6721,15 +7583,50 @@ export const Actions = {
           createdAt: z.string(),
         }),
       ),
+      capped: z.boolean().default(false),
       error: z.string(),
     }),
     async handler(ctx) {
-      if (!isOwner(ctx)) return { pushes: [], error: "只有用户/主代理能领取待推送队列。" };
-      const rows = await claimablePushes(ctx);
+      if (!isOwner(ctx)) return { pushes: [], capped: false, error: "只有用户/主代理能领取待推送队列。" };
+      const db = ctx.db<typeof schema>();
+      const outstanding = await claimablePushes(ctx);
+      const nowMs = Date.now();
+      const candidates = outstanding.filter((r) =>
+        pushClaimable(
+          { status: r.status, kind: r.kind, updatedAtMs: r.updatedAt.getTime() },
+          nowMs,
+        ),
+      );
+      // Claim atomically per row (status+updatedAt guard): two
+      // main agents listing at once can never both receive the
+      // same entry — the loser matches 0 rows. attempts is the
+      // claim generation markPushed echoes back. A claim whose
+      // receipt never arrives expires (pushClaimable TTL) and the
+      // entry becomes claimable again instead of wedging.
+      const claimed: PendingPushRow[] = [];
+      for (const row of candidates.slice(0, 100)) {
+        const now = new Date();
+        const won = await db
+          .update(schema.pendingPushes)
+          .set({
+            status: "claimed",
+            attempts: sql`${schema.pendingPushes.attempts} + 1`,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(schema.pendingPushes.id, row.id),
+              eq(schema.pendingPushes.status, row.status),
+              eq(schema.pendingPushes.updatedAt, row.updatedAt),
+            ),
+          )
+          .returning();
+        if (won[0]) claimed.push(won[0]);
+      }
       // Self-heal the 1-minute hook's mirror from the real queue.
       await enqueuePendingMirror(ctx);
       return {
-        pushes: rows.map((p) => ({
+        pushes: claimed.map((p) => ({
           id: p.id,
           runId: p.runId,
           sessionId: p.sessionId,
@@ -6743,6 +7640,7 @@ export const Actions = {
           error: p.error,
           createdAt: fmtTimeFull(p.createdAt),
         })),
+        capped: candidates.length > claimed.length && candidates.length > 100,
         error: "",
       };
     },
@@ -6754,6 +7652,11 @@ export const Actions = {
       id: z.number().int().positive(),
       ok: z.boolean(),
       error: z.string().trim().max(500).default(""),
+      /** Claim generation from listPendingPushes (attempts): when
+       * provided, the receipt only lands for that exact claim — a
+       * stale claimer whose claim expired and was re-claimed cannot
+       * receipt over the new claim. */
+      attempts: z.number().int().min(0).optional(),
     }),
     response: z.object({ ok: z.boolean(), status: z.string(), error: z.string() }),
     async handler(ctx, args) {
@@ -6771,16 +7674,45 @@ export const Actions = {
       const now = new Date();
       const status = args.ok ? ("pushed" as const) : ("failed" as const);
       const error = args.ok ? "" : args.error || "主代理推送失败（未注明原因）";
-      await db
+      // Guarded transition: only from the exact claim/state read
+      // above. A concurrent receipt or re-claim (attempts moved)
+      // matches 0 rows and this receipt does not land twice.
+      const transitioned = await db
         .update(schema.pendingPushes)
         .set({
           status,
-          attempts: row.attempts + 1,
+          attempts:
+            row.status === "claimed" ? row.attempts : row.attempts + 1,
           error,
           updatedAt: now,
           pushedAt: args.ok ? now : row.pushedAt,
         })
-        .where(eq(schema.pendingPushes.id, args.id));
+        .where(
+          and(
+            eq(schema.pendingPushes.id, args.id),
+            eq(schema.pendingPushes.status, row.status),
+            eq(schema.pendingPushes.attempts, row.attempts),
+            ...(args.attempts !== undefined
+              ? [eq(schema.pendingPushes.attempts, args.attempts)]
+              : []),
+          ),
+        )
+        .returning({ id: schema.pendingPushes.id });
+      if (transitioned.length === 0) {
+        const [current] = await db
+          .select()
+          .from(schema.pendingPushes)
+          .where(eq(schema.pendingPushes.id, args.id));
+        if (current?.status === "pushed") {
+          await enqueuePendingMirror(ctx);
+          return { ok: true, status: "pushed", error: "" };
+        }
+        return {
+          ok: false,
+          status: current?.status ?? "",
+          error: "待推送条目已被重新领取或状态已变化，本次回执未生效；请重新领取后再推送。",
+        };
+      }
       await db
         .update(schema.taskRuns)
         .set({
@@ -6795,21 +7727,44 @@ export const Actions = {
   }),
 
   getEvidenceCardSetting: defineAction({
-    description: "读取「记忆证据卡片开关」当前状态：enabled=true（默认）=记忆写改删汇报附原生导航卡片直达本对话证据流水文件，false=一行简版证据。状态持久化在空间 app_state；开关变更另经写队列同步到本机 ~/workspace/memory-tools/evidence-card.json，返回的 writeQueue 显示同步是否待落盘/落盘失败（失败保留重试、界面可见）。仅用户可见。",
+    description: "读取「记忆证据卡片开关」期望状态与落盘对账：desiredEnabled/enabled 是空间 app_state 里的期望状态（true 默认=汇报附导航卡片，false=一行简版证据），pendingFlush/pendingStatus 是期望 settingId 与写队列 evidence-card-setting op 的对账（pending/flushing/failed/enqueue-failed/unconfirmed）；只有 done op 的 settingId 与期望一致才显示已生效（从未切换的默认开除外），旧版裸 1/0 期望状态读取时自动迁移（补 settingId 并入队同步）。仅用户可见。",
     request: z.object({}),
     response: z.object({
       ok: z.boolean(),
       enabled: z.boolean(),
+      desiredEnabled: z.boolean(),
+      pendingFlush: z.boolean(),
+      pendingStatus: z.enum(["", "pending", "flushing", "failed", "enqueue-failed", "unconfirmed"]),
       writeQueue: writeQueueOut,
       error: z.string(),
     }),
     async handler(ctx) {
       if (!isOwner(ctx)) {
-        return { ok: false, enabled: true, writeQueue: EMPTY_WRITE_QUEUE, error: "只有用户能查看证据卡片开关。" };
+        return { ok: false, enabled: true, desiredEnabled: true, pendingFlush: false, pendingStatus: "" as const, writeQueue: EMPTY_WRITE_QUEUE, error: "只有用户能查看证据卡片开关。" };
       }
+      let desired = await loadEvidenceDesiredState(ctx);
+      if (desired.present && !desired.settingId) {
+        // Legacy bare "1"/"0": migrate to {enabled,settingId} +
+        // enqueue same-state sync so landed becomes provable.
+        const settingId = crypto.randomUUID();
+        try {
+          await appStateSet(ctx, EVIDENCE_CARD_STATE_KEY, JSON.stringify({ enabled: desired.enabled, settingId }));
+          await enqueueEvidenceCardSetting(ctx, desired.enabled, settingId);
+          await appStateSet(ctx, EVIDENCE_CARD_ENQUEUE_FAILED_KEY, "0").catch(() => undefined);
+          desired = { ...desired, settingId };
+          await maybeAutoFlushWriteQueue(ctx);
+        } catch {
+          await appStateSet(ctx, EVIDENCE_CARD_ENQUEUE_FAILED_KEY, "1").catch(() => undefined);
+          desired = { ...desired, settingId };
+        }
+      }
+      const pendingStatus = await loadEvidencePendingStatus(ctx, desired);
       return {
         ok: true,
-        enabled: await loadEvidenceCardEnabled(ctx),
+        enabled: desired.enabled,
+        desiredEnabled: desired.enabled,
+        pendingFlush: pendingStatus !== "",
+        pendingStatus,
         writeQueue: await loadWriteQueueSummary(ctx),
         error: "",
       };
@@ -6817,39 +7772,49 @@ export const Actions = {
   }),
 
   setEvidenceCardSetting: defineAction({
-    description: "设置「记忆证据卡片开关」：enabled=true=汇报附导航卡片（默认），false=一行简版证据。先持久化到空间 app_state 立即生效，再把同步到本机 ~/workspace/memory-tools/evidence-card.json 入写队列（evidence-card-setting op，最新状态合并、离开空间/滞留超时/页面不在时统一批量落盘，与待推送镜像同一确定性通道）；返回 writeQueue 供界面显示待落盘/失败，落盘失败保留在队列重试、不静默。仅用户可触发。",
+    description: "设置「记忆证据卡片开关」：enabled=true=汇报附导航卡片（默认），false=一行简版证据。期望状态与 settingId 单键原子持久化到空间 app_state，再把同步到本机 ~/workspace/memory-tools/evidence-card.json 入写队列（op 携带同一 settingId，最新状态合并、离开空间/滞留超时/页面不在时统一批量落盘）；返回 desiredEnabled+pendingFlush/pendingStatus 对账显示，只有 done op settingId 与期望一致才显示已生效，入队失败 pendingStatus=enqueue-failed 并持久化标记，落盘失败保留重试、不静默。仅用户可触发。",
     request: z.object({
       enabled: z.boolean(),
     }),
     response: z.object({
       ok: z.boolean(),
       enabled: z.boolean(),
+      desiredEnabled: z.boolean(),
+      pendingFlush: z.boolean(),
+      pendingStatus: z.enum(["", "pending", "flushing", "failed", "enqueue-failed", "unconfirmed"]),
       writeQueue: writeQueueOut,
       error: z.string(),
     }),
     async handler(ctx, args) {
       if (!isOwner(ctx)) {
-        return { ok: false, enabled: true, writeQueue: EMPTY_WRITE_QUEUE, error: "只有用户能修改证据卡片开关。" };
+        return { ok: false, enabled: true, desiredEnabled: true, pendingFlush: false, pendingStatus: "" as const, writeQueue: EMPTY_WRITE_QUEUE, error: "只有用户能修改证据卡片开关。" };
       }
-      await appStateSet(ctx, EVIDENCE_CARD_STATE_KEY, args.enabled ? "1" : "0");
+      const settingId = crypto.randomUUID();
+      const desired: EvidenceDesiredState = { enabled: args.enabled, settingId, present: true };
+      await appStateSet(ctx, EVIDENCE_CARD_STATE_KEY, JSON.stringify({ enabled: args.enabled, settingId }));
       try {
-        await enqueueEvidenceCardSetting(ctx, args.enabled);
+        await enqueueEvidenceCardSetting(ctx, args.enabled, settingId);
       } catch (e) {
-        // Setting persisted in the space but the home-file sync could
-        // not even enqueue: say so, never claim it landed.
+        await appStateSet(ctx, EVIDENCE_CARD_ENQUEUE_FAILED_KEY, "1").catch(() => undefined);
         return {
           ok: false,
           enabled: args.enabled,
+          desiredEnabled: args.enabled,
+          pendingFlush: true,
+          pendingStatus: "enqueue-failed" as const,
           writeQueue: await loadWriteQueueSummary(ctx),
           error: `开关已在空间内保存，但同步到 ${EVIDENCE_CARD_FILE} 入队失败：${e instanceof Error ? e.message : String(e)}`,
         };
       }
-      // Nobody in the space -> land now; in-space it batches to leave
-      // (queue status stays visible either way).
+      await appStateSet(ctx, EVIDENCE_CARD_ENQUEUE_FAILED_KEY, "0").catch(() => undefined);
       await maybeAutoFlushWriteQueue(ctx);
+      const pendingStatus = await loadEvidencePendingStatus(ctx, desired);
       return {
         ok: true,
         enabled: args.enabled,
+        desiredEnabled: args.enabled,
+        pendingFlush: pendingStatus !== "",
+        pendingStatus,
         writeQueue: await loadWriteQueueSummary(ctx),
         error: "",
       };
@@ -6950,12 +7915,31 @@ export const Actions = {
     request: z.object({}),
     response: inventoryScopeOut,
     async handler(ctx) {
-      const state = await loadInventoryScopeState(ctx);
       if (!isOwner(ctx)) {
         return inventoryScopeResponse(ctx, EMPTY_INVENTORY_SCOPE, {
           ok: false,
+          redact: true,
           error: "只有用户能查看盘点范围。",
         });
+      }
+      let state = await loadInventoryScopeState(ctx);
+      const present =
+        !!state.updatedAt ||
+        state.added.length > 0 ||
+        state.removedDefaults.length > 0;
+      if (present && !state.settingId) {
+        // Legacy desired state without settingId: migrate + enqueue
+        // same-state sync so landed becomes provable (read has a
+        // write side effect, like praise/evidence migration).
+        state = { ...state, settingId: crypto.randomUUID() };
+        try {
+          await appStateSet(ctx, INVENTORY_SCOPE_STATE_KEY, JSON.stringify(state));
+          await enqueueInventoryScopeSetting(ctx, state);
+          await appStateSet(ctx, INVENTORY_SCOPE_ENQUEUE_FAILED_KEY, "0").catch(() => undefined);
+          await maybeAutoFlushWriteQueue(ctx);
+        } catch {
+          await appStateSet(ctx, INVENTORY_SCOPE_ENQUEUE_FAILED_KEY, "1").catch(() => undefined);
+        }
       }
       return inventoryScopeResponse(ctx, state, { ok: true });
     },
@@ -6970,13 +7954,15 @@ export const Actions = {
     }),
     response: inventoryScopeOut,
     async handler(ctx, args) {
-      const prev = await loadInventoryScopeState(ctx);
       if (!isOwner(ctx)) {
-        return inventoryScopeResponse(ctx, prev, {
+        // Never echo the stored scope back to a non-owner.
+        return inventoryScopeResponse(ctx, EMPTY_INVENTORY_SCOPE, {
           ok: false,
+          redact: true,
           error: "只有用户能修改盘点范围。",
         });
       }
+      const prev = await loadInventoryScopeState(ctx);
       const validated = validateInventoryScopeEdit(
         args.added,
         args.removedDefaults,
@@ -7006,6 +7992,7 @@ export const Actions = {
       const state: InventoryScopeState = {
         added: validated.added,
         removedDefaults: validated.removedDefaults,
+        settingId: crypto.randomUUID(),
         retiredCustom,
         updatedAt: `${fmtTimeFull(new Date())}（Asia/Shanghai）`,
       };
@@ -7017,11 +8004,13 @@ export const Actions = {
       try {
         await enqueueInventoryScopeSetting(ctx, state);
       } catch (e) {
+        await appStateSet(ctx, INVENTORY_SCOPE_ENQUEUE_FAILED_KEY, "1").catch(() => undefined);
         return inventoryScopeResponse(ctx, state, {
           ok: false,
           error: `盘点范围已在空间内保存，但同步到 ${INVENTORY_SCOPE_FILE} 入队失败：${e instanceof Error ? e.message : String(e)}`,
         });
       }
+      await appStateSet(ctx, INVENTORY_SCOPE_ENQUEUE_FAILED_KEY, "0").catch(() => undefined);
       await maybeAutoFlushWriteQueue(ctx);
       return inventoryScopeResponse(ctx, state, { ok: true });
     },
@@ -7033,24 +8022,7 @@ export const Actions = {
     response: aboutOut,
     privileged: [Contracts.readSchemeVersion],
     async handler(ctx) {
-      if (!isOwner(ctx)) {
-        return {
-          repo: ABOUT_REPO, repoUrl: ABOUT_REPO_URL,
-          clonePath: ABOUT_CLONE_PATH,
-          checkScript: UPDATE_CHECK_SCRIPT, localVersion: "",
-          remoteVersion: "", updateAvailable: null,
-          cloneExists: null, needsDeployStamp: false,
-          mode: "normal" as const,
-          schemeVersion: 0, schemeCommit: "", schemeDeployedAt: "",
-          schemeSource: "",
-          schemeVersionFile: SCHEME_VERSION_FILE,
-          status: "unknown", statusText: "尚未检查过",
-          lastCheckedAt: "", message: "", hookEnabled: null,
-          hookLastFormalAt: "", hookLastFormalResult: "",
-          hookNextFormalAt: "", latestRunId: 0,
-          error: "只有用户能查看关于信息。",
-        };
-      }
+      if (!isOwner(ctx)) return emptyAbout("只有用户能查看关于信息。");
       return loadAbout(ctx);
     },
   }),
@@ -7069,7 +8041,7 @@ export const Actions = {
     privileged: [Contracts.readSchemeVersion],
     async handler(ctx) {
       if (!isOwner(ctx)) {
-        return { ok: false, runId: 0, error: "只有用户能检查更新。", alreadyRunning: false, status: "failed", about: await loadAbout(ctx) };
+        return { ok: false, runId: 0, error: "只有用户能检查更新。", alreadyRunning: false, status: "failed", about: emptyAbout("只有用户能检查更新。") };
       }
       const started = await startUpdateCheckWake(ctx);
       return { ...started, about: await loadAbout(ctx) };
@@ -7146,27 +8118,41 @@ export const Actions = {
           : args.updateAvailable
             ? "update-available"
             : "up-to-date";
-      await saveRepoUpdateState(ctx, {
-        localVersion: args.localVersion,
-        remoteVersion: args.remoteVersion,
-        updateAvailable: args.needsDeployStamp ? null : args.updateAvailable,
-        cloneExists: args.cloneExists,
-        needsDeployStamp: args.needsDeployStamp,
-        schemeVersion: args.schemeVersion,
-        schemeCommit: args.schemeCommit,
-        schemeDeployedAt: args.schemeDeployedAt,
-        schemeSource: args.schemeSource,
-        status,
-        lastCheckedAt: `${fmtTimeFull(new Date())}（Asia/Shanghai）`,
-        message:
-          args.message ||
-          args.error ||
-          (args.needsDeployStamp
-            ? "缺版本戳（部署时漏写 scheme-version.json），无法判定是否有更新。"
-            : args.inconclusive
-              ? "远端检查无结论（网络/远端不可达）。"
-              : ""),
+      let applied = false;
+      await mutateRepoUpdateState(ctx, (prev) => {
+        if (!updateResultMayOverwrite(prev.checkRunId, args.runId)) {
+          return null;
+        }
+        applied = true;
+        return {
+          localVersion: args.localVersion,
+          remoteVersion: args.remoteVersion,
+          updateAvailable: args.needsDeployStamp ? null : args.updateAvailable,
+          cloneExists: args.cloneExists,
+          needsDeployStamp: args.needsDeployStamp,
+          schemeVersion: args.schemeVersion,
+          schemeCommit: args.schemeCommit,
+          schemeDeployedAt: args.schemeDeployedAt,
+          schemeSource: args.schemeSource,
+          status,
+          lastCheckedAt: `${fmtTimeFull(new Date())}（Asia/Shanghai）`,
+          checkRunId: args.runId,
+          message:
+            args.message ||
+            args.error ||
+            (args.needsDeployStamp
+              ? "缺版本戳（部署时漏写 scheme-version.json），无法判定是否有更新。"
+              : args.inconclusive
+                ? "远端检查无结论（网络/远端不可达）。"
+                : ""),
+        };
       });
+      if (!applied) {
+        return {
+          ok: false,
+          error: "已有更新的检查结果落盘，本次旧检查回写未覆盖。",
+        };
+      }
       return { ok: true, error: "" };
     },
   }),

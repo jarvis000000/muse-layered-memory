@@ -23,6 +23,7 @@ import {
   praisePollObserve,
   praisePollReset,
 } from "./praisePoll";
+import { createHotMergeTracker } from "./hotMerge";
 
 const FIELDS = actionFields<typeof Actions>();
 
@@ -761,13 +762,15 @@ export function patchOverviewFromRunsPoll(
     cached.auditOk === polled.auditOk &&
     JSON.stringify(cached.auditWarnings) === JSON.stringify(polled.auditWarnings) &&
     JSON.stringify(cached.auditDegradedReasons ?? []) ===
-      JSON.stringify(polled.auditDegradedReasons ?? [])
+      JSON.stringify(polled.auditDegradedReasons ?? []) &&
+    (cached.runsCapped ?? false) === (polled.runsCapped ?? false)
   ) {
     return cached;
   }
   return {
     ...cached,
     runs: polled.runs,
+    runsCapped: polled.runsCapped ?? false,
     writeQueue: polled.writeQueue,
     auditOk: polled.auditOk,
     auditWarnings: polled.auditWarnings,
@@ -793,7 +796,21 @@ function backgroundRefreshOverview(qc: QueryClientT, force = false) {
     return;
   overviewRefreshPending = false;
   lastOverviewFetchAt = now;
-  void qc.refetchQueries({ queryKey: ["overview"] });
+  // A failed refetch must not swallow the refresh: restore the
+  // pending flag and reset the throttle so the next page-leave /
+  // visibility return retries instead of serving stale cache.
+  void qc
+    .refetchQueries({ queryKey: ["overview"] })
+    .then(() => {
+      if (qc.getQueryState(["overview"])?.status === "error") {
+        overviewRefreshPending = true;
+        lastOverviewFetchAt = 0;
+      }
+    })
+    .catch(() => {
+      overviewRefreshPending = true;
+      lastOverviewFetchAt = 0;
+    });
 }
 
 /* ---------------- 写队列状态：待落盘 N 项 ----------------
@@ -942,6 +959,9 @@ function WriteQueuePreviewDialog({
         <p className="px-4 pt-1 text-[13px] text-[var(--dim)]">
           以下操作已在空间里生效，落盘后写入真实文件；离开空间时也会统一落盘。标「已取消（只读不可落盘）」的是指向执行类脚本/工具文件的操作，已拒绝落盘、不会重试。
           {queue.expectedFlush ? `预计方式：${queue.expectedFlush}。` : ""}
+          {preview.data?.capped
+            ? "列表已截断：仅显示最新 500 项，更早的待落盘操作未列出（落盘时仍会全部处理）。"
+            : ""}
         </p>
         <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-4 py-3">
           {preview.isPending ? (
@@ -1132,39 +1152,51 @@ export function App() {
     refetchOnReconnect: false,
   });
   const prevRunningIds = useRef<Set<number> | null>(null);
-  const snapshotVersionRef = useRef<string | null>(null);
-  const hotMergeBusy = useRef(false);
+  const hotMergeTracker = useRef(createHotMergeTracker());
   const viewRef = useRef<View>({ type: "panel" });
   // AI edited files -> agent pushed a new snapshot -> external version
   // changed: merge the fresh overview + open file/backup content in
   // place. View, route, scroll, search, category and edit state are
   // component state and are never touched; FileDetail itself decides
   // preview refresh vs editing-conflict prompt from the patched cache.
-  const hotMergeSnapshot = useCallback(async () => {
-    if (hotMergeBusy.current) return;
-    hotMergeBusy.current = true;
-    try {
-      const fresh = await api.getOverview({});
-      snapshotVersionRef.current = fresh.snapshotVersion;
-      patchOverview(queryClient, () => fresh);
-      const current = viewRef.current;
-      if (current.type === "file") {
-        const file = await api.readFile({ path: current.path });
-        if (!file.error) {
-          queryClient.setQueryData(["file", current.path], file);
+  const hotMergeSnapshot = useCallback(
+    async (targetVersion: string) => {
+      let version: string | null = targetVersion;
+      while (version) {
+        let ok = false;
+        try {
+          const fresh = await api.getOverview({});
+          patchOverview(queryClient, () => fresh);
+          const current = viewRef.current;
+          if (current.type === "file") {
+            const file = await api.readFile({ path: current.path });
+            if (!file.error) {
+              queryClient.setQueryData(["file", current.path], file);
+            } else if (fresh.files.some((f) => f.path === current.path)) {
+              // Overview merged but the open file did not: keep the
+              // version unmerged so the next poll retries the pair
+              // instead of leaving the file view stale forever.
+              throw new Error(file.error);
+            }
+          } else if (current.type === "backup") {
+            const backup = await api.readBackup({ name: current.name });
+            if (!backup.error) {
+              queryClient.setQueryData(["backup", current.name], backup);
+            } else if (fresh.backups.some((b) => b.name === current.name)) {
+              throw new Error(backup.error);
+            }
+          }
+          ok = true;
+        } catch {
+          // Version stays unmerged (tracker.settle ok=false): the
+          // next poll re-offers the same target and retries.
+          ok = false;
         }
-      } else if (current.type === "backup") {
-        const backup = await api.readBackup({ name: current.name });
-        if (!backup.error) {
-          queryClient.setQueryData(["backup", current.name], backup);
-        }
+        version = hotMergeTracker.current.settle(version, ok);
       }
-    } catch {
-      // Next poll retries; current page data stays as-is.
-    } finally {
-      hotMergeBusy.current = false;
-    }
-  }, [queryClient]);
+    },
+    [queryClient],
+  );
   useEffect(() => {
     const polled = runsPoll.data;
     if (!polled) return;
@@ -1179,17 +1211,11 @@ export function App() {
     if (patched !== cached) {
       patchOverview(queryClient, (old) => patchOverviewFromRunsPoll(old, polled));
     }
-    if (snapshotVersionRef.current === null) {
-      snapshotVersionRef.current = cached.snapshotVersion;
-    }
-    if (
-      polled.snapshotVersion &&
-      snapshotVersionRef.current !== null &&
-      polled.snapshotVersion !== snapshotVersionRef.current
-    ) {
-      snapshotVersionRef.current = polled.snapshotVersion;
-      void hotMergeSnapshot();
-    }
+    hotMergeTracker.current.seed(cached.snapshotVersion);
+    const mergeTarget = hotMergeTracker.current.observe(
+      polled.snapshotVersion,
+    );
+    if (mergeTarget) void hotMergeSnapshot(mergeTarget);
     if (prev && [...prev].some((id) => !runningIds.has(id))) {
       markOverviewRefreshPending();
     }
@@ -1673,6 +1699,7 @@ export function App() {
               <RunsPanel
                 key={category}
                   runs={data.runs}
+                  runsCapped={data.runsCapped ?? false}
                 onWake={openWake}
                 initialScroll={panelScroll.current.get(category) ?? 0}
                 onScrollChange={(y) => {
@@ -3101,6 +3128,13 @@ function InventoryScopeManager() {
     refetchOnMount: "always",
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
+    // Poll while the saved scope is landing; failed states wait
+    // for the owner's retry instead of spinning.
+    refetchInterval: (q) =>
+      q.state.data?.pendingStatus === "pending" ||
+      q.state.data?.pendingStatus === "flushing"
+        ? 6000
+        : false,
   });
   const scope: InventoryScope | undefined = query.data;
   // Draft edits; null = follow server state until the owner edits.
@@ -3143,7 +3177,11 @@ function InventoryScopeManager() {
         setDraftRemoved(null);
         setError("");
         setNotice(
-          `盘点范围已保存（有效条目 ${r.entriesCount} 条），同步到本机 inventory-scope.json 已入写队列（待落盘 ${r.writeQueue.total} 项），离开空间时统一落盘；下次采集生效。`,
+          r.pendingStatus === "pending" || r.pendingStatus === "flushing"
+            ? `盘点范围期望已保存（有效条目 ${r.entriesCount} 条，待落盘），同步到本机 inventory-scope.json 已入写队列（待落盘 ${r.writeQueue.total} 项），离开空间时统一落盘；落盘后下次采集生效。`
+            : r.pendingFlush
+              ? `盘点范围期望已保存（有效条目 ${r.entriesCount} 条），但同步${r.pendingStatus === "failed" ? "落盘失败" : r.pendingStatus === "enqueue-failed" ? "入队失败" : "未确认是否生效"}，尚未生效；可点「重试同步」。`
+              : `盘点范围已保存并已同步（有效条目 ${r.entriesCount} 条），下次采集生效。`,
         );
       } else {
         setNotice("");
@@ -3179,6 +3217,51 @@ function InventoryScopeManager() {
   }, [scope]);
 
   const queue = scope?.writeQueue;
+  const scopeStatus = scope?.pendingStatus ?? "";
+  const scopeRetryable =
+    scopeStatus === "failed" ||
+    scopeStatus === "enqueue-failed" ||
+    scopeStatus === "unconfirmed";
+  const scopeStatusText =
+    scopeStatus === "pending"
+      ? "期望范围待落盘（落盘后下次采集生效）"
+      : scopeStatus === "flushing"
+        ? "期望范围落盘中…"
+        : scopeStatus === "failed"
+          ? "期望范围落盘失败（未生效）"
+          : scopeStatus === "enqueue-failed"
+            ? "期望范围入队失败（未生效）"
+            : scopeStatus === "unconfirmed"
+              ? "期望范围未确认是否生效"
+              : scope
+                ? "已同步（下次采集生效）"
+                : "";
+  const retrySync = useMutation({
+    mutationFn: () =>
+      api.setInventoryScope({
+        added:
+          scope?.added.map((e) => (e.kind === "dir" ? `${e.path}/` : e.path)) ??
+          [],
+        removedDefaults: scope?.removedDefaults ?? [],
+        confirmRemoveDefaults: (scope?.removedDefaults.length ?? 0) > 0,
+      }),
+    onSuccess: (r) => {
+      queryClient.setQueryData(["inventory-scope"], r);
+      patchWriteQueue(queryClient, r.writeQueue);
+      if (r.ok) {
+        setError("");
+        setNotice(
+          r.pendingFlush
+            ? "盘点范围同步已重新入队，待落盘后下次采集生效。"
+            : "盘点范围已同步，下次采集生效。",
+        );
+      } else {
+        setError(r.error || "盘点范围重试同步失败。");
+      }
+    },
+    onError: (e) =>
+      setError(e instanceof Error ? e.message : "盘点范围重试同步失败，请重试。"),
+  });
   return (
     <div className={`${CARD} px-3 py-3`}>
       <div className="flex flex-wrap items-center gap-2">
@@ -3201,8 +3284,34 @@ function InventoryScopeManager() {
             ? `（待落盘 ${queue.total} 项${queue.failed > 0 ? `，含失败 ${queue.failed} 项保留重试` : ""}${queue.expectedFlush ? `；${queue.expectedFlush}` : ""}）`
             : "（当前无待落盘项）"
           : ""}
-        。
+        。{scopeStatusText ? `同步状态：${scopeStatusText}。` : ""}
       </p>
+      {(scopeRetryable ||
+        scopeStatus === "pending" ||
+        scopeStatus === "flushing") && (
+        <div className="mt-1.5 flex flex-wrap gap-1.5">
+          {scopeRetryable && (
+            <button
+              type="button"
+              className={`${BTN_GHOST_SM} disabled:opacity-50`}
+              disabled={retrySync.isPending}
+              onClick={() => retrySync.mutate()}
+            >
+              {retrySync.isPending ? "重试中…" : "重试同步"}
+            </button>
+          )}
+          {(scopeStatus === "pending" || scopeStatus === "flushing") && (
+            <button
+              type="button"
+              className={`${BTN_GHOST_SM} disabled:opacity-50`}
+              disabled={query.isFetching}
+              onClick={() => void query.refetch()}
+            >
+              刷新状态
+            </button>
+          )}
+        </div>
+      )}
 
       <h4 className="mt-3 text-sm font-semibold">自定义条目</h4>
       {added.length === 0 ? (
@@ -4924,8 +5033,35 @@ function AboutPanel({
     refetchOnMount: "always",
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
+    refetchInterval: (q) =>
+      q.state.data?.pendingStatus === "pending" ||
+      q.state.data?.pendingStatus === "flushing"
+        ? 6000
+        : false,
   });
-  const evidenceEnabled = evidenceQuery.data?.enabled ?? true;
+  const evidenceEnabled =
+    evidenceQuery.data?.desiredEnabled ?? evidenceQuery.data?.enabled ?? true;
+  const evidenceStatus = evidenceQuery.data?.pendingStatus ?? "";
+  const evidenceUnknown =
+    evidenceQuery.isError || evidenceQuery.data?.ok === false;
+  const evidenceChip = evidenceQuery.isPending
+    ? "正在读取…"
+    : evidenceUnknown
+      ? "读取失败，状态未知"
+      : evidenceStatus === "pending" || evidenceStatus === "flushing"
+        ? `期望：${evidenceEnabled ? "开" : "关"}（待落盘，落盘后生效）`
+        : evidenceStatus === "failed"
+          ? `期望：${evidenceEnabled ? "开" : "关"}（落盘失败，未生效）`
+          : evidenceStatus === "enqueue-failed"
+            ? `期望：${evidenceEnabled ? "开" : "关"}（入队失败，未生效）`
+            : evidenceStatus === "unconfirmed"
+              ? `期望：${evidenceEnabled ? "开" : "关"}（未确认是否生效）`
+              : `期望：${evidenceEnabled ? "开（附导航卡片）" : "关（一行简版）"}（已生效）`;
+  const evidenceRetryable =
+    !evidenceUnknown &&
+    (evidenceStatus === "failed" ||
+      evidenceStatus === "enqueue-failed" ||
+      evidenceStatus === "unconfirmed");
   const evidenceToggle = useMutation({
     mutationFn: (enabled: boolean) => api.setEvidenceCardSetting({ enabled }),
     onSuccess: (r) => {
@@ -4934,7 +5070,11 @@ function AboutPanel({
       setError(r.ok ? "" : r.error || "证据卡片开关同步失败。");
       setNotice(
         r.ok
-          ? `记忆证据卡片已${r.enabled ? "开启（附导航卡片）" : "关闭（一行简版证据）"}，同步到本机 evidence-card.json 已入写队列（待落盘 ${r.writeQueue.total} 项），离开空间时统一落盘。`
+          ? r.pendingStatus === "pending" || r.pendingStatus === "flushing"
+            ? `记忆证据卡片期望：${r.desiredEnabled ? "开" : "关"}（待落盘，落盘后生效），同步到本机 evidence-card.json 已入写队列，离开空间时统一落盘。`
+            : r.pendingFlush
+              ? `记忆证据卡片期望：${r.desiredEnabled ? "开" : "关"}（${r.pendingStatus === "failed" ? "落盘失败" : r.pendingStatus === "enqueue-failed" ? "入队失败" : "未确认是否生效"}，未生效），可点「重试同步」。`
+              : `记忆证据卡片期望：${r.desiredEnabled ? "开（附导航卡片）" : "关（一行简版证据）"}，已生效。`
           : "",
       );
     },
@@ -5291,18 +5431,18 @@ function AboutPanel({
                 color: evidenceEnabled ? "var(--ok)" : "var(--dim)",
               }}
             >
-              {evidenceQuery.isPending
-                ? "正在读取…"
-                : evidenceEnabled
-                  ? "当前：开（附导航卡片）"
-                  : "当前：关（一行简版）"}
+              {evidenceChip}
             </span>
             <button
               type="button"
               role="switch"
               aria-checked={evidenceEnabled}
               aria-label="记忆证据卡片开关"
-              disabled={evidenceQuery.isPending || evidenceToggle.isPending}
+              disabled={
+                evidenceQuery.isPending ||
+                evidenceToggle.isPending ||
+                evidenceUnknown
+              }
               onClick={() => evidenceToggle.mutate(!evidenceEnabled)}
               className={`${BTN_GHOST} ml-auto disabled:opacity-50`}
             >
@@ -5312,6 +5452,37 @@ function AboutPanel({
                   ? "关闭（一行简版）"
                   : "开启（附导航卡片）"}
             </button>
+            {evidenceRetryable && (
+              <button
+                type="button"
+                className={`${BTN_GHOST} disabled:opacity-50`}
+                disabled={evidenceToggle.isPending}
+                onClick={() => evidenceToggle.mutate(evidenceEnabled)}
+              >
+                重试同步
+              </button>
+            )}
+            {(evidenceStatus === "pending" ||
+              evidenceStatus === "flushing") && (
+              <button
+                type="button"
+                className={`${BTN_GHOST} disabled:opacity-50`}
+                disabled={evidenceQuery.isFetching}
+                onClick={() => void evidenceQuery.refetch()}
+              >
+                刷新状态
+              </button>
+            )}
+            {evidenceUnknown && !evidenceQuery.isPending && (
+              <button
+                type="button"
+                className={`${BTN_GHOST} disabled:opacity-50`}
+                disabled={evidenceQuery.isFetching}
+                onClick={() => void evidenceQuery.refetch()}
+              >
+                重新读取
+              </button>
+            )}
           </div>
           <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
             默认开启。变更同步到本机 ~/workspace/memory-tools/evidence-card.json，走写队列统一落盘；待落盘/落盘失败见顶部队列状态，失败会保留重试。
@@ -6377,7 +6548,7 @@ function RestrictPanel({
         result: r,
         selected: prev.selected.filter((h) => r.hits.some((hit) => hit.hash === h)),
         error: "",
-        notice: `扫描完成：${r.scannedFiles} 个文件命中 ${r.totalHits} 条，已排除白名单 ${r.excludedWhitelist} 条（快照 ${r.snapshotAt}；索引缓存命中 ${r.cachedFiles} 个未变文件、重扫 ${r.rescannedFiles} 个）。${r.prunedWhitelist > 0 ? `已清理失效白名单 ${r.prunedWhitelist} 条，白名单同步已入写队列。` : ""}`,
+        notice: `扫描完成：${r.scannedFiles} 个文件命中 ${r.totalHits} 条，已排除白名单 ${r.excludedWhitelist} 条（快照 ${r.snapshotAt}；索引缓存命中 ${r.cachedFiles} 个未变文件、重扫 ${r.rescannedFiles} 个）。${r.prunedWhitelist > 0 ? (r.pruneSyncOk ? `已清理失效白名单 ${r.prunedWhitelist} 条，白名单同步已入写队列。` : `已清理失效白名单 ${r.prunedWhitelist} 条，但白名单同步入队失败（${r.pruneSyncError || "稍后打开白名单页会重试同步"}）。`) : !r.pruneSyncOk ? `白名单同步入队失败（${r.pruneSyncError || "稍后打开白名单页会重试同步"}）。` : ""}`,
       }));
       patchWhitelistCount(queryClient, r.whitelistCount, r.writeQueue);
       restoreScrollTop(keepScroll);
@@ -6424,7 +6595,9 @@ function RestrictPanel({
           : prev.result,
         selected: prev.selected.filter((h) => !gone.has(h)),
         error: "",
-        notice: `已把 ${r.added} 条加入白名单，扫描立即自动排除；白名单同步旁聊钩子已入写队列（待落盘 ${r.writeQueue.total} 项），离开空间时统一落盘。`,
+        notice: r.syncOk
+          ? `已把 ${r.added} 条加入白名单，扫描立即自动排除；白名单同步旁聊钩子已入写队列（待落盘 ${r.writeQueue.total} 项），离开空间时统一落盘。`
+          : `已把 ${r.added} 条加入白名单（空间内已生效），但同步旁聊钩子入队失败：${r.syncError || "稍后打开白名单页会重试同步"}。`,
         };
       });
       patchWhitelistCount(queryClient, r.whitelistCount, r.writeQueue);
@@ -6879,7 +7052,13 @@ function WhitelistPanel({
   useEffect(() => {
     if (prunedWhitelist > 0) {
       setPruneNotice(
-        `已清理失效白名单 ${prunedWhitelist} 条（原文已修改或删除），白名单同步已入写队列、离开空间时统一落盘。`,
+        query.data?.pruneSyncOk === false
+          ? `已清理失效白名单 ${prunedWhitelist} 条（原文已修改或删除），但白名单同步入队失败：${query.data?.pruneSyncError || "重新打开本页会重试同步"}。`
+          : `已清理失效白名单 ${prunedWhitelist} 条（原文已修改或删除），白名单同步已入写队列、离开空间时统一落盘。`,
+      );
+    } else if (query.data?.pruneSyncOk === false) {
+      setPruneNotice(
+        `白名单同步入队失败：${query.data?.pruneSyncError || "重新打开本页会重试同步"}。`,
       );
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -6900,7 +7079,9 @@ function WhitelistPanel({
       }
       setError("");
       setMsg(
-        `已移除 ${r.removed} 条，下次扫描会重新出现；白名单同步已入写队列（待落盘 ${r.writeQueue.total} 项），离开空间时统一落盘。`,
+        r.syncOk
+          ? `已移除 ${r.removed} 条，下次扫描会重新出现；白名单同步已入写队列（待落盘 ${r.writeQueue.total} 项），离开空间时统一落盘。`
+          : `已移除 ${r.removed} 条（空间内已生效），但白名单同步入队失败：${r.syncError || "重新打开本页会重试同步"}。`,
       );
       // In-place update only: drop the removed rows from the cached list
       // and patch the sidebar count — no refetch, no page refresh/reload.
@@ -6934,7 +7115,9 @@ function WhitelistPanel({
           <h2 className="font-serif-cn text-base font-semibold">限制文案白名单</h2>
         </Tip>
         <span className="nav-wrap-text text-xs text-[var(--dim)]" role="status">
-          {items.length} 条
+          {query.data?.capped
+            ? `共 ${query.data.whitelistCount} 条，仅列出最新 2000 条（列表已截断）`
+            : `${items.length} 条`}
         </span>
       </div>
       <div className="mt-2 flex shrink-0 flex-wrap items-center gap-1.5">
@@ -7109,11 +7292,13 @@ function PushReceipt({ run }: { run: Run }) {
 
 function RunsPanel({
   runs,
+  runsCapped = false,
   onWake,
   initialScroll,
   onScrollChange,
 }: {
   runs: Run[];
+  runsCapped?: boolean;
   onWake: (kind: WakeKind, sessionId?: string) => void;
   initialScroll: number;
   onScrollChange: (y: number) => void;
@@ -7163,6 +7348,7 @@ function RunsPanel({
           </Tip>
         <span className="min-w-0 md:truncate text-xs text-[var(--dim)]" role="status">
           最近 {sessions.length} 个会话 · 已完成 {counts.done ?? 0}
+          {runsCapped ? " · 仅显示最近 500 条任务，更早记录已截断" : ""}
           {running > 0 && ` · 执行中 ${running}`}
           {(counts.failed ?? 0) > 0 && ` · 失败 ${counts.failed}`}
           {(counts.cancelled ?? 0) > 0 && ` · 已停止 ${counts.cancelled}`}

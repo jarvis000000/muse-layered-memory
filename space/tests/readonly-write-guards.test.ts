@@ -148,8 +148,13 @@ describe("actions.ts wiring (source pins)", () => {
     const block = ACTIONS.slice(start, start + 1200);
     expect(block).toContain("readonlyWriteTargets(");
     expect(block).toContain("throw new Error(readonlyWriteError(readonlyTargets))");
+    // Guard throws before ANY DB work in the wrapper — including
+    // dedupe-index creation — and before enqueueWriteOpOnce runs.
     expect(block.indexOf("throw new Error")).toBeLessThan(
-      block.indexOf("const db = ctx.db"),
+      block.indexOf("ensureWriteQueueDedupeIndex(ctx)"),
+    );
+    expect(block.indexOf("throw new Error")).toBeLessThan(
+      block.indexOf("enqueueWriteOpOnce(ctx, op)"),
     );
   });
 

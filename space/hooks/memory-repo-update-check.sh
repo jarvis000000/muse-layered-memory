@@ -13,6 +13,17 @@ for tool in date jq python3; do
     exit 0
   fi
 done
+# Internal budget well under the registered script_timeout_secs
+# (600): a hung network/git check must end as inconclusive today,
+# never be killed silently by the platform timeout.
+run_limited() {
+  local secs="$1"; shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout -k 5 "$secs" "$@"
+  else
+    "$@"
+  fi
+}
 
 # Daily check whether the muse-layered-memory scheme has a new
 # version (tools/check_update.py, deployed to
@@ -89,20 +100,20 @@ if [ ! -f "$CHECK" ]; then
   if [ "$MISSING_SCRIPT_NOTIFIED" = "1" ] && [ "$DRY" != "1" ]; then
     # Already reminded once; stay silent (but record today so the
     # hourly poll does not re-log all day).
-    write_state "$TODAY" "$NOTIFIED" 1 "$STAMP_NOTIFIED" "check_update.py missing (already notified)" || true
+    write_state "$TODAY" "$NOTIFIED" 1 "$STAMP_NOTIFIED" "check_update.py missing (already notified)" || log "repo update state write failed (reminder may repeat)" "$PAYLOAD" || true
     silent "check_update.py missing (already notified)" "$PAYLOAD"
     exit 0
   fi
   echo "fail: check_update.py missing: $CHECK" >&2
   if wake "memory repo update check failed" "$PAYLOAD"; then
-    write_state "$TODAY" "$NOTIFIED" 1 "$STAMP_NOTIFIED" "check_update.py missing" || true
+    write_state "$TODAY" "$NOTIFIED" 1 "$STAMP_NOTIFIED" "check_update.py missing" || log "repo update state write failed (reminder may repeat)" "$PAYLOAD" || true
   else
     log "repo update wake failed" "$PAYLOAD" || true
   fi
   exit 0
 fi
 
-OUT="$(python3 "$CHECK" 2>/dev/null || echo '{}')"
+OUT="$(run_limited 180 python3 "$CHECK" 2>/dev/null || echo '{}')"
 if ! printf '%s' "$OUT" | jq -e . >/dev/null 2>&1; then
   OUT='{}'
 fi
@@ -140,12 +151,12 @@ log "daily repo update check" "$PAYLOAD"
 # also inconclusive=true.
 if [ "$NEEDS_STAMP" = "true" ]; then
   if [ "$STAMP_NOTIFIED" = "1" ] && [ "$DRY" != "1" ]; then
-    write_state "$TODAY" "$NOTIFIED" 0 1 "deploy stamp missing (already notified)" || true
+    write_state "$TODAY" "$NOTIFIED" 0 1 "deploy stamp missing (already notified)" || log "repo update state write failed (reminder may repeat)" "$PAYLOAD" || true
     silent "memory scheme deploy stamp missing (already notified)" "$PAYLOAD"
     exit 0
   fi
   if wake "memory scheme deploy stamp missing" "$PAYLOAD"; then
-    write_state "$TODAY" "$NOTIFIED" 0 1 "deploy stamp missing" || true
+    write_state "$TODAY" "$NOTIFIED" 0 1 "deploy stamp missing" || log "repo update state write failed (reminder may repeat)" "$PAYLOAD" || true
   else
     log "repo update wake failed" "$PAYLOAD" || true
   fi
@@ -155,14 +166,14 @@ fi
 # Inconclusive (e.g. no network): silently record today in state,
 # retry tomorrow — not hourly, no wake.
 if [ "$INCONCLUSIVE" = "true" ]; then
-  write_state "$TODAY" "$NOTIFIED" 0 "$STAMP_NOTIFIED" "inconclusive" || true
+  write_state "$TODAY" "$NOTIFIED" 0 "$STAMP_NOTIFIED" "inconclusive" || log "repo update state write failed (reminder may repeat)" "$PAYLOAD" || true
   silent "remote check inconclusive" "$PAYLOAD"
   exit 0
 fi
 
 if [ "$AVAIL" = "true" ]; then
   if [ -n "$REMOTE" ] && [ "$REMOTE" = "$NOTIFIED" ] && [ "$DRY" != "1" ]; then
-    write_state "$TODAY" "$NOTIFIED" 0 0 "update already notified" || true
+    write_state "$TODAY" "$NOTIFIED" 0 0 "update already notified" || log "repo update state write failed (reminder may repeat)" "$PAYLOAD" || true
     silent "repo update already notified" "$PAYLOAD"
     exit 0
   fi
@@ -170,12 +181,12 @@ if [ "$AVAIL" = "true" ]; then
   [ "$DIVERGED" = "true" ] && WAKE_REASON="memory repo diverged from remote"
   # Wake first; only a successful wake records the notified SHA.
   if wake "$WAKE_REASON" "$PAYLOAD"; then
-    write_state "$TODAY" "$REMOTE" 0 0 "$WAKE_REASON" || true
+    write_state "$TODAY" "$REMOTE" 0 0 "$WAKE_REASON" || log "repo update state write failed (reminder may repeat)" "$PAYLOAD" || true
   else
     log "repo update wake failed" "$PAYLOAD" || true
   fi
   exit 0
 fi
 
-write_state "$TODAY" "$NOTIFIED" 0 0 "no update" || true
+write_state "$TODAY" "$NOTIFIED" 0 0 "no update" || log "repo update state write failed (reminder may repeat)" "$PAYLOAD" || true
 silent "no update" "$PAYLOAD"

@@ -29,13 +29,18 @@ point; the scheme itself lives in the files below, always open them first.
 - `~/AGENTS.md` memory section — core rules incl. duplicate/conflict gate.
 - Memory management space `<your-space-slug>` — inventory, edit, wake
   actions, restriction-copy scan + whitelist, backups, scheduled-task
-  records, About/update card. (Placeholder resolves to `memory-manager`
-  and only that: the slug is hard-coded in 49 places in running code,
-  mostly `~/workspace/ts-spaces/memory-manager/tools/...` deployed
-  paths, so any other slug breaks snapshot fallback/inventory/audit.
-  Substitute the placeholder only after the space exists and its slug
-  is confirmed `memory-manager`; renaming is a code change across all
-  occurrences plus tests, not a deployment option. Guide §4.9.)
+  records, About/update card. (Fresh installs: canonical slug
+  `memory-manager`. An existing deployment keeps its actual slug —
+  e.g. `ji-yi-guan-li` — never rename/recreate it to match; the
+  placeholder resolves to that actual slug, and deployed paths are
+  `~/workspace/ts-spaces/<actual-slug>/tools/...`. The canonical slug
+  is still hard-coded in Python/TS running code (52 occurrences at
+  last count; recount, don't hard-code), so under a different actual
+  slug deployment adapts those paths or snapshot fallback/inventory/
+  audit point at nothing. Hook scripts resolve the slug via
+  `$MEMORY_SPACE_SLUG` > `ts-spaces/memory-manager` > single
+  candidate > canonical. Substitute the placeholder only after the
+  space exists and its actual slug is confirmed. Guide §4.9.)
 - Reuse guide / GitHub: `jarvis000000/muse-layered-memory`.
 
 ## Organize memory (整理记忆)
@@ -63,7 +68,8 @@ point; the scheme itself lives in the files below, always open them first.
 Run `~/workspace/memory-tools/memory_audit.py` (script-only) plus the user's
 supplementary focus if given; report alerts with type+location, fix mechanical
 index/reference errors, ask before splitting/merging content. Exit codes:
-0 = verified clean, 1 = warnings, 2 = DEGRADED (no warnings but verification
+0 with an OK line and zero warnings = verified clean (fail-closed:
+exit 0 without OK is an execution failure, never clean), 1 = warnings, 2 = DEGRADED (no warnings but verification
 incomplete, e.g. no repo clone so deployed-vs-repo hashes were skipped) —
 degraded is never reported as clean.
 
@@ -85,7 +91,7 @@ Presentation (navigation-card scheme, scripted): keep the main reply
 to the conclusion; evidence goes through the script, never
 hand-formatted. Run
 `python3 ~/workspace/memory-tools/evidence_log.py append --chat-id <this chat id> --chat-title "<this chat's title>" --request "<user's request verbatim>" --evidence "<full path:line — key sentence>"` (repeat `--evidence` per item; deletions give the re-check result; always pass `--chat-title`). It appends to the per-chat log `~/memory/evidence-<chat-id first 8>.md` with two-level titles: the file's top heading is `# 记忆证据 · <chat title>` (updated on every append, so a renamed chat syncs; omitted title keeps the existing heading, default `# 记忆证据（本对话）`), newest section on top, section title `YYYY-MM-DD HH:MM <first sentence of the request, first 20 chars>`, and prints JSON `{file, title, count}`. Then attach ONE native navigation card (`ui.create_navigation_widget`, target `memory.item`, params path = the evidence file without `~/`): title `记忆证据（N 条）`, subtitle = the section title. The card jumps straight to the real local evidence file — no snapshot lag, no new file per report (one log per chat, history kept section by section). Anchors/line jumps into a memory file are NOT supported by the client (a `#anchor` path does not even render), which is why the newest section sits on top. Do NOT use an HTML iframe foldable card (its height never shrinks back after expanding) or Markdown `<details>` (does not collapse in the Muse web client, tested). The card can be toggled in the memory space About section; before reporting evidence read `~/workspace/memory-tools/evidence-card.json` — `enabled=true` (or file missing) means append + navigation card, `enabled=false` means one-line brief evidence in the reply (still append via the script). Cleanup: the daily cleanup hook runs `evidence_log.py cleanup --days 7` script-only (expired logs deleted, zero AI); when woken for cleanup candidates, also run `evidence_log.py cleanup --keep-chat-ids <live chat ids>` so a deleted chat's evidence log is removed too. Evidence logs are inventoried read-only (`memory/evidence-*.md`, 记忆证据流水）, excluded from the side-chat cleanup scan and the restriction-copy scan; cleanup also removes stale `.evidence-*.lock` files.
-Inventory scope is editable in the space and syncs to `~/workspace/memory-tools/inventory-scope.json` (collector applies it next run; deleting a custom entry keeps a 7-day validation grace window and import filters out-of-scope entries instead of rejecting the whole snapshot; removed defaults stop being collected and stop being writable in the space, MEMORY.md excepted). **Update model (simplified, differ-only):** checks only compare whether local differs from remote — clone `HEAD`, else deploy-stamp `commit` — against remote `main` of https://github.com/jarvis000000/muse-layered-memory. No clone (archive mode) is the ordinary default — never prompt the owner to clone; only a missing deploy stamp (`needs_deploy_stamp`, hook wake reason `memory scheme deploy stamp missing`) prompts to write the stamp. Different → the About card (bottom of page) shows "update available" with local/remote versions and a "Copy update prompt" button; the owner pastes the prompt into the main chat (no auto-dispatch; legacy `update-main-chat` entries are unclaimable). The prompt first shows a change list for confirmation, then backs up, preserves local modifications, deploys, verifies and reports (GUIDE §8). Deploy stamp canonical format: `{"version":1,"commit":"<SHA>","deployedAt":"<ISO8601>","source":"archive"|"clone","repoDir":"<archive extract dir, archive mode>"} (repo resolution: $MEMORY_REPO_DIR > stamp repoDir > default clone, canonical expansion everywhere — only ~/ expands against the deployment home, ~user never expands, relative paths resolve under home not CWD; stamp accepted only as a regular file, no symlink, <=64 KiB; self-heal never overwrites deployed content from a repo not matching/proven newer than the stamp, nor when the stamp exists but is corrupt/unreadable — missing stamp is pre-stamp and may heal — and backs up overwritten files)` (strict integer version; legacy SHA-in-version / commitSha stamps read compatibly and migrate on rewrite). GitHub updates are optional: no GitHub/clone/git still means the full scheme works (space builds from local source), only automatic update checks are off; upgrades are manual downloads per GUIDE §8.
+Inventory scope is editable in the space and syncs to `~/workspace/memory-tools/inventory-scope.json` (collector applies it next run; deleting a custom entry keeps a 7-day validation grace window and import filters out-of-scope entries instead of rejecting the whole snapshot; removed defaults stop being collected and stop being writable in the space, MEMORY.md excepted). **Update model (simplified, differ-only):** checks only compare whether local differs from remote — clone `HEAD`, else deploy-stamp `commit` — against remote `main` of https://github.com/jarvis000000/muse-layered-memory. No clone (archive mode) is the ordinary default — never prompt the owner to clone; only a missing deploy stamp (`needs_deploy_stamp`, hook wake reason `memory scheme deploy stamp missing`) prompts to write the stamp. Different → the About card (bottom of page) shows "update available" with local/remote versions and a "Copy update prompt" button; the owner pastes the prompt into the main chat (no auto-dispatch; legacy `update-main-chat` entries are unclaimable). The prompt first shows a change list for confirmation, then backs up, preserves local modifications, deploys, verifies and reports (GUIDE §8). Deploy stamp canonical format: `{"version":1,"commit":"<SHA>","deployedAt":"<ISO8601>","source":"archive"|"clone","repoDir":"<archive extract dir, archive mode>"} (repo resolution: $MEMORY_REPO_DIR > stamp repoDir > default clone, canonical expansion everywhere — only ~/ expands against the deployment home, ~user never expands, relative paths resolve under home not CWD; stamp accepted only as a regular file, no symlink, <=64 KiB; self-heal never overwrites deployed content from a repo not matching/proven newer than the stamp, nor when the stamp exists but is corrupt/unreadable — missing stamp is pre-stamp and may heal — and backs up overwritten files)` (strict integer version; `commit` = deployed source SHA, `deployedAt` timezone-bearing ISO8601, `source` exactly archive|clone, `repoDir` required for archive; atomic write, regular file only; legacy SHA-in-version / commitSha stamps read compatibly and migrate on rewrite). GitHub updates are optional: no GitHub/clone/git still means the full scheme works (space builds from local source), only automatic update checks are off; upgrades are manual downloads per GUIDE §8.
 
 ## Record / activate gate
 
@@ -157,7 +163,7 @@ stamp and source). Then the read-only inventory
 `python3 tools/bootstrap.py` (prints what is in place and the to-do
 list; modifies nothing) — show that list to the owner and get
 confirmation before changing anything — then organize memory, seven tools, hooks, space
-(platform pipeline only, slug `memory-manager` — local
+(platform pipeline only, canonical slug `memory-manager` for fresh installs, actual slug for existing deployments — local
 `bun run build` ships nothing, the client is platform-built;
 `@hatch/space-sdk` is the host tarball
 `file:/opt/hatch/skills/spaces/ts-runtime/dist/space-sdk.tgz`,
@@ -177,8 +183,8 @@ following must be done and verified; report any missing piece as
   definitions exist, deployed-vs-repo sha256 match, snapshot freshness
   within 26h, whitelist/pending-push JSON parse,
   praise-memory.json shape (version=1 + boolean enabled;
-  absent = off, note only)). Exit 0 clean,
-  1 warnings.
+  absent = off, note only)). Exit 0 + OK line + zero warnings =
+  clean (fail-closed), 1 warnings, 2 degraded.
 - `space/tools/collect_memory_snapshot.py` →
   `~/workspace/memory-tools/collect_memory_snapshot.py` (snapshot
   collect; static-inventory mirror — routes outside the inventory are
@@ -220,17 +226,20 @@ following must be done and verified; report any missing piece as
   (per-chat evidence log: append newest-on-top / cleanup expired +
   deleted-chat logs / list; see Evidence rule).
 
-The snapshot hook references the collector/retention scripts under the
-deployed space tools directory (slug placeholder in the script): keep
-that copy and the `memory-tools/` copy at the same version and update
-both in incremental deploys.
+The snapshot/pending-push hooks resolve the deployed space tools
+directory by actual slug (`$MEMORY_SPACE_SLUG` > `memory-manager` >
+single candidate > canonical): keep that copy and the
+`memory-tools/` copy at the same version and update both in
+incremental deploys.
 
 ### 2. Five hooks — copy whole from `space/hooks/*.sh`, register, enable
 
 Copy each script whole to `~/hooks/scripts/` (repo file is the source of
 truth, never assemble from guide excerpts), register it with the
-interval and full wake prompt from the guide §3.6 registry (EN guide
-§3), enable it, and dry-run it **through the platform hook dry_run**:
+interval, timeout and full wake prompt from the guide §3.6 registry
+(EN guide §3) — script and prompt are replaced together, wholesale,
+then read back the platform definitions to verify; enable it, and
+dry-run it **through the platform hook dry_run**:
 a plain-shell run always reports `HATCH_HOOK_RUNTIME missing` and
 exits 2 — expected, not a fault; never patch scripts or fake a
 runtime. Intervals: cleanup/audit/snapshot/update-check 3600s,
@@ -249,10 +258,14 @@ Asia/Shanghai):
   warnings; a degraded run (exit 2, no clone) is recorded degraded,
   never clean, and stays silent.
 - `memory-pending-push-watch` — every minute, reads only the
-  pending-push mirror (count/ids); empty is silent zero-AI.
+  pending-push mirror (count/ids) plus fingerprint/self-heal;
+  empty is silent zero-AI; collect failure wakes via the
+  `collectFailed` payload branch at most once daily.
 - `memory-snapshot-daily` — hourly snapshot collect (pure script,
   zero AI); backup retention + hook-log rotation maintenance once
-  daily after 02:20.
+  daily after 02:20 (collect failure still runs maintenance,
+  retention failure still runs rotation; dry-run rotation counts
+  as logsWouldRotate only).
 - `memory-repo-update-check` — hourly poll, formal check on the first
   poll each day; silent when identical/inconclusive, wakes once per new
   remote SHA to report "update available", never auto-pulls. Space
@@ -280,7 +293,13 @@ on a script is never worked around by chmodding it writable. Shell
 writes to deployed scripts (chmod/cp/mv/rm/redirect) are equally
 forbidden; drift is repaired by the pending-push hook's per-minute
 pure-script self-heal (repo->deployed atomic sync + chmod 444, mode
-heal even without a clone, no AI wake) — never hand-fix scripts.
+heal even without a clone, no AI wake; byte guard: in a git clone
+canonical bytes must equal the HEAD blob — a dirty working tree
+never overwrites deployed content; a symlinked deployed/backup
+parent component skips that file, never writes through it outside
+home; writes are read back byte+mode verified) — never hand-fix
+scripts. All five hooks record wake-suppression state only after a
+successful wake (failed wake = logged + retried, never swallowed).
 Stock readonly write-queue ops are purged (terminal cancel) on space
 open and on sync, not only at flush.
 
@@ -296,16 +315,21 @@ open and on sync, not only at flush.
   navigation card, praise-memory default-off rule — deployment
   creates no `praise-memory.json`) and the side-chat no-memory section with the literal marker
   `side-chat-no-memory:v1` (the cleanup hook checks for it; missing
-  marker wakes as rule_missing).
-- Space slug is `memory-manager` (49 hard-coded occurrences, guide
-  §4.9); the skill's `<your-space-slug>` placeholder is substituted
-  with `memory-manager` only after the space exists. Hook tool paths
-  and space config already carry `memory-manager` — do not "configure"
-  a different slug.
+  marker wakes as rule_missing). Merge by diffing bullet by
+  bullet against guide §2.2 — layered loading, praise-memory and
+  the audit bullet drift most; heading/marker presence alone
+  proves nothing.
+- Space slug: canonical `memory-manager` for fresh installs; an
+  existing deployment keeps its actual slug (e.g. `ji-yi-guan-li`)
+  and is never renamed/recreated to match (guide §4.9). The skill's
+  `<your-space-slug>` placeholder is substituted with the actual
+  slug only after the space exists; Python/TS hard-coded paths are
+  slug-adapted at deploy time, hook paths resolve via
+  `$MEMORY_SPACE_SLUG`/detection. Fresh installs do not invent a slug.
 - Credential exclusion is the exact per-segment filename test
-  (`.ssh`/`.aws`/`.gnupg`/`.netrc`, `.env*`, any segment containing
-  `token`/`password`/`passwd`/`secret`/`credential(s)`, `*.pem`/`*.key`,
-  `id_rsa`/`id_ed25519`/`id_ecdsa`/`id_dsa`), applied ahead of the
+  (`.ssh`/`.aws`/`.gnupg`/`.netrc` segments, or segment matching
+  `(\.env($|\.)|^\.envrc($|\.)|credentials?|secret|token|password|passwd|\.(pem|key|p12|pfx|keystore|jks)($|\.)|^id_(rsa|ed25519|ecdsa|dsa)($|[._-])|^\.netrc($|\.)|(^|[-_.])keys?($|[-_.]))`
+  — identical to the three implementations' `SECRET_NAME_RE`), applied ahead of the
   inventory and owner-added scope; credential-named backups are not
   listed. It reads path names, not contents — a secret pasted into an
   ordinarily named memory file would still be collected, so secrets
@@ -317,7 +341,7 @@ open and on sync, not only at flush.
 ### 4. Post-deployment acceptance (all must pass, with evidence)
 
 - Audit: `python3 ~/workspace/memory-tools/memory_audit.py` exits 0
-  (or 2 degraded in no-clone mode with only the hash check skipped,
+  with an OK line and zero warnings (or 2 degraded in no-clone mode with only the hash check skipped,
   explicitly not reported clean);
   `MEMORY.md` is a pure routing index, every topic routed.
 - Dry-runs: all five hooks platform dry_run OK (no state written, no

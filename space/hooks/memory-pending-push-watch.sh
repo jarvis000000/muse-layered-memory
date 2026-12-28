@@ -13,6 +13,44 @@ for tool in date jq python3 flock; do
     exit 0
   fi
 done
+# Internal budgets under the registered script_timeout_secs (120):
+# self-heal 30 + fingerprint 20 + collect 40, so a hung step ends
+# as a logged/reported failure, never a silent platform kill.
+run_limited() {
+  local secs="$1"; shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout -k 5 "$secs" "$@"
+  else
+    "$@"
+  fi
+}
+# Space slug: fresh installs are memory-manager (repo space.json);
+# an existing deployment may carry a different slug (e.g.
+# ji-yi-guan-li) — never rename/recreate it to match. Resolution:
+# $MEMORY_SPACE_SLUG > ts-spaces/memory-manager > the single
+# ts-spaces/*/tools/collect_memory_snapshot.py candidate >
+# memory-manager. Fallback tool paths and self-heal pairs use it.
+resolve_space_slug() {
+  local slug="${MEMORY_SPACE_SLUG:-}" cand count=0 found=""
+  case "$slug" in
+    ''|*[!A-Za-z0-9_-]*|-*) slug="" ;;
+  esac
+  if [ -n "$slug" ]; then printf '%s' "$slug"; return; fi
+  if [ -d "$HOME/workspace/ts-spaces/memory-manager/tools" ]; then
+    printf 'memory-manager'; return
+  fi
+  for cand in "$HOME"/workspace/ts-spaces/*/tools/collect_memory_snapshot.py; do
+    [ -f "$cand" ] || continue
+    count=$((count + 1)); found="$cand"
+  done
+  if [ "$count" -eq 1 ]; then
+    cand="${found#"$HOME"/workspace/ts-spaces/}"
+    printf '%s' "${cand%%/*}"; return
+  fi
+  printf 'memory-manager'
+}
+SPACE_SLUG="$(resolve_space_slug)"
+export SPACE_SLUG
 
 # Memory pending-push watch (, user approved 1-minute check).
 # Pure script, zero AI: every minute read ONLY the mirror file
@@ -59,6 +97,7 @@ LAST_SELFHEAL_FILE="$STATE_DIR/last-selfheal-wake"
 FINGERPRINT_FILE="$STATE_DIR/memory-fingerprint"
 LAST_COLLECT_WAKE_FILE="$STATE_DIR/last-collect-wake"
 DRY="${HATCH_HOOK_DRY_RUN:-0}"
+export DRY
 NOW_EPOCH="$(date +%s)"
 case "$NOW_EPOCH" in ''|*[!0-9]*) NOW_EPOCH=0 ;; esac
 
@@ -76,18 +115,26 @@ self_heal() {
       exit 0
     fi
   fi
-  if [ "$DRY" != "1" ]; then
-    printf '%s' "$NOW_EPOCH" > "$LAST_SELFHEAL_FILE"
-  fi
   log "pending-push mirror self-heal" "$payload"
-  wake "pending-push mirror self-heal" "$payload"
+  # Wake first; record only after a successful wake so a failed
+  # wake is retried next minute instead of swallowing the
+  # reminder for 24h.
+  if wake "pending-push mirror self-heal" "$payload"; then
+    if [ "$DRY" != "1" ]; then
+      printf '%s' "$NOW_EPOCH" > "$LAST_SELFHEAL_FILE" \
+        || log "pending-push self-heal state write failed" "$payload" || true
+    fi
+  else
+    log "pending-push mirror self-heal wake failed (will retry)" "$payload" || true
+  fi
   exit 0
 }
 
 memory_fingerprint() {
-  python3 - "$HOME" <<'PYEOF'
+  run_limited 20 python3 - "$HOME" "$SPACE_SLUG" <<'PYEOF'
 import contextlib, hashlib, importlib.util, io, os, re, sys
 home = sys.argv[1]
+space_slug = sys.argv[2] if len(sys.argv) > 2 else "memory-manager"
 roots = ["MEMORY.md", "IDENTITY.md", "USER.md", "SOUL.md", "AGENTS.md",
          "TOOLS.md", "HEARTBEAT.md", "PROACTIVE_PREFERENCES.md"]
 # State files that change snapshot content without being inventoried
@@ -111,13 +158,13 @@ trees = [("memory", None), ("docs", None), ("dreams", None),
          ("workspace/custom-skills", 2), ("workspace/goals", 2),
          ("workspace/cron.d", 3), ("workspace/memory-tools", 1),
          ("workspace/side-chat-memory-guard", 1),
-         ("workspace/ts-spaces/memory-manager/tools", 1),
+         (f"workspace/ts-spaces/{space_slug}/tools", 1),
          ("config", 1), ("user", 1), ("assets/onboarding_tour", 1),
          (".hermes", 3)]
 collector = None
 scope = None
 for cand in ("workspace/memory-tools/collect_memory_snapshot.py",
-             "workspace/ts-spaces/memory-manager/tools/"
+             f"workspace/ts-spaces/{space_slug}/tools/"
              "collect_memory_snapshot.py"):
     path = os.path.join(home, cand)
     if not os.path.isfile(path):
@@ -229,7 +276,7 @@ EOF
   prev="$(cat "$FINGERPRINT_FILE" 2>/dev/null || echo "")"
   [ "$prev" = "$fp" ] && return 0
   local collector="$HOME/workspace/memory-tools/collect_memory_snapshot.py"
-  [ -f "$collector" ] || collector="$HOME/workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py"
+  [ -f "$collector" ] || collector="$HOME/workspace/ts-spaces/$SPACE_SLUG/tools/collect_memory_snapshot.py"
   local snapshot="$HOME/workspace/memory-tools/memory-snapshot.json"
   mkdir -p -m 700 "$HOME/workspace/memory-tools"
   # Collect lock: the hourly snapshot hook (and a manual collect)
@@ -252,7 +299,7 @@ EOF
   tmp_snap="$(mktemp "$HOME/workspace/memory-tools/.memory-snapshot.json.tmp-XXXXXX")"
   tmp_err="$(mktemp "$HOME/workspace/memory-tools/.collector-err-XXXXXX")"
   set +e
-  python3 "$collector" > "$tmp_snap" 2> "$tmp_err"
+  run_limited 40 python3 "$collector" > "$tmp_snap" 2> "$tmp_err"
   status=$?
   err="$(cat "$tmp_err")"
   set -e
@@ -273,7 +320,10 @@ EOF
     elif [ -f "$LAST_COLLECT_WAKE_FILE" ] && [ "$(cat "$LAST_COLLECT_WAKE_FILE")" = "$today" ]; then
       log "memory change collect failed (already woken today, retrying)" "$payload"
     elif wake "memory change collect failed" "$payload"; then
-      printf '%s' "$today" > "$LAST_COLLECT_WAKE_FILE"
+      printf '%s' "$today" > "$LAST_COLLECT_WAKE_FILE" \
+        || log "memory change collect last-wake write failed" "$payload" || true
+    else
+      log "memory change collect wake failed (will retry)" "$payload" || true
     fi
     [ "$DRY" != "1" ] && exec 9>&-
     return 0
@@ -313,7 +363,15 @@ EOF
 # overwritten files
 # are backed up under memory-tools/backups/self-heal-*.bak first.
 # SKILL.md heals slug-preservingly; missing required deployments
-# are recreated, symlinks replaced (never followed).
+# are recreated, symlinks replaced (never followed). Byte-level
+# guard: in a git clone the canonical bytes must equal the HEAD
+# blob — a dirty working tree (uncommitted edits, whoever made
+# them) never overwrites deployed content; commit/deploy first.
+# Parent-directory containment: any symlinked component in a
+# deployed/backup parent path skips that file (writes must land
+# lexically under home, never through a symlink to elsewhere),
+# and every write is read back and byte-compared before it
+# counts as healed.
 # With no repo clone, content cannot be verified, but mode drift
 # is still healed to 444. Never wakes AI; failures only log and
 # retry next minute. Atomic rename (not in-place copy) so
@@ -321,10 +379,13 @@ EOF
 # running bash (it keeps reading the old inode).
 self_heal_scripts() {
   local result healed
-  result="$(DRY="$DRY" python3 - "$HOME" <<'PYEOF' 2>/dev/null || echo '{"healed":[],"errors":["self-heal crashed"],"skipped":[]}'
+  result="$(run_limited 30 python3 - "$HOME" <<'PYEOF' 2>/dev/null || echo '{"healed":[],"errors":["self-heal crashed"],"skipped":[]}'
 import hashlib, json, os, re, stat, subprocess, sys, tempfile, time
 home = sys.argv[1]
 dry = os.environ.get("DRY") == "1"
+space_slug = os.environ.get("SPACE_SLUG") or "memory-manager"
+if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", space_slug):
+    space_slug = "memory-manager"
 # Stamp acceptance unified with TS/Python repoDir resolution:
 # regular file only, no symlink, <= 64 KiB, JSON object. A stamp
 # that EXISTS but fails acceptance/parsing is corrupt, which is
@@ -399,7 +460,7 @@ pairs = [
      "skills/memory-management/SKILL.md", True, False),
 ] + [(f"hooks/scripts/{h}.sh", f"space/hooks/{h}.sh", True, True) for h in hooks] \
   + [(f"hooks/scripts/{h}-2.sh", f"space/hooks/{h}.sh", False, True) for h in hooks] \
-  + [(f"workspace/ts-spaces/memory-manager/tools/{n}.py",
+  + [(f"workspace/ts-spaces/{space_slug}/tools/{n}.py",
       f"space/tools/{n}.py", False, True)
      for n in ("collect_memory_snapshot", "backup_retention",
                "apply_write_queue")]
@@ -475,6 +536,49 @@ def version_guard_allows():
 
 guard_ok, guard_reason = version_guard_allows()
 
+home_real = os.path.realpath(home)
+repo_real = os.path.realpath(repo)
+
+def parent_contained(rel):
+    """Deployed parent must resolve lexically under home with no
+    symlinked component. Missing tail components are fine (they
+    are created); an existing non-directory component is not."""
+    parent_rel = os.path.dirname(rel)
+    cur = home
+    for part in parent_rel.split("/") if parent_rel else []:
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            return False
+        if os.path.lexists(cur) and not os.path.isdir(cur):
+            return False
+    expected = os.path.join(home_real, parent_rel) if parent_rel \
+        else home_real
+    return os.path.realpath(os.path.join(home, parent_rel)) == expected
+
+def canonical_contained(canonical):
+    return not os.path.islink(canonical) and \
+        os.path.realpath(canonical).startswith(repo_real + os.sep)
+
+_head_blob_cache = {}
+def head_blob(repo_rel):
+    """HEAD blob bytes for a git clone; None when the repo is not
+    a git checkout (archive extract — no dirty-tree concept);
+    False when it is a checkout but the blob cannot be read
+    (unproven bytes, fail-closed)."""
+    if repo_rel in _head_blob_cache:
+        return _head_blob_cache[repo_rel]
+    result = None
+    if os.path.lexists(os.path.join(repo, ".git")):
+        try:
+            r = subprocess.run(
+                ["git", "-C", repo, "show", f"HEAD:{repo_rel}"],
+                capture_output=True, timeout=5)
+            result = r.stdout if r.returncode == 0 else False
+        except Exception:
+            result = False
+    _head_blob_cache[repo_rel] = result
+    return result
+
 def skill_slug_match(deployed_text, repo_text):
     # Mirror memory_audit.skill_matches_repo; returns captured slug
     # or None. Placeholder may stay, or one identical real slug.
@@ -494,6 +598,8 @@ def backup_existing(rel, deployed):
     # Preserve whatever is about to be overwritten (regular file
     # content; symlink target recorded as text) under backups/,
     # mode 600, so a wrong heal is always recoverable.
+    if not parent_contained("workspace/memory-tools/backups/x"):
+        raise OSError("backup parent is symlinked/not contained")
     bdir = os.path.join(home, "workspace/memory-tools/backups")
     os.makedirs(bdir, mode=0o700, exist_ok=True)
     safe = re.sub(r"[^A-Za-z0-9._-]+", "__", rel)
@@ -513,9 +619,16 @@ for rel, repo_rel, required, readonly in pairs:
     deployed = os.path.join(home, rel)
     canonical = os.path.join(repo, repo_rel)
     exists = os.path.lexists(deployed)
+    if not parent_contained(rel):
+        # Never write/chmod through a symlinked parent: the bytes
+        # would land outside the lexical home path.
+        skipped.append(rel)
+        errors.append(f"{rel}: parent directory symlinked or not "
+                      "contained under home; skipped")
+        continue
     if not exists and not required:
         continue
-    if not os.path.isfile(canonical):
+    if not os.path.isfile(canonical) or not canonical_contained(canonical):
         if required and not exists:
             errors.append(f"{rel}: deployed missing and repo source absent")
         elif readonly and exists and not os.path.islink(deployed) \
@@ -533,7 +646,25 @@ for rel, repo_rel, required, readonly in pairs:
         continue
     try:
         with open(canonical, "rb") as f:
-            canon = f.read()
+            canon = f.read(8 * 1024 * 1024 + 1)
+        if len(canon) > 8 * 1024 * 1024:
+            errors.append(f"{rel}: repo source oversize; skipped")
+            continue
+        blob = head_blob(repo_rel)
+        if blob is False or (blob is not None and blob != canon):
+            # Dirty/unproven working tree: uncommitted bytes must
+            # never overwrite the deployment. Mode-only repair
+            # still applies to a regular deployed file.
+            skipped.append(rel)
+            errors.append(f"{rel}: repo working tree dirty or HEAD "
+                          "blob unproven; content self-heal skipped")
+            if readonly and exists and not os.path.islink(deployed) \
+                    and os.path.isfile(deployed) \
+                    and (os.stat(deployed).st_mode & 0o777) != 0o444:
+                if not dry:
+                    os.chmod(deployed, 0o444)
+                healed.append(rel)
+            continue
         is_skill = repo_rel == "skills/memory-management/SKILL.md"
         slug = None
         differs = True
@@ -541,7 +672,10 @@ for rel, repo_rel, required, readonly in pairs:
         if exists and not os.path.islink(deployed) and os.path.isfile(deployed):
             mode = os.stat(deployed).st_mode & 0o777
             with open(deployed, "rb") as f:
-                current = f.read()
+                current = f.read(8 * 1024 * 1024 + 1)
+            if len(current) > 8 * 1024 * 1024:
+                errors.append(f"{rel}: deployed file oversize; skipped")
+                continue
             if is_skill:
                 slug = skill_slug_match(
                     current.decode("utf8", "replace"),
@@ -575,7 +709,7 @@ for rel, repo_rel, required, readonly in pairs:
             # aligning placeholder positions is overkill; reuse a
             # slug-shaped token that appears where canonical has
             # the placeholder context, else default memory-manager.
-            chosen = "memory-manager"
+            chosen = space_slug
             if exists and not os.path.islink(deployed):
                 try:
                     cur = open(deployed, encoding="utf8",
@@ -597,7 +731,15 @@ for rel, repo_rel, required, readonly in pairs:
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
             os.chmod(tmp, target_mode)
+            with open(tmp, "rb") as f:
+                if f.read() != data:
+                    raise OSError("self-heal temp byte check failed")
             os.replace(tmp, deployed)  # replaces symlink itself
+            with open(deployed, "rb") as f:
+                if f.read() != data:
+                    raise OSError("self-heal read-back byte check failed")
+            if (os.stat(deployed).st_mode & 0o777) != target_mode:
+                raise OSError("self-heal read-back mode check failed")
         except BaseException:
             try:
                 os.unlink(tmp)
@@ -608,7 +750,7 @@ for rel, repo_rel, required, readonly in pairs:
     except Exception as e:
         # Per-file isolation: one bad file never blocks the rest.
         errors.append(f"{rel}: {e}")
-if skipped:
+if skipped and guard_reason:
     errors.append(guard_reason)
 print(json.dumps({"healed": healed, "errors": errors,
                   "skipped": skipped}))
@@ -690,11 +832,18 @@ if [ -f "$LAST_WAKE_FILE" ]; then
 fi
 
 if [ "$SHOULD_WAKE" = "1" ]; then
-  if [ "$DRY" != "1" ]; then
-    printf '{"ids":%s,"at":%s}' "$IDS_JSON" "$NOW" > "$LAST_WAKE_FILE"
-  fi
   log "pending pushes waiting" "$PARSED"
-  wake "memory pending pushes waiting" "$PARSED"
+  # Wake first; record the 10-minute throttle only after a
+  # successful wake, so a failed wake retries next minute
+  # instead of swallowing the pending pushes.
+  if wake "memory pending pushes waiting" "$PARSED"; then
+    if [ "$DRY" != "1" ]; then
+      printf '{"ids":%s,"at":%s}' "$IDS_JSON" "$NOW" > "$LAST_WAKE_FILE" \
+        || log "pending pushes last-wake write failed" "$PARSED" || true
+    fi
+  else
+    log "pending pushes wake failed (will retry next minute)" "$PARSED" || true
+  fi
 else
   silent "pending pushes already woken within 10 minutes" "$PARSED"
 fi

@@ -1,69 +1,143 @@
 #!/usr/bin/env python3
-"""重复候选脚本：归一化行文本+字符n-gram相似，输出候选对供AI确认。纯脚本零AI。"""
-import pathlib, re, sys, hashlib
+"""重复候选脚本：归一化行文本+字符n-gram相似，输出候选对供AI确认。纯脚本零AI。
+
+有界读取：文件数/单文件大小/单行长度/总行数均有上限，符号链接与
+非普通文件跳过、目录遍历不跟随 symlink——毒化或海量记忆文件不能
+拖垮扫描或把扫描带到 home 外。--home 供测试（默认真实 home，
+输出路径仍以 ~/ 表示）。
+"""
+import argparse
+import hashlib
+import os
+import pathlib
+import re
+import stat
 from collections import defaultdict
 
-ROOTS = [pathlib.Path.home()/"MEMORY.md", pathlib.Path.home()/"AGENTS.md",
-         pathlib.Path.home()/"SOUL.md", pathlib.Path.home()/"IDENTITY.md",
-         pathlib.Path.home()/"USER.md"]
-MEM = pathlib.Path.home()/"memory"
-files = [p for p in ROOTS if p.exists()] + sorted(MEM.rglob("*.md"))
+MAX_FILES = 5000
+MAX_FILE_BYTES = 2_000_000
+MAX_LINE_CHARS = 10000
+MAX_ROWS = 200000
+
 
 def norm(s):
     s = re.sub(r"[`*_>#\-\|\[\]()（）:：,，.。;；/\\]", "", s)
     s = re.sub(r"\d{4}-\d{2}-\d{2}", "", s)
     return re.sub(r"\s+", "", s.lower())
 
+
 def grams(s, n=4):
-    return {s[i:i+n] for i in range(max(0, len(s)-n+1))}
+    return {s[i:i + n] for i in range(max(0, len(s) - n + 1))}
 
-rows = []
-for p in files:
-    try: lines = p.read_text(errors="ignore").splitlines()
-    except Exception: continue
-    for i, l in enumerate(lines, 1):
-        t = l.strip(" -|")
-        if len(t) < 12: continue
-        rows.append((str(p).replace(str(pathlib.Path.home()), "~"), i, t, norm(t)))
 
-exact = defaultdict(list)
-for r in rows: exact[hashlib.md5(r[3].encode()).hexdigest()].append(r)
-print("## 逐字/归一化完全重复")
-n = 0
-for v in exact.values():
-    if len(v) > 1 and len({x[0] for x in v}) > 1:
-        n += 1
-        for x in v: print(f"- {x[0]}:{x[1]} {x[2][:90]}")
-        print()
-print(f"完全重复组: {n}\n")
+def collect_files(home):
+    roots = [home / name for name in
+             ("MEMORY.md", "AGENTS.md", "SOUL.md", "IDENTITY.md",
+              "USER.md")]
+    files = [p for p in roots if p.exists() and not p.is_symlink()]
+    mem = home / "memory"
+    found = []
+    if mem.is_dir() and not mem.is_symlink():
+        for dirpath, dirnames, filenames in os.walk(mem):
+            # Never descend into symlinked directories.
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if not os.path.islink(os.path.join(dirpath, d)))
+            for name in sorted(filenames):
+                if name.endswith(".md"):
+                    found.append(pathlib.Path(dirpath) / name)
+                if len(found) >= MAX_FILES:
+                    break
+            if len(found) >= MAX_FILES:
+                break
+    return files + sorted(found)[:MAX_FILES]
 
-print("## 高相似候选 (Jaccard>=0.75, 跨文件)")
-# 快速版(2026-12-26): gram 集合预计算 + 高频 gram 截断(df>20 不建索引)
-# + 长度比预过滤, 避免旧版逐对重算 grams 的 O(n^2) 卡顿
-gsets = [grams(r[3]) for r in rows]
-idx = defaultdict(list)
-for j, gs in enumerate(gsets):
-    for g in gs: idx[g].append(j)
-idx = {g: v for g, v in idx.items() if len(v) <= 20}
-cand = []
-for j, r in enumerate(rows):
-    gs = gsets[j]
-    if not gs: continue
-    hits = defaultdict(int)
-    for g in gs:
-        for k in idx.get(g, ()):
-            if k > j: hits[k] += 1
-    for k, c in hits.items():
-        if rows[k][0] == r[0]: continue
-        ks = gsets[k]
-        # Jaccard>=0.75 要求长度比 >=0.75 且交集 >= 0.75*并集下界
-        if min(len(gs), len(ks)) < 0.75 * max(len(gs), len(ks)): continue
-        inter = len(gs & ks)
-        union = len(gs) + len(ks) - inter
-        sim = inter / union if union else 0
-        if sim >= 0.75:
-            cand.append((sim, r, rows[k]))
-for sim, a, b in sorted(cand, reverse=True)[:80]:
-    print(f"- [{sim:.2f}] {a[0]}:{a[1]} {a[2][:70]}")
-    print(f"       {b[0]}:{b[1]} {b[2][:70]}")
-print(f"高相似候选: {len(cand)} (显示前80)")
+
+def collect_rows(home, files):
+    rows = []
+    for p in files:
+        try:
+            lst = p.lstat()
+            if not stat.S_ISREG(lst.st_mode) \
+                    or lst.st_size > MAX_FILE_BYTES:
+                continue
+            with open(p, "rb") as fh:
+                text = fh.read(MAX_FILE_BYTES + 1).decode(
+                    "utf8", errors="ignore")
+        except OSError:
+            continue
+        display = str(p).replace(str(home), "~")
+        for i, line in enumerate(text.splitlines(), 1):
+            if len(line) > MAX_LINE_CHARS:
+                continue
+            t = line.strip(" -|")
+            if len(t) < 12:
+                continue
+            rows.append((display, i, t, norm(t)))
+            if len(rows) >= MAX_ROWS:
+                return rows
+    return rows
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--home", default="",
+                    help="home override (tests)")
+    args = ap.parse_args(argv)
+    home = pathlib.Path(args.home).expanduser() if args.home \
+        else pathlib.Path.home()
+    rows = collect_rows(home, collect_files(home))
+
+    exact = defaultdict(list)
+    for r in rows:
+        exact[hashlib.md5(r[3].encode()).hexdigest()].append(r)
+    print("## 逐字/归一化完全重复")
+    n = 0
+    for v in exact.values():
+        if len(v) > 1 and len({x[0] for x in v}) > 1:
+            n += 1
+            for x in v:
+                print(f"- {x[0]}:{x[1]} {x[2][:90]}")
+            print()
+    print(f"完全重复组: {n}\n")
+
+    print("## 高相似候选 (Jaccard>=0.75, 跨文件)")
+    # 快速版(2026-12-26): gram 集合预计算 + 高频 gram 截断(df>20 不建索引)
+    # + 长度比预过滤, 避免旧版逐对重算 grams 的 O(n^2) 卡顿
+    gsets = [grams(r[3]) for r in rows]
+    idx = defaultdict(list)
+    for j, gs in enumerate(gsets):
+        for g in gs:
+            idx[g].append(j)
+    idx = {g: v for g, v in idx.items() if len(v) <= 20}
+    cand = []
+    for j, r in enumerate(rows):
+        gs = gsets[j]
+        if not gs:
+            continue
+        hits = defaultdict(int)
+        for g in gs:
+            for k in idx.get(g, ()):
+                if k > j:
+                    hits[k] += 1
+        for k, c in hits.items():
+            if rows[k][0] == r[0]:
+                continue
+            ks = gsets[k]
+            # Jaccard>=0.75 要求长度比 >=0.75 且交集 >= 0.75*并集下界
+            if min(len(gs), len(ks)) < 0.75 * max(len(gs), len(ks)):
+                continue
+            inter = len(gs & ks)
+            union = len(gs) + len(ks) - inter
+            sim = inter / union if union else 0
+            if sim >= 0.75:
+                cand.append((sim, r, rows[k]))
+    for sim, a, b in sorted(cand, reverse=True)[:80]:
+        print(f"- [{sim:.2f}] {a[0]}:{a[1]} {a[2][:70]}")
+        print(f"       {b[0]}:{b[1]} {b[2][:70]}")
+    print(f"高相似候选: {len(cand)} (显示前80)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -144,9 +144,14 @@ describe("praise-memory wiring (source pinned)", () => {
       ACTIONS.indexOf("async function enqueuePraiseMemorySetting"),
     );
     expect(load).toContain("parsePraiseDesiredState(raw)");
-    // Reconciliation query reads payloads (settingId proof), all
-    // statuses, newest first; stale marker cleared on done proof.
-    expect(load).toContain("payloadJson: schema.writeQueue.payloadJson");
+    // Reconciliation rows come from loadSettingQueueRows (active
+    // rows + latest done proof, payloads read for settingId
+    // proof — the done proof can no longer be crowded out of a
+    // newest-50 window); stale marker cleared on done proof.
+    expect(load).toContain(
+      'loadSettingQueueRows(ctx, "praise-memory-setting")',
+    );
+    expect(ACTIONS).toContain("payloadJson: schema.writeQueue.payloadJson");
     expect(load).toContain("praiseReconciliation(desired, rows, marker)");
     expect(load).toContain("PRAISE_MEMORY_ENQUEUE_FAILED_KEY, \"0\"");
     const enqueue = ACTIONS.slice(

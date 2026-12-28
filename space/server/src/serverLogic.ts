@@ -633,3 +633,308 @@ export function boolSettingReceiptNoteOk(
   if (typeof enabled !== "boolean") return false;
   return note.includes(fileName) && note.includes(`enabled=${enabled}`);
 }
+
+/* ---------------- owner viewer verdict ---------------- */
+
+export interface ViewerLike {
+  isOwner?: unknown;
+  source?: unknown;
+  userId?: unknown;
+  ownerUserId?: unknown;
+}
+
+/**
+ * Owner verdict from the platform viewer. An EXPLICIT boolean
+ * isOwner is authoritative in both directions: isOwner=false must
+ * never fall back to the local userId==ownerUserId heuristic — a
+ * delegate acting on behalf of a connection arrives with the
+ * owner's userId but isOwner=false, and the fallback would hand
+ * that connection full owner access. The heuristic only covers a
+ * legacy runtime that omits the flag entirely.
+ */
+export function isOwnerViewer(viewer: ViewerLike | null | undefined): boolean {
+  if (!viewer) return false;
+  if (typeof viewer.isOwner === "boolean") return viewer.isOwner;
+  return (
+    viewer.source === "local" &&
+    typeof viewer.userId === "string" &&
+    viewer.userId !== "" &&
+    viewer.userId === viewer.ownerUserId
+  );
+}
+
+/* ---------------- whitelist stale-prune guard ---------------- */
+
+export type WhitelistPruneVerdict =
+  | "keep-valid"
+  | "keep-unproven"
+  | "prune-stale";
+
+/**
+ * Whether one whitelist record may be auto-pruned. Pruning is
+ * destructive (the hook JSON export follows), so it requires
+ * PROOF the confirmed line is gone from the real file:
+ * - line still present (full or legacy hash): keep-valid;
+ * - an unlanded write op (pending/flushing/failed save/delete/
+ *   delete-lines) touches the file: the snapshot already shows
+ *   the optimistic edit, but the real file still holds the line
+ *   until the op lands — if it conflicts/fails, the line is back,
+ *   so pruning now would delete a live confirmation: keep;
+ * - file missing from the snapshot: absence is not proof (scope
+ *   removal, collector omission, dropped entry) unless a landed
+ *   (done) delete-file op for the path proves the owner deleted
+ *   it through the space: keep-unproven otherwise;
+ * - file content incomplete (truncated flag, chars beyond the
+ *   carried content, or contentHash mismatch): the line may sit
+ *   in the part not carried in: keep-unproven;
+ * - file present with complete content and the line is gone:
+ *   prune-stale.
+ */
+export function whitelistPruneVerdict(input: {
+  linePresent: boolean;
+  filePresent: boolean;
+  contentComplete: boolean;
+  hasUnlandedWrite: boolean;
+  hasLandedDelete: boolean;
+}): WhitelistPruneVerdict {
+  if (input.linePresent) return "keep-valid";
+  if (input.hasUnlandedWrite) return "keep-unproven";
+  if (!input.filePresent) {
+    return input.hasLandedDelete ? "prune-stale" : "keep-unproven";
+  }
+  if (!input.contentComplete) return "keep-unproven";
+  return "prune-stale";
+}
+
+/** Snapshot content completeness for prune/scan proof: not flagged
+ * truncated, carried content covers the declared char count, and
+ * a declared sha256 contentHash (when the caller computed the
+ * carried content's hash) actually matches. */
+export function snapshotContentComplete(file: {
+  truncated: boolean;
+  chars: number;
+  content: string;
+  contentHash: string;
+  carriedHash?: string;
+}): boolean {
+  if (file.truncated) return false;
+  if (file.chars > file.content.length) return false;
+  if (
+    /^[0-9a-f]{64}$/.test(file.contentHash) &&
+    file.carriedHash !== undefined &&
+    file.carriedHash !== file.contentHash
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/* ---------------- done-row retention (proof preservation) -------- */
+
+/** Setting/sync kinds whose LATEST done row is reconciliation
+ * proof (praise/evidence/inventory desired-state landing,
+ * whitelist already-landed dedupe, mirror/hook state). The
+ * keep-latest-100 done prune must never delete that proof just
+ * because 100 unrelated ops landed after it. */
+export const DONE_PROOF_KINDS = new Set([
+  "praise-memory-setting",
+  "evidence-card-setting",
+  "inventory-scope-setting",
+  "whitelist-sync",
+  "pending-mirror",
+  "hook-toggle",
+]);
+
+/**
+ * Ids of done rows to prune: everything past the newest `keep`
+ * done rows, EXCEPT the newest done row per dedupeKey for
+ * DONE_PROOF_KINDS (rows newest-first, as queried).
+ */
+export function selectDoneRowsToPrune(
+  rowsNewestFirst: ReadonlyArray<{
+    id: number;
+    kind: string;
+    dedupeKey: string;
+  }>,
+  keep = 100,
+): number[] {
+  const protectedIds = new Set<number>();
+  const seenProofKey = new Set<string>();
+  for (const r of rowsNewestFirst) {
+    if (!DONE_PROOF_KINDS.has(r.kind)) continue;
+    if (seenProofKey.has(r.dedupeKey)) continue;
+    seenProofKey.add(r.dedupeKey);
+    protectedIds.add(r.id);
+  }
+  return rowsNewestFirst
+    .slice(keep)
+    .filter((r) => !protectedIds.has(r.id))
+    .map((r) => r.id);
+}
+
+/* ---------------- generic setting reconciliation ----------------- */
+
+export type SettingPendingStatus =
+  | ""
+  | "pending"
+  | "flushing"
+  | "failed"
+  | "enqueue-failed"
+  | "unconfirmed";
+
+export interface SettingQueueRow {
+  status: string;
+  payloadJson: string;
+}
+
+function settingRowPayload(
+  row: SettingQueueRow,
+): { settingId: string; enabled?: boolean } | null {
+  try {
+    const v: unknown = JSON.parse(row.payloadJson);
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      const o = v as Record<string, unknown>;
+      if (typeof o.settingId === "string" && o.settingId) {
+        return {
+          settingId: o.settingId,
+          enabled: typeof o.enabled === "boolean" ? o.enabled : undefined,
+        };
+      }
+    }
+  } catch {
+    // corrupt payload proves nothing
+  }
+  return null;
+}
+
+/**
+ * Desired-state vs write-queue reconciliation shared by the
+ * evidence-card and inventory-scope settings (praise has its own
+ * richer variant). Landed ("") requires proof: a done op carrying
+ * the desired settingId (and matching enabled when the desired
+ * state is boolean), or a never-set desired state (absent =
+ * default, absent file = default). An active op for the desired
+ * settingId reports its state; an active op for another state, a
+ * legacy desired state without settingId, or a missing done proof
+ * is unconfirmed / enqueue-failed — never silently "effective".
+ */
+export function settingReconciliation(
+  desired: {
+    settingId: string | null;
+    present: boolean;
+    enabled?: boolean;
+  },
+  rows: ReadonlyArray<SettingQueueRow>,
+  enqueueFailedMarker: boolean,
+): SettingPendingStatus {
+  const isActive = (r: SettingQueueRow) =>
+    r.status === "pending" || r.status === "flushing" || r.status === "failed";
+  const matchesDesired = (r: SettingQueueRow) => {
+    const payload = settingRowPayload(r);
+    return !!(
+      desired.settingId &&
+      payload &&
+      payload.settingId === desired.settingId &&
+      (desired.enabled === undefined || payload.enabled === desired.enabled)
+    );
+  };
+  const activeDesired = rows.find((r) => isActive(r) && matchesDesired(r));
+  if (activeDesired) return activeDesired.status as SettingPendingStatus;
+  const doneProof = rows.some((r) => r.status === "done" && matchesDesired(r));
+  if (doneProof) return "";
+  if (!desired.present) {
+    // Never set: default governs on both sides. A done op saying
+    // the opposite boolean contradicts that (lost desired state).
+    if (desired.enabled !== undefined) {
+      const latestDone = rows.find((r) => r.status === "done");
+      const payload = latestDone ? settingRowPayload(latestDone) : null;
+      if (payload && payload.enabled !== undefined && payload.enabled !== desired.enabled) {
+        return "unconfirmed";
+      }
+    }
+    return enqueueFailedMarker ? "enqueue-failed" : "";
+  }
+  if (!desired.settingId) {
+    return enqueueFailedMarker ? "enqueue-failed" : "unconfirmed";
+  }
+  return enqueueFailedMarker ? "enqueue-failed" : "unconfirmed";
+}
+
+/* ---------------- pending-push claim ----------------------------- */
+
+/** A claimed push whose claimer never receipts becomes claimable
+ * again after this window (claimer died mid-push). */
+export const PUSH_CLAIM_TTL_MS = 10 * 60_000;
+
+export function pushClaimable(
+  row: { status: string; kind: string; updatedAtMs: number },
+  nowMs: number,
+): boolean {
+  if (row.kind === "update-main-chat") return false;
+  if (row.status === "pending" || row.status === "failed") return true;
+  if (row.status === "claimed") {
+    return nowMs - row.updatedAtMs >= PUSH_CLAIM_TTL_MS;
+  }
+  return false;
+}
+
+/* ---------------- hookDesired clear guard ------------------------ */
+
+/**
+ * A landed hook-toggle receipt may clear the recorded desired
+ * state only when that desired state is still the one that just
+ * landed: if the owner toggled again while the batch was flushing
+ * (newer desired + a queued op behind it), clearing would erase
+ * the newer 待生效 state. `activeToggleOps` counts other
+ * pending/flushing/failed hook-toggle ops for the same hook.
+ */
+export function shouldClearHookDesired(input: {
+  desiredEnabled: boolean | null;
+  landedEnabled: boolean;
+  activeToggleOps: number;
+}): boolean {
+  if (input.desiredEnabled === null) return false;
+  if (input.desiredEnabled !== input.landedEnabled) return false;
+  return input.activeToggleOps === 0;
+}
+
+/* ---------------- update-check state overwrite guard ------------- */
+
+/**
+ * Whether a saveUpdateCheckResult for `runId` may overwrite the
+ * persisted repo-update state: never over a state a NEWER check
+ * (higher runId) already claimed/resulted, so a slow stale check
+ * cannot clobber the fresh verdict.
+ */
+export function updateResultMayOverwrite(
+  stateCheckRunId: number | undefined,
+  runId: number,
+): boolean {
+  return stateCheckRunId === undefined || stateCheckRunId <= runId;
+}
+
+/**
+ * Whether startUpdateCheckWake may stamp status=checking for its
+ * run: not when this run's result already landed (fast check
+ * receipted before the starter persisted "checking"), and not
+ * over a newer check's state.
+ */
+export function updateCheckingMayOverwrite(
+  state: { checkRunId?: number; status: string },
+  runId: number,
+): boolean {
+  if (state.checkRunId !== undefined && state.checkRunId > runId) return false;
+  if (state.checkRunId === runId && state.status !== "checking") return false;
+  return true;
+}
+
+/* ---------------- limit truncation verdict ----------------------- */
+
+/** Capped-list verdict for limit(N+1)-style fetches: callers fetch
+ * one extra row so truncation is reported, never silent. */
+export function cappedList<T>(
+  rows: ReadonlyArray<T>,
+  limit: number,
+): { items: T[]; capped: boolean } {
+  return { items: rows.slice(0, limit), capped: rows.length > limit };
+}

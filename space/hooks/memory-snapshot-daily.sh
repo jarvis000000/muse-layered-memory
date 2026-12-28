@@ -13,6 +13,46 @@ for tool in date jq python3 flock; do
     exit 0
   fi
 done
+# Internal budgets well under the registered script_timeout_secs
+# (600): flock wait 60 + collect 300 + retention 60 + rotation,
+# so a hung step ends as a reported failure, never a silent
+# platform kill. timeout(1) is optional; without it steps run
+# unbounded exactly as before.
+run_limited() {
+  local secs="$1"; shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout -k 5 "$secs" "$@"
+  else
+    "$@"
+  fi
+}
+# Space slug: fresh installs are memory-manager (repo space.json);
+# an existing deployment may carry a different slug (e.g.
+# ji-yi-guan-li) — never rename/recreate it to match. Resolution:
+# $MEMORY_SPACE_SLUG > ts-spaces/memory-manager > the single
+# ts-spaces/*/tools/collect_memory_snapshot.py candidate >
+# memory-manager. Only the fallback tool paths depend on it;
+# ~/workspace/memory-tools stays primary.
+resolve_space_slug() {
+  local slug="${MEMORY_SPACE_SLUG:-}" cand count=0 found=""
+  case "$slug" in
+    ''|*[!A-Za-z0-9_-]*|-*) slug="" ;;
+  esac
+  if [ -n "$slug" ]; then printf '%s' "$slug"; return; fi
+  if [ -d "$HOME/workspace/ts-spaces/memory-manager/tools" ]; then
+    printf 'memory-manager'; return
+  fi
+  for cand in "$HOME"/workspace/ts-spaces/*/tools/collect_memory_snapshot.py; do
+    [ -f "$cand" ] || continue
+    count=$((count + 1)); found="$cand"
+  done
+  if [ "$count" -eq 1 ]; then
+    cand="${found#"$HOME"/workspace/ts-spaces/}"
+    printf '%s' "${cand%%/*}"; return
+  fi
+  printf 'memory-manager'
+}
+SPACE_SLUG="$(resolve_space_slug)"
 
 # Memory snapshot collect + daily maintenance. Pure script, zero AI on
 # success: hourly poll, formal collect EVERY hour so the on-disk
@@ -32,8 +72,12 @@ done
 #      never the newest copy.
 #   3. Rotate memory hook logs to the last 500 lines.
 # Success = silent. Failure = wake main agent at most once per day
-# (collect still retries hourly). Payload carries counts/errors only,
-# never memory content. Dry-run validates everything, writes nothing.
+# (collect still retries hourly). A collect failure never skips due
+# maintenance, and a retention failure never skips log rotation:
+# each step's error is collected and reported together at the end.
+# Payload carries counts/errors only, never memory content.
+# Dry-run validates everything, writes no state/snapshot/logs
+# (rotation is reported as logsWouldRotate, logsRotated stays 0).
 
 TODAY="$(TZ=Asia/Shanghai date +%F)"
 NOW_HM="$(TZ=Asia/Shanghai date +%H%M)"
@@ -56,7 +100,7 @@ fi
 # ts-spaces checkout copies are fallback only, resolved per script so
 # a stale checkout copy never shadows the deployed one.
 MEMORY_TOOLS="$HOME/workspace/memory-tools"
-TS_TOOLS="$HOME/workspace/ts-spaces/memory-manager/tools"
+TS_TOOLS="$HOME/workspace/ts-spaces/$SPACE_SLUG/tools"
 COLLECTOR="$MEMORY_TOOLS/collect_memory_snapshot.py"
 [ -f "$COLLECTOR" ] || COLLECTOR="$TS_TOOLS/collect_memory_snapshot.py"
 RETENTION="$MEMORY_TOOLS/backup_retention.py"
@@ -64,88 +108,101 @@ RETENTION="$MEMORY_TOOLS/backup_retention.py"
 SNAPSHOT="$HOME/workspace/memory-tools/memory-snapshot.json"
 mkdir -p -m 700 "$HOME/workspace/memory-tools"
 
-fail() {
-  local msg="$1"
-  local payload
-  payload="$(jq -cn --arg date "$TODAY" --arg error "$msg" '{date:$date,error:$error}')"
+# Report collected step errors: log always, wake at most once per
+# day, record last-wake only AFTER a successful wake (a failed wake
+# must not swallow the reminder — next hourly retry wakes again).
+# Returns normally; the caller decides the final silent/wake event.
+report_failure() {
+  local msg="$1" payload="$2"
   log "snapshot collect failed" "$payload"
   if [ "$DRY" = "1" ]; then
-    wake "snapshot collect failed" "$payload" || log "daily snapshot wake failed" "$payload" || true
-    exit 0
+    wake "snapshot collect failed" "$payload" \
+      || log "daily snapshot wake failed" "$payload" || true
+    return 0
   fi
-  # Wake at most once per day; hourly retries continue silently.
-  # Record last-wake only AFTER a successful wake (same pattern as
-  # memory-repo-update-check.sh): a failed wake must not swallow
-  # the reminder — the next hourly retry wakes again.
   if [ -f "$LAST_WAKE_FILE" ] && [ "$(cat "$LAST_WAKE_FILE")" = "$TODAY" ]; then
     silent "daily snapshot failed (already woken today, retrying hourly)" "$payload"
-    exit 0
+    return 0
   fi
   if wake "snapshot collect failed" "$payload"; then
-    printf '%s' "$TODAY" > "$LAST_WAKE_FILE"
+    printf '%s' "$TODAY" > "$LAST_WAKE_FILE" \
+      || log "daily snapshot last-wake write failed" "$payload" || true
   else
     log "daily snapshot wake failed (will retry next poll)" "$payload" || true
   fi
-  exit 0
+  return 0
 }
 
 # 1. Collect (to temp, validate, atomic rename).
 # Collect lock: the per-minute pending-push hook (and a manual
 # collect) write the same snapshot file; serialize collect+rename
 # so an older collect never renames over a newer one. Wait (this
-# is the hourly backstop — it must land), but bounded.
+# is the hourly backstop — it must land), but bounded. Any collect
+# error is recorded and maintenance below still runs.
+COLLECT_ERROR=""
+FILES_COUNT=0
+LOCK_HELD=0
 if [ "$DRY" != "1" ]; then
   exec 9>"$HOME/workspace/memory-tools/.collect.lock"
-  if ! flock -w 300 9; then
-    fail "collect lock held >300s, snapshot not collected this poll"
+  if flock -w 60 9; then
+    LOCK_HELD=1
+  else
+    COLLECT_ERROR="collect lock held >60s, snapshot not collected this poll"
+    exec 9>&-
   fi
 fi
-TMP_SNAP="$(mktemp "$HOME/workspace/memory-tools/.memory-snapshot.json.tmp-XXXXXX")"
-TMP_ERR="$(mktemp "$HOME/workspace/memory-tools/.collector-err-XXXXXX")"
-trap 'rm -f "$TMP_SNAP" "$TMP_ERR"' EXIT
-set +e
-python3 "$COLLECTOR" > "$TMP_SNAP" 2> "$TMP_ERR"
-COLLECT_STATUS=$?
-COLLECT_ERR="$(cat "$TMP_ERR")"
-rm -f "$TMP_ERR"
-set -e
-if [ "$COLLECT_STATUS" -ne 0 ]; then
-  fail "collector exit $COLLECT_STATUS: $(printf '%s' "$COLLECT_ERR" | head -c 300)"
+if [ -z "$COLLECT_ERROR" ]; then
+  TMP_SNAP="$(mktemp "$HOME/workspace/memory-tools/.memory-snapshot.json.tmp-XXXXXX")"
+  TMP_ERR="$(mktemp "$HOME/workspace/memory-tools/.collector-err-XXXXXX")"
+  trap 'rm -f "$TMP_SNAP" "$TMP_ERR"' EXIT
+  set +e
+  run_limited 300 python3 "$COLLECTOR" > "$TMP_SNAP" 2> "$TMP_ERR"
+  COLLECT_STATUS=$?
+  COLLECT_ERR="$(cat "$TMP_ERR")"
+  set -e
+  if [ "$COLLECT_STATUS" -ne 0 ]; then
+    COLLECT_ERROR="collector exit $COLLECT_STATUS: $(printf '%s' "$COLLECT_ERR" | head -c 300)"
+  else
+    FILES_COUNT="$(jq -r 'if (.files | type) == "array" and (.memoryChars // 0) > 0 then (.files | length) else -1 end' "$TMP_SNAP" 2>/dev/null || echo -1)"
+    FILES_COUNT="${FILES_COUNT:--1}"
+    case "$FILES_COUNT" in ''|*[!0-9-]*) FILES_COUNT=-1 ;; esac
+    if [ "$FILES_COUNT" -le 0 ]; then
+      COLLECT_ERROR="collector produced empty/invalid snapshot (files=$FILES_COUNT), not overwriting previous snapshot"
+      FILES_COUNT=0
+    elif [ "$DRY" != "1" ]; then
+      chmod 600 "$TMP_SNAP"
+      mv "$TMP_SNAP" "$SNAPSHOT"
+      chmod 600 "$SNAPSHOT"
+    fi
+  fi
+  rm -f "$TMP_SNAP" "$TMP_ERR"
+  trap - EXIT
 fi
-FILES_COUNT="$(jq -r 'if (.files | type) == "array" and (.memoryChars // 0) > 0 then (.files | length) else -1 end' "$TMP_SNAP" 2>/dev/null || echo -1)"
-FILES_COUNT="${FILES_COUNT:--1}"
-case "$FILES_COUNT" in ''|*[!0-9-]*) FILES_COUNT=-1 ;; esac
-if [ "$FILES_COUNT" -le 0 ]; then
-  fail "collector produced empty/invalid snapshot (files=$FILES_COUNT), not overwriting previous snapshot"
-fi
-if [ "$DRY" != "1" ]; then
-  chmod 600 "$TMP_SNAP"
-  mv "$TMP_SNAP" "$SNAPSHOT"
-  chmod 600 "$SNAPSHOT"
-fi
-rm -f "$TMP_SNAP" "$TMP_ERR"
-[ "$DRY" != "1" ] && exec 9>&-
+[ "$LOCK_HELD" = "1" ] && exec 9>&-
 
 BACKUPS_DELETED=0
 BACKUPS_WOULD_DELETE=0
 RETENTION_ENABLED=false
 RETENTION_DRY=true
 LOGS_ROTATED=0
+LOGS_WOULD_ROTATE=0
+MAINT_ERROR=""
 if [ "$MAINTENANCE" = "1" ]; then
 # 2. Backup retention (opt-in; default report-only. When enabled:
 #    keep newest 5 per source, >30 days deleted,
-#    newest copy never deleted).
+#    newest copy never deleted). Failure is recorded, not fatal:
+#    log rotation below still runs.
 set +e
 if [ "$DRY" = "1" ]; then
-  RETENTION_OUT="$(python3 "$RETENTION" --dry-run 2>&1)"
+  RETENTION_OUT="$(run_limited 60 python3 "$RETENTION" --dry-run 2>&1)"
 else
-  RETENTION_OUT="$(python3 "$RETENTION" 2>&1)"
+  RETENTION_OUT="$(run_limited 60 python3 "$RETENTION" 2>&1)"
 fi
 RETENTION_STATUS=$?
 set -e
 if [ "$RETENTION_STATUS" -ne 0 ]; then
-  fail "backup retention exit $RETENTION_STATUS: $(printf '%s' "$RETENTION_OUT" | head -c 300)"
-fi
+  MAINT_ERROR="backup retention exit $RETENTION_STATUS: $(printf '%s' "$RETENTION_OUT" | head -c 300)"
+else
 # Retention output contract: {"deleted":N,"enabled":bool,"dryRun":bool}.
 # When disabled (opt-in default) or dry-running, "deleted" is the
 # WOULD-delete count and nothing was removed — report it as
@@ -161,29 +218,58 @@ else
   BACKUPS_DELETED=0
   BACKUPS_WOULD_DELETE="$RETENTION_COUNT"
 fi
+fi
 
-# 3. Rotate memory hook logs: keep last 500 lines each.
+# 3. Rotate memory hook logs: keep last 500 lines each. Per-log
+# isolation: a missing logs dir, a symlinked log (never followed
+# or replaced through), or one log's tail/mv failure neither
+# blocks the other logs nor turns a good collect into a failure;
+# failures are collected into MAINT_ERROR. Dry-run only counts
+# logsWouldRotate.
 for log_id in side-chat-memory-daily-cleanup memory-architecture-audit memory-pending-push-watch memory-snapshot-daily memory-repo-update-check; do
   LOG_FILE="$HOME/hooks/logs/$log_id.jsonl"
   [ -f "$LOG_FILE" ] || continue
-  LINES="$(wc -l < "$LOG_FILE" | tr -d ' ')"
-  if [ "$LINES" -gt 500 ]; then
-    LOGS_ROTATED=$((LOGS_ROTATED + 1))
-    if [ "$DRY" != "1" ]; then
-      TMP_LOG="$(mktemp "$HOME/hooks/logs/.rotate-XXXXXX")"
-      if tail -n 500 "$LOG_FILE" > "$TMP_LOG"; then
-        # Preserve the log's original permission bits across rotation
-        # (mktemp creates 600; do not silently tighten/loosen).
-        chmod "$(stat -c %a "$LOG_FILE" 2>/dev/null || echo 600)" "$TMP_LOG" 2>/dev/null || true
-        mv "$TMP_LOG" "$LOG_FILE"
-      else
-        rm -f "$TMP_LOG"
-      fi
+  if [ -L "$LOG_FILE" ]; then
+    MAINT_ERROR="${MAINT_ERROR:+$MAINT_ERROR; }log rotation skipped symlinked $log_id.jsonl"
+    continue
+  fi
+  LINES="$(wc -l < "$LOG_FILE" 2>/dev/null | tr -d ' ' || echo 0)"
+  case "$LINES" in ''|*[!0-9]*) LINES=0 ;; esac
+  [ "$LINES" -gt 500 ] || continue
+  if [ "$DRY" = "1" ]; then
+    LOGS_WOULD_ROTATE=$((LOGS_WOULD_ROTATE + 1))
+    continue
+  fi
+  TMP_LOG="$(mktemp "$HOME/hooks/logs/.rotate-XXXXXX" 2>/dev/null || echo "")"
+  if [ -z "$TMP_LOG" ]; then
+    MAINT_ERROR="${MAINT_ERROR:+$MAINT_ERROR; }log rotation mktemp failed for $log_id.jsonl"
+    continue
+  fi
+  if run_limited 20 tail -n 500 "$LOG_FILE" > "$TMP_LOG"; then
+    # Preserve the log's original permission bits across rotation
+    # (mktemp creates 600; do not silently tighten/loosen).
+    chmod "$(stat -c %a "$LOG_FILE" 2>/dev/null || echo 600)" "$TMP_LOG" 2>/dev/null || true
+    if mv "$TMP_LOG" "$LOG_FILE"; then
+      LOGS_ROTATED=$((LOGS_ROTATED + 1))
+    else
+      rm -f "$TMP_LOG"
+      MAINT_ERROR="${MAINT_ERROR:+$MAINT_ERROR; }log rotation rename failed for $log_id.jsonl"
     fi
+  else
+    rm -f "$TMP_LOG"
+    MAINT_ERROR="${MAINT_ERROR:+$MAINT_ERROR; }log rotation tail failed for $log_id.jsonl"
   fi
 done
 
 fi
+# Maintenance counts as done only when it actually completed; a
+# maintenance error retries next poll (rotation/retention are
+# idempotent), even if the collect itself succeeded.
+if [ "$DRY" != "1" ] && [ "$MAINTENANCE" = "1" ] && [ -z "$MAINT_ERROR" ]; then
+  printf '%s' "$TODAY" > "$LAST_RUN_FILE"
+fi
+ERROR_ALL="$COLLECT_ERROR"
+[ -n "$MAINT_ERROR" ] && ERROR_ALL="${ERROR_ALL:+$ERROR_ALL; }$MAINT_ERROR"
 PAYLOAD="$(jq -cn --arg date "$TODAY" --argjson files "$FILES_COUNT" \
   --argjson maintenance "$([ "$MAINTENANCE" = "1" ] && echo true || echo false)" \
   --argjson backupsDeleted "$BACKUPS_DELETED" \
@@ -191,12 +277,16 @@ PAYLOAD="$(jq -cn --arg date "$TODAY" --argjson files "$FILES_COUNT" \
   --argjson retentionEnabled "$RETENTION_ENABLED" \
   --argjson retentionDryRun "$RETENTION_DRY" \
   --argjson logsRotated "$LOGS_ROTATED" \
+  --argjson logsWouldRotate "$LOGS_WOULD_ROTATE" \
+  --arg error "$ERROR_ALL" \
   '{date:$date,files:$files,maintenance:$maintenance,backupsDeleted:$backupsDeleted,
     backupsWouldDelete:$backupsWouldDelete,
     retentionEnabled:$retentionEnabled,retentionDryRun:$retentionDryRun,
-    logsRotated:$logsRotated}')"
-log "snapshot collected" "$PAYLOAD"
-if [ "$DRY" != "1" ] && [ "$MAINTENANCE" = "1" ]; then
-  printf '%s' "$TODAY" > "$LAST_RUN_FILE"
+    logsRotated:$logsRotated,logsWouldRotate:$logsWouldRotate}
+   + (if $error == "" then {} else {error:$error} end)')"
+if [ -n "$ERROR_ALL" ]; then
+  report_failure "$ERROR_ALL" "$PAYLOAD"
+  exit 0
 fi
+log "snapshot collected" "$PAYLOAD"
 silent "snapshot collected" "$PAYLOAD"

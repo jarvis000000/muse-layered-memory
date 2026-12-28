@@ -827,7 +827,7 @@ class RestrictionHashMirrorTest(unittest.TestCase):
     def setUpClass(cls):
         hook = (REPO / "space/hooks/side-chat-memory-daily-cleanup.sh") \
             .read_text(encoding="utf8")
-        py = re.search(r"<<'PY'\n(.*?)\nPY\n", hook, re.S).group(1)
+        py = re.search(r"<<'(PYEOF|PY)'\n(.*?)\n\1\n", hook, re.S).group(2)
         cls.ns = {"__name__": "hook_extract"}
         exec(py, cls.ns)  # noqa: S102 - our own hook source
 
@@ -919,7 +919,7 @@ class PermissionFallbackContractTest(unittest.TestCase):
             home = Path(tmp)
             (home / "TOOLS.md").write_text("old\n")
             applier = apply_queue.Applier(home, False)
-            def denied(abs_path, data):
+            def denied(abs_path, data, **kwargs):
                 raise apply_queue.permission_op_error(
                     "写入 ~/TOOLS.md",
                     PermissionError(1, "Operation not permitted"))
@@ -1048,7 +1048,8 @@ class SettingOpsContractTest(unittest.TestCase):
             data = json.loads((self.home / "workspace/memory-tools"
                                / "evidence-card.json").read_text())
             self.assertEqual(set(data),
-                             {"version", "enabled", "updatedAt"})
+                             {"version", "enabled", "updatedAt",
+                              "settingId", "setAt"})
             self.assertEqual(data["version"], 1)
             self.assertIs(data["enabled"], enabled)
             self.assertTrue(data["updatedAt"].endswith("Z"))
@@ -1089,7 +1090,8 @@ class SettingOpsContractTest(unittest.TestCase):
             data = json.loads((self.home / "workspace/memory-tools"
                                / "praise-memory.json").read_text())
             self.assertEqual(set(data),
-                             {"version", "enabled", "updatedAt"})
+                             {"version", "enabled", "updatedAt",
+                              "settingId", "setAt"})
             self.assertEqual(data["version"], 1)
             self.assertIs(data["enabled"], enabled)
             self.assertTrue(data["updatedAt"].endswith("Z"))
@@ -1140,7 +1142,8 @@ class SettingOpsContractTest(unittest.TestCase):
         data = self.read_scope()
         self.assertEqual(
             set(data), {"version", "entries", "added", "removed",
-                        "removedDefaults", "updatedAt"})
+                        "removedDefaults", "updatedAt",
+                        "settingId", "setAt"})
         self.assertEqual(data["version"], 1)
         self.assertEqual(len(data["entries"]), 68)
         self.assertEqual(data["added"], ["notes/extra.md", "projects"])
@@ -1243,7 +1246,8 @@ class SettingOpsContractTest(unittest.TestCase):
         data = self.read_scope()
         self.assertEqual(
             set(data), {"version", "entries", "added", "removed",
-                        "removedDefaults", "updatedAt"})
+                        "removedDefaults", "updatedAt",
+                        "settingId", "setAt"})
         self.assertEqual(data["version"], 1)
         self.assertEqual(data["entries"], op["payloadJson"]["entries"])
         # added/removed are string arrays for the collector; removed
@@ -1550,16 +1554,22 @@ class SettingOpsContractTest(unittest.TestCase):
                                     "removedDefaults": []})):
             scope_file.write_text(content)
             paths = self.collected_paths()
-            self.assertIn("~/memory/topics/keep.md", paths, content)
+            # Fail closed: corrupt scope must not silently widen
+            # back to the static inventory the owner may have
+            # narrowed — only MEMORY.md is collected.
+            self.assertEqual(paths, {"~/MEMORY.md"}, content)
             self.assertEqual(collector.LAST_SCOPE["source"],
                              "fallback-invalid", content)
             self.assertTrue(collector.LAST_SCOPE["error"], content)
-            # Apply side falls back identically.
+            # Apply side fails closed identically: only MEMORY.md
+            # stays queue-writable until the scope is repaired.
             self.assertEqual(
                 apply_queue.load_inventory_scope(self.home)["source"],
                 "fallback-invalid", content)
-            self.assertTrue(apply_queue.is_writable_rel(
+            self.assertFalse(apply_queue.is_writable_rel(
                 "memory/topics/keep.md", self.home))
+            self.assertTrue(apply_queue.is_writable_rel(
+                "MEMORY.md", self.home))
 
     def test_audit_warns_on_invalid_scope_and_evidence(self):
         audit = load("memory_audit", REPO / "tools" / "memory_audit.py")

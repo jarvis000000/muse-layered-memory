@@ -172,6 +172,7 @@ Home override for tests: --home or $MEMORY_TOOLS_HOME (default ~).
 Timestamps stored are UTC ISO8601 with Z.
 """
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -180,8 +181,9 @@ import secrets
 import stat
 import subprocess
 import sys
+import time
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 BACKUP_DIR_REL = "workspace/memory-tools/backups"
@@ -553,6 +555,7 @@ SCOPE_FILE_EXTS = {
     ".pem", ".key",
 }
 SCOPE_MAX_ENTRIES = 200
+SCOPE_FILE_MAX_BYTES = 1024 * 1024
 
 # Default inventory scope, mirroring DEFAULT_INVENTORY_SCOPE in
 # space/server/src/pathPolicy.ts entry for entry (id/path/kind/
@@ -835,6 +838,38 @@ def _scope_file_lists(raw):
         raise OpError(
             "inventory-scope.json 需要 removed 数组"
             "（或 removedDefaults 数组）")
+    # Metadata blocks, when present, must be well-formed too
+    # (mirror of the collector): garbage entries/removedDefaults
+    # make the whole file corrupt -> fail closed, never a
+    # partial scope.
+    if "removedDefaults" in raw:
+        ids = raw.get("removedDefaults")
+        if not isinstance(ids, list) or len(ids) > SCOPE_MAX_ENTRIES \
+                or not all(isinstance(e, str) and e and len(e) <= 300
+                           for e in ids):
+            raise OpError(
+                "inventory-scope.json removedDefaults 须为 id 字符串数组")
+    if "entries" in raw:
+        entries = raw.get("entries")
+        if not isinstance(entries, list) \
+                or len(entries) > SCOPE_MAX_EFFECTIVE_ENTRIES:
+            raise OpError("inventory-scope.json entries 须为数组")
+        for e in entries:
+            if not isinstance(e, dict) \
+                    or not isinstance(e.get("path"), str) \
+                    or len(e.get("path", "")) > 300 \
+                    or e.get("kind") not in ("file", "dir", "pattern") \
+                    or e.get("source") not in ("default", "custom") \
+                    or not isinstance(e.get("label"), str) \
+                    or len(e.get("label", "")) > 100 \
+                    or not isinstance(e.get("readonly"), bool) \
+                    or is_secret_rel(e["path"].removeprefix("~/")):
+                raise OpError(
+                    "inventory-scope.json entries 条目不合法")
+    for key in ("settingId", "setAt", "updatedAt"):
+        if key in raw and (not isinstance(raw[key], str)
+                           or len(raw[key]) > 200):
+            raise OpError(f"inventory-scope.json {key} 不合法")
     return added, removed
 
 
@@ -973,16 +1008,35 @@ def _drop_secret_scope_entries(added_raw, removed_raw):
 
 
 def load_inventory_scope(home: Path):
-    """Read the scope file; missing/corrupt/invalid -> static default.
+    """Read the scope file; missing -> static default, corrupt/
+    invalid/symlink/oversize -> FAIL CLOSED (fallback-invalid:
+    is_writable_rel then admits only MEMORY.md, mirroring the
+    collector; never a silent widening back to the static
+    inventory the owner may have narrowed).
 
     Returns {"source": "default"|"inventory-scope.json"|
-    "fallback-invalid", "added": [...], "removed": [...], "error": str}
-    — same shape the collector stamps into snapshot metadata."""
+    "fallback-invalid", "added": [...], "removed": [...],
+    "error": str} — same shape the collector stamps into
+    snapshot metadata."""
     path = home / SCOPE_REL
-    if not path.is_file():
+    try:
+        lst = path.lstat()
+    except FileNotFoundError:
         return {"source": "default", "added": [], "removed": [],
                 "error": ""}
+    except OSError as e:
+        return {"source": "fallback-invalid", "added": [],
+                "removed": [], "error": str(e)}
     try:
+        if not stat.S_ISREG(lst.st_mode) \
+                or lst.st_size > SCOPE_FILE_MAX_BYTES:
+            raise OpError(
+                "inventory-scope.json 不是普通文件或超过大小上限"
+                f"（{SCOPE_FILE_MAX_BYTES} 字节，符号链接/FIFO/目录拒绝）")
+        if Path(os.path.realpath(path.parent)) != \
+                Path(os.path.realpath(home)) / Path(SCOPE_REL).parent:
+            raise OpError(
+                "inventory-scope.json 父目录经符号链接指向别处，拒绝")
         raw = json.loads(path.read_text(encoding="utf8"))
         if not isinstance(raw, dict) or raw.get("version") != 1 \
                 or isinstance(raw.get("version"), bool):
@@ -991,8 +1045,8 @@ def load_inventory_scope(home: Path):
             *_scope_file_lists(raw))
         added, removed = validate_scope_entries(added_raw, removed_raw)
     except (OSError, ValueError, OpError) as e:
-        return {"source": "fallback-invalid", "added": [], "removed": [],
-                "error": str(e)}
+        return {"source": "fallback-invalid", "added": [],
+                "removed": [], "error": str(e)}
     error = ("dropped secret scope entries (never inventoried): "
              + ", ".join(dropped)) if dropped else ""
     return {"source": "inventory-scope.json", "added": added,
@@ -1010,6 +1064,12 @@ def is_writable_rel(rel: str, home: Path) -> bool:
     if is_secret_rel(rel) or is_script_rel(rel):
         return False
     scope = load_inventory_scope(home)
+    if scope.get("source") == "fallback-invalid":
+        # Fail closed (mirror collector): corrupt scope file ->
+        # only MEMORY.md stays queue-writable until repaired via
+        # the inventory-scope-setting op (which does not consult
+        # writability, so recovery is never wedged).
+        return rel == "MEMORY.md"
     if rel != "MEMORY.md" and scope_matches(rel, scope["removed"]):
         return False
     if rel in MANAGED_ROOT or rel in EXTRA_EXACT:
@@ -1066,7 +1126,73 @@ def ensure_private_dir(path: Path):
             directory.mkdir(mode=0o700)
         except FileExistsError:
             continue  # raced creation: not ours to chmod
-        os.chmod(directory, 0o700)
+        # chmod only what we just created and only if it is still
+        # a real directory (not a symlink swapped in under us).
+        try:
+            lst = directory.lstat()
+        except OSError:
+            continue
+        if stat.S_ISDIR(lst.st_mode):
+            os.chmod(directory, 0o700)
+
+
+
+def parse_iso8601(value):
+    """ISO8601 string -> aware datetime (naive = UTC), else None."""
+    if not isinstance(value, str) or not value.strip() \
+            or len(value) > 64:
+        return None
+    try:
+        parsed = datetime.fromisoformat(
+            value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def effective_set_at(set_at_dt, now=None):
+    """Fencing timestamp for a setting op, clamped against
+    future poisoning: a setAt far in the future (clock skew or a
+    forged payload) must not fence out every later legitimate
+    setting forever, so the stored/compare value is capped at
+    now + 5 minutes of skew allowance."""
+    now = now or datetime.now(timezone.utc)
+    cap = now + timedelta(minutes=5)
+    return min(set_at_dt, cap)
+
+
+def read_state_json(path: Path, max_bytes=1024 * 1024):
+    """Existing state-file JSON dict, or None when absent/
+    unreadable/non-object/oversize/symlink. Used for fencing
+    comparisons only — a corrupt existing file never blocks a
+    fresh setting write (the write repairs it)."""
+    try:
+        lst = path.lstat()
+        if not stat.S_ISREG(lst.st_mode) or lst.st_size > max_bytes:
+            return None
+        data = json.loads(path.read_text(encoding="utf8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def stored_set_at(state):
+    """Fencing stamp of an existing state file: its setAt field
+    (written by fenced applies). Legacy files without setAt have
+    no fencing stamp — their updatedAt is an apply time, not a
+    set time, and comparing against it would block legitimate
+    newer settings. A stored stamp far in the future is poison
+    and is ignored so it cannot fence forever."""
+    if not state:
+        return None
+    parsed = parse_iso8601(state.get("setAt"))
+    if parsed is None:
+        return None
+    if parsed > datetime.now(timezone.utc) + timedelta(days=1):
+        return None
+    return parsed
 
 
 class Applier:
@@ -1098,18 +1224,37 @@ class Applier:
             raise OpError(f"路径越出 home，拒绝：~/{rel}")
         return rel, abs_path
 
-    def atomic_write(self, abs_path: Path, data: bytes):
+    def atomic_write(self, abs_path: Path, data: bytes,
+                     expected_hash=None, create_only=False):
+        """Tmp-in-same-dir -> fsync -> rename/link -> dir fsync.
+
+        Permission bits: the original mode is preserved EXCEPT
+        setuid/setgid/sticky and group/other write are never
+        carried over (a 777/setuid memory file must not stay
+        777/setuid after a queue edit; 777 -> 755, 666 -> 644);
+        new files are 600.
+
+        expected_hash / create_only narrow the baseHash race as
+        far as POSIX allows under the global apply lock: the
+        target is re-hashed immediately before the rename and a
+        mismatch aborts as conflict instead of clobbering a
+        concurrent (non-lock-holding) edit; create_only uses
+        link(2), which atomically fails if the target appeared.
+        A true compare-and-swap rename does not exist in POSIX,
+        so a writer racing inside the final check->rename window
+        can still be overwritten — the global lock makes every
+        queue writer serialize, which is the channel this guards.
+        """
         ensure_private_dir(abs_path.parent)
         # Re-check parent containment after mkdir (symlink swap guard).
         if Path(os.path.realpath(abs_path.parent)) != self.home_real / abs_path.parent.relative_to(self.home) \
                 and abs_path.parent != self.home:
             raise OpError("目标目录经符号链接指向别处，拒绝写入")
+        if abs_path.is_symlink():
+            raise OpError("目标是符号链接，拒绝写入")
         tmp = abs_path.parent / f".{abs_path.name}.tmp-{os.getpid()}-{secrets.token_hex(6)}"
-        # Preserve the original permission bits across the rename (a
-        # 600 memory file must not come back 644 under a loose umask);
-        # a brand-new file starts owner-only (600).
         try:
-            mode = abs_path.stat().st_mode & 0o7777
+            mode = abs_path.lstat().st_mode & 0o755
         except OSError:
             mode = 0o600
         try:
@@ -1119,7 +1264,26 @@ class Applier:
                 f.flush()
                 os.fsync(f.fileno())
             os.chmod(tmp, mode)
-            os.rename(tmp, abs_path)
+            if expected_hash is not None:
+                try:
+                    current_hash = sha256_hex(abs_path.read_bytes())
+                except OSError:
+                    current_hash = ""
+                if current_hash != expected_hash:
+                    raise OpError(
+                        "冲突：写入前复核发现文件已被其他修改"
+                        "（当前 hash 与 baseHash 不符），未覆盖",
+                        code="conflict")
+            if create_only:
+                try:
+                    os.link(tmp, abs_path)
+                except FileExistsError:
+                    raise OpError(
+                        "冲突：目标文件已存在（新建竞态），未覆盖",
+                        code="conflict")
+                tmp.unlink()
+            else:
+                os.rename(tmp, abs_path)
             dir_fd = os.open(abs_path.parent, os.O_RDONLY)
             try:
                 os.fsync(dir_fd)
@@ -1134,44 +1298,80 @@ class Applier:
                 pass
 
     def backup(self, rel: str, original: bytes, kind: str) -> str:
-        """Write a backup; raise OpError on any failure (abort the op)."""
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
-        name = f"{rel.replace('/', '__')}.{stamp}.{kind}.bak"
-        if not is_backup_name(name):
-            raise OpError(f"生成的备份名不合法：{name}")
+        """Write a backup; raise OpError on any failure (abort the op).
+
+        create_only + retry on name collision: two backups in the
+        same microsecond (or a planted file with the generated
+        name) must never silently overwrite an earlier backup."""
         backup_dir = self.home / BACKUP_DIR_REL
-        try:
-            ensure_private_dir(backup_dir)
-            if Path(os.path.realpath(backup_dir)) != self.home_real / BACKUP_DIR_REL:
-                raise OpError("备份目录经符号链接指向别处，中止")
-            self.atomic_write(backup_dir / name, original)
-            back = (backup_dir / name).read_bytes()
-        except OpError:
-            raise
-        except OSError as e:
-            raise OpError(f"备份失败，已中止（原文件未动）：{e}")
-        if sha256_hex(back) != sha256_hex(original):
-            raise OpError("备份回读校验不一致，已中止（原文件未动）")
-        self.batch_backups.add(name)
-        return name
+        last_error = None
+        for attempt in range(10):
+            stamp = datetime.now(timezone.utc).strftime(
+                "%Y%m%d-%H%M%S-%f")
+            if attempt:
+                # Frozen/coarse clock: vary the stamp so retries
+                # can actually land on a fresh name.
+                stamp = f"{stamp}-{attempt}"
+            name = f"{rel.replace('/', '__')}.{stamp}.{kind}.bak"
+            if not is_backup_name(name):
+                raise OpError(f"生成的备份名不合法：{name}")
+            try:
+                ensure_private_dir(backup_dir)
+                if backup_dir.is_symlink() or Path(
+                        os.path.realpath(backup_dir)) != \
+                        self.home_real / BACKUP_DIR_REL:
+                    raise OpError("备份目录经符号链接指向别处，中止")
+                self.atomic_write(backup_dir / name, original,
+                                  create_only=True)
+                back = (backup_dir / name).read_bytes()
+            except OpError as e:
+                if e.code == "conflict":
+                    last_error = e
+                    continue
+                raise
+            except OSError as e:
+                raise OpError(f"备份失败，已中止（原文件未动）：{e}")
+            if sha256_hex(back) != sha256_hex(original):
+                raise OpError("备份回读校验不一致，已中止（原文件未动）")
+            self.batch_backups.add(name)
+            return name
+        raise OpError(f"备份名反复冲突，已中止（原文件未动）：{last_error}")
 
     # ---------- ops ----------
     def op_whitelist_sync(self, p):
         entries_in = p.get("entries")
         if entries_in is None and isinstance(p.get("hashes"), list):
             entries_in = [{"hash": h} for h in p["hashes"]]
-        if not isinstance(entries_in, list):
-            raise OpError("whitelist-sync 需要 entries 数组")
+        if not isinstance(entries_in, list) or len(entries_in) > 2000:
+            raise OpError("whitelist-sync 需要 entries 数组（上限 2000）")
+        # Payload count/hashes, when present, must agree with
+        # entries (a mismatched payload is corrupt, not a sync).
+        if "count" in p and p.get("count") != len(entries_in):
+            raise OpError("whitelist-sync count 与 entries 条数不一致")
         entries = []
+        seen_hashes = set()
         for e in entries_in:
-            if not isinstance(e, dict) or not isinstance(e.get("hash"), str) or not e["hash"]:
-                raise OpError("whitelist 条目缺少 hash")
-            entries.append({
-                "hash": e["hash"],
-                "path": e.get("path", "") if isinstance(e.get("path", ""), str) else "",
-                "line": e.get("line", 0) if isinstance(e.get("line", 0), int) else 0,
-                "snippet": e.get("snippet", "") if isinstance(e.get("snippet", ""), str) else "",
-            })
+            if not isinstance(e, dict) \
+                    or not isinstance(e.get("hash"), str) \
+                    or not e["hash"] or len(e["hash"]) > 200:
+                raise OpError("whitelist 条目缺少合法 hash")
+            if e["hash"] in seen_hashes:
+                raise OpError(f"whitelist 条目 hash 重复：{e['hash']}")
+            seen_hashes.add(e["hash"])
+            path = e.get("path", "")
+            line = e.get("line", 0)
+            snippet = e.get("snippet", "")
+            if not isinstance(path, str) or len(path) > 300 \
+                    or isinstance(line, bool) \
+                    or not isinstance(line, int) or line < 0 \
+                    or not isinstance(snippet, str) \
+                    or len(snippet) > 100_000:
+                raise OpError("whitelist 条目 path/line/snippet 不合法")
+            entries.append({"hash": e["hash"], "path": path,
+                            "line": line, "snippet": snippet})
+        if "hashes" in p and p.get("hashes") != \
+                [e["hash"] for e in entries]:
+            raise OpError("whitelist-sync hashes 与 entries 不一致")
         payload = {
             "version": 1,
             "source": "memory-manager restriction whitelist (user-confirmed in UI)",
@@ -1180,6 +1380,8 @@ class Applier:
             "entries": entries,
             "updatedAt": utc_now_iso(),
         }
+        if isinstance(p.get("settingId"), str) and p["settingId"]:
+            payload["settingId"] = p["settingId"][:200]
         target = self.home / "workspace/memory-tools/restriction-whitelist.json"
         # Anti-wipe guard: an empty/stale space DB once exported count=0
         # over 78 user-confirmed entries. Refuse a sudden drop (old>0 and
@@ -1191,7 +1393,8 @@ class Applier:
         # the old file stays untouched so the owner can recover instead
         # of silently losing the whitelist. Only the JSON boolean true
         # counts — a truthy string/number is not the marker.
-        old_bytes = target.read_bytes() if target.is_file() else None
+        old_bytes = target.read_bytes() \
+            if target.is_file() and not target.is_symlink() else None
         old_count = 0
         if old_bytes:
             try:
@@ -1223,7 +1426,13 @@ class Applier:
                 "workspace/memory-tools/restriction-whitelist.json",
                 old_bytes, "pre-edit")
             backup_note = f"（旧白名单备份 backups/{backup_name}）"
-        self.atomic_write(target, (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode())
+        self.atomic_write(
+            target,
+            (json.dumps(payload, ensure_ascii=False, indent=2)
+             + "\n").encode(),
+            expected_hash=sha256_hex(old_bytes)
+            if old_bytes is not None else None,
+            create_only=old_bytes is None)
         back = json.loads(target.read_text(encoding="utf8"))
         if back.get("count") != len(entries) or back.get("hashes") != payload["hashes"] \
                 or len(back.get("entries", [])) != len(entries):
@@ -1233,20 +1442,69 @@ class Applier:
                 f"{backup_note}")
 
     def op_pending_mirror(self, p):
-        ids = p.get("ids", [])
-        if not isinstance(ids, list) or not all(isinstance(i, int) and not isinstance(i, bool) for i in ids):
-            raise OpError("pending-mirror 需要整数 ids 数组")
-        count = p.get("count", len(ids))
-        if not isinstance(count, int) or isinstance(count, bool) or count < 0:
-            raise OpError("pending-mirror count 不合法")
-        if ids:
-            count = len(ids)
-        payload = {"count": count, "ids": ids, "updatedAt": utc_now_iso()}
+        # Strict mirror validation: count and ids must both be
+        # present and agree exactly. The previous leniency
+        # (ids non-empty silently overrides count; missing ids
+        # defaults to []) let a corrupt payload write a mirror
+        # the hook then trusted (count>0 with no ids wakes
+        # forever; count=0 with ids silences real pushes).
+        if "ids" not in p or "count" not in p:
+            raise OpError("pending-mirror 需要 count 与 ids 两字段")
+        ids = p.get("ids")
+        if not isinstance(ids, list) or len(ids) > 10000 or not all(
+                isinstance(i, int) and not isinstance(i, bool)
+                and i > 0 for i in ids):
+            raise OpError("pending-mirror 需要正整数 ids 数组")
+        if len(set(ids)) != len(ids):
+            raise OpError("pending-mirror ids 有重复")
+        count = p.get("count")
+        if not isinstance(count, int) or isinstance(count, bool) \
+                or count != len(ids):
+            raise OpError(
+                f"pending-mirror count 与 ids 条数不一致"
+                f"（count={count!r}，ids={len(ids)}）")
+        # Optional payload timestamp (updatedAt/setAt): when the
+        # sender provides one it must be a sane, non-future
+        # instant and acts as a fencing stamp against the
+        # existing mirror; a future stamp is rejected outright
+        # rather than written (it would make the mirror look
+        # fresh forever and fence out real updates).
+        stamp_raw = p.get("updatedAt", p.get("setAt"))
+        stamp_dt = None
+        if stamp_raw is not None:
+            stamp_dt = parse_iso8601(stamp_raw)
+            if stamp_dt is None:
+                raise OpError("pending-mirror 时间戳不是合法 ISO8601")
+            if stamp_dt > datetime.now(timezone.utc) \
+                    + timedelta(minutes=5):
+                raise OpError("pending-mirror 时间戳在未来，拒绝写入")
+        target = self.home / "workspace/memory-tools/pending-push.json"
+        existing = read_state_json(target)
+        if stamp_dt is not None and existing:
+            existing_dt = parse_iso8601(existing.get("updatedAt"))
+            if existing_dt is not None and existing_dt > stamp_dt \
+                    and existing_dt <= datetime.now(timezone.utc) \
+                    + timedelta(days=1):
+                # Late old batch: keep the newer mirror. Note
+                # still carries count/ids of THIS payload for the
+                # server receipt cross-check, marked superseded.
+                return (f"待推送镜像已过期跳过 pending-push.json "
+                        f"count={count} ids={len(ids)}"
+                        "（已有更新镜像，不回滚，no-op）")
+        payload = {"count": count, "ids": ids,
+                   "updatedAt": utc_now_iso()}
         if self.dry_run:
             return (f"dry-run：将写 pending-push.json count={count} "
                     f"ids={len(ids)}（no-op，未写入）")
-        target = self.home / "workspace/memory-tools/pending-push.json"
-        self.atomic_write(target, (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode())
+        old_bytes = target.read_bytes() \
+            if target.is_file() and not target.is_symlink() else None
+        self.atomic_write(
+            target,
+            (json.dumps(payload, ensure_ascii=False, indent=2)
+             + "\n").encode(),
+            expected_hash=sha256_hex(old_bytes)
+            if old_bytes is not None else None,
+            create_only=old_bytes is None)
         back = json.loads(target.read_text(encoding="utf8"))
         if back.get("count") != count or back.get("ids") != ids:
             raise OpError("待推送镜像回读验证不一致")
@@ -1260,36 +1518,54 @@ class Applier:
 
         version must be the int 1 (bool True == 1 in Python, so a plain
         == check would wrongly accept it); settingId/setAt make every
-        payload unique so toggle A->B->A is never deduped away."""
+        payload unique so toggle A->B->A is never deduped away.
+        Returns (setting_id, effective_set_at_dt): the fencing
+        stamp, future-clamped (see effective_set_at)."""
         version = p.get("version")
         if not isinstance(version, int) or isinstance(version, bool) \
                 or version != 1:
             raise OpError(f"{kind} 需要 version=1")
         setting_id = p.get("settingId")
-        if not isinstance(setting_id, str) or not setting_id.strip():
+        if not isinstance(setting_id, str) or not setting_id.strip() \
+                or len(setting_id) > 200:
             raise OpError(f"{kind} 需要非空字符串 settingId")
-        set_at = p.get("setAt")
-        if not isinstance(set_at, str) or not set_at.strip():
-            raise OpError(f"{kind} 需要 ISO8601 字符串 setAt")
-        try:
-            datetime.fromisoformat(set_at.replace("Z", "+00:00"))
-        except ValueError:
-            raise OpError(f"{kind} setAt 不是合法 ISO8601：{set_at!r}")
+        set_at_dt = parse_iso8601(p.get("setAt"))
+        if set_at_dt is None:
+            raise OpError(
+                f"{kind} setAt 不是合法 ISO8601：{p.get('setAt')!r}")
+        return setting_id, effective_set_at(set_at_dt)
 
-    def write_setting_file(self, rel, payload):
+    def write_setting_file(self, rel, payload, old_bytes="unset"):
         target = self.home / rel
+        if old_bytes == "unset":
+            old_bytes = target.read_bytes() \
+                if target.is_file() and not target.is_symlink() \
+                else None
         self.atomic_write(
             target,
             (json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-            .encode())
+            .encode(),
+            expected_hash=sha256_hex(old_bytes)
+            if old_bytes is not None else None,
+            create_only=old_bytes is None)
         return json.loads(target.read_text(encoding="utf8"))
+
+    def setting_is_stale(self, rel, set_at_dt):
+        """True when the existing state file carries a NEWER
+        fencing stamp than this op: a late-arriving old batch
+        must not roll the setting back. Equal stamps apply
+        (same-millisecond toggles / retries are indistinguishable
+        and last-arrival-wins is the only option)."""
+        existing = read_state_json(self.home / rel)
+        stored = stored_set_at(existing)
+        return stored is not None and stored > set_at_dt
 
     def op_bool_setting(self, p, kind, rel, label):
         """Shared boolean setting op (evidence-card / praise-memory):
         strict payload validation, atomic {version:1, enabled,
         updatedAt} write, read-back verify, receipt note naming the
         file + enabled=true|false for the server contract."""
-        self.validate_setting_payload(p, kind)
+        setting_id, set_at_dt = self.validate_setting_payload(p, kind)
         enabled = p.get("enabled")
         # Strict bool: isinstance(1, bool) is False, so int 0/1 and
         # "true" are all rejected here.
@@ -1299,7 +1575,14 @@ class Applier:
         if self.dry_run:
             return (f"dry-run：将写 ~/{rel} "
                     f"enabled={enabled_str}（no-op，未写入）")
+        if self.setting_is_stale(rel, set_at_dt):
+            return (f"{label}已过期跳过 ~/{rel} "
+                    f"enabled={enabled_str}"
+                    "（已有更新设置，不回滚，no-op）")
         payload = {"version": 1, "enabled": enabled,
+                   "settingId": setting_id,
+                   "setAt": set_at_dt.astimezone(timezone.utc)
+                   .isoformat().replace("+00:00", "Z"),
                    "updatedAt": utc_now_iso()}
         back = self.write_setting_file(rel, payload)
         if back != payload:
@@ -1316,7 +1599,8 @@ class Applier:
             p, "praise-memory-setting", PRAISE_MEMORY_REL, "夸奖记忆开关")
 
     def op_inventory_scope_setting(self, p):
-        self.validate_setting_payload(p, "inventory-scope-setting")
+        setting_id, set_at_dt = self.validate_setting_payload(
+            p, "inventory-scope-setting")
         if "added" not in p:
             raise OpError(
                 "inventory-scope-setting 需要 added 数组"
@@ -1396,9 +1680,15 @@ class Applier:
         if self.dry_run:
             return (f"dry-run：将写 ~/{SCOPE_REL} {counts}"
                     f"{unmapped_note}（no-op，未写入）")
+        if self.setting_is_stale(SCOPE_REL, set_at_dt):
+            return (f"盘点范围已过期跳过 ~/{SCOPE_REL} {counts}"
+                    f"{unmapped_note}（已有更新设置，不回滚，no-op）")
         payload = {"version": 1, "entries": entries, "added": added,
                    "removed": removed,
                    "removedDefaults": removed_defaults,
+                   "settingId": setting_id,
+                   "setAt": set_at_dt.astimezone(timezone.utc)
+                   .isoformat().replace("+00:00", "Z"),
                    "updatedAt": utc_now_iso()}
         back = self.write_setting_file(SCOPE_REL, payload)
         if back != payload:
@@ -1408,8 +1698,10 @@ class Applier:
     def op_save_file(self, p):
         rel, abs_path = self.resolve(p.get("path", ""))
         content = p.get("content")
-        if not isinstance(content, str):
-            raise OpError("save-file 需要字符串 content")
+        if not isinstance(content, str) or len(content) > 1_000_000:
+            raise OpError(
+                "save-file 需要字符串 content（上限 1000000 字符，"
+                "与服务端快照单文件上限对齐）")
         new_bytes = content.encode("utf8")
         new_hash = p.get("newHash") or p.get("contentHash") or sha256_hex(new_bytes)
         if new_hash != sha256_hex(new_bytes):
@@ -1457,7 +1749,14 @@ class Applier:
         backup_name = ""
         if current is not None:
             backup_name = self.backup(rel, current, "pre-edit")
-        self.atomic_write(abs_path, new_bytes)
+        # Final recheck inside atomic_write: a non-lock writer
+        # that changed the file since baseHash verification (or
+        # created it during a recreate) conflicts instead of
+        # being clobbered.
+        self.atomic_write(
+            abs_path, new_bytes,
+            expected_hash=base_hash if current is not None else None,
+            create_only=current is None)
         if sha256_hex(abs_path.read_bytes()) != new_hash:
             raise OpError("保存后回读 hash 不一致")
         self.memory_changed = True
@@ -1493,6 +1792,16 @@ class Applier:
         if self.dry_run:
             return f"dry-run：将删除 ~/{rel}（no-op，未写入）"
         name = self.backup(rel, original, "pre-delete")
+        # Re-verify immediately before unlink: only the exact
+        # baseHash version may be deleted.
+        try:
+            if sha256_hex(abs_path.read_bytes()) != base_hash:
+                raise OpError(
+                    "冲突：删除前复核发现文件已被其他修改，未删除",
+                    code="conflict")
+        except OSError:
+            raise OpError(
+                "冲突：删除前复核读不到文件，未删除", code="conflict")
         try:
             abs_path.unlink()
         except PermissionError as e:
@@ -1538,7 +1847,8 @@ class Applier:
                 "afterHash": p.get("afterHash"),
                 "items": p["items"],
             }]
-        if not isinstance(raw_stages, list) or not raw_stages:
+        if not isinstance(raw_stages, list) or not raw_stages \
+                or len(raw_stages) > 500:
             raise OpError(
                 "delete-lines 缺少 baseHash/上下文哈希（stages），"
                 "拒绝按文本盲删，请重新扫描后重试", code="conflict")
@@ -1561,7 +1871,8 @@ class Applier:
                     f"delete-lines stage 缺少合法 baseHash/afterHash："
                     f"{path}，拒绝删行，请重新扫描后重试",
                     code="conflict")
-            if not isinstance(items, list) or not items:
+            if not isinstance(items, list) or not items \
+                    or len(items) > 5000:
                 raise OpError(
                     f"delete-lines stage 需要非空 items：{path}",
                     code="conflict")
@@ -1569,7 +1880,8 @@ class Applier:
             for it in items:
                 if not isinstance(it, dict) \
                         or not isinstance(it.get("text"), str) \
-                        or not it["text"].strip():
+                        or not it["text"].strip() \
+                        or len(it["text"]) > 100_000:
                     raise OpError("delete-lines 条目缺少 text",
                                   code="conflict")
                 if it.get("path") and it["path"] != path:
@@ -1754,9 +2066,20 @@ class Applier:
             for plan in writes:
                 backup_names[plan["rel"]] = self.backup(
                     plan["rel"], plan["original"], "pre-delete-lines")
+            # Re-verify every file still matches its planned
+            # original before writing any of them.
+            for plan in writes:
+                if sha256_hex(plan["abs_path"].read_bytes()) != \
+                        sha256_hex(plan["original"]):
+                    raise OpError(
+                        f"冲突：~/{plan['rel']} 写入前复核发现已被"
+                        "其他修改，整批未删行，请重新扫描后重试",
+                        code="conflict")
             for plan in writes:
                 data = plan["text"].encode("utf8")
-                self.atomic_write(plan["abs_path"], data)
+                self.atomic_write(
+                    plan["abs_path"], data,
+                    expected_hash=sha256_hex(plan["original"]))
                 if plan["abs_path"].read_bytes() != data:
                     raise OpError(
                         f"~/{plan['rel']} 删行回读不一致"
@@ -1803,12 +2126,22 @@ class Applier:
             raise OpError(f"hookId 不在白名单：{hook_id!r}")
         if not isinstance(enabled, bool):
             raise OpError("hook-toggle 需要布尔 enabled")
+        # Fencing: server payloads carry version/settingId/setAt
+        # (validated when present, mirroring setting ops); a
+        # legacy payload without them still applies unfenced.
+        setting_id = set_at_dt = None
+        if "setAt" in p or "settingId" in p or "version" in p:
+            setting_id, set_at_dt = self.validate_setting_payload(
+                p, "hook-toggle")
         rel = f"hooks/definitions/{hook_id}.json"
         _, abs_path = self.resolve(rel)
-        if not abs_path.is_file():
-            raise OpError(f"钩子定义不存在：~/{rel}")
+        if abs_path.is_symlink() or not abs_path.is_file():
+            raise OpError(f"钩子定义不存在或为符号链接：~/{rel}")
+        old_bytes = abs_path.read_bytes()
+        if len(old_bytes) > 262144:
+            raise OpError("钩子定义超过大小上限，未改动")
         try:
-            raw = json.loads(abs_path.read_text(encoding="utf8"))
+            raw = json.loads(old_bytes.decode("utf8"))
         except ValueError as e:
             raise OpError(f"钩子定义不是合法 JSON，未改动：{e}")
         if not isinstance(raw, dict) or (raw.get("id") not in (None, hook_id)):
@@ -1818,9 +2151,26 @@ class Applier:
             return (f"dry-run：将{'启用' if enabled else '停用'} "
                     f"{hook_id} hooks/definitions/{hook_id}.json "
                     f"enabled={enabled_str}（no-op，未写入）")
+        if set_at_dt is not None:
+            stored = stored_set_at(raw)
+            if stored is not None and stored > set_at_dt:
+                return (f"{hook_id} 切换已过期跳过 "
+                        f"hooks/definitions/{hook_id}.json "
+                        f"enabled={enabled_str}"
+                        "（已有更新设置，不回滚，no-op）")
         raw["enabled"] = enabled
         raw["updated_at_ms"] = int(datetime.now(timezone.utc).timestamp() * 1000)
-        self.atomic_write(abs_path, (json.dumps(raw, ensure_ascii=False, indent=2) + "\n").encode())
+        if setting_id is not None:
+            # Fencing stamp for the next batch; extra fields are
+            # ignored by the hook platform/collector.
+            raw["settingId"] = setting_id
+            raw["setAt"] = set_at_dt.astimezone(timezone.utc) \
+                .isoformat().replace("+00:00", "Z")
+        self.atomic_write(
+            abs_path,
+            (json.dumps(raw, ensure_ascii=False, indent=2) + "\n")
+            .encode(),
+            expected_hash=sha256_hex(old_bytes))
         back = json.loads(abs_path.read_text(encoding="utf8"))
         if back.get("enabled") != enabled or back.get("updated_at_ms") != raw["updated_at_ms"]:
             raise OpError("钩子定义回读验证不一致")
@@ -1835,7 +2185,7 @@ class Applier:
         # is never re-listed here, so backups created after enqueue
         # (by this batch or anyone else) are not swept.
         names = p.get("names")
-        if not isinstance(names, list):
+        if not isinstance(names, list) or len(names) > 500:
             raise OpError(
                 "delete-backups 需要 names 数组（all=true 时也只删 "
                 "names 展开清单，不扫描备份目录）")
@@ -1883,15 +2233,29 @@ class Applier:
                 # Created by this very batch: always kept.
                 skipped_new.append(name)
             else:
-                targets.append(name)
+                try:
+                    targets.append((name, target.lstat().st_ino))
+                except OSError:
+                    missing.append(name)
         if problems:
             raise OpError(segmented_note(
                 "delete-backups 预检未通过，未删除任何备份：",
                 problems))
         deleted = []
-        for name in targets:
+        for name, inode in targets:
             if not self.dry_run:
                 target = backup_dir / name
+                # Re-verify identity immediately before unlink:
+                # a file swapped in after preflight is not the
+                # backup the owner listed.
+                try:
+                    lst = target.lstat()
+                except OSError:
+                    raise OpError(f"删除备份前复核读不到：{name}")
+                if lst.st_ino != inode or not stat.S_ISREG(lst.st_mode):
+                    raise OpError(
+                        f"冲突：备份删除前复核发现已被替换：{name}，"
+                        "未删除")
                 try:
                     target.unlink()
                 except PermissionError as e:
@@ -1931,12 +2295,19 @@ class Applier:
             return {"ran": False, "ok": None, "degraded": False,
                     "warnings": []}
         script = self.home / "workspace/memory-tools/memory_audit.py"
-        if not script.is_file():
+        try:
+            _sl = script.lstat()
+            _script_ok = stat.S_ISREG(_sl.st_mode) \
+                and _sl.st_size <= 4_000_000
+        except OSError:
+            _script_ok = False
+        if not _script_ok:
             return {"ran": False, "ok": None, "degraded": False,
                     "warnings": ["审计脚本不存在（~/workspace/memory-tools/memory_audit.py），未运行审计"]}
         try:
-            script_text = script.read_text(encoding="utf8",
-                                           errors="replace")
+            with open(script, "rb") as fh:
+                script_text = fh.read(4_000_001).decode(
+                    "utf8", errors="replace")
         except OSError:
             script_text = ""
         if not script_text.strip():
@@ -1962,18 +2333,30 @@ class Applier:
             if stat.S_ISREG(_lst.st_mode) and _lst.st_size <= 64 * 1024:
                 _stamp = json.loads(_stamp_path.read_text(encoding="utf8"))
                 _rd = _stamp.get("repoDir") if isinstance(_stamp, dict) else None
-                if isinstance(_rd, str) and _rd:
+                if isinstance(_rd, str) and _rd and len(_rd) <= 500 \
+                        and not any(ord(c) < 32 for c in _rd):
                     if _rd == "~":
-                        repo_dir = self.home
+                        _candidate = self.home
                     elif _rd.startswith("~/"):
-                        repo_dir = self.home / _rd[2:]
+                        _candidate = self.home / _rd[2:]
                     elif Path(_rd).is_absolute():
-                        repo_dir = Path(_rd)
+                        _candidate = Path(_rd)
                     else:
-                        repo_dir = self.home / _rd
+                        _candidate = self.home / _rd
+                    # Containment: a stamp repoDir escaping home
+                    # (~/.., /etc, symlink out) is ignored — the
+                    # audit must never hash-compare deployed
+                    # files against an attacker-chosen "repo".
+                    _real = Path(os.path.realpath(_candidate))
+                    if _real == self.home_real \
+                            or self.home_real in _real.parents:
+                        repo_dir = _candidate
         except (ValueError, OSError):
             pass
-        env = dict(os.environ, HOME=str(self.home),
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("PYTHON", "GIT_", "LD_",
+                                    "DYLD_"))}
+        env.update(HOME=str(self.home),
                    MEMORY_TOOLS_HOME=str(self.home),
                    MEMORY_REPO_DIR=str(repo_dir))
         try:
@@ -1984,14 +2367,17 @@ class Applier:
         except Exception as e:  # noqa: BLE001
             return {"ran": True, "ok": False, "degraded": False,
                     "warnings": [f"错误：审计运行失败：{e}"]}
-        output = (proc.stdout + proc.stderr).strip()
-        warnings = [l.strip()[2:] for l in output.split("\n") if l.strip().startswith("- ")]
+        output = (proc.stdout + proc.stderr).strip()[:200_000]
+        warnings = [l.strip()[2:][:500]
+                    for l in output.split("\n")
+                    if l.strip().startswith("- ")][:100]
         # Degraded (exit 2, or a legacy audit exiting 0 with a
         # WARNING downgrade): verification incomplete — e.g. no
         # repo clone, deployed-vs-repo hashes never compared.
         # Not a pass: ok=false, degraded=true, reason in warnings.
-        degraded = [l.strip() for l in output.split("\n")
-                    if l.strip().startswith(("WARNING:", "DEGRADED:"))]
+        degraded = [l.strip()[:500] for l in output.split("\n")
+                    if l.strip().startswith(
+                        ("WARNING:", "DEGRADED:"))][:20]
         if proc.returncode == 0 and not warnings and not degraded \
                 and "\nOK:" in "\n" + output:
             return {"ran": True, "ok": True, "degraded": False,
@@ -2039,6 +2425,78 @@ class Applier:
         return handlers[kind](payload)
 
 
+
+LOCK_REL = "workspace/memory-tools/.apply-write-queue.lock"
+
+
+def acquire_global_lock(home: Path, dry_run: bool, timeout=60.0):
+    """Exclusive batch lock: two apply processes (a retried flush
+    racing the original, two spaces sharing one home) must never
+    interleave ops — fencing alone cannot stop a stale batch
+    whose ops land between a newer batch's ops.
+
+    The lock file is never unlinked (unlinking a lock file is
+    the classic split-lock race); it lives beside the state it
+    guards. Opened O_NOFOLLOW so a planted symlink cannot
+    redirect the lock; identity is re-checked after flock.
+
+    dry-run takes a SHARED lock only when the lock file already
+    exists (creating directories/files would break "dry-run
+    writes nothing"); with no lock file there is nothing to
+    exclude against for a read-only validation.
+
+    Returns an open fd to hold for the batch, or None for a
+    lockless dry-run. Raises OpError on timeout (bounded wait:
+    a wedged holder must fail the flush, not hang it forever).
+    """
+    lock_path = home / LOCK_REL
+    if dry_run and not lock_path.exists():
+        return None
+    if not dry_run:
+        ensure_private_dir(lock_path.parent)
+        if lock_path.parent.is_symlink() or Path(
+                os.path.realpath(lock_path.parent)) != Path(
+                os.path.realpath(home)) / "workspace/memory-tools":
+            raise OpError("锁目录经符号链接指向别处，拒绝执行批次")
+    flags = os.O_RDWR | os.O_CREAT
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if dry_run:
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as e:
+        if dry_run:
+            return None
+        raise OpError(f"无法打开批次锁文件：{e}")
+    mode = fcntl.LOCK_SH if dry_run else fcntl.LOCK_EX
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                raise OpError(
+                    "另一批次正在落盘（全局锁等待超时），"
+                    "本批次未执行，请稍后重试")
+            time.sleep(0.05)
+    # Identity check: the path must still name the inode we
+    # locked (nobody unlinks our lock, but a swapped file would
+    # split the lock silently).
+    try:
+        if os.fstat(fd).st_ino != lock_path.lstat().st_ino:
+            os.close(fd)
+            raise OpError("批次锁文件被替换，拒绝执行批次")
+    except OSError as e:
+        os.close(fd)
+        raise OpError(f"批次锁校验失败：{e}")
+    return fd
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Apply one queued write batch and print a JSON receipt. "
@@ -2073,7 +2531,16 @@ def main(argv=None):
                          ensure_ascii=False))
         return 2
     try:
-        raw = Path(args.ops).read_text(encoding="utf8") if args.ops else sys.stdin.read()
+        if args.ops:
+            with open(args.ops, "rb") as fh:
+                raw = fh.read(64 * 1024 * 1024 + 1).decode("utf8")
+            if len(raw.encode("utf8", errors="ignore")) \
+                    > 64 * 1024 * 1024:
+                raise ValueError("ops JSON 超过大小上限")
+        else:
+            raw = sys.stdin.read(64 * 1024 * 1024 + 1)
+            if len(raw) > 64 * 1024 * 1024:
+                raise ValueError("ops JSON 超过大小上限")
         if not raw.strip():
             source = f"--ops 文件 {args.ops}" if args.ops else "stdin"
             raise ValueError(
@@ -2081,8 +2548,8 @@ def main(argv=None):
                 f"数组（或 {{\"ops\": [...]}}），或用 --ops 指定 ops 文件")
         data = json.loads(raw)
         ops = data.get("ops") if isinstance(data, dict) else data
-        if not isinstance(ops, list):
-            raise ValueError("ops 不是数组")
+        if not isinstance(ops, list) or len(ops) > 500:
+            raise ValueError("ops 不是数组或超过 500 条上限")
     except (OSError, ValueError) as e:
         print(json.dumps({"ok": False, "summary": f"读取 ops 失败：{e}",
                           "results": [],
@@ -2092,6 +2559,24 @@ def main(argv=None):
                          ensure_ascii=False))
         return 2
     home = Path(args.home).expanduser() if args.home else Path.home()
+    try:
+        lock_fd = acquire_global_lock(home, args.dry_run)
+    except OpError as e:
+        print(json.dumps({"ok": False, "summary": str(e),
+                          "results": [],
+                          "audit": {"ran": False, "ok": None,
+                                    "degraded": False,
+                                    "warnings": []}},
+                         ensure_ascii=False))
+        return 2
+    try:
+        return _run_batch(args, home, ops)
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
+
+
+def _run_batch(args, home, ops):
     applier = Applier(home, args.dry_run)
     results = []
     for op in ops:
@@ -2103,14 +2588,16 @@ def main(argv=None):
             note = applier.apply(op)
             results.append({"opId": op_id, "ok": True, "error": "", "note": note})
         except OpError as e:
-            results.append({"opId": op_id, "ok": False, "error": str(e),
+            results.append({"opId": op_id, "ok": False,
+                            "error": str(e)[:2000],
                             "errorCode": e.code, "note": ""})
         except PermissionError as e:
             err = permission_op_error("落盘", e)
             results.append({"opId": op_id, "ok": False, "error": str(err),
                             "errorCode": "permission", "note": ""})
         except Exception as e:  # noqa: BLE001 - receipt must still be emitted
-            results.append({"opId": op_id, "ok": False, "error": f"执行失败：{e}",
+            results.append({"opId": op_id, "ok": False,
+                            "error": f"执行失败：{e}"[:2000],
                             "errorCode": "", "note": ""})
     audit = applier.run_audit()
     ok_count = sum(1 for r in results if r["ok"])

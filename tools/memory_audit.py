@@ -69,7 +69,7 @@ import os
 import re
 import stat
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HOOK_IDS = [
@@ -130,7 +130,67 @@ PRIVATE_DIRS = [
 
 
 def sha256_file(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def read_bounded(path, max_bytes):
+    """File bytes, refusing symlink/non-regular/oversize.
+
+    Raises OSError/ValueError with a short reason; audit callers
+    turn that into a warning instead of following a planted
+    symlink or reading an unbounded poisoned state file."""
+    lst = path.lstat()
+    if not stat.S_ISREG(lst.st_mode):
+        raise ValueError("not a regular file (symlink/FIFO/dir)")
+    if lst.st_size > max_bytes:
+        raise ValueError(f"over size cap ({lst.st_size} > {max_bytes})")
+    with open(path, "rb") as fh:
+        data = fh.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError("over size cap")
+    return data
+
+
+def read_json_bounded(path, max_bytes):
+    return json.loads(read_bounded(path, max_bytes).decode("utf8"))
+
+
+def parse_iso(value):
+    if not isinstance(value, str) or not value.strip() \
+            or len(value) > 64:
+        return None
+    try:
+        parsed = datetime.fromisoformat(
+            value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def stamp_problems(obj, label, now):
+    """updatedAt/setAt/settingId shape + future-stamp check for
+    state files (a future stamp makes stale state look fresh
+    and can fence out legitimate updates)."""
+    problems = []
+    if not isinstance(obj, dict):
+        return problems
+    for key in ("updatedAt", "setAt"):
+        if key in obj:
+            parsed = parse_iso(obj.get(key))
+            if parsed is None:
+                problems.append(f"{label} {key} is not ISO8601")
+            elif parsed > now + timedelta(minutes=5):
+                problems.append(f"{label} {key} is in the future")
+    if "settingId" in obj and (not isinstance(obj["settingId"], str)
+                               or len(obj["settingId"]) > 200):
+        problems.append(f"{label} settingId is not a short string")
+    return problems
 
 
 SKILL_PLACEHOLDER = "<your-space-slug>"
@@ -160,14 +220,84 @@ def skill_matches_repo(deployed_text, repo_text):
     return re.fullmatch(pattern, deployed_text, re.S) is not None
 
 
+
+def _whitelist_problems(wl, now):
+    """Whitelist self-consistency: legacy {count, hashes} and
+    current {version, count, hashes, entries, updatedAt} shapes
+    both pass; whatever fields are present must agree (a count
+    that disagrees with entries/hashes means a partial/corrupt
+    sync the scan would silently trust)."""
+    if not isinstance(wl, dict):
+        return ["is not a JSON object"]
+    problems = []
+    if "version" in wl and (wl.get("version") != 1
+                            or isinstance(wl.get("version"), bool)):
+        problems.append(f"version invalid ({wl.get('version')!r})")
+    entries = wl.get("entries")
+    hashes = wl.get("hashes")
+    count = wl.get("count")
+    entry_hashes = None
+    if entries is not None:
+        if not isinstance(entries, list) or not all(
+                isinstance(e, dict)
+                and isinstance(e.get("hash"), str) and e["hash"]
+                for e in entries):
+            problems.append("entries malformed (want [{hash,...}])")
+        else:
+            entry_hashes = [e["hash"] for e in entries]
+            for e in entries:
+                if "path" in e and not isinstance(e["path"], str):
+                    problems.append("entry path is not a string")
+                    break
+                if "line" in e and (isinstance(e["line"], bool)
+                                    or not isinstance(e["line"], int)
+                                    or e["line"] < 0):
+                    problems.append("entry line is not a non-negative int")
+                    break
+                if "snippet" in e and not isinstance(e["snippet"], str):
+                    problems.append("entry snippet is not a string")
+                    break
+    if hashes is not None and (not isinstance(hashes, list)
+                               or not all(isinstance(h, str) and h
+                                          for h in hashes)):
+        problems.append("hashes malformed (want [string])")
+        hashes = None
+    if count is not None and (isinstance(count, bool)
+                              or not isinstance(count, int)
+                              or count < 0):
+        problems.append(f"count invalid ({count!r})")
+        count = None
+    lengths = {n for n in (count,
+                           len(entry_hashes)
+                           if entry_hashes is not None else None,
+                           len(hashes) if hashes is not None else None)
+               if n is not None}
+    if len(lengths) > 1:
+        problems.append(
+            f"count/entries/hashes disagree (lengths {sorted(lengths)})")
+    if entry_hashes is not None and hashes is not None \
+            and entry_hashes != hashes:
+        problems.append("hashes do not match entries hashes in order")
+    seen = entry_hashes if entry_hashes is not None else hashes
+    if seen is not None and len(set(seen)) != len(seen):
+        problems.append("duplicate hashes")
+    problems.extend(stamp_problems(
+        wl, "restriction-whitelist.json", now))
+    return problems
+
+
 def audit(home, repo_dir, now=None):
     warnings = []
     notes = []
     mem_path = home / "MEMORY.md"
     topics_dir = home / "memory" / "topics"
-    if not mem_path.is_file():
-        return [f"MEMORY.md missing: {mem_path}"], notes
-    mem = mem_path.read_text(encoding="utf8", errors="replace")
+    if not mem_path.is_file() or mem_path.is_symlink():
+        return [f"MEMORY.md missing or symlink: {mem_path}"], notes
+    try:
+        mem = read_bounded(mem_path, 4_000_000).decode(
+            "utf8", errors="replace")
+    except (OSError, ValueError) as e:
+        return [f"MEMORY.md unreadable/oversize: {e}"], notes
     lines = mem.splitlines()
     total = len(mem)
     notes.append(f"MEMORY.md: {total} chars, {len(lines)} lines "
@@ -189,8 +319,9 @@ def audit(home, repo_dir, now=None):
         if not (topics_dir / name).exists():
             warnings.append(f"broken reference: ~/memory/topics/{name} "
                             "does not exist")
-    topic_files = sorted(p.name for p in topics_dir.glob("*.md")) \
-        if topics_dir.is_dir() else []
+    topic_files = sorted(
+        p.name for p in list(topics_dir.glob("*.md"))[:10000]) \
+        if topics_dir.is_dir() and not topics_dir.is_symlink() else []
     for name in topic_files:
         count = mem.count(name)
         notes.append(f"topic {name}: routed {count}x in MEMORY.md")
@@ -235,14 +366,15 @@ def audit(home, repo_dir, now=None):
     # warn, or every intentional disable trains the owner to ignore
     # the audit. Missing/non-boolean enabled or an unparseable
     # definition still warns: that state was never chosen.
+    audit_now = now or datetime.now(timezone.utc)
     for hook_id in HOOK_IDS:
         definition = home / "hooks" / "definitions" / f"{hook_id}.json"
-        if not definition.is_file():
-            warnings.append(f"hook definition missing: "
+        if not definition.is_file() or definition.is_symlink():
+            warnings.append(f"hook definition missing or symlink: "
                             f"~/hooks/definitions/{hook_id}.json")
             continue
         try:
-            parsed = json.loads(definition.read_text(encoding="utf8"))
+            parsed = read_json_bounded(definition, 262144)
         except (ValueError, OSError) as e:
             warnings.append(f"hook definition unparseable: "
                             f"~/hooks/definitions/{hook_id}.json ({e})")
@@ -250,7 +382,8 @@ def audit(home, repo_dir, now=None):
         if not isinstance(parsed, dict):
             warnings.append(f"hook definition is not a JSON object: "
                             f"~/hooks/definitions/{hook_id}.json")
-        elif parsed.get("enabled") is False:
+            continue
+        if parsed.get("enabled") is False:
             notes.append(f"hook definition disabled by owner: "
                          f"~/hooks/definitions/{hook_id}.json "
                          "(enabled=false; legitimate disable, "
@@ -259,6 +392,100 @@ def audit(home, repo_dir, now=None):
             warnings.append(f"hook definition not enabled: "
                             f"~/hooks/definitions/{hook_id}.json "
                             f"(enabled={parsed.get('enabled')!r})")
+        # Definition integrity beyond enabled: a definition whose
+        # id/command was repointed runs something else on the
+        # hook's schedule while looking healthy.
+        if "id" in parsed and parsed.get("id") != hook_id:
+            warnings.append(
+                f"hook definition id mismatch: "
+                f"~/hooks/definitions/{hook_id}.json "
+                f"(id={parsed.get('id')!r})")
+        for key, lo, hi in (("poll_interval_secs", 60, 86400),
+                            ("script_timeout_secs", 1, 3600)):
+            if key in parsed:
+                value = parsed.get(key)
+                if isinstance(value, bool) \
+                        or not isinstance(value, int) \
+                        or not lo <= value <= hi:
+                    warnings.append(
+                        f"hook definition {key} invalid: "
+                        f"~/hooks/definitions/{hook_id}.json "
+                        f"({key}={value!r}, want int {lo}-{hi})")
+        own_scripts = {f"hooks/scripts/{hook_id}.sh",
+                       f"hooks/scripts/{hook_id}-2.sh"}
+        for key in ("command", "script", "script_path",
+                    "scriptPath", "path", "executable", "cmd",
+                    "argv", "args"):
+            if key not in parsed:
+                continue
+            value = parsed[key]
+            texts = value if isinstance(value, list) else [value]
+            joined = " ".join(t for t in texts
+                              if isinstance(t, str))
+            if not any(own in joined for own in own_scripts):
+                warnings.append(
+                    f"hook definition {key} does not reference its "
+                    f"own script: ~/hooks/definitions/{hook_id}.json "
+                    f"({key}={value!r:.200})")
+            elif f"hooks/scripts/{hook_id}-2.sh" in joined:
+                # Referenced "-2" copy must actually exist: the
+                # platform runs it, absence = dead hook.
+                variant = (home / "hooks" / "scripts"
+                           / f"{hook_id}-2.sh")
+                if not variant.is_file() or variant.is_symlink():
+                    warnings.append(
+                        f"hook definition references missing -2 "
+                        f"script: ~/hooks/scripts/{hook_id}-2.sh "
+                        f"(referenced by {hook_id}.json {key})")
+        # Any other hooks/scripts/<x>.sh reference outside the
+        # prompt (command/env/args...) pointing at a different
+        # script is a repointing smell.
+        def _scan_strings(obj, depth=0):
+            if depth > 6:
+                return
+            if isinstance(obj, str):
+                for ref in re.findall(
+                        r"hooks/scripts/([\w-]+)\.sh", obj):
+                    if ref not in (hook_id, f"{hook_id}-2"):
+                        warnings.append(
+                            f"hook definition references another "
+                            f"script: ~/hooks/definitions/"
+                            f"{hook_id}.json -> "
+                            f"hooks/scripts/{ref}.sh")
+            elif isinstance(obj, dict):
+                for k, v in obj.items():
+                    if k != "prompt":
+                        _scan_strings(v, depth + 1)
+            elif isinstance(obj, list):
+                for v in obj[:50]:
+                    _scan_strings(v, depth + 1)
+        _scan_strings(parsed)
+        env = parsed.get("env")
+        if isinstance(env, dict):
+            for key in env:
+                if isinstance(key, str) and key.startswith(
+                        ("LD_", "DYLD_", "PYTHON", "GIT_")) \
+                        or key == "HATCH_HOOK_RUNTIME":
+                    warnings.append(
+                        f"hook definition env has dangerous key "
+                        f"{key!r}: ~/hooks/definitions/{hook_id}.json")
+    # Unknown scheme-shaped hook scripts: other products' hooks
+    # legitimately share ~/hooks/scripts, but a memory-*/side-
+    # chat-memory* script outside the known five (+ -2 copies)
+    # is an unregistered scheme script nothing audits.
+    scripts_dir = home / "hooks" / "scripts"
+    if scripts_dir.is_dir() and not scripts_dir.is_symlink():
+        known = {f"{h}.sh" for h in HOOK_IDS} \
+            | {f"{h}-2.sh" for h in HOOK_IDS}
+        for entry in sorted(scripts_dir.glob("*.sh"))[:1000]:
+            if entry.name in known:
+                continue
+            if entry.name.startswith(("memory-", "side-chat-memory")):
+                warnings.append(
+                    f"unknown scheme hook script: "
+                    f"~/hooks/scripts/{entry.name} "
+                    "(not one of the five registered hooks or "
+                    "their -2 copies; unaudited code)")
     # Existence of every deployed file (7 tools + skill + 5 hook
     # scripts) is checked in every mode, clone or not: ordinary
     # no-clone deployments must not pass clean with tools missing.
@@ -274,6 +501,12 @@ def audit(home, repo_dir, now=None):
                      "not a health pass (degraded)")
     for deployed_rel, repo_rel in DEPLOYED_PAIRS:
         deployed = home / deployed_rel
+        if deployed.is_symlink():
+            warnings.append(f"deployed file is a symlink: "
+                            f"~/{deployed_rel} (repo: {repo_rel}; "
+                            "a symlink deployment runs whatever it "
+                            "points at, unaudited)")
+            continue
         if not deployed.is_file():
             warnings.append(f"deployed file missing: ~/{deployed_rel} "
                             f"(repo: {repo_rel})")
@@ -289,10 +522,10 @@ def audit(home, repo_dir, now=None):
                             f"~/{deployed_rel} unverified)")
         elif repo_rel == "skills/memory-management/SKILL.md" and \
                 skill_matches_repo(
-                    deployed.read_text(encoding="utf8",
-                                       errors="replace"),
-                    canonical.read_text(encoding="utf8",
-                                        errors="replace")):
+                    read_bounded(deployed, 2_000_000).decode(
+                        "utf8", errors="replace"),
+                    read_bounded(canonical, 2_000_000).decode(
+                        "utf8", errors="replace")):
             notes.append("deployed skill matches repo "
                          "(slug-normalized)")
         elif sha256_file(deployed) != sha256_file(canonical):
@@ -307,9 +540,20 @@ def audit(home, repo_dir, now=None):
     for deployed_rel in READONLY_DEPLOYED + \
             [rel for rel, _ in HOOK_VARIANT_PAIRS]:
         deployed = home / deployed_rel
+        if deployed.is_symlink():
+            warnings.append(
+                f"deployed script is a symlink: ~/{deployed_rel} "
+                "(symlink deployment is unaudited; deploy a real "
+                "444 file)")
+            continue
         if not deployed.is_file():
             continue
-        mode = deployed.stat().st_mode & 0o777
+        mode = deployed.lstat().st_mode & 0o7777
+        if mode & 0o7000:
+            warnings.append(
+                f"deployed script has setuid/setgid/sticky bits: "
+                f"~/{deployed_rel} mode {mode:04o}")
+            mode &= 0o777
         if mode != READONLY_MODE:
             warnings.append(
                 f"deployed script not read-only: ~/{deployed_rel} "
@@ -321,10 +565,17 @@ def audit(home, repo_dir, now=None):
     # stale copy is what the platform actually runs).
     for deployed_rel, repo_rel in HOOK_VARIANT_PAIRS:
         deployed = home / deployed_rel
-        if not deployed.is_file() or not repo_present:
+        if deployed.is_symlink() or not deployed.is_file():
             continue
-        canonical = repo_dir / repo_rel
-        if canonical.is_file() and sha256_file(deployed) != sha256_file(canonical):
+        if repo_present:
+            canonical = repo_dir / repo_rel
+        else:
+            # No clone: the -2 copy must still match the main
+            # deployed script (the platform may run either).
+            canonical = home / deployed_rel.replace("-2.sh", ".sh")
+            repo_rel = f"~/{deployed_rel.replace('-2.sh', '.sh')}"
+        if canonical.is_file() and not canonical.is_symlink() \
+                and sha256_file(deployed) != sha256_file(canonical):
             warnings.append(f"deployed file differs from repo: "
                             f"~/{deployed_rel} != {repo_rel} "
                             "(fix repo->deployed: sync the repo source over the "
@@ -335,6 +586,10 @@ def audit(home, repo_dir, now=None):
     # memory-tools deployment of the same tool.
     for deployed_rel, repo_rel in TS_SPACE_PAIRS:
         deployed = home / deployed_rel
+        if deployed.is_symlink():
+            warnings.append(f"ts-spaces fallback copy is a symlink: "
+                            f"~/{deployed_rel} (unaudited)")
+            continue
         if not deployed.is_file():
             notes.append(f"ts-spaces fallback copy absent (ok, "
                          f"memory-tools is primary): ~/{deployed_rel}")
@@ -374,10 +629,15 @@ def audit(home, repo_dir, now=None):
     # deployment.
     for rel in PRIVATE_DIRS:
         directory = home / rel
+        if directory.is_symlink():
+            warnings.append(
+                f"private directory is a symlink: ~/{rel} "
+                "(redirects memory contents elsewhere)")
+            continue
         if not directory.is_dir():
             continue
         try:
-            dir_mode = directory.stat().st_mode & 0o777
+            dir_mode = directory.lstat().st_mode & 0o777
         except OSError:
             continue
         if dir_mode != 0o700:
@@ -386,7 +646,10 @@ def audit(home, repo_dir, now=None):
                 f"is {dir_mode:03o}, must be 700 "
                 "(it holds full memory contents; chmod 700 it)")
     snapshot = tools_dir / "memory-snapshot.json"
-    if not snapshot.is_file():
+    if snapshot.is_symlink():
+        warnings.append("snapshot is a symlink: "
+                        "~/workspace/memory-tools/memory-snapshot.json")
+    elif not snapshot.is_file():
         warnings.append("snapshot missing: "
                         "~/workspace/memory-tools/memory-snapshot.json")
     else:
@@ -403,7 +666,7 @@ def audit(home, repo_dir, now=None):
         except OSError:
             pass
         try:
-            data = json.loads(snapshot.read_text(encoding="utf8"))
+            data = read_json_bounded(snapshot, 32 * 1024 * 1024)
             captured = data.get("capturedAt", "") \
                 if isinstance(data, dict) else ""
             if not isinstance(captured, str) or not captured:
@@ -432,7 +695,9 @@ def audit(home, repo_dir, now=None):
         except (ValueError, OSError, AttributeError, TypeError) as e:
             warnings.append(f"snapshot unparseable: {e}")
     whitelist = tools_dir / "restriction-whitelist.json"
-    if not whitelist.is_file():
+    if whitelist.is_symlink():
+        warnings.append("restriction-whitelist.json is a symlink")
+    elif not whitelist.is_file():
         # No whitelist synced yet is a normal state (nothing was ever
         # confirmed in the UI / the queue has not flushed): note it,
         # do not warn — a permanent warning here trains the owner to
@@ -441,7 +706,13 @@ def audit(home, repo_dir, now=None):
                      "synced yet; not a warning)")
     else:
         try:
-            wl = json.loads(whitelist.read_text(encoding="utf8"))
+            wl = read_json_bounded(whitelist, 8 * 1024 * 1024)
+            # Shape self-consistency (legacy {count,hashes} and
+            # current {version,count,hashes,entries} both pass;
+            # present fields must agree with each other).
+            for problem in _whitelist_problems(wl, audit_now):
+                warnings.append(
+                    f"restriction-whitelist.json {problem}")
             wl_count = None
             if isinstance(wl, dict):
                 if isinstance(wl.get("entries"), list):
@@ -459,8 +730,12 @@ def audit(home, repo_dir, now=None):
                 log_file = (home / "hooks/logs"
                             / "side-chat-memory-daily-cleanup.jsonl")
                 try:
-                    for line in log_file.read_text(
-                            encoding="utf8").splitlines()[-200:]:
+                    with open(log_file, "rb") as _fh:
+                        _fh.seek(0, 2)
+                        _fh.seek(max(0, _fh.tell() - 2_000_000))
+                        _log_text = _fh.read().decode(
+                            "utf8", errors="replace")
+                    for line in _log_text.splitlines()[-200:]:
                         if '"excluded_whitelist"' in line:
                             try:
                                 rec = json.loads(line)
@@ -483,9 +758,10 @@ def audit(home, repo_dir, now=None):
                 backup_dir = tools_dir / "backups"
                 try:
                     for bak in sorted(backup_dir.glob(
-                            "*restriction-whitelist*.bak")):
+                            "*restriction-whitelist*.bak"))[:200]:
                         try:
-                            old = json.loads(bak.read_text(encoding="utf8"))
+                            old = read_json_bounded(
+                                bak, 8 * 1024 * 1024)
                         except (ValueError, OSError):
                             continue
                         n = len(old.get("entries") or old.get("hashes")
@@ -506,41 +782,89 @@ def audit(home, repo_dir, now=None):
         except (ValueError, OSError) as e:
             warnings.append(f"restriction-whitelist.json unparseable: {e}")
     pending = tools_dir / "pending-push.json"
-    if pending.is_file():
+    if pending.is_symlink():
+        warnings.append("pending-push.json is a symlink")
+    elif pending.is_file():
         try:
-            json.loads(pending.read_text(encoding="utf8"))
+            mirror = read_json_bounded(pending, 1024 * 1024)
+            if not isinstance(mirror, dict):
+                warnings.append("pending-push.json is not an object")
+            else:
+                ids = mirror.get("ids")
+                count = mirror.get("count")
+                if not isinstance(ids, list) or not all(
+                        isinstance(i, int)
+                        and not isinstance(i, bool) and i > 0
+                        for i in ids) or len(set(ids)) != len(ids):
+                    warnings.append(
+                        "pending-push.json ids invalid "
+                        "(want unique positive ints)")
+                elif not isinstance(count, int) \
+                        or isinstance(count, bool) \
+                        or count != len(ids):
+                    warnings.append(
+                        f"pending-push.json count/ids mismatch "
+                        f"(count={count!r}, ids={len(ids)})")
+                warnings.extend(stamp_problems(
+                    mirror, "pending-push.json", audit_now))
         except (ValueError, OSError) as e:
             warnings.append(f"pending-push.json unparseable: {e}")
     else:
         notes.append("pending-push.json absent (no mirror yet)")
     scope_file = tools_dir / "inventory-scope.json"
-    if not scope_file.is_file():
+    if scope_file.is_symlink():
+        warnings.append("inventory-scope.json is a symlink "
+                        "(collector fails closed over it)")
+    elif not scope_file.is_file():
         notes.append("inventory-scope.json absent (static inventory "
                      "scope; not a warning)")
     else:
         try:
-            scope = json.loads(scope_file.read_text(encoding="utf8"))
-            if not isinstance(scope, dict) \
-                    or scope.get("version") != 1 \
-                    or isinstance(scope.get("version"), bool) \
-                    or not isinstance(scope.get("added"), list) \
-                    or not isinstance(scope.get("removed"), list):
+            scope = read_json_bounded(scope_file, 1024 * 1024)
+            scope_bad = not isinstance(scope, dict) \
+                or scope.get("version") != 1 \
+                or isinstance(scope.get("version"), bool) \
+                or not isinstance(scope.get("added"), list) \
+                or not isinstance(scope.get("removed"), list)
+            if not scope_bad:
+                scope_bad = not all(
+                    isinstance(x, str)
+                    for x in scope["added"] + scope["removed"])
+            if not scope_bad and "entries" in scope:
+                entries = scope.get("entries")
+                scope_bad = not isinstance(entries, list) or not all(
+                    isinstance(e, dict)
+                    and isinstance(e.get("path"), str)
+                    and e.get("kind") in ("file", "dir", "pattern")
+                    and e.get("source") in ("default", "custom")
+                    and isinstance(e.get("readonly"), bool)
+                    for e in entries)
+            if not scope_bad and "removedDefaults" in scope:
+                scope_bad = not isinstance(
+                    scope.get("removedDefaults"), list) or not all(
+                    isinstance(x, str)
+                    for x in scope["removedDefaults"])
+            if scope_bad:
                 warnings.append(
-                    "inventory-scope.json invalid (need version=1 and "
-                    "added/removed arrays); collector falls back to "
-                    "the static inventory")
+                    "inventory-scope.json invalid (need version=1, "
+                    "added/removed string arrays, well-formed "
+                    "entries/removedDefaults); collector fails "
+                    "closed (only MEMORY.md) over it")
+            else:
+                warnings.extend(stamp_problems(
+                    scope, "inventory-scope.json", audit_now))
         except (ValueError, OSError) as e:
             warnings.append(f"inventory-scope.json unparseable: {e} "
-                            "(collector falls back to the static "
-                            "inventory)")
+                            "(collector fails closed over it)")
     evidence_file = tools_dir / "evidence-card.json"
-    if not evidence_file.is_file():
+    if evidence_file.is_symlink():
+        warnings.append("evidence-card.json is a symlink")
+    elif not evidence_file.is_file():
         notes.append("evidence-card.json absent (default evidence "
                      "cards on; not a warning)")
     else:
         try:
-            evidence = json.loads(
-                evidence_file.read_text(encoding="utf8"))
+            evidence = read_json_bounded(evidence_file, 65536)
             if not isinstance(evidence, dict) \
                     or evidence.get("version") != 1 \
                     or isinstance(evidence.get("version"), bool) \
@@ -548,15 +872,20 @@ def audit(home, repo_dir, now=None):
                 warnings.append(
                     "evidence-card.json invalid (need version=1 and "
                     "boolean enabled)")
+            else:
+                warnings.extend(stamp_problems(
+                    evidence, "evidence-card.json", audit_now))
         except (ValueError, OSError) as e:
             warnings.append(f"evidence-card.json unparseable: {e}")
     praise_file = tools_dir / "praise-memory.json"
-    if not praise_file.is_file():
+    if praise_file.is_symlink():
+        warnings.append("praise-memory.json is a symlink")
+    elif not praise_file.is_file():
         notes.append("praise-memory.json absent (praise memory off "
                      "by default; not a warning)")
     else:
         try:
-            praise = json.loads(praise_file.read_text(encoding="utf8"))
+            praise = read_json_bounded(praise_file, 65536)
             if not isinstance(praise, dict) \
                     or praise.get("version") != 1 \
                     or isinstance(praise.get("version"), bool) \
@@ -564,6 +893,9 @@ def audit(home, repo_dir, now=None):
                 warnings.append(
                     "praise-memory.json invalid (need version=1 and "
                     "boolean enabled)")
+            else:
+                warnings.extend(stamp_problems(
+                    praise, "praise-memory.json", audit_now))
         except (ValueError, OSError) as e:
             warnings.append(f"praise-memory.json unparseable: {e}")
     return warnings, notes
@@ -597,7 +929,10 @@ def main(argv=None):
         path = Path(value)
         return path if path.is_absolute() else home / path
 
+    stamp_warning = ""
     if args.repo:
+        # Explicit --repo is the operator's choice and may live
+        # outside home; only stamp repoDir is contained below.
         repo = expand_under_home(args.repo)
     else:
         # Archive deployments extract to muse-layered-memory-<sha12>
@@ -618,10 +953,27 @@ def main(argv=None):
                 stamp = json.loads(stamp_path.read_text(encoding="utf8"))
                 repo_dir = stamp.get("repoDir") if isinstance(stamp, dict) else None
                 if isinstance(repo_dir, str) and repo_dir:
-                    repo = expand_under_home(repo_dir)
+                    candidate = expand_under_home(repo_dir)
+                    # Containment: a stamp pointing outside home
+                    # (~/.., /etc, symlink out) would hash-compare
+                    # deployed files against an attacker-chosen
+                    # "repo" and pass drift. Ignore it, fall back
+                    # to the default clone path, and degrade.
+                    home_real = Path(os.path.realpath(home))
+                    cand_real = Path(os.path.realpath(candidate))
+                    if cand_real == home_real \
+                            or home_real in cand_real.parents:
+                        repo = candidate
+                    else:
+                        stamp_warning = (
+                            "WARNING: stamp repoDir escapes home "
+                            f"({repo_dir!r}); ignored, using "
+                            "default repo path (degraded)")
         except (ValueError, OSError):
             pass
     warnings, notes = audit(home, repo)
+    if stamp_warning:
+        notes.insert(0, stamp_warning)
     for note in notes:
         print(note)
     if warnings:

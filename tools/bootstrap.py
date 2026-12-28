@@ -32,6 +32,24 @@ import stat
 from pathlib import Path
 
 STAMP_REL = Path("workspace/memory-tools/scheme-version.json")
+
+
+def read_bounded_text(path, max_bytes):
+    """Text of a regular non-symlink file up to max_bytes, else
+    None. Bootstrap inventories a possibly-poisoned home: a
+    symlink/FIFO/oversize AGENTS/skill/tool/definition must be
+    a to-do, never an unbounded or redirected read."""
+    try:
+        lst = path.lstat()
+        if not stat.S_ISREG(lst.st_mode) or lst.st_size > max_bytes:
+            return None
+        with open(path, "rb") as fh:
+            data = fh.read(max_bytes + 1)
+    except OSError:
+        return None
+    if len(data) > max_bytes:
+        return None
+    return data.decode("utf8", errors="replace")
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
 
@@ -123,14 +141,15 @@ def inventory(home, repo):
     done, todo = [], []
     def check(label, ok, fix):
         (done if ok else todo).append(label if ok else f"{label} — {fix}")
-    check("MEMORY.md 路由索引存在", (home / "MEMORY.md").is_file(),
+    check("MEMORY.md 路由索引存在",
+          (home / "MEMORY.md").is_file()
+          and not (home / "MEMORY.md").is_symlink(),
           "按 GUIDE §1.3/§2.1 建纯索引（正文迁主题文件）")
     check("memory/topics/ 主题目录存在",
           (home / "memory" / "topics").is_dir(),
           "按用户实际主题建主题文件并在 MEMORY.md 路由")
     agents = home / "AGENTS.md"
-    agents_text = agents.read_text(encoding="utf8", errors="replace") \
-        if agents.is_file() else ""
+    agents_text = read_bounded_text(agents, 1_000_000) or ""
     check("AGENTS.md 分层记忆核心规则",
           "layered memory" in agents_text.lower()
           or "分层记忆" in agents_text,
@@ -170,13 +189,7 @@ def inventory(home, repo):
           "按 GUIDE §2.3 粘贴规则节（改前备份）")
     skill_path = (home / "workspace/custom-skills/memory-management"
                   / "SKILL.md")
-    skill_text = ""
-    if skill_path.is_file():
-        try:
-            skill_text = skill_path.read_text(encoding="utf8",
-                                              errors="replace")
-        except OSError:
-            skill_text = ""
+    skill_text = read_bounded_text(skill_path, 1_000_000) or ""
     # Substantive check, not existence only: an installed skill that
     # still carries the <your-space-slug> placeholder points at no
     # real space, so it is a to-do, not done.
@@ -195,14 +208,15 @@ def inventory(home, repo):
         # broken deployment must not inventory as done. compile()
         # only parses; nothing is executed or written (no pycache).
         problem = ""
-        if not tool_path.is_file():
+        if tool_path.is_symlink():
+            problem = "部署文件是符号链接（须为真实 444 文件）"
+        elif not tool_path.is_file():
             problem = "文件不存在"
         else:
-            try:
-                source = tool_path.read_text(encoding="utf8")
-            except (OSError, UnicodeDecodeError) as exc:
+            source = read_bounded_text(tool_path, 2_000_000)
+            if source is None:
                 source = ""
-                problem = f"读不到（{exc}）"
+                problem = "读不到或超过大小上限"
             if not problem and not source.strip():
                 problem = "文件为空"
             if not problem:
@@ -223,13 +237,18 @@ def inventory(home, repo):
         definition = home / "hooks" / "definitions" / f"{hook_id}.json"
         enabled = False
         problem = ""
-        if not definition.is_file():
+        if definition.is_symlink():
+            problem = "定义文件是符号链接"
+        elif not definition.is_file():
             problem = "定义文件不存在"
         else:
+            raw_def = read_bounded_text(definition, 262144)
             try:
-                parsed = json.loads(
-                    definition.read_text(encoding="utf8"))
-            except (ValueError, OSError) as exc:
+                parsed = json.loads(raw_def) \
+                    if raw_def is not None else None
+                if raw_def is None:
+                    problem = "定义读不到或超过大小上限"
+            except ValueError as exc:
                 parsed = None
                 problem = f"定义不可解析（{exc}）"
             if not problem and not isinstance(parsed, dict):
@@ -240,8 +259,39 @@ def inventory(home, repo):
                 enabled = parsed.get("enabled") is True
                 if not enabled:
                     problem = f"未启用（enabled={parsed.get('enabled')!r}）"
+                elif "id" in parsed and parsed.get("id") != hook_id:
+                    enabled = False
+                    problem = f"定义 id 不匹配（{parsed.get('id')!r}）"
+                else:
+                    # command/script must reference this hook's
+                    # own script (or its -2 copy); poll must be
+                    # a sane int. Mirrors memory_audit.
+                    for key in ("command", "script", "script_path",
+                                "scriptPath", "path", "executable",
+                                "cmd", "argv", "args"):
+                        if key in parsed:
+                            value = parsed[key]
+                            texts = value if isinstance(value, list) \
+                                else [value]
+                            joined = " ".join(
+                                t for t in texts
+                                if isinstance(t, str))
+                            if f"hooks/scripts/{hook_id}.sh" not in joined \
+                                    and f"hooks/scripts/{hook_id}-2.sh" \
+                                    not in joined:
+                                enabled = False
+                                problem = (f"定义 {key} 未指向自身脚本"
+                                           f"（{value!r:.120}）")
+                                break
+                    poll = parsed.get("poll_interval_secs")
+                    if enabled and poll is not None and (
+                            isinstance(poll, bool)
+                            or not isinstance(poll, int)
+                            or not 60 <= poll <= 86400):
+                        enabled = False
+                        problem = f"定义 poll_interval_secs 不合法（{poll!r}）"
         script = home / "hooks" / "scripts" / f"{hook_id}.sh"
-        if enabled and not script.is_file():
+        if enabled and (script.is_symlink() or not script.is_file()):
             enabled = False
             problem = "钩子脚本不存在"
         elif enabled and (script.stat().st_mode & 0o777) != 0o444:
@@ -254,7 +304,9 @@ def inventory(home, repo):
               "chmod 444 只读、注册启用并 dry-run 验证"
               + (f"（当前：{problem}）" if problem else ""))
     check("快照文件存在（首次手动同步已做）",
-          (home / "workspace/memory-tools/memory-snapshot.json").is_file(),
+          (home / "workspace/memory-tools/memory-snapshot.json").is_file()
+          and not (home / "workspace/memory-tools"
+                   / "memory-snapshot.json").is_symlink(),
           "空间建好后首次手动同步快照：空间隔离读不到本机文件，"
           "auto 导入会唤醒 Muse 采集推送兜底，确认空间显示真实文件数")
     # Version tracking is by deploy stamp; a clone is optional

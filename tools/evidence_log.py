@@ -65,6 +65,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import sys
 import time
 import unicodedata
@@ -207,15 +208,97 @@ def _ensure_private_dir(path):
             directory.mkdir(mode=0o700)
         except FileExistsError:
             continue
-        os.chmod(directory, 0o700)
+        try:
+            if stat.S_ISDIR(directory.lstat().st_mode):
+                os.chmod(directory, 0o700)
+        except OSError:
+            pass
+
+
+def _mem_dir(home, create=False):
+    """~/memory with symlink containment: the directory itself
+    must not redirect elsewhere (home may be a symlink, e.g. a
+    temp dir, but memory/ under it may not)."""
+    mem = Path(home) / "memory"
+    if create:
+        _ensure_private_dir(mem)
+    if mem.exists() or mem.is_symlink():
+        expected = Path(os.path.realpath(home)) / "memory"
+        if mem.is_symlink() or Path(os.path.realpath(mem)) != expected:
+            raise ValueError(
+                "~/memory 经符号链接指向别处，拒绝操作")
+    return mem
+
+
+def _acquire_lock(lock_path, timeout=None, create=True):
+    """Per-file append lock with lock-file generation safety.
+
+    Cleanup unlinks stale lock files; a waiter that opened the
+    old inode would then hold a lock nobody else contends (the
+    classic split-lock race: new appends create a fresh lock
+    file and both proceed). So after flock, verify the path
+    still names the locked inode; on mismatch, release and
+    retry against the new generation. Symlink lock files are
+    refused (O_NOFOLLOW).
+
+    timeout=None blocks (append path); a numeric timeout bounds
+    the wait and returns None on expiry (cleanup path: defer,
+    never wedge the daily hook behind a stuck append).
+    Returns an open fd, or None when create=False and the lock
+    file does not exist / the wait timed out.
+    """
+    deadline = None if timeout is None \
+        else time.monotonic() + timeout
+    while True:
+        flags = os.O_RDWR | (os.O_CREAT if create else 0)
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            fd = os.open(lock_path, flags, 0o600)
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            raise ValueError(f"锁文件不合法或不可打开：{lock_path}（{e}）")
+        try:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if deadline is not None \
+                            and time.monotonic() >= deadline:
+                        os.close(fd)
+                        return None
+                    time.sleep(0.02)
+            try:
+                path_ino = lock_path.lstat().st_ino
+            except OSError:
+                path_ino = None
+            if path_ino == os.fstat(fd).st_ino:
+                return fd
+            # Lock file was unlinked/replaced while we waited:
+            # our lock is on a dead generation. Retry.
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
 
 
 def _atomic_write(path, text):
     _ensure_private_dir(path.parent)
+    if path.is_symlink():
+        raise ValueError(f"目标是符号链接，拒绝写入：{path}")
     tmp = path.parent / f".{path.name}.tmp-{os.getpid()}-{secrets.token_hex(6)}"
-    # Preserve original permission bits (600 stays 600); new = 600.
+    # Preserve permission bits except setuid/setgid/sticky and
+    # group/other write (777 -> 755, 600 stays 600); new = 600.
     try:
-        mode = path.stat().st_mode & 0o7777
+        mode = path.lstat().st_mode & 0o755
     except OSError:
         mode = 0o600
     try:
@@ -250,34 +333,50 @@ def append_evidence(home, chat_id, request, evidence, now=None,
         raise ValueError("至少需要一条 --evidence")
     title = section_title(request, now)
     section = f"## {title}\n" + "\n".join(lines)
-    mem_dir = home / "memory"
-    _ensure_private_dir(mem_dir)
+    mem_dir = _mem_dir(home, create=True)
     path = mem_dir / f"evidence-{prefix}.md"
     lock_path = mem_dir / f".evidence-{prefix}.lock"
-    with open(lock_path, "a+") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    fd = _acquire_lock(lock_path)
+    try:
+        existing = ""
         try:
-            existing = path.read_text(encoding="utf8", errors="replace") \
-                if path.is_file() else ""
-            _atomic_write(path, _render(
-                [section] + _sections(existing),
-                header_for(chat_title, existing)))
-        finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
+            lst = path.lstat()
+        except FileNotFoundError:
+            lst = None
+        if lst is not None:
+            if not stat.S_ISREG(lst.st_mode):
+                raise ValueError(
+                    f"证据文件不是普通文件（符号链接/FIFO/目录），"
+                    f"拒绝追加：{path}")
+            # Bounded read: sections are newest-first, so the
+            # head holds header + newest sections; a poisoned
+            # multi-MB file is truncated by _render anyway.
+            with open(path, "rb") as fh:
+                existing = fh.read(MAX_BYTES * 2).decode(
+                    "utf8", errors="replace")
+        _atomic_write(path, _render(
+            [section] + _sections(existing),
+            header_for(chat_title, existing)))
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
     return {"file": f"~/memory/evidence-{prefix}.md",
             "title": title, "count": len(lines)}
 
 
 def list_evidence(home):
     home = require_home(home)
-    mem_dir = home / "memory"
+    mem_dir = _mem_dir(home)
     files = []
     if mem_dir.is_dir():
-        for path in sorted(mem_dir.glob("evidence-*.md")):
+        for path in sorted(mem_dir.glob("evidence-*.md"))[:10000]:
             prefix = evidence_prefix(path.name)
-            if prefix is None or not path.is_file():
+            try:
+                st = path.lstat()
+            except OSError:
                 continue
-            st = path.stat()
+            if prefix is None or not stat.S_ISREG(st.st_mode):
+                continue
             files.append({
                 "file": f"~/memory/{path.name}",
                 "chatPrefix": prefix,
@@ -333,20 +432,26 @@ def cleanup_evidence(home, days=7, keep_chat_ids=None, dry_run=False,
     now = now_ts if now_ts is not None else time.time()
     cutoff = now - days * 86400
     grace_cutoff = now - ORPHAN_GRACE_SECONDS
-    mem_dir = home / "memory"
-    candidates = []  # (mtime, name, path) eligible for deletion
+    mem_dir = _mem_dir(home)
+    candidates = []  # (mtime, name, path, inode) eligible
     grace_kept, collision_kept, collisions = [], [], []
     total = 0
     if mem_dir.is_dir():
-        for path in sorted(mem_dir.glob("evidence-*.md")):
+        for path in sorted(mem_dir.glob("evidence-*.md"))[:10000]:
             prefix = evidence_prefix(path.name)
-            if prefix is None or not path.is_file():
+            try:
+                lst = path.lstat()
+            except OSError:
+                continue
+            # Symlink/non-regular evidence is never followed or
+            # deleted here (its target is not ours to remove).
+            if prefix is None or not stat.S_ISREG(lst.st_mode):
                 continue
             total += 1
-            mtime = path.stat().st_mtime
+            mtime = lst.st_mtime
             if mtime < cutoff:
                 # Expiry is independent of keep/grace/collision.
-                candidates.append((mtime, path.name, path))
+                candidates.append((mtime, path.name, path, lst.st_ino))
                 continue
             if keep is None or prefix in keep_prefixes:
                 continue
@@ -376,16 +481,51 @@ def cleanup_evidence(home, days=7, keep_chat_ids=None, dry_run=False,
                 # Grace period: orphan mtime must be >= 1 day old.
                 grace_kept.append(f"~/memory/{path.name}")
                 continue
-            candidates.append((mtime, path.name, path))
+            candidates.append((mtime, path.name, path, lst.st_ino))
     # Single-run cap: oldest first; the rest stay for the next run.
     candidates.sort(key=lambda c: (c[0], c[1]))
     to_delete = candidates[:max_deletions]
     deferred = candidates[max_deletions:]
     deleted = []
-    for _, name, path in to_delete:
-        if not dry_run:
+    lock_deferred = []
+    for _mtime, name, path, inode in to_delete:
+        if dry_run:
+            deleted.append(f"~/memory/{name}")
+            continue
+        # Serialize with append on the same per-file lock: an
+        # append racing cleanup must neither resurrect a deleted
+        # file with stale content nor lose its fresh section to
+        # the unlink. Bounded wait: a stuck append defers this
+        # file to the next run instead of wedging cleanup.
+        prefix = evidence_prefix(name)
+        fd = _acquire_lock(
+            mem_dir / f".evidence-{prefix}.lock", timeout=2.0)
+        if fd is None:
+            lock_deferred.append(name)
+            continue
+        try:
+            # Re-verify under the lock: same inode, still a
+            # regular file, still old enough (an append that
+            # landed before we took the lock refreshed mtime).
+            try:
+                lst = path.lstat()
+            except OSError:
+                continue  # already gone; nothing to delete
+            still_eligible = lst.st_mtime < cutoff or (
+                keep is not None and prefix not in keep_prefixes
+                and lst.st_mtime <= grace_cutoff)
+            if lst.st_ino != inode \
+                    or not stat.S_ISREG(lst.st_mode) \
+                    or not still_eligible:
+                # Replaced, or refreshed by an append that landed
+                # before we took the lock: keep for the next run.
+                lock_deferred.append(name)
+                continue
             path.unlink()
-        deleted.append(f"~/memory/{name}")
+            deleted.append(f"~/memory/{name}")
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
     # Stale lock files: .evidence-<prefix>.lock left behind by every
     # append. Remove one only when its evidence file is gone (or was
     # just deleted above / would be in dry-run) or the lock itself is
@@ -394,7 +534,7 @@ def cleanup_evidence(home, days=7, keep_chat_ids=None, dry_run=False,
     # evidence files stay.
     locks_deleted = []
     if mem_dir.is_dir():
-        deleted_names = {name for _, name, _ in to_delete}
+        deleted_names = {Path(d).name for d in deleted}
         for lock in sorted(mem_dir.glob(".evidence-*.lock")):
             prefix = lock_prefix(lock.name)
             if prefix is None or not lock.is_file() or lock.is_symlink():
@@ -411,26 +551,33 @@ def cleanup_evidence(home, days=7, keep_chat_ids=None, dry_run=False,
             if dry_run:
                 locks_deleted.append(f"~/memory/{lock.name}")
                 continue
+            # Non-blocking probe via the generation-safe lock:
+            # unlink only while holding the lock on the inode
+            # the path still names; waiters on the old inode
+            # detect the generation change and retry.
             try:
-                with open(lock, "a+") as fh:
-                    try:
-                        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except OSError:
-                        continue  # a live append holds it; keep
-                    try:
-                        lock.unlink()
-                    finally:
-                        fcntl.flock(fh, fcntl.LOCK_UN)
+                fd = _acquire_lock(lock, timeout=0, create=False)
+            except ValueError:
+                continue
+            if fd is None:
+                continue  # a live append holds it; keep
+            try:
+                lock.unlink()
             except OSError:
                 continue
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
             locks_deleted.append(f"~/memory/{lock.name}")
     return {
         "deleted": deleted,
         "kept": total - len(deleted),
         "days": days,
         "dryRun": bool(dry_run),
-        "remaining": len(deferred),
-        "deferred": [f"~/memory/{name}" for _, name, _ in deferred],
+        "remaining": len(deferred) + len(lock_deferred),
+        "deferred": [f"~/memory/{name}"
+                     for _, name, _, _ in deferred]
+        + [f"~/memory/{name}" for name in lock_deferred],
         "graceKept": grace_kept,
         "collisionKept": collision_kept,
         "collisions": collisions,

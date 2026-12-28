@@ -13,6 +13,7 @@ snapshot when MEMORY.md is unreadable, so an empty state can never be
 pushed as if it were real data.
 """
 import argparse
+import codecs
 import hashlib
 import json
 import os
@@ -32,6 +33,28 @@ HOME = os.environ.get("MEMORY_TOOLS_HOME") or os.path.expanduser("~")
 MAX_FILES = 2000
 TOTAL_CONTENT_CAP = 8_000_000
 DAILY_FULL_DAYS = 90
+# Server snapshot-schema caps (space/server/src/actions.ts
+# makeSnapshotSchema + serverLogic AUDIT_SLICE_CAPS). The collector
+# truncates to these BEFORE emitting: one over-cap field makes the
+# server reject the whole snapshot, so e.g. >1000 backups or a
+# >20k-char audit output must degrade to a truncated snapshot,
+# never to no snapshot at all.
+MAX_BACKUPS = 1000
+MAX_GROUP_ORDER = 80
+MAX_FILE_PATH_CHARS = 300
+MAX_FILE_CONTENT_CHARS = 1_000_000
+MAX_BACKUP_CONTENT_CHARS = 400_000
+AUDIT_OUTPUT_MAX_CHARS = 20_000
+AUDIT_WARNINGS_MAX = 100
+AUDIT_WARNING_MAX_CHARS = 500
+AUDIT_DEGRADED_MAX = 20
+AUDIT_DEGRADED_MAX_CHARS = 500
+MAX_HOOKS = 10
+SCOPE_FILE_MAX_BYTES = 1024 * 1024
+# Set by collect_backups when the backup list / audit slice had to
+# be truncated to a server cap; main() folds it into the snapshot
+# "truncated" flag (collect_backups keeps returning just the list).
+LAST_BACKUPS_TRUNCATED = False
 
 # All hook formal windows and displayed times are Asia/Shanghai
 # (UTC+8, no DST), matching privileged.ts. Stored capturedAt stays
@@ -307,6 +330,15 @@ def is_inventoried(rel, scope=None):
         # secret/credential in any segment) is never inventoried,
         # even if a stale scope file or route names it.
         return False
+    if scope and scope.get("source") == "fallback-invalid":
+        # Fail closed: a present-but-corrupt scope file must not
+        # silently widen collection back to the static inventory
+        # (that would resurrect every removed default and leak
+        # files the owner took out of scope). Only the routing
+        # index itself is collected until the scope file is
+        # repaired (the inventory-scope-setting op can still land:
+        # it does not consult writability).
+        return rel == "MEMORY.md"
     if scope:
         if rel != "MEMORY.md" and scope_matches(rel, scope["removed"]):
             return False
@@ -343,9 +375,11 @@ def is_inventoried(rel, scope=None):
 # applies those patterns. Custom added entries stay strict:
 # home-relative .md file or directory (all .md under it,
 # recursively), never wildcards/scripts/guard/secret paths.
-# Missing file -> static default; corrupt/invalid file -> static
-# default too, never a partial scope. Either way the snapshot
-# carries an "inventoryScope" metadata block saying which happened.
+# Missing file -> static default; corrupt/invalid/symlink/oversize
+# file -> FAIL CLOSED (only MEMORY.md collected/writable, never a
+# partial scope and never a silent widening back to the static
+# default). Either way the snapshot carries an "inventoryScope"
+# metadata block saying which happened.
 SCOPE_REL = "workspace/memory-tools/inventory-scope.json"
 SCOPE_FORBIDDEN_DIRS = (
     "hooks/scripts",
@@ -636,6 +670,37 @@ def _scope_file_lists(raw):
         raise ValueError(
             "inventory-scope.json 需要 removed 数组"
             "（或 removedDefaults 数组）")
+    # Metadata blocks, when present, must be well-formed too: a
+    # scope file whose entries/removedDefaults are garbage is
+    # corrupt as a whole (fail closed), not "ignore the broken
+    # half and apply the rest".
+    if "removedDefaults" in raw:
+        ids = raw.get("removedDefaults")
+        if not isinstance(ids, list) or len(ids) > SCOPE_MAX_ENTRIES \
+                or not all(isinstance(e, str) and e and len(e) <= 300
+                           for e in ids):
+            raise ValueError(
+                "inventory-scope.json removedDefaults 须为 id 字符串数组")
+    if "entries" in raw:
+        entries = raw.get("entries")
+        if not isinstance(entries, list) or len(entries) > 500:
+            raise ValueError("inventory-scope.json entries 须为数组")
+        for e in entries:
+            if not isinstance(e, dict) \
+                    or not isinstance(e.get("path"), str) \
+                    or len(e.get("path", "")) > 300 \
+                    or e.get("kind") not in ("file", "dir", "pattern") \
+                    or e.get("source") not in ("default", "custom") \
+                    or not isinstance(e.get("label"), str) \
+                    or len(e.get("label", "")) > 100 \
+                    or not isinstance(e.get("readonly"), bool) \
+                    or is_secret_rel(e["path"].removeprefix("~/")):
+                raise ValueError(
+                    "inventory-scope.json entries 条目不合法")
+    for key in ("settingId", "setAt", "updatedAt"):
+        if key in raw and (not isinstance(raw[key], str)
+                           or len(raw[key]) > 200):
+            raise ValueError(f"inventory-scope.json {key} 不合法")
     return added, removed
 
 def _drop_secret_scope_entries(added_raw, removed_raw):
@@ -665,13 +730,34 @@ def load_inventory_scope():
 
     Returns {"source": "default" (file absent) |
     "inventory-scope.json" (valid, applied) | "fallback-invalid"
-    (present but corrupt/invalid: static default, error says why),
+    (present but corrupt/invalid/symlink/oversize: FAIL CLOSED —
+    is_inventoried then admits only MEMORY.md, never the static
+    default the owner may have narrowed; error says why),
     "added": [...], "removed": [...], "error": str}."""
     path = os.path.join(HOME, SCOPE_REL)
-    if not os.path.isfile(path):
+    try:
+        lst = os.lstat(path)
+    except FileNotFoundError:
         return {"source": "default", "added": [], "removed": [],
                 "error": ""}
+    except OSError as e:
+        return {"source": "fallback-invalid", "added": [],
+                "removed": [], "error": str(e)}
     try:
+        # Regular file only, no symlink, size-capped, and the
+        # parent chain must resolve to its lexical home location
+        # (a symlinked memory-tools dir must not redirect the
+        # scope read elsewhere). FIFO/dir/oversize never opened.
+        if not stat.S_ISREG(lst.st_mode) \
+                or lst.st_size > SCOPE_FILE_MAX_BYTES:
+            raise ValueError(
+                "inventory-scope.json 不是普通文件或超过大小上限"
+                f"（{SCOPE_FILE_MAX_BYTES} 字节，符号链接/FIFO/目录拒绝）")
+        if os.path.realpath(os.path.dirname(path)) != os.path.join(
+                os.path.realpath(HOME),
+                os.path.dirname(SCOPE_REL)):
+            raise ValueError(
+                "inventory-scope.json 父目录经符号链接指向别处，拒绝")
         with open(path, encoding="utf8") as f:
             raw = json.load(f)
         if not isinstance(raw, dict) or raw.get("version") != 1 \
@@ -771,18 +857,29 @@ METADATA_ONLY_EXACT = {
 
 
 def is_metadata_only_rel(rel):
-    return rel in METADATA_ONLY_EXACT or rel.startswith(
+    if not isinstance(rel, str):
+        return True
+    lowered = rel.lower()
+    return lowered in METADATA_ONLY_EXACT or lowered.startswith(
         METADATA_ONLY_PREFIXES)
 
 
 def fmt(epoch_ms):
     """Display time in Asia/Shanghai wall time, "YYYY/MM/DD HH:mm:ss"
     — same rendering as privileged.ts fmtShanghai. (capturedAt alone
-    stays UTC ISO8601 with Z; see utc_now_iso.)"""
-    if not epoch_ms:
+    stays UTC ISO8601 with Z; see utc_now_iso.) Poisoned hook-log
+    timestamps (string/bool/NaN/huge/negative) render as "" instead
+    of crashing the whole collect."""
+    if isinstance(epoch_ms, bool) \
+            or not isinstance(epoch_ms, (int, float)):
         return ""
-    return datetime.fromtimestamp(epoch_ms / 1000, SHANGHAI) \
-        .strftime("%Y/%m/%d %H:%M:%S")
+    try:
+        if not (0 < epoch_ms < 253402300800000):  # < year 10000
+            return ""
+        return datetime.fromtimestamp(epoch_ms / 1000, SHANGHAI) \
+            .strftime("%Y/%m/%d %H:%M:%S")
+    except (OverflowError, OSError, ValueError):
+        return ""
 
 
 def utc_now_iso():
@@ -846,15 +943,42 @@ def contained_abs(rel):
     return real
 
 
-def read_text(rel):
+def read_text(rel, max_bytes=None):
     rel = safe_rel(rel)
     if rel is None:
         raise OSError(f"unsafe path: {rel!r}")
     abs_path = contained_abs(rel)
     if abs_path is None:
         raise OSError(f"path escapes home: ~/{rel}")
+    lst = os.lstat(abs_path)
+    if not stat.S_ISREG(lst.st_mode):
+        raise OSError(f"not a regular file: ~/{rel}")
+    if max_bytes is not None and lst.st_size > max_bytes:
+        raise OSError(f"file too large ({lst.st_size} > {max_bytes}): "
+                      f"~/{rel}")
     with open(abs_path, encoding="utf8") as f:
-        return f.read()
+        return f.read() if max_bytes is None else f.read(max_bytes + 1)
+
+
+def read_tail_text(rel, max_bytes=2_000_000):
+    """Last max_bytes of a regular file as text (hook logs): a
+    poisoned/huge log must not be read whole into memory. The
+    first partial line is dropped by the caller via line parsing
+    tolerance (json.loads fails on it and it is skipped)."""
+    rel = safe_rel(rel)
+    if rel is None:
+        raise OSError(f"unsafe path: {rel!r}")
+    abs_path = contained_abs(rel)
+    if abs_path is None:
+        raise OSError(f"path escapes home: ~/{rel}")
+    lst = os.lstat(abs_path)
+    if not stat.S_ISREG(lst.st_mode):
+        raise OSError(f"not a regular file: ~/{rel}")
+    with open(abs_path, "rb") as f:
+        if lst.st_size > max_bytes:
+            f.seek(lst.st_size - max_bytes)
+        data = f.read(max_bytes)
+    return data.decode("utf8", errors="replace")
 
 
 def _daily_is_old(rel):
@@ -870,44 +994,69 @@ def _daily_is_old(rel):
 
 def file_info(rel, group, scene, readonly=False, with_content=True):
     rel = safe_rel(rel)
-    if rel is None:
+    if rel is None or len("~/"+rel) > MAX_FILE_PATH_CHARS:
         return None
     abs_path = contained_abs(rel)
     if abs_path is None:
         return None
-    try:
-        st = os.stat(abs_path)
-        if not os.path.isfile(abs_path):
-            return None
-        with open(abs_path, encoding="utf8", errors="replace") as f:
-            raw = f.read()
-    except OSError:
-        return None
-    # Daily logs older than 90 days and config/hook/cron files
-    # (see METADATA_ONLY_PREFIXES): metadata only (empty content).
     metadata_only = (not with_content) or _daily_is_old(rel) \
         or is_metadata_only_rel(rel)
-    truncated = metadata_only or len(raw) > CONTENT_CAP
+    try:
+        lst = os.lstat(abs_path)
+        if not stat.S_ISREG(lst.st_mode):
+            return None
+        # Stream the file: contentHash covers the full BYTES (not a
+        # lossy errors="replace" decode, whose collisions would
+        # hide real changes), chars counts decoded chars, and only
+        # the head (or, for .jsonl, tail) up to CONTENT_CAP is kept
+        # — a multi-GB planted file is never read whole.
+        digest = hashlib.sha256()
+        decoder = codecs.getincrementaldecoder("utf8")("replace")
+        chars = 0
+        head = bytearray()
+        tail = bytearray()
+        keep = 0 if metadata_only else CONTENT_CAP * 4 + 1024
+        with open(abs_path, "rb") as f:
+            while True:
+                chunk = f.read(262144)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                chars += len(decoder.decode(chunk))
+                if keep and len(head) < keep:
+                    head += chunk[:keep - len(head)]
+                if keep and rel.endswith(".jsonl"):
+                    tail = (tail + chunk)[-keep:]
+            chars += len(decoder.decode(b"", final=True))
+    except OSError:
+        return None
+    truncated = metadata_only or chars > CONTENT_CAP
     if metadata_only:
         content = ""
-    elif len(raw) > CONTENT_CAP:
-        marker = f"\n\n[空间快照截断：全文 {len(raw)} 字，只带入部分内容，此文件不能在空间里编辑，以免保存时丢失其余部分。]\n"
-        content = marker + raw[-CONTENT_CAP:] if rel.endswith(".jsonl") \
-            else raw[:CONTENT_CAP] + marker
+    elif chars > CONTENT_CAP:
+        marker = f"\n\n[空间快照截断：全文 {chars} 字，只带入部分内容，此文件不能在空间里编辑，以免保存时丢失其余部分。]\n"
+        if rel.endswith(".jsonl"):
+            content = marker + bytes(tail).decode(
+                "utf8", errors="replace")[-CONTENT_CAP:]
+        else:
+            content = bytes(head).decode(
+                "utf8", errors="replace")[:CONTENT_CAP] + marker
+        content = content[:MAX_FILE_CONTENT_CHARS]
     else:
-        content = raw
+        content = bytes(head).decode("utf8", errors="replace")
     return {
         "path": "~/" + rel,
-        "group": group,
-        "scene": scene,
-        "sizeBytes": st.st_size,
-        "chars": len(raw),
-        "modifiedAt": fmt(st.st_mtime * 1000),
+        "group": str(group)[:200],
+        "scene": str(scene)[:500],
+        "sizeBytes": lst.st_size,
+        "chars": chars,
+        "modifiedAt": fmt(lst.st_mtime * 1000),
         "readonly": readonly or is_script_rel(rel),
         "truncated": truncated,
-        # sha256 of the full raw text: incremental import only transfers
-        # files whose hash changed; the restriction scan caches per hash.
-        "contentHash": hashlib.sha256(raw.encode("utf8")).hexdigest(),
+        # sha256 of the full raw bytes: incremental import only
+        # transfers files whose hash changed; the restriction scan
+        # caches per hash.
+        "contentHash": digest.hexdigest(),
         "content": content,
     }
 
@@ -920,7 +1069,7 @@ def parse_routing(memory_text, scope=None):
         line = raw.strip()
         heading = re.match(r"^##\s+(.+)$", line)
         if heading:
-            group = heading.group(1).strip()
+            group = heading.group(1).strip()[:200]
             if group not in group_order:
                 group_order.append(group)
             continue
@@ -935,15 +1084,25 @@ def parse_routing(memory_text, scope=None):
             rel = safe_rel(p)
             if rel is not None and rel not in routes \
                     and is_inventoried(rel, scope):
-                routes[rel] = {"group": group, "scene": row.group(1).strip()}
+                routes[rel] = {"group": group,
+                               "scene": row.group(1).strip()[:500]}
     return routes, group_order
 
 
-def list_dir(rel, pattern=None):
+def list_dir(rel, pattern=None, cap=10000):
+    # Bounded directory scan: a planted huge directory must not
+    # make collection sort/stat unbounded entries. Names beyond
+    # the cap are dropped (snapshot caps at MAX_FILES anyway).
+    names = []
     try:
-        names = sorted(os.listdir(os.path.join(HOME, rel)))
+        with os.scandir(os.path.join(HOME, rel)) as it:
+            for entry in it:
+                names.append(entry.name)
+                if len(names) >= cap:
+                    break
     except OSError:
         return []
+    names.sort()
     if pattern:
         names = [n for n in names if re.match(pattern, n)]
     return names
@@ -1028,9 +1187,12 @@ def collect_files(memory_text):
     for group, scene, patterns in EXTRA_CATEGORIES:
         rels = []
         for pattern in patterns:
-            for abs_path in glob_mod.glob(os.path.join(HOME, pattern),
-                                          recursive=True):
-                if os.path.isfile(abs_path):
+            for abs_path in glob_mod.iglob(
+                    os.path.join(HOME, pattern), recursive=True):
+                if len(rels) >= 5000:
+                    break
+                if os.path.isfile(abs_path) \
+                        and not os.path.islink(abs_path):
                     rels.append(os.path.relpath(abs_path, HOME))
         for rel in sorted(set(rels)):
             add(rel, group, scene)
@@ -1046,8 +1208,13 @@ def collect_files(memory_text):
             add(entry, "自定义盘点范围",
                 "inventory-scope.json 新增盘点（.md 文件）")
             continue
+        scanned = 0
         for dirpath, dirnames, filenames in os.walk(
                 os.path.join(HOME, entry)):
+            scanned += len(dirnames) + len(filenames)
+            if scanned > 20000:
+                dirnames[:] = []
+                break
             dirnames[:] = sorted(
                 d for d in dirnames
                 if not d.startswith(".")
@@ -1082,7 +1249,12 @@ def collect_files(memory_text):
     for f in files:
         if f["group"] not in present:
             present.append(f["group"])
-    files.sort(key=lambda f: present.index(f["group"]))
+    # Server groupOrder cap is 80: keep the first 80 groups in
+    # display order; files in later groups still collect (their
+    # group string rides on the file entry).
+    present = present[:MAX_GROUP_ORDER]
+    rank = {g: i for i, g in enumerate(present)}
+    files.sort(key=lambda f: rank.get(f["group"], len(present)))
     # Snapshot caps: at most MAX_FILES files and ~TOTAL_CONTENT_CAP
     # bytes of content in total; overflow content is omitted and the
     # file (and snapshot) marked truncated.
@@ -1147,6 +1319,53 @@ def guess_source_name(name):
     return ""
 
 
+def _backup_content_allowed(guessed, scope):
+    """Fail-closed backup-content gate.
+
+    Backup content rides into the snapshot ONLY when the guessed
+    source is a positively inventoried, full-text file. Unknown
+    origin (""), a non-inventoried guess, a metadata-only source
+    (config/hook/cron/state, any case), a secret-named source, an
+    old daily log, or an evidence log all list metadata only.
+    The previous rule (deny only metadata/secret guesses) let any
+    innocuously-named backup — "x.md.<ts>.pre-edit.bak",
+    "home-2026-01-01.yaml", "CONFIG__HOME.YAML..." — carry full
+    config/hook text through the backups side door."""
+    if not guessed or safe_rel(guessed) != guessed:
+        return False
+    if is_secret_rel(guessed) or is_metadata_only_rel(guessed):
+        return False
+    if _daily_is_old(guessed) or is_evidence_rel(guessed):
+        return False
+    # State files under memory-tools are never full-text backups,
+    # even where the file itself is inventoried (pending-push).
+    if guessed.startswith("workspace/memory-tools/"):
+        return False
+    return is_inventoried(guessed, scope)
+
+
+def _hash_file_bounded(abs_path, cap=8_000_000):
+    """sha256 of file bytes, reading at most cap bytes; oversize
+    files hash (prefix + size) so the fingerprint still moves
+    when the prefix or size changes without reading unbounded."""
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        with open(abs_path, "rb") as f:
+            while total < cap:
+                chunk = f.read(min(262144, cap - total))
+                if not chunk:
+                    break
+                digest.update(chunk)
+                total += len(chunk)
+            size = os.fstat(f.fileno()).st_size
+    except OSError:
+        return ""
+    if size > cap:
+        digest.update(f"\0oversize\0{size}".encode())
+    return digest.hexdigest()
+
+
 def collect_backups(managed_paths, content_budget=None, scope=None):
     """List ~/workspace/memory-tools/backups/ newest first.
 
@@ -1156,25 +1375,46 @@ def collect_backups(managed_paths, content_budget=None, scope=None):
     enables it (retention-config.json / MEMORY_RETENTION_ENABLED=1);
     when enabled: per source file keep the newest 5, delete
     older-than-30-days, never delete the newest copy. This collector
-    itself never deletes backups.
+    itself never deletes backups. At most MAX_BACKUPS (server cap)
+    newest backups are emitted; overflow sets
+    LAST_BACKUPS_TRUNCATED instead of rejecting the snapshot.
     """
+    global LAST_BACKUPS_TRUNCATED
+    LAST_BACKUPS_TRUNCATED = False
     if scope is None:
         scope = load_inventory_scope()
+    if scope.get("source") == "fallback-invalid":
+        # Fail closed with the rest of collection (see
+        # is_inventoried): no backup names/contents either.
+        return []
     backup_dir = os.path.join(HOME, BACKUP_DIR_REL)
+    # Backup dir itself must be the lexical directory, not a
+    # symlink elsewhere.
+    if os.path.islink(backup_dir) or os.path.realpath(backup_dir) != \
+            os.path.join(os.path.realpath(HOME), BACKUP_DIR_REL):
+        return []
+    names = []
     try:
-        names = os.listdir(backup_dir)
+        with os.scandir(backup_dir) as it:
+            for entry in it:
+                names.append(entry.name)
+                if len(names) >= 50000:
+                    LAST_BACKUPS_TRUNCATED = True
+                    break
     except OSError:
         return []
     by_basename = {}
     by_rel = {}
     for p in managed_paths:
+        if not isinstance(p, str):
+            continue
         by_basename.setdefault(os.path.basename(p), []).append(p)
         by_rel[p.removeprefix("~/")] = p
     entries = []
     for name in names:
         # Unicode letters/digits allowed; ".." and separators rejected.
-        if not re.match(r"^\.?[\w][\w.-]*$", name) or ".." in name \
-                or "/" in name or "\\" in name:
+        if len(name) > 255 or not re.match(r"^\.?[\w][\w.-]*$", name) \
+                or ".." in name or "/" in name or "\\" in name:
             continue
         if is_secret_rel(name):
             # Backup of a secret-named file (token/password/secret/
@@ -1182,17 +1422,12 @@ def collect_backups(managed_paths, content_budget=None, scope=None):
             # all, so neither name nor content reaches the snapshot.
             continue
         abs_path = os.path.join(backup_dir, name)
-        if os.path.islink(abs_path):
-            continue  # never follow a backup symlink out of the dir
         try:
-            st = os.stat(abs_path)
+            st = os.lstat(abs_path)
         except OSError:
             continue
-        if not os.path.isfile(abs_path):
-            continue
-        if os.path.realpath(abs_path) != os.path.join(
-                os.path.realpath(HOME), BACKUP_DIR_REL, name):
-            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue  # symlink/FIFO/dir: never followed or listed
         guessed = guess_source_name(name)
         matches = ([by_rel[guessed]] if guessed in by_rel
                    else by_basename.get(guessed, []))
@@ -1202,7 +1437,8 @@ def collect_backups(managed_paths, content_budget=None, scope=None):
         # scope-removed file loses its sourcePath, one of a
         # scope-added file keeps it.
         matches = [m for m in matches
-                   if is_inventoried(m.removeprefix("~/"), scope)]
+                   if len(m) <= MAX_FILE_PATH_CHARS
+                   and is_inventoried(m.removeprefix("~/"), scope)]
         entries.append({
             "name": name,
             "sizeBytes": st.st_size,
@@ -1212,36 +1448,48 @@ def collect_backups(managed_paths, content_budget=None, scope=None):
             "_abs": abs_path,
             "_guessed": guessed,
         })
-    entries.sort(key=lambda e: -e["_mtime"])
+    entries.sort(key=lambda e: (-e["_mtime"], e["name"]))
+    if len(entries) > MAX_BACKUPS:
+        entries = entries[:MAX_BACKUPS]
+        LAST_BACKUPS_TRUNCATED = True
     budget = BACKUP_CONTENT_TOTAL if content_budget is None \
         else min(BACKUP_CONTENT_TOTAL, max(0, content_budget))
     backups = []
     for e in entries:
         content = ""
         truncated = False
-        # Same narrowing as collect_files: a backup whose source is
-        # config/hook/cron (metadata-only) or secret-named lists
-        # metadata only — its content must not ride into the
-        # snapshot through the backups side door.
-        if is_metadata_only_rel(e["_guessed"]) \
-                or is_secret_rel(e["_guessed"]):
+        # Content hash for the fingerprint: same-size content
+        # changes must move it (name+size alone did not).
+        content_hash = _hash_file_bounded(e["_abs"])
+        if not _backup_content_allowed(e["_guessed"], scope):
             backups.append({
                 "name": e["name"],
                 "sizeBytes": e["sizeBytes"],
                 "modifiedAt": e["modifiedAt"],
                 "sourcePath": e["sourcePath"],
                 "content": "",
+                "contentHash": content_hash,
                 "truncated": True,
             })
             continue
-        try:
-            with open(e["_abs"], encoding="utf8", errors="replace") as f:
-                raw = f.read()
-        except OSError:
-            raw = ""
-        if len(raw) <= BACKUP_CONTENT_PER_FILE and len(raw) <= budget:
-            content = raw
-            budget -= len(raw)
+        # Bounded read: only read when the file can actually fit
+        # the per-file and total budgets (chars <= bytes, so a
+        # byte size over the cap can never fit).
+        if e["sizeBytes"] <= BACKUP_CONTENT_PER_FILE \
+                and e["sizeBytes"] <= budget:
+            try:
+                with open(e["_abs"], "rb") as f:
+                    raw = f.read(BACKUP_CONTENT_PER_FILE + 1)
+                text = raw.decode("utf8", errors="replace")
+            except OSError:
+                text = ""
+            if len(text) <= BACKUP_CONTENT_PER_FILE \
+                    and len(text) <= budget \
+                    and len(text) <= MAX_BACKUP_CONTENT_CHARS:
+                content = text
+                budget -= len(text)
+            else:
+                truncated = True
         else:
             truncated = True
         backups.append({
@@ -1250,18 +1498,79 @@ def collect_backups(managed_paths, content_budget=None, scope=None):
             "modifiedAt": e["modifiedAt"],
             "sourcePath": e["sourcePath"],
             "content": content,
+            "contentHash": content_hash,
             "truncated": truncated,
         })
     return backups
 
 
-def run_audit():
+def _cap_str_list(items, max_items, max_chars):
+    items = [str(i)[:max_chars] for i in (items or [])]
+    if len(items) > max_items:
+        omitted = len(items) - (max_items - 1)
+        items = items[:max_items - 1] + [
+            f"…其余 {omitted} 条省略（服务端上限 {max_items} 条）"[:max_chars]]
+    return items
+
+
+def cap_audit_slice(ok, output, warnings, degraded):
+    """Truncate an audit result to the server AUDIT_SLICE_CAPS.
+
+    auditOutput keeps its TAIL (the WARNINGS/OK conclusion lives
+    at the end) with an explicit truncation marker, within
+    AUDIT_OUTPUT_MAX_CHARS; warning/degraded lists are capped in
+    count and per-item length with an omitted-count tail item."""
+    output = str(output or "")
+    if len(output) > AUDIT_OUTPUT_MAX_CHARS:
+        marker = "[审计输出已截断，只保留尾部]\n"
+        output = marker + output[-(AUDIT_OUTPUT_MAX_CHARS - len(marker)):]
+    return (ok, output,
+            _cap_str_list(warnings, AUDIT_WARNINGS_MAX,
+                          AUDIT_WARNING_MAX_CHARS),
+            _cap_str_list(degraded, AUDIT_DEGRADED_MAX,
+                          AUDIT_DEGRADED_MAX_CHARS))
+
+
+def resolve_stamp_repo_dir(home, repo_dir_value, default):
+    """Stamp repoDir -> path inside home, else default.
+
+    Only "~"/"~/" expand (against home); "~user/..." is a plain
+    relative path. The resolved realpath must stay inside home:
+    a stamp pointing at /etc, ~/.. or another tree must not
+    redirect the deployed-vs-repo hash comparison at an
+    attacker-chosen "repo" that trivially matches."""
+    if not isinstance(repo_dir_value, str) or not repo_dir_value \
+            or len(repo_dir_value) > 500 \
+            or any(ord(c) < 32 for c in repo_dir_value):
+        return default
+    if repo_dir_value == "~":
+        candidate = home
+    elif repo_dir_value.startswith("~/"):
+        candidate = os.path.join(home, repo_dir_value[2:])
+    elif os.path.isabs(repo_dir_value):
+        candidate = repo_dir_value
+    else:
+        candidate = os.path.join(home, repo_dir_value)
+    home_real = os.path.realpath(home)
+    real = os.path.realpath(candidate)
+    if real != home_real and os.path.commonpath(
+            [home_real, real]) != home_real:
+        return default
+    return real
+
+
+
+def _run_audit_uncapped():
     script = os.path.join(HOME, "workspace/memory-tools/memory_audit.py")
-    if not os.path.isfile(script):
+    try:
+        _slst = os.lstat(script)
+        if not stat.S_ISREG(_slst.st_mode) or _slst.st_size > 4_000_000:
+            return None, "审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）", [], []
+    except OSError:
         return None, "审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）", [], []
     try:
         with open(script, encoding="utf8", errors="replace") as f:
-            script_text = f.read()
+            script_text = f.read(4_000_001)
     except OSError as e:
         return None, f"审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）：{e}", [], []
     if not script_text.strip():
@@ -1293,15 +1602,7 @@ def run_audit():
             with open(_stamp_path, encoding="utf8") as f:
                 _stamp = json.load(f)
             _rd = _stamp.get("repoDir") if isinstance(_stamp, dict) else None
-            if isinstance(_rd, str) and _rd:
-                if _rd == "~":
-                    repo_dir = HOME
-                elif _rd.startswith("~/"):
-                    repo_dir = os.path.join(HOME, _rd[2:])
-                elif os.path.isabs(_rd):
-                    repo_dir = _rd
-                else:
-                    repo_dir = os.path.join(HOME, _rd)
+            repo_dir = resolve_stamp_repo_dir(HOME, _rd, repo_dir)
     except Exception:
         pass
     env = dict(os.environ, HOME=HOME, MEMORY_TOOLS_HOME=HOME,
@@ -1349,12 +1650,36 @@ def run_audit():
     return proc.returncode == 0, output, warnings, degraded
 
 
+def run_audit():
+    return cap_audit_slice(*_run_audit_uncapped())
+
+
+def _is_count(value):
+    """Hook payload count: a real int (bool is not a count),
+    non-negative and sane — poisoned rows must not crash or
+    fabricate formal-scan results."""
+    return isinstance(value, int) and not isinstance(value, bool) \
+        and 0 <= value <= 1_000_000_000
+
+
 def classify(hook_id, row):
-    payload = row.get("payload") or {}
-    messages = [str(l.get("message", "")) for l in (row.get("script_logs") or [])]
+    # Poisoned log rows (non-dict row/payload/script_logs, wrong
+    # types everywhere) degrade to an unclassified record, never
+    # crash the collect: one bad line in a hook log must not take
+    # the whole snapshot down.
+    if not isinstance(row, dict):
+        row = {}
+    payload = row.get("payload")
+    if not isinstance(payload, dict):
+        payload = {}
+    logs = row.get("script_logs")
+    messages = [str(l.get("message", ""))[:500]
+                for l in logs[:50] if isinstance(l, dict)] \
+        if isinstance(logs, list) else []
     is_formal_log = any(re.search(r"daily scan|daily audit|baseline established|daily snapshot|snapshot collected|snapshot collect|daily repo update check", m) for m in messages)
-    has_candidates = isinstance(payload.get("candidates"), (int, list))
-    has_warnings = isinstance(payload.get("warnings"), int)
+    has_candidates = _is_count(payload.get("candidates")) \
+        or isinstance(payload.get("candidates"), list)
+    has_warnings = _is_count(payload.get("warnings"))
     has_update_check = isinstance(payload.get("update_available"), bool) \
         or isinstance(payload.get("clone_exists"), bool) \
         or isinstance(payload.get("needs_deploy_stamp"), bool)
@@ -1364,8 +1689,8 @@ def classify(hook_id, row):
     result = ""
     if hook_id == "side-chat-memory-daily-cleanup":
         cands = payload.get("candidates")
-        count = len(cands) if isinstance(cands, list) else cands if isinstance(cands, int) else None
-        if isinstance(payload.get("baselined_candidates"), int):
+        count = len(cands) if isinstance(cands, list) else cands if _is_count(cands) else None
+        if _is_count(payload.get("baselined_candidates")):
             result = f"建立基线 {payload['baselined_candidates']} 条（部署前条目不回溯清理）"
         elif count is not None:
             result = ("无疑似未授权旁聊记忆候选" if count == 0
@@ -1375,28 +1700,28 @@ def classify(hook_id, row):
         elif payload.get("rule_ok") is True and formal:
             result += "；规则节在位"
     elif hook_id == "memory-snapshot-daily":
-        if isinstance(payload.get("files"), int):
+        if _is_count(payload.get("files")):
             # Retention is opt-in (default off): the hook payload
             # carries backupsDeleted=0 plus backupsWouldDelete when
             # disabled/dry-run, so never claim deletions that did
             # not happen. Old payloads without backupsWouldDelete
             # keep the plain wording.
             would = payload.get("backupsWouldDelete")
-            if isinstance(would, int) and would > 0:
+            if _is_count(would) and would > 0:
                 retention_desc = (f"备份保留未启用/试运行（opt-in），"
                                   f"本应删除 {would} 个（未删）")
             elif payload.get("retentionEnabled") is False:
                 retention_desc = "备份保留未启用（opt-in），删除 0 个"
             else:
                 retention_desc = (f"备份保留删除 "
-                                  f"{payload.get('backupsDeleted', 0)} 个")
+                                  f"{payload.get('backupsDeleted') if _is_count(payload.get('backupsDeleted')) else 0} 个")
             result = (f"已采集快照 {payload['files']} 个文件"
                       f" · {retention_desc}"
-                      f" · 日志轮转 {payload.get('logsRotated', 0)} 个（纯脚本零 AI）")
+                      f" · 日志轮转 {payload.get('logsRotated') if _is_count(payload.get('logsRotated')) else 0} 个（纯脚本零 AI）")
         elif payload.get("error"):
-            result = f"快照采集/维护失败，已唤醒 Muse：{payload['error']}"
+            result = f"快照采集/维护失败，已唤醒 Muse：{str(payload['error'])[:300]}"
     elif hook_id == "memory-pending-push-watch":
-        if isinstance(payload.get("count"), int):
+        if _is_count(payload.get("count")):
             result = ("无待推送，静默零 AI" if payload["count"] == 0
                       else f"待推送 {payload['count']} 条" + ("，已唤醒主代理推送到主聊天" if row.get("outcome") == "wake" else ""))
     elif hook_id == "memory-repo-update-check":
@@ -1429,14 +1754,14 @@ def classify(hook_id, row):
         elif payload.get("update_available") is False:
             result = "已是最新版本，无更新" + broken_git_note
         elif payload.get("error"):
-            result = f"更新检查失败：{payload['error']}"
+            result = f"更新检查失败：{str(payload['error'])[:300]}"
     else:
         if payload.get("degraded") is True \
                 or payload.get("status") == "degraded":
             # Degraded audit (no clone: hash check skipped): ran,
             # no warnings, but NOT clean — never "审计干净".
             result = "审计降级（无克隆，未做部署哈希比对），告警 0，未报干净"
-        elif isinstance(payload.get("warnings"), int):
+        elif _is_count(payload.get("warnings")):
             result = ("审计干净，告警 0" if payload["warnings"] == 0
                       else f"审计告警 {payload['warnings']} 条，已唤醒 Muse 处理")
 
@@ -1488,10 +1813,14 @@ def classify(hook_id, row):
             "memory repo update check failed": "更新检查脚本缺失，已唤醒 Muse（只提醒一次）",
             "repo update already notified": "该新版本已提醒过，本轮静默",
         }
-        result = reason_map.get(row.get("reason", ""), row.get("reason") or row.get("outcome") or "")
-        if row.get("outcome") == "admission_refused" and row.get("reason"):
-            result = row["reason"]
-    return label, result, formal
+        reason = row.get("reason")
+        reason = reason if isinstance(reason, str) else ""
+        outcome = row.get("outcome")
+        outcome = outcome if isinstance(outcome, str) else ""
+        result = reason_map.get(reason, reason or outcome)
+        if outcome == "admission_refused" and reason:
+            result = reason
+    return label[:100], str(result)[:500], formal
 
 
 def next_formal(hour, minute, last_formal_ms, now_ms=None,
@@ -1499,12 +1828,24 @@ def next_formal(hour, minute, last_formal_ms, now_ms=None,
     # Formal windows in HOOKS are Asia/Shanghai wall time; the day
     # boundary and the rendered result are Shanghai too (privileged.ts
     # nextFormalAt does the same with a fixed +8 offset).
+    if isinstance(now_ms, bool) or not isinstance(now_ms, (int, float)) \
+            or not (0 < now_ms < 253402300800000):
+        now_ms = None
     now = (datetime.fromtimestamp(now_ms / 1000, SHANGHAI)
            if now_ms else datetime.now(SHANGHAI))
+    hour = hour if isinstance(hour, int) and 0 <= hour <= 23 else 0
+    minute = minute if isinstance(minute, int) and 0 <= minute <= 59 else 0
+    if isinstance(poll_secs, bool) \
+            or not isinstance(poll_secs, (int, float)):
+        poll_secs = 3600
+    poll_secs = min(86400, max(60, int(poll_secs)))
     candidate = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    formal_today = (
-        last_formal_ms
-        and datetime.fromtimestamp(last_formal_ms / 1000, SHANGHAI).date() == now.date()
+    formal_today = bool(
+        isinstance(last_formal_ms, (int, float))
+        and not isinstance(last_formal_ms, bool)
+        and 0 < last_formal_ms < 253402300800000
+        and datetime.fromtimestamp(
+            last_formal_ms / 1000, SHANGHAI).date() == now.date()
     )
     if hourly:
         # Snapshot collect: formal on every hourly poll, so the
@@ -1532,22 +1873,33 @@ def collect_hook(defn):
     enabled = None
     poll = 3600
     try:
-        raw = json.loads(read_text(f"hooks/definitions/{defn['id']}.json"))
-        if isinstance(raw.get("enabled"), bool):
-            enabled = raw["enabled"]
-        if isinstance(raw.get("poll_interval_secs"), int):
-            poll = raw["poll_interval_secs"]
+        raw = json.loads(read_text(
+            f"hooks/definitions/{defn['id']}.json", max_bytes=262144))
+        if isinstance(raw, dict):
+            if isinstance(raw.get("enabled"), bool):
+                enabled = raw["enabled"]
+            raw_poll = raw.get("poll_interval_secs")
+            if isinstance(raw_poll, int) \
+                    and not isinstance(raw_poll, bool):
+                poll = min(86400, max(60, raw_poll))
     except (OSError, ValueError):
         pass
 
     rows = []
     try:
-        lines = read_text(f"hooks/logs/{defn['id']}.jsonl").strip().split("\n")
+        # Bounded tail read + per-line cap: poisoned/huge log
+        # lines are skipped, never crash or bloat the collect.
+        lines = read_tail_text(
+            f"hooks/logs/{defn['id']}.jsonl").split("\n")
         for line in lines[-300:]:
+            if not line.strip() or len(line) > 65536:
+                continue
             try:
-                rows.append(json.loads(line))
+                row = json.loads(line)
             except ValueError:
                 continue
+            if isinstance(row, dict):
+                rows.append(row)
     except OSError:
         rows = []
 
@@ -1599,7 +1951,11 @@ def snapshot_fingerprint(files, backups, audit_ok=None,
                          audit_warnings=None, audit_degraded=None):
     """Content fingerprint of a collected snapshot: sha256 over the
     sorted (path, contentHash, sizeBytes) file set plus backup
-    (name, sizeBytes) plus the audit status. Deliberately NOT
+    (name, contentHash, sizeBytes) plus the audit status. Backup
+    content hashes are included so a same-size backup rewrite
+    still moves the fingerprint (name+size alone missed it);
+    legacy backup dicts without contentHash fall back to hashing
+    their carried content. Deliberately NOT
     time-based: unchanged memory re-collected an hour (or a week)
     later yields the identical fingerprint, so click-sync can tell
     "already latest" from the fingerprint alone instead of
@@ -1625,8 +1981,11 @@ def snapshot_fingerprint(files, backups, audit_ok=None,
             f.get("path", ""), f.get("contentHash", ""),
             f.get("sizeBytes", 0)).encode())
     for b in sorted(backups, key=lambda b: b.get("name", "")):
-        h.update("backup\0{}\0{}\n".format(
-            b.get("name", ""), b.get("sizeBytes", 0)).encode())
+        b_hash = b.get("contentHash") or hashlib.sha256(
+            str(b.get("content", "")).encode()).hexdigest()
+        h.update("backup\0{}\0{}\0{}\n".format(
+            b.get("name", ""), b_hash,
+            b.get("sizeBytes", 0)).encode())
     status = {True: "ok", False: "not-ok"}.get(audit_ok, "unknown")
     h.update(f"audit\0{status}\n".encode())
     for warning in sorted(audit_warnings or []):
@@ -1650,7 +2009,10 @@ def main(argv=None):
     if args.home:
         HOME = os.path.expanduser(args.home)
     try:
-        memory_text = read_text("MEMORY.md")
+        # Bounded: MEMORY.md is an index (audit warns >4000 chars);
+        # a planted multi-MB file must not be read whole. Routing
+        # beyond the cap is lost, which the audit surfaces.
+        memory_text = read_text("MEMORY.md", max_bytes=4_000_000)
     except OSError as e:
         print(f"读不到 ~/MEMORY.md（{e}），拒绝生成空快照。", file=sys.stderr)
         return 1
@@ -1665,7 +2027,8 @@ def main(argv=None):
     # Audit runs before the fingerprint in every mode: the audit
     # status is part of the fingerprint (see snapshot_fingerprint),
     # so --fingerprint must agree with a full collect.
-    audit_ok, audit_output, audit_warnings, audit_degraded = run_audit()
+    audit_ok, audit_output, audit_warnings, audit_degraded = \
+        cap_audit_slice(*run_audit())
     fingerprint = snapshot_fingerprint(files, backups, audit_ok,
                                        audit_warnings, audit_degraded)
     if args.fingerprint:
@@ -1673,7 +2036,7 @@ def main(argv=None):
         return 0
     snapshot = {
         "files": files,
-        "groupOrder": group_order,
+        "groupOrder": group_order[:MAX_GROUP_ORDER],
         "memoryChars": len(memory_text),
         "topicCount": topic_count,
         "dailyCount": daily_count,
@@ -1682,16 +2045,16 @@ def main(argv=None):
         "auditOutput": audit_output,
         "auditWarnings": audit_warnings,
         "auditDegradedReasons": audit_degraded,
-        "hooks": [collect_hook(h) for h in HOOKS],
-        "backups": backups,
+        "hooks": [collect_hook(h) for h in HOOKS[:MAX_HOOKS]],
+        "backups": backups[:MAX_BACKUPS],
         "fingerprint": fingerprint,
         # Which inventory scope produced this snapshot: "default"
         # (no inventory-scope.json), "inventory-scope.json" (valid
         # file applied, added/removed as listed), or
         # "fallback-invalid" (file present but corrupt/invalid ->
-        # static default, error says why).
+        # fail closed, only MEMORY.md collected; error says why).
         "inventoryScope": LAST_SCOPE,
-        "truncated": truncated,
+        "truncated": truncated or LAST_BACKUPS_TRUNCATED,
         "backupDir": "~/" + BACKUP_DIR_REL + "/",
         "capturedAt": utc_now_iso(),
     }

@@ -42,7 +42,7 @@ Everything below is implemented and tested in this repo (Python + TypeScript con
 | Architecture audit | `memory_audit.py`: index purity, routing completeness, deployed-vs-repo drift (repo→deployed direction), hook definitions enabled/parseable, snapshot freshness, directory permissions; honest in no-clone mode (missing pieces fail; no clone = explicit DEGRADED exit 2, zero warnings, only the hash check skipped — does not block deployment, but is not a pass and never false-clean) |
 | Duplicate detection | `find_duplicates.py` script-first candidates (exact + high-similarity); AI only confirms merges |
 | Bootstrap inventory | `tools/bootstrap.py` read-only done/to-do inventory before deployment; show the list and get owner confirmation before changing anything |
-| Hook registry | Guide §3.6 tables all five hooks: id, interval, timeout, formal time, full wake prompt, platform `dry_run` (plain-shell `HATCH_HOOK_RUNTIME missing` is expected) |
+| Hook registry | Guide §3.6 tables all five hooks: id, interval, timeout, formal time, full wake prompt, platform `dry_run` (plain-shell `HATCH_HOOK_RUNTIME missing` is expected); deploy/update replaces script + prompt together and reads back the platform definitions |
 
 Five hooks, all Asia/Shanghai (stored UTC, displayed Asia/Shanghai): side-chat cleanup (hourly poll, formal after 00:30), architecture audit (hourly, after 01:10), pending-push watch (every minute), snapshot collect + maintenance (hourly collect; backup retention/log rotation daily after 02:20), repo update check (hourly, first poll each day).
 
@@ -102,7 +102,7 @@ Panel-style file manager (38 actions) mirroring the whole structure:
 
 ### Update (differ-only, copy-prompt)
 
-No local clone or GitHub account needed. Deployment writes a canonical deploy stamp (`scheme-version.json`: `{"version":1,"commit":...,"deployedAt":...,"source":"archive"|"clone","repoDir":...}`). The daily check only compares whether local differs from remote (clone HEAD, else stamp commit); inconclusive / needs-deploy-stamp are reported truthfully, never as update or up-to-date. When different, the About card shows "update available" and a **Copy update prompt** button — paste it into the main chat; the prompt first shows a change list and waits for confirmation, then backs up, preserves local modifications, deploys, verifies and reports, never overwriting memory data, never auto-dispatching (guide §8). The About card re-reads the local stamp, so a finished update shows immediately.
+No local clone or GitHub account needed. Deployment writes a canonical deploy stamp (`scheme-version.json`: `{"version":1,"commit":...,"deployedAt":...,"source":"archive"|"clone","repoDir":...}` (repoDir required for archive, optional/clone path for clone; commit = deployed source SHA)). The daily check only compares whether local differs from remote (clone HEAD, else stamp commit); inconclusive / needs-deploy-stamp are reported truthfully, never as update or up-to-date. When different, the About card shows "update available" and a **Copy update prompt** button — paste it into the main chat; the prompt first shows a change list and waits for confirmation, then backs up, preserves local modifications, deploys, verifies and reports, never overwriting memory data, never auto-dispatching (guide §8). The About card re-reads the local stamp, so a finished update shows immediately.
 
 ![About card with update available](docs/images/about-update.png)
 
@@ -125,7 +125,7 @@ Guards (pure script, silent when clean, Asia/Shanghai):
   memory-repo-update-check         hourly poll, formal first poll each day (differ-only)
   seven tools in ~/workspace/memory-tools/
 
-Management: "Memory Manager" space (full-stack web artifact, slug memory-manager)
+Management: "Memory Manager" space (full-stack web artifact, canonical slug memory-manager; existing deployments keep their actual slug)
   panel file manager + wake-Muse dialog + task cards + About/update card
 ```
 
@@ -135,11 +135,11 @@ Hand [GUIDE.zh-CN.md](GUIDE.zh-CN.md) (or [GUIDE.en.md](GUIDE.en.md)) to your Mu
 
 > **Warning: creating the space alone is not a deployment.** Nothing self-installs. A space-only install looks complete but is not: wake-Muse references a skill that does not exist, task cards have no hooks behind them, snapshot collection never runs. Deployment is complete only when the skill is installed, all five hooks are registered/enabled/dry-run verified, the seven tools run, the audit passes (or, in the ordinary no-clone deployment, reports degraded/验证不完整 (exit 2, zero warnings, only the hash check skipped) — never counted as a pass or reported clean, but not a deployment blocker), the first manual sync shows real file counts, the write-queue chain lands a real edit (including an L0 file via the file-tool fallback) with a valid receipt, the About card matches the clone HEAD or deploy-stamp commit, and the rules are in `AGENTS.md` (guide §6 acceptance checklist).
 
-Space specifics: slug must be `memory-manager` (hard-coded in 49 places; renaming is a code change, guide §4.9); the client is built only by the Muse platform pipeline (local `bun run build` ships nothing); `@hatch/space-sdk` comes from the host tarball (actual version 0.21.1, host-only). Typecheck: `bun run typecheck` under `space/`.
+Space specifics: fresh installs use canonical slug `memory-manager`; existing deployments keep their actual slug (e.g. `ji-yi-guan-li`) and adapt hard-coded Python/TS paths at deploy time, hooks resolve via `$MEMORY_SPACE_SLUG`/detection (guide §4.9); the client is built only by the Muse platform pipeline (local `bun run build` ships nothing); `@hatch/space-sdk` comes from the host tarball (actual version 0.21.1, host-only). Typecheck: `bun run typecheck` under `space/`.
 
 ## Security boundaries
 
-- **Secrets never enter memory** — only where they are stored. Credential exclusion is an exact per-segment filename test (`.ssh`/`.aws`/`.gnupg`/`.netrc`, `.env*`, any segment containing `token`/`password`/`passwd`/`secret`/`credential(s)`, `*.pem`/`*.key`, `id_rsa`/`id_ed25519`/`id_ecdsa`/`id_dsa`) applied ahead of the inventory, identical on collector / pathPolicy / apply. It reads path names, not contents — never paste secrets into ordinarily named files.
+- **Secrets never enter memory** — only where they are stored. Credential exclusion is an exact per-segment filename test (`.ssh`/`.aws`/`.gnupg`/`.netrc` segments, or the shared `SECRET_NAME_RE`: `.env*`/`.envrc`, `credential(s)`/`secret`/`token`/`password`/`passwd` substrings, `*.pem`/`*.key`/`*.p12`/`*.pfx`/`*.keystore`/`*.jks`, `id_rsa`/`id_ed25519`/`id_ecdsa`/`id_dsa`, standalone `key`/`keys`) applied ahead of the inventory, identical on collector / pathPolicy / apply (guide §4.11). It reads path names, not contents — never paste secrets into ordinarily named files.
 - Config/hook/cron files are metadata-only in snapshots; snapshot file is chmod 600, private dirs 700.
 - Write-queue token travels via environment, never argv; ops file is mktemp 600; tokens are purpose-bound (kind whitelist + run/session).
 - The space sandbox holds no repo credentials; updates run in the main chat after user confirmation.
@@ -264,7 +264,7 @@ This project acknowledges and thanks the [LINUX DO](https://linux.do/) community
 
 #### 更新（只比对不同，复制提示词）
 
-不需要本地克隆或 GitHub 账号。部署写规范版本戳 `scheme-version.json`（`{"version":1,"commit":...,"deployedAt":...,"source":"archive"|"clone","repoDir":...}`）。每日检查只比对本地与远端是否不同（克隆 HEAD 或版本戳 commit）；inconclusive/needs_deploy_stamp 如实呈现，不误报。不同时「关于」卡片显示「有更新」与**复制更新提示词**按钮，粘贴到主聊天更新：提示词先展示变更清单等确认，再备份、保留本地修改、部署、验证汇报，绝不覆盖记忆数据、不自动派发（指南 §8）。关于卡片回读本地版本戳，更新完立即显示最新。
+不需要本地克隆或 GitHub 账号。部署写规范版本戳 `scheme-version.json`（`{"version":1,"commit":...,"deployedAt":...,"source":"archive"|"clone","repoDir":...}` (repoDir required for archive, optional/clone path for clone; commit = deployed source SHA)）。每日检查只比对本地与远端是否不同（克隆 HEAD 或版本戳 commit）；inconclusive/needs_deploy_stamp 如实呈现，不误报。不同时「关于」卡片显示「有更新」与**复制更新提示词**按钮，粘贴到主聊天更新：提示词先展示变更清单等确认，再备份、保留本地修改、部署、验证汇报，绝不覆盖记忆数据、不自动派发（指南 §8）。关于卡片回读本地版本戳，更新完立即显示最新。
 
 ![关于卡片：有更新](docs/images/about-update.png)
 
@@ -287,7 +287,7 @@ L3 每日流水（搜索召回）     ~/memory/YYYY-MM-DD.md
   memory-repo-update-check         每小时轮询，每天首次正式查（只比对不同）
   七脚本在 ~/workspace/memory-tools/
 
-管理层：「记忆管理」空间（全栈 web artifact，slug 必须 memory-manager）
+管理层：「记忆管理」空间（全栈 web artifact，新装 slug 定版 memory-manager，既有部署保留实际 slug）
   面板文件管理 + 唤醒 Muse 弹窗 + 定时任务卡 + 关于/更新卡片
 ```
 
@@ -297,11 +297,11 @@ L3 每日流水（搜索召回）     ~/memory/YYYY-MM-DD.md
 
 > **注意：只建空间不算部署完成。** 没有任何自安装机制。只装空间看起来像装完了，其实没有：唤醒整理引用的 skill 不存在、定时任务卡后面没有钩子、快照采集不会自己跑。skill 装好、5 钩子注册启用并 dry-run 验证、七脚本可运行、审计通过（无克隆的普通部署为降级/验证不完整、退出码 2、告警 0、仅哈希比对跳过，不算通过、不报干净，但不阻塞部署）、首次手动同步显示真实文件数、落盘链真实落一笔（含 L0 走文件工具兜底）且回执合法、关于卡片与克隆 HEAD 或版本戳一致、规则写进 `AGENTS.md`，才算部署完成（指南 §6 验收清单）。
 
-空间须知：slug 必须 `memory-manager`（49 处硬编码，改名是代码工程，指南 §4.9）；client 只能由 Muse 平台流水线构建（本机 `bun run build` 上不了线）；`@hatch/space-sdk` 来自宿主机 tarball（实际版本 0.21.1）。类型检查在 `space/` 下跑 `bun run typecheck`。
+空间须知：新装 slug 定版 `memory-manager`；既有部署保留实际 slug（如 `ji-yi-guan-li`），Python/TS 硬编码路径部署时按实际 slug 适配，钩子经 `$MEMORY_SPACE_SLUG`/自动检测解析（指南 §4.9）；client 只能由 Muse 平台流水线构建（本机 `bun run build` 上不了线）；`@hatch/space-sdk` 来自宿主机 tarball（实际版本 0.21.1）。类型检查在 `space/` 下跑 `bun run typecheck`。
 
 ### 安全边界
 
-- **秘密永不入记忆**，只记存放位置。密钥排除是确切逐段文件名判定（`.ssh`/`.aws`/`.gnupg`/`.netrc`、`.env*`、任一段含 `token`/`password`/`passwd`/`secret`/`credential(s)`、`*.pem`/`*.key`、`id_rsa`/`id_ed25519`/`id_ecdsa`/`id_dsa`），盘点清单之前生效，采集器/pathPolicy/落盘三边一致；判定只看路径名不扫内容，秘密原文不要粘进名字普通的记忆文件。
+- **秘密永不入记忆**，只记存放位置。密钥排除是确切逐段文件名判定（`.ssh`/`.aws`/`.gnupg`/`.netrc` 段，或三边共用 `SECRET_NAME_RE`：`.env*`/`.envrc`、含 `credential(s)`/`secret`/`token`/`password`/`passwd`、`*.pem`/`*.key`/`*.p12`/`*.pfx`/`*.keystore`/`*.jks`、`id_rsa`/`id_ed25519`/`id_ecdsa`/`id_dsa`、独立 `key`/`keys` 段，指南 §4.11），盘点清单之前生效，采集器/pathPolicy/落盘三边一致；判定只看路径名不扫内容，秘密原文不要粘进名字普通的记忆文件。
 - config/钩子/cron 文件快照只带元数据；快照文件 chmod 600、私有目录 700。
 - 写队列 token 走环境变量不进 argv；ops 文件 mktemp 600；token 用途绑定（kind 白名单+run/session）。
 - 空间沙箱不持有仓库凭据；更新在主聊天经用户确认后执行。

@@ -39,6 +39,8 @@ unexpected errors.
 """
 import argparse
 import json
+import math
+import stat
 import os
 import re
 import sys
@@ -113,10 +115,14 @@ def main():
     config_path = os.path.join(
         home, "workspace/memory-tools/retention-config.json")
     try:
-        with open(config_path, encoding="utf8") as f:
-            loaded = json.load(f)
-        if isinstance(loaded, dict):
-            config = loaded
+        # Bounded, symlink-refusing config read: a planted
+        # symlink/oversize config must not steer deletion.
+        _lst = os.lstat(config_path)
+        if stat.S_ISREG(_lst.st_mode) and _lst.st_size <= 65536:
+            with open(config_path, encoding="utf8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                config = loaded
     except (OSError, ValueError):
         config = {}
     enabled = bool(args.enable
@@ -142,8 +148,8 @@ def main():
                           f"收到 {keep!r}，拒绝运行（未删除任何备份）")
     else:
         keep = 5
-    if keep < 1:
-        return refuse(f"keep 须 ≥1，收到 {keep}，拒绝运行"
+    if keep < 1 or keep > 10000:
+        return refuse(f"keep 须在 1-10000，收到 {keep}，拒绝运行"
                       "（未删除任何备份）")
     args.keep = keep
     if args.max_age_days is not None:
@@ -157,9 +163,10 @@ def main():
                           "（未删除任何备份）")
     else:
         max_age_days = 30
-    if max_age_days < 1:
-        return refuse(f"maxAgeDays 须 ≥1，收到 {max_age_days}，"
-                      "拒绝运行（未删除任何备份）")
+    if not math.isfinite(max_age_days) or max_age_days < 1 \
+            or max_age_days > 36500:
+        return refuse(f"maxAgeDays 须为有限数 1-36500，收到 "
+                      f"{max_age_days}，拒绝运行（未删除任何备份）")
     args.max_age_days = max_age_days
     effective_dry_run = args.dry_run or not enabled
 
@@ -171,22 +178,28 @@ def main():
         return 0
 
     groups = {}
-    for name in names:
+    for name in names[:50000]:
         if not is_backup_name(name):
             continue
         abs_path = os.path.join(args.dir, name)
-        if os.path.islink(abs_path):
-            continue  # never follow/delete through a symlink
         try:
             st = os.lstat(abs_path)
         except OSError:
             continue
-        if not os.path.isfile(abs_path):
-            continue
-        # Unrecognized names group under themselves: only the age rule
-        # can ever remove them, and never their newest (only) copy.
-        source = guess_source_name(name) or f"__unrecognized__/{name}"
-        groups.setdefault(source, []).append((st.st_mtime, name))
+        if not stat.S_ISREG(st.st_mode):
+            continue  # symlink/FIFO/dir: never follow or delete
+        # Unrecognized names group by stem (name minus timestamp/
+        # extension tail): grouping each under itself made every
+        # unknown backup its own newest copy, so ancient unknown
+        # backups accumulated forever despite opt-in retention.
+        source = guess_source_name(name)
+        if not source:
+            stem = re.sub(
+                r"(\.\d{8}.*|-\d{4}-\d{2}-\d{2}.*|\.bak)$",
+                "", name) or name
+            source = f"__unrecognized__/{stem}"
+        groups.setdefault(source, []).append(
+            (st.st_mtime, name, st.st_ino))
 
     now = time.time()
     max_age = args.max_age_days * 86400
@@ -194,17 +207,31 @@ def main():
     deleted = []
     for entries in groups.values():
         entries.sort(key=lambda e: (e[0], e[1]), reverse=True)  # newest first
-        for rank, (mtime, name) in enumerate(entries):
+        for rank, (mtime, name, inode) in enumerate(entries):
             beyond_keep = rank >= args.keep
             too_old = (now - mtime) > max_age
             if rank > 0 and (beyond_keep or too_old):
-                deleted.append(name)
                 if not effective_dry_run:
+                    # Re-verify identity immediately before
+                    # unlink: a file replaced since the scan is
+                    # not the backup retention decided on.
+                    target = os.path.join(args.dir, name)
                     try:
-                        os.unlink(os.path.join(args.dir, name))
+                        lst = os.lstat(target)
+                    except OSError:
+                        kept += 1
+                        continue
+                    if lst.st_ino != inode \
+                            or lst.st_mtime != mtime \
+                            or not stat.S_ISREG(lst.st_mode):
+                        kept += 1
+                        continue
+                    try:
+                        os.unlink(target)
                     except OSError as e:
                         print(f"删除备份失败 {name}: {e}", file=sys.stderr)
                         return 1
+                deleted.append(name)
             else:
                 kept += 1
 

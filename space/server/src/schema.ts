@@ -1,4 +1,5 @@
-import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { sql } from "drizzle-orm";
 
 /** One wake-Muse run started from the page; the agent writes its result back. */
 export const taskRuns = sqliteTable("task_runs", {
@@ -106,7 +107,10 @@ export const pendingPushes = sqliteTable("pending_pushes", {
   title: text("title").notNull().default(""),
   pushText: text("push_text").notNull().default(""),
   summary: text("summary").notNull().default(""),
-  status: text("status", { enum: ["pending", "pushed", "failed"] })
+  // "claimed" = a main agent claimed the entry via
+  // listPendingPushes and is pushing it now; the claim expires
+  // (updatedAt + TTL) so a dead claimer never wedges the queue.
+  status: text("status", { enum: ["pending", "pushed", "failed", "claimed"] })
     .notNull()
     .default("pending"),
   attempts: integer("attempts").notNull().default(0),
@@ -230,7 +234,18 @@ export const writeQueue = sqliteTable("write_queue", {
     .notNull()
     .$defaultFn(() => new Date()),
   appliedAt: integer("applied_at", { mode: "timestamp_ms" }),
-});
+}, (table) => [
+  // One ACTIVE (pending/failed) op per dedupeKey, enforced by the
+  // DB — the enqueue read-then-insert/replace race could otherwise
+  // leave two pending rows for one key (double landing, stale
+  // payload winning). Flushing + one queued behind it stays legal,
+  // as do done/cancelled history rows. actions.ts also creates
+  // this index at runtime (ensureWriteQueueDedupeIndex) so existing
+  // deployments without a new migration get the constraint too.
+  uniqueIndex("write_queue_active_dedupe_key")
+    .on(table.dedupeKey)
+    .where(sql`${table.status} IN ('pending', 'failed')`),
+]);
 
 /**
  * Small key/value state: last page heartbeat (decides whether an
