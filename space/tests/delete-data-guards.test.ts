@@ -3,10 +3,10 @@
 // actions.ts cannot be imported here (space SDK tarball), so the
 // delete-lines context-hash framing is mirrored as a pure function
 // and pinned to the same vectors as apply_write_queue.py
-// (space/tests/test_write_queue_contract.py), and the server source
-// is pinned by text assertions: guarded stage generation
-// (baseHash/afterHash/contextHash), truncated-file rejection, and
-// names-only delete-backups (all=true never sweeps).
+// (space/tests/test_write_queue_contract.py), and the remaining
+// server wiring is pinned by text assertions: guarded stage
+// generation (baseHash/afterHash/contextHash) and truncated-file
+// rejection. (delete-backups merge behaviour: server-behavior.test.ts.)
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -74,18 +74,6 @@ describe("actions.ts delete-data guards (source pins)", () => {
   test("truncated snapshot file rejects the batch, never queues unguarded", () => {
     expect(ACTIONS).toContain("truncatedPaths");
     expect(ACTIONS).toContain("无法生成 baseHash/上下文哈希");
-  });
-  test("delete-backups all=true only deletes the expanded names list", () => {
-    expect(ACTIONS).not.toContain("snapshot.backups = []");
-    expect(ACTIONS).toContain("names is the ONLY deletion list");
-  });
-  test("failed delete-lines stages never merge into a new deletion", () => {
-    // Only a PENDING op's stages chain onto the new batch; a failed
-    // stage would poison every retry of the new stages behind it.
-    expect(ACTIONS).toContain(
-      'if (existing && existing.status === "pending")',
-    );
-    expect(ACTIONS).toContain("A FAILED");
   });
   test("receipt note/error bounds accept long segmented notes", () => {
     expect(ACTIONS).toContain("note: z.string().max(100_000)");

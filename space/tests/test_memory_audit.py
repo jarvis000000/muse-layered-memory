@@ -73,8 +73,8 @@ class AuditHealthTest(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             rc = audit_mod.main(["--home", str(self.home),
                                  "--repo", str(self.home / "no-repo")])
-        self.assertEqual(rc, 0)
-        self.assertIn("WARNING:", out.getvalue())
+        self.assertEqual(rc, 2)
+        self.assertIn("DEGRADED:", out.getvalue())
         self.assertNotIn("deployment health checks pass",
                          out.getvalue())
 

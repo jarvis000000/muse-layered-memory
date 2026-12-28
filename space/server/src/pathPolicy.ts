@@ -164,6 +164,24 @@ export const EXTRA_PATTERNS: RegExp[] = [
   new RegExp(`^\\.hermes/pending/memory/${SEG}+\\.json$`, "u"),
 ];
 
+/** Per-chat evidence log filename (memory/evidence-<id>.md). ONE
+    charset everywhere — letters, numbers, combining marks (\p{M},
+    e.g. decomposed accents in a chat id), "_" and "-" — shared by
+    the inventory, the readonly guard, the privileged live listing
+    and the restriction scan exclusion, so a name one side lists is
+    never writable/scannable on another. */
+export const EVIDENCE_LOG_NAME_RE = /^evidence-[\p{L}\p{N}\p{M}_-]+\.md$/u;
+
+export function isEvidenceLogName(name: string): boolean {
+  return EVIDENCE_LOG_NAME_RE.test(name);
+}
+
+/** Is this path (with or without "~/") a per-chat evidence log? */
+export function isEvidenceLogPath(input: string): boolean {
+  const rel = input.startsWith("~/") ? input.slice(2) : input;
+  return rel.startsWith("memory/") && isEvidenceLogName(rel.slice("memory/".length));
+}
+
 function isManagedMd(rel: string): boolean {
   if (MANAGED_ROOT.includes(rel)) return true;
   if (/^memory\/topics\/[\p{L}\p{N}_.-]+\.md$/u.test(rel)) return true;
@@ -171,7 +189,7 @@ function isManagedMd(rel: string): boolean {
   if (/^memory\/groups\/[\p{L}\p{N}_.-]+\.md$/u.test(rel)) return true;
   if (/^memory\/materials\/[\p{L}\p{N}_.-]+\.md$/u.test(rel)) return true;
   if (/^memory\/\d{4}-\d{2}-\d{2}\.md$/.test(rel)) return true;
-  if (/^memory\/evidence-[\p{L}\p{N}\p{M}_-]+\.md$/u.test(rel)) return true;
+  if (isEvidenceLogPath(rel)) return true;
   return false;
 }
 
@@ -298,7 +316,7 @@ export function isReadonlyScriptPath(input: string): boolean {
   const rel = input.startsWith("~/") ? input.slice(2) : input;
   if (SCRIPT_EXTRA.includes(rel) || HOOK_SCRIPT_PATTERN.test(rel)) return true;
   // Per-chat evidence logs are script-written流水: display-only.
-  if (/^memory\/evidence-[\p{L}\p{N}\p{M}_-]+\.md$/u.test(rel)) return true;
+  if (isEvidenceLogPath(rel)) return true;
   // Guard directory: README + authorized hashes are in SCRIPT_EXTRA,
   // but no file in the guard zone is ever queue-writable.
   if (rel.startsWith("workspace/side-chat-memory-guard/")) return true;

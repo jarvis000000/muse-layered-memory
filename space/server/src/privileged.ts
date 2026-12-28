@@ -13,6 +13,7 @@ import {
   guessSourceName,
   isAllowedBackupName,
   isAllowedSnapshotBackup,
+  isEvidenceLogName,
   isInventoried,
   isReadonlyScriptPath,
   normalizeManagedPath,
@@ -797,7 +798,7 @@ function classifyRecord(hookId: string, row: LogRow): { label: string; result: s
     result = `审计执行失败，已唤醒 Muse 处理${detail ? `：${detail}` : ""}`;
   } else {
     if (typeof payload.warnings === "number") {
-      result = payload.warnings === 0 ? "审计干净，告警 0" : `审计告警 ${payload.warnings} 条，已唤醒 Muse 处理`;
+      result = payload.degraded === true || payload.status === "degraded" ? "审计降级：验证不完整（无克隆等），不算通过" : payload.warnings === 0 ? "审计干净，告警 0" : `审计告警 ${payload.warnings} 条，已唤醒 Muse 处理`;
     }
   }
 
@@ -816,6 +817,7 @@ function classifyRecord(hookId: string, row: LogRow): { label: string; result: s
       "baseline established; pre-existing entries not retroactively cleaned": "已建立基线，部署前条目不回溯清理",
       "no unauthorized side-chat memory candidates": "无疑似未授权旁聊记忆候选",
       "memory architecture audit clean": "审计干净，告警 0",
+      "daily audit degraded": "审计降级：验证不完整，不算通过",
       "memory architecture audit failed": "审计执行失败，已唤醒 Muse 处理",
       "audit script failed": "审计执行失败，已唤醒 Muse 处理",
       "memory architecture audit error": "审计执行失败，已唤醒 Muse 处理",
@@ -1074,7 +1076,7 @@ async function listManagedFiles(
   let evidence: string[] = [];
   try {
     evidence = (await readdir(join(home, "memory")))
-      .filter((f) => /^evidence-[\p{L}\p{N}_-]+\.md$/u.test(f))
+      .filter(isEvidenceLogName)
       .sort()
       .reverse();
   } catch {
@@ -1578,7 +1580,17 @@ export const handlers = definePrivilegedHandlers(Contracts, {
         ? capturedMs <= sinceMs
         : capturedAt <= sinceCapturedAt)
     ) {
-      return { ...empty, ok: true, unchanged: true, capturedAt, fingerprint };
+      // No file payload crosses, but the audit slice does: a
+      // fingerprint-equal import refreshes the audit_state mirror
+      // from the newest collect instead of leaving a stale badge.
+      return {
+        ...empty, ok: true, unchanged: true, capturedAt, fingerprint,
+        auditOk: typeof data.auditOk === "boolean" ? data.auditOk : null,
+        auditOutput: typeof data.auditOutput === "string" ? data.auditOutput : "",
+        auditWarnings: Array.isArray(data.auditWarnings)
+          ? data.auditWarnings.filter((w): w is string => typeof w === "string")
+          : [],
+      };
     }
     const known = new Map(knownHashes.map((k) => [k.path, k.hash]));
     const knownBackupSet = new Set(knownBackups);

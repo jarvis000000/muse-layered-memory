@@ -24,8 +24,9 @@ Checks:
   the repo copies by sha256 when a clone is available (repo path
   from $MEMORY_REPO_DIR, default ~/workspace/muse-layered-memory);
   with no clone the hash comparison is skipped and the conclusion is
-  downgraded with an explicit WARNING (existence-only, never a
-  health pass), and a clone that is missing canonical files warns
+  downgraded to an explicit DEGRADED status (existence-only, never a
+  health pass; exit 2, see below), and a clone that is missing
+  canonical files warns
   (exit 1) instead of silently skipping those comparisons;
   the ts-spaces fallback copies
   (~/workspace/ts-spaces/memory-manager/tools/*.py), when present,
@@ -52,9 +53,13 @@ Checks:
   routing checks themselves do not consult the inventory scope:
   MEMORY.md routing vs memory/topics/ is checked regardless of what
   the owner added/removed from the盘点范围.
-Exit 0 = no warnings (a no-clone run still prints the downgrade
-WARNING above and does not claim a health pass), 1 = warnings
-found (one "- ..." line each).
+Exit 0 = verified clean (no warnings and no skipped verification),
+1 = warnings found (one "- ..." line each), 2 = DEGRADED: no
+warnings, but verification was incomplete (e.g. no repo clone, so
+the deployed-vs-repo hash comparison was skipped) — explicitly not
+a health pass, so no consumer may treat it as audit-clean. Warnings
+take precedence over degraded (exit 1, with the WARNING notes still
+printed). Any other exit is an execution failure.
 Home override for tests: --home or $MEMORY_TOOLS_HOME.
 """
 import argparse
@@ -258,14 +263,14 @@ def audit(home, repo_dir, now=None):
     # no-clone deployments must not pass clean with tools missing.
     # The sha256 comparison additionally runs when a clone is
     # present; without one it is skipped and the conclusion is
-    # downgraded (explicit WARNING note, no health-pass claim in
+    # downgraded to DEGRADED (explicit WARNING note here, exit 2 in
     # main()) rather than reported as fully verified.
     repo_present = repo_dir is not None and repo_dir.is_dir()
     if not repo_present:
         notes.append("WARNING: deployed-vs-repo hash check skipped: "
                      "repo clone not found (set MEMORY_REPO_DIR); "
                      "deployment verified for existence only, "
-                     "not a health pass")
+                     "not a health pass (degraded)")
     for deployed_rel, repo_rel in DEPLOYED_PAIRS:
         deployed = home / deployed_rel
         if not deployed.is_file():
@@ -564,13 +569,18 @@ def main(argv=None):
             print(" -", w)
         return 1
     if any(note.startswith("WARNING:") for note in notes):
-        # Downgraded conclusion: some verification was skipped
+        # Degraded conclusion: some verification was skipped
         # (e.g. no clone for the hash comparison), so this is not
-        # a clean health pass even though nothing warned.
-        print("\nWARNING: no warnings, but verification was "
+        # a clean health pass even though nothing warned. Exit 2
+        # (non-zero, distinct from warnings=1 and from execution
+        # failure) so every consumer — collector, apply receipt,
+        # audit hook, privileged channel — records degraded
+        # instead of audit-clean.
+        print("\nDEGRADED: no warnings, but verification was "
               "incomplete (see WARNING notes above); deployment "
-              "health is NOT fully verified")
-        return 0
+              "health is NOT fully verified (degraded, "
+              "not a health pass)")
+        return 2
     print("\nOK: memory structure conforms to architecture v3 "
           "(index-only MEMORY.md) and deployment health checks pass")
     return 0

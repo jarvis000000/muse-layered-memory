@@ -38,7 +38,7 @@ Everything below is implemented and tested in this repo (Python + TypeScript con
 |---|---|
 | Side-chat no-memory | Daily script scan for unauthorized side-chat memory; wakes the agent only with candidates. Retention only via shared whitelist (cyrb53 full-line hash, same algorithm in space and hook), authorized hashes, or baseline — inline authorization wording never passes |
 | Restriction whitelist | Space UI to review restriction-wording hits, whitelist lines, delete lines; sync is content-addressed and idempotent, anti-wipe guard rejects empty-export overwrites while user-initiated deletions (force/all) pass |
-| Architecture audit | `memory_audit.py`: index purity, routing completeness, deployed-vs-repo drift (repo→deployed direction), hook definitions enabled/parseable, snapshot freshness, directory permissions; honest in no-clone mode (missing pieces fail, never false-clean) |
+| Architecture audit | `memory_audit.py`: index purity, routing completeness, deployed-vs-repo drift (repo→deployed direction), hook definitions enabled/parseable, snapshot freshness, directory permissions; honest in no-clone mode (missing pieces fail; no clone = explicit DEGRADED exit 2, never false-clean) |
 | Duplicate detection | `find_duplicates.py` script-first candidates (exact + high-similarity); AI only confirms merges |
 | Bootstrap inventory | `tools/bootstrap.py` read-only done/to-do inventory before deployment; show the list and get owner confirmation before changing anything |
 | Hook registry | Guide §3.6 tables all five hooks: id, interval, timeout, formal time, full wake prompt, platform `dry_run` (plain-shell `HATCH_HOOK_RUNTIME missing` is expected) |
@@ -51,8 +51,8 @@ Seven tools deploy to `~/workspace/memory-tools/`: `memory_audit.py`, `collect_m
 
 | Feature | What it does |
 |---|---|
-| Fingerprint-triggered collect | Every minute the pending-push hook fingerprints memory files; on change a pure script re-collects the snapshot file — no AI wake. Hourly collect as backstop |
-| Click-to-sync fingerprint verdict | "Sync snapshot" compares fingerprints, never age: collected-snapshot content fingerprint equal to the stored one → "already latest (fingerprint match)" with a force-re-sync option, no collect/import/wake; different → import the script-collected snapshot directly; missing/corrupt/import-failed → wake Muse to re-collect on the spot |
+| Fingerprint-triggered collect | Every minute the pending-push hook fingerprints the collector inventory except `hooks/logs/` (log appends churn every poll and must not self-trigger collection); on change a pure script re-collects the snapshot file — no AI wake. Hourly collect as backstop |
+| Click-to-sync fingerprint verdict | "Sync snapshot" compares fingerprints, never age: collected-snapshot content fingerprint (inventory files except `hooks/logs/`, plus backups and audit status) equal to the stored one → "already latest (fingerprint match)" with a force-re-sync option, no collect/import/wake; different → import the script-collected snapshot directly; missing/corrupt/import-failed → wake Muse to re-collect on the spot |
 | Incremental import | contentHash-incremental; out-of-scope entries filtered and counted, never whole-snapshot rejection; metadata-only entries never backfill old full text |
 | Hot update | Page merges in place — no refresh, scroll/search/edit state preserved; sync banner auto-dismisses on success, stays dismissible on failure |
 | Scroll isolation | Per-category / per-file / preview-vs-editor scroll positions; nested wheel chaining in preview and tables |
@@ -142,7 +142,7 @@ Space specifics: slug must be `memory-manager` (hard-coded in 49 places; renamin
 - Config/hook/cron files are metadata-only in snapshots; snapshot file is chmod 600, private dirs 700.
 - Write-queue token travels via environment, never argv; ops file is mktemp 600; tokens are purpose-bound (kind whitelist + run/session).
 - The space sandbox holds no repo credentials; updates run in the main chat after user confirmation.
-- CI (`.github/workflows/ci.yml`) is tracked in the repo; pushing workflow files may need workflow-scoped permission, and CI counts as live only once a real Actions run is seen. `*.tsbuildinfo` is gitignored.
+- CI: do not assume `.github/workflows/ci.yml` is on the remote — verify with `git ls-files .github/workflows/ci.yml` locally and check the remote branch/Actions tab; pushing workflow files may need workflow-scoped permission, and CI counts as live only once a real Actions run is seen. tsbuildinfo (`*.tsbuildinfo`, `*.tsbuildinfo.*`, `.tsbuildinfo.*`) is gitignored and untracked (legacy copies removed from the index with `git rm --cached`, local files kept).
 
 ## Docs
 
@@ -201,7 +201,7 @@ This project acknowledges and thanks the [LINUX DO](https://linux.do/) community
 |---|---|
 | 旁聊默认不记忆 | 每日纯脚本扫描疑似违规，有候选才唤醒核实；保留只认共用白名单（cyrb53 完整行 hash，空间与钩子同一算法）、授权哈希与基线，行内授权字样不放行 |
 | 限制文案白名单 | 空间界面审查命中、加白名单、删行；同步内容寻址幂等，防清空守卫拒空导出覆盖，用户主动删除（force/all）放行 |
-| 架构审计 | `memory_audit.py`：索引纯度、路由完整、部署 drift（repo→deployed 方向）、钩子定义可解析且启用、快照新鲜度、目录权限；无克隆模式诚实判定，缺件必报不假干净 |
+| 架构审计 | `memory_audit.py`：索引纯度、路由完整、部署 drift（repo→deployed 方向）、钩子定义可解析且启用、快照新鲜度、目录权限；无克隆模式诚实判定，缺件必报；无克隆为明确降级（DEGRADED，退出码 2），不假干净 |
 | 重复检测 | `find_duplicates.py` 脚本先出候选（精确+高相似），AI 只确认合并 |
 | Bootstrap 盘点 | `tools/bootstrap.py` 只读盘点已就位/待办，动手前先发清单经用户确认 |
 | 钩子注册表 | 指南 §3.6 全表：5 钩子 id/间隔/超时/正式时刻/完整 prompt/平台 dry_run（shell 直跑报 `HATCH_HOOK_RUNTIME missing` 是预期） |
@@ -214,8 +214,8 @@ This project acknowledges and thanks the [LINUX DO](https://linux.do/) community
 
 | 功能 | 说明 |
 |---|---|
-| 指纹触发采集 | 待推送钩子每分钟指纹检测，记忆变化即纯脚本重采快照文件，不唤醒 AI；每小时兜底采集 |
-| 点击同步指纹判定 | 点「同步快照」先比指纹不看时间：脚本快照内容指纹与已存快照一致→提示「当前已是最新（指纹一致）」并提供强制重新同步，不采集不导入；不一致直接增量导入脚本已采集快照；缺失/损坏/导入失败才唤醒 Muse 当场重采 |
+| 指纹触发采集 | 待推送钩子每分钟指纹检测盘点范围（排除 `hooks/logs/`，日志每轮追加不能自触发采集），记忆变化即纯脚本重采快照文件，不唤醒 AI；每小时兜底采集 |
+| 点击同步指纹判定 | 点「同步快照」先比指纹不看时间：脚本快照内容指纹（盘点文件排除 `hooks/logs/`，含备份清单与审计状态）与已存快照一致→提示「当前已是最新（指纹一致）」并提供强制重新同步，不采集不导入；不一致直接增量导入脚本已采集快照；缺失/损坏/导入失败才唤醒 Muse 当场重采 |
 | 增量导入 | contentHash 增量；越界条目过滤计数不整份拒绝；元数据条目不回填旧全文 |
 | 原地热更新 | 页面原地合并、不刷新，滚动/搜索/编辑状态保留；同步提示条成功自动消失、失败保留可关 |
 | 滚动隔离 | 按分类/按文件/预览与编辑各自记位置；预览与表格内滚轮链式滚动 |
@@ -303,7 +303,7 @@ L3 每日流水（搜索召回）     ~/memory/YYYY-MM-DD.md
 - config/钩子/cron 文件快照只带元数据；快照文件 chmod 600、私有目录 700。
 - 写队列 token 走环境变量不进 argv；ops 文件 mktemp 600；token 用途绑定（kind 白名单+run/session）。
 - 空间沙箱不持有仓库凭据；更新在主聊天经用户确认后执行。
-- CI 文件 `.github/workflows/ci.yml` 已随仓库跟踪，推送 workflow 可能需要 workflow 权限，远端 Actions 有真实 run 才算生效；`*.tsbuildinfo` 已 gitignore。
+- CI：不要假设 `.github/workflows/ci.yml` 已在远端——先用 `git ls-files .github/workflows/ci.yml` 核对本地跟踪、再看远端分支/Actions；推送 workflow 可能需要 workflow 权限，远端 Actions 有真实 run 才算生效。tsbuildinfo（`*.tsbuildinfo`、`*.tsbuildinfo.*`、`.tsbuildinfo.*`）已 gitignore 且取消跟踪（存量副本已 `git rm --cached`，本地文件保留）。
 
 ### 文档索引
 

@@ -35,7 +35,8 @@ argv or in a world-readable ops file.
 Prints exactly one JSON receipt line:
     {"ok": bool, "summary": str,
      "results": [{"opId": ..., "ok": bool, "error": str, "note": str}],
-     "audit": {"ran": bool, "ok": bool|null, "warnings": [str]}}
+     "audit": {"ran": bool, "ok": bool|null, "degraded": bool,
+               "warnings": [str]}}
 Exit 0 = all ops ok, 1 = some op failed, 2 = argument/IO error.
 
 Safety contract (shared with the space server):
@@ -172,6 +173,7 @@ import re
 import secrets
 import subprocess
 import sys
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -250,8 +252,27 @@ EXTRA_PATTERNS = [
 MANAGED_PATTERNS = [
     re.compile(r"^memory/(topics|people|groups|materials)/[\w.-]+\.md$"),
     re.compile(r"^memory/\d{4}-\d{2}-\d{2}\.md$"),
-    re.compile(r"^memory/evidence-[\w-]+\.md$"),
+    # memory/evidence-*.md is matched by is_evidence_rel below, not
+    # a regex here: the charset includes combining marks.
 ]
+
+
+def is_evidence_rel(rel: str) -> bool:
+    """memory/evidence-<prefix>.md with the JS charset exactly
+    ([\\p{L}\\p{N}\\p{M}_-]: letters, numbers, combining marks,
+    "_" and "-"). Python [\\w-] excludes combining marks (category
+    M), so a decomposed-accent or Devanagari evidence name would
+    be readonly in JS but queue-writable here; category checks
+    give exact parity. Keep in sync with collect_memory_snapshot.py,
+    evidence_log.py and the side-chat cleanup hook."""
+    if not isinstance(rel, str) \
+            or not rel.startswith("memory/evidence-") \
+            or not rel.endswith(".md"):
+        return False
+    prefix = rel[len("memory/evidence-"):-len(".md")]
+    return bool(prefix) and all(
+        c in "_-" or unicodedata.category(c)[0] in "LNM"
+        for c in prefix)
 
 SECRET_SEGMENTS = {".ssh", ".aws", ".gnupg", ".netrc"}
 # Any path segment naming a credential is secret, wherever it sits:
@@ -439,7 +460,7 @@ def is_script_rel(rel: str) -> bool:
     if rel in SCRIPT_EXTRA:
         return True
     # Per-chat evidence logs are script-written流水: never queue-edited.
-    if re.match(r"^memory/evidence-[\w-]+\.md$", rel):
+    if is_evidence_rel(rel):
         return True
     # Guard directory: no file in the guard zone is ever writable
     # (mirrors isReadonlyScriptPath in pathPolicy.ts).
@@ -616,6 +637,8 @@ DEFAULT_COVERED_DIRS = (
 def _is_static_inventoried(rel):
     if rel in MANAGED_ROOT or rel in EXTRA_EXACT \
             or rel in SCRIPT_EXTRA:
+        return True
+    if is_evidence_rel(rel):
         return True
     return any(p.match(rel)
                for p in MANAGED_PATTERNS + EXTRA_PATTERNS)
@@ -982,6 +1005,11 @@ def is_writable_rel(rel: str, home: Path) -> bool:
     if rel != "MEMORY.md" and scope_matches(rel, scope["removed"]):
         return False
     if rel in MANAGED_ROOT or rel in EXTRA_EXACT:
+        return True
+    # Evidence logs never reach here (is_script_rel above returns
+    # False first); this keeps the inventoried set identical to
+    # the collector's for any future caller of this branch.
+    if is_evidence_rel(rel):
         return True
     if any(p.match(rel) for p in MANAGED_PATTERNS + EXTRA_PATTERNS):
         return True
@@ -1880,10 +1908,11 @@ class Applier:
 
     def run_audit(self):
         if not self.memory_changed or self.dry_run:
-            return {"ran": False, "ok": None, "warnings": []}
+            return {"ran": False, "ok": None, "degraded": False,
+                    "warnings": []}
         script = self.home / "workspace/memory-tools/memory_audit.py"
         if not script.is_file():
-            return {"ran": False, "ok": None,
+            return {"ran": False, "ok": None, "degraded": False,
                     "warnings": ["审计脚本不存在（~/workspace/memory-tools/memory_audit.py），未运行审计"]}
         try:
             script_text = script.read_text(encoding="utf8",
@@ -1892,7 +1921,7 @@ class Applier:
             script_text = ""
         if not script_text.strip():
             # Empty audit script exits 0 silently; never ok=true.
-            return {"ran": False, "ok": False,
+            return {"ran": False, "ok": False, "degraded": False,
                     "warnings": ["错误：审计脚本为空（~/workspace/memory-tools/memory_audit.py），未运行审计"]}
         # Lock the audit to this home (explicit --home/--repo plus
         # pinned env) so residual MEMORY_TOOLS_HOME/MEMORY_REPO_DIR
@@ -1907,22 +1936,38 @@ class Applier:
                  "--repo", str(repo_dir)],
                 capture_output=True, text=True, timeout=60, env=env)
         except Exception as e:  # noqa: BLE001
-            return {"ran": True, "ok": False, "warnings": [f"错误：审计运行失败：{e}"]}
+            return {"ran": True, "ok": False, "degraded": False,
+                    "warnings": [f"错误：审计运行失败：{e}"]}
         output = (proc.stdout + proc.stderr).strip()
         warnings = [l.strip()[2:] for l in output.split("\n") if l.strip().startswith("- ")]
-        if proc.returncode == 0 and not warnings and (
-                "\nOK:" in "\n" + output or "WARNING:" in output):
-            return {"ran": True, "ok": True, "warnings": warnings}
+        # Degraded (exit 2, or a legacy audit exiting 0 with a
+        # WARNING downgrade): verification incomplete — e.g. no
+        # repo clone, deployed-vs-repo hashes never compared.
+        # Not a pass: ok=false, degraded=true, reason in warnings.
+        degraded = [l.strip() for l in output.split("\n")
+                    if l.strip().startswith(("WARNING:", "DEGRADED:"))]
+        if proc.returncode == 0 and not warnings and not degraded \
+                and "\nOK:" in "\n" + output:
+            return {"ran": True, "ok": True, "degraded": False,
+                    "warnings": warnings}
+        if (proc.returncode == 2 and degraded and not warnings) \
+                or (proc.returncode == 0 and degraded
+                    and not warnings):
+            return {"ran": True, "ok": False, "degraded": True,
+                    "warnings": degraded}
         if proc.returncode == 0:
             tail = output.split("\n")[-1][:300] if output else "无输出"
             return {"ran": True, "ok": False,
-                    "warnings": warnings + [
-                        f"错误：审计 exit 0 但无 OK/WARNING 结论（{tail}），未报通过"]}
+                    "degraded": bool(degraded),
+                    "warnings": warnings + degraded + [
+                        f"错误：审计 exit 0 但无 OK 结论（{tail}），未报通过"]}
         if proc.returncode == 1 and warnings:
-            return {"ran": True, "ok": False, "warnings": warnings}
+            return {"ran": True, "ok": False,
+                    "degraded": bool(degraded),
+                    "warnings": warnings + degraded}
         tail = output.split("\n")[-1][:300] if output else f"exit {proc.returncode}"
-        return {"ran": True, "ok": False,
-                "warnings": warnings + [f"错误：审计执行失败（exit {proc.returncode}）：{tail}"]}
+        return {"ran": True, "ok": False, "degraded": bool(degraded),
+                "warnings": warnings + degraded + [f"错误：审计执行失败（exit {proc.returncode}）：{tail}"]}
 
     def apply(self, op):
         kind = op.get("kind", "")
@@ -1974,7 +2019,10 @@ def main(argv=None):
                           "summary": "缺少 --batch 或环境变量 "
                                      "MEMORY_WRITE_QUEUE_TOKEN（token "
                                      "不进 argv，见脚本说明）",
-                          "results": [], "audit": {"ran": False, "ok": None, "warnings": []}},
+                          "results": [],
+                          "audit": {"ran": False, "ok": None,
+                                    "degraded": False,
+                                    "warnings": []}},
                          ensure_ascii=False))
         return 2
     try:
@@ -1990,7 +2038,10 @@ def main(argv=None):
             raise ValueError("ops 不是数组")
     except (OSError, ValueError) as e:
         print(json.dumps({"ok": False, "summary": f"读取 ops 失败：{e}",
-                          "results": [], "audit": {"ran": False, "ok": None, "warnings": []}},
+                          "results": [],
+                          "audit": {"ran": False, "ok": None,
+                                    "degraded": False,
+                                    "warnings": []}},
                          ensure_ascii=False))
         return 2
     home = Path(args.home).expanduser() if args.home else Path.home()

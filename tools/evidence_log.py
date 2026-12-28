@@ -67,6 +67,7 @@ import re
 import secrets
 import sys
 import time
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -79,11 +80,34 @@ except Exception:  # pragma: no cover - zoneinfo data missing
 HEADER = "# 记忆证据（本对话）\n\n"
 _HEADER_RE = re.compile(r"^# 记忆证据(?:（本对话）| · .*)\n\n?")
 MAX_BYTES = 200 * 1024
-# Unicode word chars, matching the JS side (pathPolicy/actions
-# [\p{L}\p{N}\p{M}_-]) and collector/apply [\w-]: a manually named
-# evidence-中文.md is the same evidence file everywhere. Generated
-# names stay ASCII (chat_prefix cleans to [A-Za-z0-9_-]).
-EVIDENCE_RE = re.compile(r"^evidence-([\w-]+)\.md$")
+# Evidence filename charset, matching the JS side exactly
+# (pathPolicy/actions [\p{L}\p{N}\p{M}_-]): letters, numbers and
+# combining marks (Unicode category M: Mn/Mc/Me), plus "_" and "-".
+# Python [\w-] is NOT the same set — \w excludes every combining
+# mark, so evidence-e\u0301.md (decomposed é) or a Devanagari name
+# with vowel signs would be an evidence file in JS but invisible
+# here. Category checks give exact parity. Generated names stay
+# ASCII (chat_prefix cleans to [A-Za-z0-9_-]).
+def evidence_prefix(name):
+    """Chat prefix of an evidence-<prefix>.md filename, else None."""
+    if not isinstance(name, str) or not name.startswith("evidence-") \
+            or not name.endswith(".md"):
+        return None
+    prefix = name[len("evidence-"):-len(".md")]
+    if not prefix or not all(
+            c in "_-" or unicodedata.category(c)[0] in "LNM"
+            for c in prefix):
+        return None
+    return prefix
+
+
+def lock_prefix(name):
+    """Chat prefix of a .evidence-<prefix>.lock filename, else None."""
+    if not isinstance(name, str) or not name.startswith(".evidence-") \
+            or not name.endswith(".lock"):
+        return None
+    return evidence_prefix("evidence-" + name[len(".evidence-"):-len(".lock")]
+                           + ".md")
 _SENTENCE_END = re.compile(r"[。！？.!?\n]")
 # Orphan (chat gone) deletion grace: mtime must be at least this old.
 ORPHAN_GRACE_SECONDS = 86400
@@ -250,13 +274,13 @@ def list_evidence(home):
     files = []
     if mem_dir.is_dir():
         for path in sorted(mem_dir.glob("evidence-*.md")):
-            m = EVIDENCE_RE.match(path.name)
-            if not m or not path.is_file():
+            prefix = evidence_prefix(path.name)
+            if prefix is None or not path.is_file():
                 continue
             st = path.stat()
             files.append({
                 "file": f"~/memory/{path.name}",
-                "chatPrefix": m.group(1),
+                "chatPrefix": prefix,
                 "sizeBytes": st.st_size,
                 "modifiedAt": datetime.fromtimestamp(
                     st.st_mtime, timezone.utc).isoformat()
@@ -315,11 +339,10 @@ def cleanup_evidence(home, days=7, keep_chat_ids=None, dry_run=False,
     total = 0
     if mem_dir.is_dir():
         for path in sorted(mem_dir.glob("evidence-*.md")):
-            m = EVIDENCE_RE.match(path.name)
-            if not m or not path.is_file():
+            prefix = evidence_prefix(path.name)
+            if prefix is None or not path.is_file():
                 continue
             total += 1
-            prefix = m.group(1)
             mtime = path.stat().st_mtime
             if mtime < cutoff:
                 # Expiry is independent of keep/grace/collision.
@@ -373,11 +396,10 @@ def cleanup_evidence(home, days=7, keep_chat_ids=None, dry_run=False,
     if mem_dir.is_dir():
         deleted_names = {name for _, name, _ in to_delete}
         for lock in sorted(mem_dir.glob(".evidence-*.lock")):
-            m = re.match(r"^\.evidence-([\w-]+)\.lock$",
-                         lock.name)
-            if not m or not lock.is_file() or lock.is_symlink():
+            prefix = lock_prefix(lock.name)
+            if prefix is None or not lock.is_file() or lock.is_symlink():
                 continue
-            evidence_name = f"evidence-{m.group(1)}.md"
+            evidence_name = f"evidence-{prefix}.md"
             evidence_gone = evidence_name in deleted_names or not (
                 mem_dir / evidence_name).is_file()
             try:

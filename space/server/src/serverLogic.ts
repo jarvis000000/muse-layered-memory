@@ -1,0 +1,226 @@
+/**
+ * Pure server decision logic, extracted from actions.ts so it can be
+ * behaviour-tested directly (actions.ts pulls in the space SDK and
+ * cannot be imported by plain `bun test`). No DB, no SDK, no I/O:
+ * actions.ts owns the effects, this module owns the verdicts.
+ */
+
+/* ---------------- refreshMemory / fingerprint verdict ---------------- */
+
+export interface CollectedImportVerdict {
+  ok: boolean;
+  unchanged: boolean;
+  upToDate: boolean;
+}
+
+/**
+ * What refreshMemory does with a collected-snapshot import attempt.
+ *
+ * force=true NEVER settles for the fingerprint upToDate verdict: the
+ * collected snapshot is re-imported bypassing the fingerprint check
+ * (refreshing the stored snapshot + audit_state mirror from the
+ * newest collect), and Muse is still woken to truly re-collect from
+ * disk — the collected file may itself be older than the disk.
+ * Non-force: fingerprint-equal is upToDate (no wake); a real import
+ * is done; anything else (missing/corrupt/unchanged-legacy) falls
+ * through to the wake-recollect fallback.
+ */
+export function planRefreshMemory(
+  force: boolean,
+  imported: CollectedImportVerdict | null,
+): "force-reimport-and-recollect" | "up-to-date" | "imported" | "wake-recollect" {
+  if (force) return "force-reimport-and-recollect";
+  if (imported?.upToDate) return "up-to-date";
+  if (imported?.ok && !imported.unchanged) return "imported";
+  return "wake-recollect";
+}
+
+/**
+ * Fingerprint equality between the collected snapshot and the stored
+ * one. A missing fingerprint on either side (legacy snapshot) never
+ * counts as equal. force bypasses the verdict entirely.
+ */
+export function fingerprintUpToDate(
+  collectedFingerprint: string,
+  storedFingerprint: string | undefined,
+  force: boolean,
+): boolean {
+  if (force) return false;
+  return (
+    !!collectedFingerprint &&
+    !!storedFingerprint &&
+    collectedFingerprint === storedFingerprint
+  );
+}
+
+/* ---------------- delete-backups merge ---------------- */
+
+export interface DeleteBackupsPayload {
+  names: string[];
+  all: boolean;
+}
+
+/**
+ * Merge a new backup deletion into the already-queued delete-backups
+ * op. Only a PENDING op's names union into the new payload (same
+ * threshold as delete-lines stages): a FAILED op's names are NOT
+ * merged — a name that already failed preflight (illegal / directory
+ * / symlink) would poison every retry of the new deletion behind it,
+ * so the new payload replaces the failed row alone and the failed
+ * names stay on disk for a fresh explicit re-delete. `all` likewise
+ * only carries over from a pending op. A corrupt queued payload
+ * merges nothing.
+ */
+export function mergeDeleteBackupsPayload(
+  existing: { status: string; payloadJson: string } | null,
+  targets: string[],
+  all: boolean,
+): DeleteBackupsPayload {
+  const fresh: DeleteBackupsPayload = { names: [...targets], all };
+  if (!existing || existing.status !== "pending") return fresh;
+  try {
+    const prev = JSON.parse(existing.payloadJson) as {
+      names?: unknown;
+      all?: unknown;
+    };
+    const prevNames = Array.isArray(prev.names)
+      ? prev.names.filter((n): n is string => typeof n === "string")
+      : [];
+    return {
+      names: [...new Set([...prevNames, ...targets])],
+      all: all || prev.all === true,
+    };
+  } catch {
+    return fresh;
+  }
+}
+
+/* ---------------- update-check claim ---------------- */
+
+/**
+ * Deterministic claim holder for concurrent update checks: the
+ * smallest running run id wins, fixed for every contender. The old
+ * "cancel self if any other running check exists" rule let two
+ * concurrent starters each see the other and BOTH cancel, leaving no
+ * check running at all. With the fixed minimum, exactly the holder
+ * proceeds (or is reused); every later contender cancels only itself
+ * and reuses the holder. (D1 rejects SQL transactions, so the claim
+ * is this deterministic rule over the inserted row ids instead.)
+ */
+export function updateCheckClaimHolder(runningIds: number[]): number | null {
+  const ids = runningIds.filter((id) => Number.isFinite(id) && id > 0);
+  return ids.length === 0 ? null : Math.min(...ids);
+}
+
+/**
+ * After inserting our own running row: proceed only if we are the
+ * claim holder; otherwise reuse the holder and cancel ourselves.
+ */
+export function decideUpdateCheckClaim(
+  runningIds: number[],
+  ownId: number,
+): { proceed: true } | { proceed: false; reuseId: number } {
+  const holder = updateCheckClaimHolder(runningIds);
+  if (holder === null || holder === ownId) return { proceed: true };
+  return { proceed: false, reuseId: holder };
+}
+
+/* ---------------- write-queue summary lastError ---------------- */
+
+/**
+ * The queue summary's lastError: the newest FAILED op's error wins;
+ * a cancelled (readonly-refused) op's reason only shows when nothing
+ * failed. A newer cancelled row must never mask an earlier failed
+ * op's error — the failed op is the one retained for retry and the
+ * one the owner needs to see.
+ */
+export function pickWriteQueueLastError(
+  rows: Array<{ id: number; status: string; error: string }>,
+): string {
+  let failed: { id: number; error: string } | null = null;
+  let cancelled: { id: number; error: string } | null = null;
+  for (const r of rows) {
+    if (!r.error) continue;
+    if (r.status === "failed" && (!failed || r.id > failed.id)) {
+      failed = { id: r.id, error: r.error };
+    } else if (
+      r.status === "cancelled" &&
+      (!cancelled || r.id > cancelled.id)
+    ) {
+      cancelled = { id: r.id, error: r.error };
+    }
+  }
+  return failed?.error ?? cancelled?.error ?? "";
+}
+
+/* ---------------- audit_state mirror ---------------- */
+
+export interface AuditStateMirror {
+  auditOk: boolean | null;
+  auditWarnings: string[];
+  capturedAt: string;
+}
+
+/**
+ * Parse the app_state audit_state mirror. Returns null for missing,
+ * unparseable, or wrongly-shaped JSON — callers backfill from the
+ * stored snapshot in all three cases (a corrupt mirror must not
+ * blank the audit badge while the snapshot still carries it).
+ */
+export function parseAuditStateMirror(
+  raw: string | null | undefined,
+): AuditStateMirror | null {
+  if (!raw) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+  const p = parsed as Record<string, unknown>;
+  if (
+    p.auditOk !== undefined &&
+    p.auditOk !== null &&
+    typeof p.auditOk !== "boolean"
+  ) {
+    return null;
+  }
+  if (
+    p.auditWarnings !== undefined &&
+    (!Array.isArray(p.auditWarnings) ||
+      !p.auditWarnings.every((w) => typeof w === "string"))
+  ) {
+    return null;
+  }
+  if (p.capturedAt !== undefined && typeof p.capturedAt !== "string") {
+    return null;
+  }
+  return {
+    auditOk: typeof p.auditOk === "boolean" ? p.auditOk : null,
+    auditWarnings: Array.isArray(p.auditWarnings)
+      ? (p.auditWarnings as string[])
+      : [],
+    capturedAt: typeof p.capturedAt === "string" ? p.capturedAt : "",
+  };
+}
+
+/**
+ * Resolve the audit slice getRuns reports: a valid mirror wins;
+ * a missing/corrupt mirror backfills from the stored snapshot (and
+ * the caller rewrites the mirror so the corruption self-heals).
+ */
+export function resolveAuditState(
+  raw: string | null | undefined,
+  snapshot: AuditStateMirror | null,
+): { state: AuditStateMirror; backfill: boolean } {
+  const mirrored = parseAuditStateMirror(raw);
+  if (mirrored) return { state: mirrored, backfill: false };
+  if (snapshot) return { state: snapshot, backfill: true };
+  return {
+    state: { auditOk: null, auditWarnings: [], capturedAt: "" },
+    backfill: false,
+  };
+}

@@ -20,11 +20,12 @@ import { Markdown, makePathResolver, type PathResolver } from "./markdown";
 
 const FIELDS = actionFields<typeof Actions>();
 
-type Overview = ApiResponse<typeof api, "getOverview">;
+export type Overview = ApiResponse<typeof api, "getOverview">;
+export type RunsPoll = ApiResponse<typeof api, "getRuns">;
 type MemFile = Overview["files"][number];
 type Hook = Overview["hooks"][number];
 type Backup = Overview["backups"][number];
-type Run = Overview["runs"][number];
+export type Run = Overview["runs"][number];
 type WakeKind = "organize" | "modify" | "search" | "audit" | "cleanup";
 type View =
   | { type: "panel" }
@@ -295,7 +296,7 @@ function useNowTick(active: boolean): number {
    sessionId 查出此前轮次（最近 20 轮、约 3 万字上限）拼进派发内容，
    恢复后第一句的指代也能对上。 */
 
-interface SessionGroup {
+export interface SessionGroup {
   sessionId: string;
   kind: string;
   kindLabel: string;
@@ -303,13 +304,44 @@ interface SessionGroup {
   turns: Run[];
   first: Run;
   last: Run;
-  /** running if any turn is running, else the last turn's status. */
+  /** Session status per sessionStatus() below. */
   status: string;
+  /** The turn that determines `status` (its summary is the one to
+      show when a later cancelled turn would otherwise hide a failure). */
+  statusTurn: Run;
   /** Last update time (last turn's finish, else its send time). */
   updatedAt: string;
 }
 
-function groupSessions(runs: Run[]): SessionGroup[] {
+/** Session status from its turns (oldest first):
+    - any running turn -> "running";
+    - last turn done -> "done" (a success recovers earlier failures);
+    - otherwise an unrecovered failure (a failed turn after the last
+      done turn) -> "failed", even when the last turn was cancelled:
+      stopping a later turn must not mask the failure in the chip,
+      counts or status filter;
+    - else the last turn's status (e.g. "cancelled" after a success
+      with no failure since). */
+export function sessionStatus(
+  turns: Array<Pick<Run, "status">>,
+): { status: string; turnIndex: number } {
+  const runningIdx = turns.findIndex((t) => t.status === "running");
+  if (runningIdx >= 0) return { status: "running", turnIndex: runningIdx };
+  const lastIdx = turns.length - 1;
+  const last = turns[lastIdx];
+  if (!last) return { status: "done", turnIndex: -1 };
+  if (last.status === "done") return { status: "done", turnIndex: lastIdx };
+  let lastDoneIdx = -1;
+  turns.forEach((t, i) => {
+    if (t.status === "done") lastDoneIdx = i;
+  });
+  for (let i = turns.length - 1; i > lastDoneIdx; i--) {
+    if (turns[i]?.status === "failed") return { status: "failed", turnIndex: i };
+  }
+  return { status: last.status, turnIndex: lastIdx };
+}
+
+export function groupSessions(runs: Run[]): SessionGroup[] {
   const map = new Map<string, Run[]>();
   for (const r of runs) {
     const sid = r.sessionId || `legacy-${r.id}`;
@@ -322,6 +354,7 @@ function groupSessions(runs: Run[]): SessionGroup[] {
     const turns = [...list].sort((a, b) => a.id - b.id);
     const first = turns[0] as Run;
     const last = turns[turns.length - 1] as Run;
+    const { status, turnIndex } = sessionStatus(turns);
     sessions.push({
       sessionId,
       kind: first.kind,
@@ -329,7 +362,8 @@ function groupSessions(runs: Run[]): SessionGroup[] {
       turns,
       first,
       last,
-      status: turns.some((t) => t.status === "running") ? "running" : last.status,
+      status,
+      statusTurn: turns[turnIndex] ?? last,
       updatedAt: last.finishedAt || last.createdAt,
     });
   }
@@ -704,6 +738,33 @@ let lastOverviewFetchAt = 0;
 
 function patchOverview(qc: QueryClientT, fn: (old: Overview) => Overview) {
   qc.setQueryData<Overview>(["overview"], (old) => (old ? fn(old) : old));
+}
+
+/** Merge a getRuns poll into the cached overview: runs, write-queue
+    counts and the audit slice follow the poll (fixed audit warnings
+    clear as soon as the newest collect lands instead of lingering
+    from an old snapshot). Returns the cached object unchanged (same
+    reference) when nothing in that slice moved. */
+export function patchOverviewFromRunsPoll(
+  cached: Overview,
+  polled: RunsPoll,
+): Overview {
+  if (
+    JSON.stringify(cached.runs) === JSON.stringify(polled.runs) &&
+    JSON.stringify(cached.writeQueue) === JSON.stringify(polled.writeQueue) &&
+    cached.auditOk === polled.auditOk &&
+    JSON.stringify(cached.auditWarnings) === JSON.stringify(polled.auditWarnings)
+  ) {
+    return cached;
+  }
+  return {
+    ...cached,
+    runs: polled.runs,
+    writeQueue: polled.writeQueue,
+    auditOk: polled.auditOk,
+    auditWarnings: polled.auditWarnings,
+    snapshotAt: polled.snapshotAt || cached.snapshotAt,
+  };
 }
 
 /** Full overview data is fetched only when leaving a page
@@ -1105,22 +1166,9 @@ export function App() {
     );
     const prev = prevRunningIds.current;
     prevRunningIds.current = runningIds;
-    if (
-      JSON.stringify(cached.runs) !== JSON.stringify(polled.runs) ||
-      JSON.stringify(cached.writeQueue) !== JSON.stringify(polled.writeQueue) ||
-      cached.auditOk !== polled.auditOk ||
-      JSON.stringify(cached.auditWarnings) !== JSON.stringify(polled.auditWarnings)
-    ) {
-      patchOverview(queryClient, (old) => ({
-        ...old,
-        runs: polled.runs,
-        writeQueue: polled.writeQueue,
-        // Audit badge follows the newest collect: fixed warnings
-        // clear via the poll instead of lingering from an old snapshot.
-        auditOk: polled.auditOk,
-        auditWarnings: polled.auditWarnings,
-        snapshotAt: polled.snapshotAt || old.snapshotAt,
-      }));
+    const patched = patchOverviewFromRunsPoll(cached, polled);
+    if (patched !== cached) {
+      patchOverview(queryClient, (old) => patchOverviewFromRunsPoll(old, polled));
     }
     if (snapshotVersionRef.current === null) {
       snapshotVersionRef.current = cached.snapshotVersion;
@@ -1773,41 +1821,172 @@ function DetailBreadcrumb({
    keying off it alone left the banner up forever). While a refresh
    run is running -> progress. When it finishes ok -> brief success,
    auto-dismiss. Failure (refreshError / failed run) -> stays until
-   the owner closes it manually. */
-function SyncBanner({ data }: { data: Overview }) {
+   the owner closes it manually.
+
+   Dismissal memory is keyed by failure INSTANCE (run id + finish
+   time, or the occurrence timestamp the server prefixes onto
+   refreshError), never by the error text: the same failure message
+   happening again later is a new instance and must banner again.
+   A successful sync clears the dismissal (and any observed failure)
+   outright. A cancelled refresh neither clears nor masks an earlier
+   failure. */
+export interface SyncFailureInstance {
+  /** Instance identity: occurrence/run based, never the message text. */
+  key: string;
+  message: string;
+  /** Refresh run this failure came from, 0 when not run-backed. */
+  runId: number;
+  /** Occurrence time (ms epoch), 0 when unknown (legacy error text). */
+  atMs: number;
+}
+
+/** Failure instance for a failed refresh run, or null. */
+export function syncFailureFromRun(
+  run: Pick<Run, "id" | "status" | "summary" | "finishedAtMs" | "createdAtMs"> | undefined,
+): SyncFailureInstance | null {
+  if (!run || run.status !== "failed" || !run.summary) return null;
+  const atMs = run.finishedAtMs || run.createdAtMs;
+  return {
+    key: `refresh-run:${run.id}:${atMs}`,
+    message: `同步失败：${run.summary}`,
+    runId: run.id,
+    atMs,
+  };
+}
+
+/** Failure instance for the persisted refreshError, or null. The
+    server prefixes the occurrence time (Asia/Shanghai, second
+    precision); that timestamp is the instance identity. A refresh that finished
+    successfully after the error occurred supersedes it (the overview
+    cache can lag the runs poll, so a stale refreshError must not
+    banner after success); a cancelled refresh does not. */
+export function syncFailureFromRefreshError(
+  refreshError: string,
+  latestRefresh: Pick<Run, "id" | "status" | "finishedAtMs"> | undefined,
+): SyncFailureInstance | null {
+  if (!refreshError || refreshError.includes("正在同步最新记忆")) return null;
+  const m = refreshError.match(
+    /^(\d{4})[/-](\d{1,2})[/-](\d{1,2})[ ](\d{1,2}):(\d{2}):(\d{2})/,
+  );
+  const atMs = m
+    ? Date.UTC(+m[1]!, +m[2]! - 1, +m[3]!, +m[4]! - 8, +m[5]!, +m[6]!)
+    : 0;
+  if (
+    atMs > 0 &&
+    latestRefresh?.status === "done" &&
+    latestRefresh.finishedAtMs >= atMs + 1000
+  ) {
+    return null;
+  }
+  const runId = latestRefresh?.status === "failed" ? latestRefresh.id : 0;
+  return {
+    // Occurrence timestamp is the identity when present: it must stay
+    // stable as latestRefresh moves on (failed -> cancelled/done),
+    // or a dismissed banner would resurrect under a changed key.
+    // Run id only identifies legacy errors with no timestamp.
+    key: atMs ? `refresh-error:${atMs}` : `refresh-error:unknown:${runId || "no-run"}`,
+    message: refreshError,
+    runId,
+    atMs,
+  };
+}
+
+/** The failure the banner should currently offer (before dismissal):
+    persisted refreshError first, else a failure observed in this
+    session. An observed failure is superseded only by a NEWER
+    successful refresh — not by a cancelled one. */
+export function currentSyncFailure(args: {
+  syncing: boolean;
+  refreshError: string;
+  latestRefresh: Run | undefined;
+  observedFailure: SyncFailureInstance | null;
+}): SyncFailureInstance | null {
+  if (args.syncing) return null;
+  const fromError = syncFailureFromRefreshError(
+    args.refreshError,
+    args.latestRefresh,
+  );
+  if (fromError) return fromError;
+  const observed = args.observedFailure;
+  if (
+    observed &&
+    args.latestRefresh?.status === "done" &&
+    args.latestRefresh.id > observed.runId
+  ) {
+    return null;
+  }
+  return observed;
+}
+
+export function SyncBanner({
+  data,
+}: {
+  data: Pick<Overview, "runs" | "refreshError" | "snapshotAt">;
+}) {
   const syncing = data.runs.some(
     (r) => r.kind === "refresh" && r.status === "running",
   );
   const latestRefresh = data.runs.find((r) => r.kind === "refresh");
   const [showDone, setShowDone] = useState(false);
-  const [dismissedError, setDismissedError] = useState("");
+  const [dismissedKey, setDismissedKey] = useState<string | null>(null);
   // Failure of a refresh run observed running in THIS session only.
   // A historical failed run in the list (possibly long since followed
   // by a successful import, which clears refreshError) must not
   // resurrect a 同步失败 banner on every open.
-  const [observedFailure, setObservedFailure] = useState("");
+  const [observedFailure, setObservedFailure] =
+    useState<SyncFailureInstance | null>(null);
   const prevSyncing = useRef(false);
   useEffect(() => {
-    if (prevSyncing.current && !syncing) {
-      if (latestRefresh?.status === "done") {
-        setShowDone(true);
-        setObservedFailure("");
-        const timer = setTimeout(() => setShowDone(false), 4000);
-        prevSyncing.current = syncing;
-        return () => clearTimeout(timer);
-      }
-      if (latestRefresh?.status === "failed" && latestRefresh.summary) {
-        setObservedFailure(`同步失败：${latestRefresh.summary}`);
-      }
-    }
+    const wasSyncing = prevSyncing.current;
     prevSyncing.current = syncing;
-  }, [syncing, latestRefresh?.status, latestRefresh?.summary]);
-  const error =
-    !syncing && data.refreshError && !data.refreshError.includes("正在同步最新记忆")
-      ? data.refreshError
-      : !syncing
-        ? observedFailure
-        : "";
+    if (!wasSyncing || syncing) return;
+    if (latestRefresh?.status === "done") {
+      // Successful sync: brief success banner, and the dismissal
+      // memory is cleared so a later identical failure shows again.
+      setShowDone(true);
+      setObservedFailure(null);
+      setDismissedKey(null);
+    } else if (latestRefresh?.status === "failed") {
+      const failure = syncFailureFromRun(latestRefresh);
+      if (failure) setObservedFailure(failure);
+    }
+    // Cancelled: leave any earlier failure and its dismissal as-is.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    syncing,
+    latestRefresh?.id,
+    latestRefresh?.status,
+    latestRefresh?.summary,
+    latestRefresh?.finishedAtMs,
+  ]);
+  useEffect(() => {
+    if (!showDone) return;
+    const timer = setTimeout(() => setShowDone(false), 4000);
+    return () => clearTimeout(timer);
+  }, [showDone]);
+  const failure = currentSyncFailure({
+    syncing,
+    refreshError: data.refreshError,
+    latestRefresh,
+    observedFailure,
+  });
+  // Success that arrived without an observed running->done transition
+  // (zero-AI import, or the poll missed the running state) also
+  // clears dismissal/observed failure: once no failure is current
+  // anymore, the old dismissal must not swallow a recurrence.
+  useEffect(() => {
+    if (syncing) return;
+    if (!failure && dismissedKey) setDismissedKey(null);
+    if (
+      observedFailure &&
+      latestRefresh?.status === "done" &&
+      latestRefresh.id > observedFailure.runId
+    ) {
+      setObservedFailure(null);
+      setDismissedKey(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [syncing, failure?.key, dismissedKey, observedFailure, latestRefresh?.id, latestRefresh?.status]);
   if (syncing) {
     return (
       <p role="status" className="mt-2 rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5 text-sm text-[var(--dim)]">
@@ -1815,11 +1994,11 @@ function SyncBanner({ data }: { data: Overview }) {
       </p>
     );
   }
-  if (error && error !== dismissedError) {
+  if (failure && failure.key !== dismissedKey) {
     return (
       <p role="alert" className="mt-2 flex items-start gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5 text-sm text-[var(--accent)]">
-        <span className="min-w-0 flex-1">{error}</span>
-        <button type="button" aria-label="关闭同步提示" onClick={() => setDismissedError(error)} className="shrink-0 underline decoration-dotted underline-offset-2">
+        <span className="min-w-0 flex-1">{failure.message}</span>
+        <button type="button" aria-label="关闭同步提示" onClick={() => setDismissedKey(failure.key)} className="shrink-0 underline decoration-dotted underline-offset-2">
           关闭
         </button>
       </p>
@@ -1835,9 +2014,22 @@ function SyncBanner({ data }: { data: Overview }) {
   return null;
 }
 
+/* Dialog stacking: confirm dialogs are the topmost decision layer
+   and must render above the audit dialog (e.g. the force-re-sync
+   confirm raised while the audit dialog is open). */
+export const AUDIT_DIALOG_Z_INDEX = 50;
+export const CONFIRM_DIALOG_Z_INDEX = 70;
+
+/** Whether the audit dialog stays open for a warning count: once
+    warnings clear to zero the dialog closes instead of leaving a
+    「审计告警（0 条）」 empty state. */
+export function auditDialogStaysOpen(open: boolean, warningCount: number): boolean {
+  return open && warningCount > 0;
+}
+
 /* 审计告警弹窗：告警不在页面内联展示，点头部「审计告警 N 条」
    徽标打开，逐条列出告警详情，关闭按钮/点遮罩关闭。 */
-function AuditWarningsDialog({
+export function AuditWarningsDialog({
   warnings,
   snapshotAt,
   refreshing,
@@ -1850,9 +2042,13 @@ function AuditWarningsDialog({
   onRefresh: () => void;
   onClose: () => void;
 }) {
+  // Warnings cleared while open: render nothing (the parent also
+  // resets its open state), never a 0条 empty dialog.
+  if (warnings.length === 0) return null;
   return createPortal(
     <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 sm:items-center sm:p-4"
+      className="fixed inset-0 flex items-end justify-center bg-black/45 sm:items-center sm:p-4"
+      style={{ zIndex: AUDIT_DIALOG_Z_INDEX }}
       onClick={onClose}
     >
       <div
@@ -1890,6 +2086,21 @@ function AuditWarningsDialog({
   );
 }
 
+export type RefreshMemorySource = "sync-button" | "audit-dialog" | "force-confirm";
+
+/** refreshMemory args per entry point. The plain 同步快照 button
+    compares fingerprints first (upToDate -> offer force). The audit
+    dialog's 重新审计/刷新 must actually re-audit, so it goes
+    straight to the force path and bypasses the upToDate shortcut —
+    otherwise fingerprint-equal snapshots silently skip the audit.
+    The force-confirm is the same force path after the user agrees. */
+export function refreshMemoryArgs(source: RefreshMemorySource): {
+  mode: "manual";
+  force: boolean;
+} {
+  return { mode: "manual", force: source !== "sync-button" };
+}
+
 function OverviewPanel({
   data,
   onWake,
@@ -1906,8 +2117,8 @@ function OverviewPanel({
   const queryClient = useQueryClient();
   const [forceSyncOpen, setForceSyncOpen] = useState(false);
   const sync = useMutation({
-    mutationFn: (force: boolean) =>
-      api.refreshMemory({ mode: "manual", force }),
+    mutationFn: (source: RefreshMemorySource) =>
+      api.refreshMemory(refreshMemoryArgs(source)),
     onSuccess: (r) => {
       if (r.upToDate) {
         // Fingerprint-equal: already latest, offer force re-sync
@@ -1925,6 +2136,14 @@ function OverviewPanel({
   });
 
   const [auditOpen, setAuditOpen] = useState(false);
+  // Warnings cleared (re-audit/poll) while the dialog is open: close
+  // it and reset the open state, so no 0条 empty dialog lingers and
+  // a later new warning does not spontaneously reopen it.
+  useEffect(() => {
+    if (!auditDialogStaysOpen(auditOpen, data.auditWarnings.length)) {
+      setAuditOpen(false);
+    }
+  }, [auditOpen, data.auditWarnings.length]);
   const auditText =
     data.auditOk === true
       ? "审计通过"
@@ -2061,7 +2280,7 @@ function OverviewPanel({
             <button
               type="button"
               disabled={sync.isPending}
-              onClick={() => sync.mutate(false)}
+              onClick={() => sync.mutate("sync-button")}
               aria-label="同步快照"
               className={`flex w-full items-center justify-center gap-1.5 md:w-auto ${BTN_GHOST}`}
             >
@@ -2115,15 +2334,15 @@ function OverviewPanel({
           confirmLabel="强制重新同步"
           busy={sync.isPending}
           onCancel={() => setForceSyncOpen(false)}
-          onConfirm={() => sync.mutate(true)}
+          onConfirm={() => sync.mutate("force-confirm")}
         />
       )}
-      {auditOpen && (
+      {auditDialogStaysOpen(auditOpen, data.auditWarnings.length) && (
         <AuditWarningsDialog
           warnings={data.auditWarnings}
           snapshotAt={data.snapshotAt}
           refreshing={sync.isPending}
-          onRefresh={() => sync.mutate(false)}
+          onRefresh={() => sync.mutate("audit-dialog")}
           onClose={() => setAuditOpen(false)}
         />
       )}
@@ -5235,7 +5454,7 @@ function HookDetail({
    在这里查看、恢复、删除或清空。恢复走 saveFile，当前文件会先再
    备份一份，所以恢复本身也可撤销。 */
 
-function ConfirmDialog({
+export function ConfirmDialog({
   title,
   body,
   confirmLabel,
@@ -5252,7 +5471,8 @@ function ConfirmDialog({
 }) {
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 sm:items-center sm:p-4"
+      className="fixed inset-0 flex items-end justify-center bg-black/45 sm:items-center sm:p-4"
+      style={{ zIndex: CONFIRM_DIALOG_Z_INDEX }}
       onClick={onCancel}
     >
       <div
@@ -6735,6 +6955,9 @@ function RunsPanel({
               .sort((a, b) => pushRank[b.pushState] - pushRank[a.pushState])[0];
             const pushWarning = receiptRun?.pushState === "failed";
             const runningTurn = [...session.turns].reverse().find((t) => t.status === "running");
+            // A failed session shows the failure's summary, not a
+            // later cancelled turn's generic stopped text.
+            const summaryTurn = session.status === "failed" ? session.statusTurn : session.last;
             return (
             <li
               key={session.sessionId}
@@ -6802,7 +7025,7 @@ function RunsPanel({
                     : session.first.input}
                 </p>
               )}
-              {session.last.summary ? (
+              {summaryTurn.summary ? (
                 <p
                   className="mt-0.5 text-xs leading-relaxed text-[var(--dim)]"
                   style={{
@@ -6812,7 +7035,7 @@ function RunsPanel({
                     overflow: "hidden",
                   }}
                 >
-                  {plainSummary(session.last.summary)}
+                  {plainSummary(summaryTurn.summary)}
                 </p>
               ) : session.status === "running" ? (
                 <p className="mt-0.5 text-[var(--dim)]">
@@ -6826,58 +7049,74 @@ function RunsPanel({
         </ul>
       )}
       {detailSession && (
-        <div
-          className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 sm:items-center sm:p-4"
-          onClick={() => setDetailSessionId(null)}
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label={`任务详情 ${detailSession.kindLabel}`}
-            className="flex max-h-[85dvh] w-full max-w-lg flex-col rounded-t-lg border border-[var(--border)] bg-[var(--bg)] shadow-xl sm:rounded-lg"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex shrink-0 flex-wrap items-center gap-2 px-4 pt-4">
-              <p className="text-base font-medium md:text-sm">{detailSession.kindLabel}</p>
-              <RunStatusChip status={detailSession.status} />
-              <span className="text-xs text-[var(--dim)]">共 {detailSession.turns.length} 轮 · 更新 {detailSession.updatedAt}</span>
-              <button
-                type="button"
-                onClick={() => setDetailSessionId(null)}
-                aria-label="关闭任务详情"
-                className="ml-auto rounded-md border border-[var(--border)] px-3 py-2 text-sm transition-colors hover:bg-[var(--surface-alt)] md:px-2.5 md:py-1 md:text-xs"
-              >
-                关闭
-              </button>
-            </div>
-            <div className="scroll-thin mt-3 min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain px-4 pb-4">
-              {detailSession.turns.map((turn, i) => (
-                <div key={turn.id} className={`${CARD} px-3 py-3`}>
-                  <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--dim)]">
-                    <span className="font-medium text-[var(--text)]">第 {i + 1} 轮</span>
-                    <RunStatusChip status={turn.status} />
-                    <span>发送 {turn.createdAt}</span>
-                    {turn.finishedAt && <span>完成 {turn.finishedAt}</span>}
-                  </div>
-                  {turn.input && (
-                    <>
-                      <p className="mt-2 text-xs font-medium text-[var(--dim)]">输入</p>
-                      <p className="mt-0.5 whitespace-pre-wrap break-words text-sm">{turn.input}</p>
-                    </>
-                  )}
-                  <p className="mt-2 text-xs font-medium text-[var(--dim)]">输出摘要</p>
-                  <p className="mt-0.5 whitespace-pre-wrap break-words text-sm">
-                    {turn.summary ? turn.summary : turn.status === "running" ? "Muse 执行中…" : "（无摘要）"}
-                  </p>
-                  <PushReceipt run={turn} />
-                </div>
-              ))}
-            </div>
-            <div aria-hidden="true" className="pb-safe" />
-          </div>
-        </div>
+        <TaskDetailDialog
+          detailSession={detailSession}
+          onClose={() => setDetailSessionId(null)}
+        />
       )}
     </section>
+  );
+}
+
+/** Task detail dialog: fixed header, turns scroll internally. */
+export function TaskDetailDialog({
+  detailSession,
+  onClose,
+}: {
+  detailSession: SessionGroup;
+  onClose: () => void;
+}) {
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 sm:items-center sm:p-4"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={`任务详情 ${detailSession.kindLabel}`}
+        className="flex max-h-[85dvh] w-full max-w-lg flex-col rounded-t-lg border border-[var(--border)] bg-[var(--bg)] shadow-xl sm:rounded-lg"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex shrink-0 flex-wrap items-center gap-2 px-4 pt-4">
+          <p className="text-base font-medium md:text-sm">{detailSession.kindLabel}</p>
+          <RunStatusChip status={detailSession.status} />
+          <span className="text-xs text-[var(--dim)]">共 {detailSession.turns.length} 轮 · 更新 {detailSession.updatedAt}</span>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭任务详情"
+            className="ml-auto rounded-md border border-[var(--border)] px-3 py-2 text-sm transition-colors hover:bg-[var(--surface-alt)] md:px-2.5 md:py-1 md:text-xs"
+          >
+            关闭
+          </button>
+        </div>
+        <div className="scroll-thin mt-3 min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain px-4 pb-4">
+          {detailSession.turns.map((turn, i) => (
+            <div key={turn.id} className={`${CARD} px-3 py-3`}>
+              <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--dim)]">
+                <span className="font-medium text-[var(--text)]">第 {i + 1} 轮</span>
+                <RunStatusChip status={turn.status} />
+                <span>发送 {turn.createdAt}</span>
+                {turn.finishedAt && <span>完成 {turn.finishedAt}</span>}
+              </div>
+              {turn.input && (
+                <>
+                  <p className="mt-2 text-xs font-medium text-[var(--dim)]">输入</p>
+                  <p className="mt-0.5 whitespace-pre-wrap break-words text-sm">{turn.input}</p>
+                </>
+              )}
+              <p className="mt-2 text-xs font-medium text-[var(--dim)]">输出摘要</p>
+              <p className="mt-0.5 whitespace-pre-wrap break-words text-sm">
+                {turn.summary ? turn.summary : turn.status === "running" ? "Muse 执行中…" : "（无摘要）"}
+              </p>
+              <PushReceipt run={turn} />
+            </div>
+          ))}
+        </div>
+        <div aria-hidden="true" className="pb-safe" />
+      </div>
+    </div>
   );
 }
 
@@ -7216,8 +7455,10 @@ function WakeDialog({
               <ul className={`divide-y divide-[var(--border)] ${CARD}`}>
                 {sessions.map((session) => {
                   const title = askText(session.first.input);
-                  const summary = session.last.summary
-                    ? plainSummary(session.last.summary)
+                  const summaryTurn =
+                    session.status === "failed" ? session.statusTurn : session.last;
+                  const summary = summaryTurn.summary
+                    ? plainSummary(summaryTurn.summary)
                     : session.status === "running"
                       ? "Muse 执行中…"
                       : "（无回复内容）";

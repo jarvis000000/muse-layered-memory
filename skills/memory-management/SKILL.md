@@ -62,7 +62,10 @@ point; the scheme itself lives in the files below, always open them first.
 
 Run `~/workspace/memory-tools/memory_audit.py` (script-only) plus the user's
 supplementary focus if given; report alerts with type+location, fix mechanical
-index/reference errors, ask before splitting/merging content.
+index/reference errors, ask before splitting/merging content. Exit codes:
+0 = verified clean, 1 = warnings, 2 = DEGRADED (no warnings but verification
+incomplete, e.g. no repo clone so deployed-vs-repo hashes were skipped) —
+degraded is never reported as clean.
 
 ## Evidence rule (汇报必须给证据)
 
@@ -196,7 +199,8 @@ Asia/Shanghai):
   hashes, or baseline.
 - `memory-architecture-audit` — hourly poll, formal scan after 01:10,
   runs `memory_audit.py`; execution failure reported distinctly from
-  warnings.
+  warnings; a degraded run (exit 2, no clone) is recorded degraded,
+  never clean, and stays silent.
 - `memory-pending-push-watch` — every minute, reads only the
   pending-push mirror (count/ids); empty is silent zero-AI.
 - `memory-snapshot-daily` — hourly snapshot collect (pure script,
@@ -258,7 +262,9 @@ on a script is never worked around by chmodding it writable.
 
 ### 4. Post-deployment acceptance (all must pass, with evidence)
 
-- Audit: `python3 ~/workspace/memory-tools/memory_audit.py` exits 0;
+- Audit: `python3 ~/workspace/memory-tools/memory_audit.py` exits 0
+  (or 2 degraded in no-clone mode with only the hash check skipped,
+  explicitly not reported clean);
   `MEMORY.md` is a pure routing index, every topic routed.
 - Dry-runs: all five hooks platform dry_run OK (no state written, no
   wake on clean data; shell-direct `HATCH_HOOK_RUNTIME missing` is
@@ -303,4 +309,4 @@ changes go through the host/ops channel. Times are stored in UTC and
 displayed in Asia/Shanghai; hook formal times (00:30 / 01:10 / hourly snapshot collect
 with maintenance after 02:20 / first daily poll) are Asia/Shanghai wall clock.
 
-Freshness (latest on open): snapshot hook collects hourly (pure script, zero AI; retention/log rotation still daily after 02:20); pending-push watch fingerprints memory files every minute — no change means no collect, a change pure-script runs the collector to refresh the snapshot file (no AI wake); sync compares the collected content fingerprint with the stored one (equal = already latest, force option offered; different = import the collected file; missing/failed = wake to re-collect). Opening the space imports the newest collect; a fingerprint-equal snapshot never wakes, however old. Cost: zero AI throughout; only collect failure wakes at most once daily.
+Freshness (latest on open): snapshot hook collects hourly (pure script, zero AI; retention/log rotation still daily after 02:20); pending-push watch fingerprints the collector inventory except `hooks/logs/` every minute (log churn must not self-trigger collection; the snapshot fingerprint excludes hook logs and carries audit status instead) — no change means no collect, a change pure-script runs the collector to refresh the snapshot file (no AI wake); sync compares the collected content fingerprint with the stored one (equal = already latest, force option offered; different = import the collected file; missing/failed = wake to re-collect). Opening the space imports the newest collect; a fingerprint-equal snapshot never wakes, however old. Cost: zero AI throughout; only collect failure wakes at most once daily.

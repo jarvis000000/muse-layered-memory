@@ -97,7 +97,7 @@ describe("token 用途绑定 (kind/run)", () => {
     );
     // Both dispatch sites (wake kinds + refresh fallback) pass the
     // run/session binding into the snapshot instruction.
-    expect(actions).toContain("snapshotPushInstruction(token, run.id, sessionId)");
+    expect(actions).toContain("snapshotPushInstruction(token, run.id, sessionId, force)");
     expect(actions).toContain("snapshotPushInstruction(token, runId, sessionId)");
   });
 

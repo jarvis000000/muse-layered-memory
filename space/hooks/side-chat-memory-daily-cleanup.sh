@@ -66,7 +66,7 @@ BASELINE_EXISTS=0
 [ -f "$BASELINE_FILE" ] && BASELINE_EXISTS=1
 
 python3 - "$BASELINE_FILE" "$AUTH_FILE" "$WHITELIST_FILE" "$CANDIDATES_FILE" <<'PY'
-import hashlib, json, pathlib, re, struct, sys
+import hashlib, json, pathlib, re, struct, sys, unicodedata
 
 # --- Server restrictionHash mirror (actions.ts) ---
 # normalized = "<path with ~/>\n<text.trim().replace(/\s+/g, ' ')>",
@@ -82,6 +82,24 @@ _JS_WS_RUN = re.compile("[" + re.escape(_JS_WS) + "]+")
 def normalize_text(text):
     """JS text.trim().replace(/\\s+/g, " ")."""
     return _JS_WS_RUN.sub(" ", text.strip(_JS_WS))
+
+
+def is_evidence_rel(rel):
+    """memory/evidence-<prefix>.md, JS charset exactly
+    ([\\p{L}\\p{N}\\p{M}_-]: letters, numbers, combining marks,
+    "_" and "-"). Python [\\w-] excludes combining marks
+    (category M), so a decomposed-accent evidence name would be
+    excluded from the JS restriction scan but scanned here;
+    category checks give exact parity. Keep in sync with
+    collect_memory_snapshot.py / apply_write_queue.py /
+    evidence_log.py."""
+    if not rel.startswith("memory/evidence-") \
+            or not rel.endswith(".md"):
+        return False
+    prefix = rel[len("memory/evidence-"):-len(".md")]
+    return bool(prefix) and all(
+        c in "_-" or unicodedata.category(c)[0] in "LNM"
+        for c in prefix)
 
 
 def _utf16_units(text):
@@ -247,7 +265,7 @@ def main(argv):
         if not f.exists() or not contained(f):
             continue
         rel = str(f.relative_to(home))
-        if re.match(r"memory/evidence-[\w-]+\.md$", rel):
+        if is_evidence_rel(rel):
             continue  # evidence流水: never a cleanup candidate
         for i, line in enumerate(f.read_text(errors="ignore").splitlines(), 1):
             if re.match(r"\s+- (quote|claim|sources|supersedes):", line):

@@ -422,11 +422,12 @@ class EvidenceScanExclusionTest(unittest.TestCase):
     def test_source_pins(self):
         hook = (REPO / "space/hooks/side-chat-memory-daily-cleanup.sh") \
             .read_text(encoding="utf8")
-        self.assertIn(r"memory/evidence-[\w-]+\.md", hook)
+        self.assertIn("is_evidence_rel", hook)
         # JS side is the Unicode twin of Python [\w-]:
         # [\p{L}\p{N}\p{M}_-] with the u flag (evidence-中文.md
         # excluded from the restriction scan too).
-        self.assertIn(r"evidence-[\p{L}\p{N}\p{M}_-]+\.md$/u", ACTIONS)
+        path_policy=(REPO/"space/server/src/pathPolicy.ts").read_text(encoding="utf8")
+        self.assertIn(r"evidence-[\p{L}\p{N}\p{M}_-]+\.md$/u", path_policy)
 
     def test_cleanup_removes_stale_locks_keeps_live(self):
         with tempfile.TemporaryDirectory() as tmp:

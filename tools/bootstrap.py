@@ -273,7 +273,8 @@ def main(argv=None):
     for item in todo:
         print("  [ ]", item)
     if not todo:
-        print("  （无）部署清单齐全；仍需按 GUIDE §6 验收：审计退出码 0、"
+        print("  （无）部署清单齐全；仍需按 GUIDE §6 验收：审计退出码 0"
+              "（或无克隆降级 2 且仅哈希比对跳过、不得报干净）、"
               "落盘链实测一笔（含 L0 文件走文件工具兜底）、"
               "关于卡片与版本戳一致、用户亲自点空间验手感。")
     return 0

@@ -20,10 +20,16 @@ done
 # warnings re-remind at most every 7 days) or on execution failure.
 # Payload carries warning types/locations only, never memory content.
 #
-# Exit-code contract of memory_audit.py: 0 = clean, 1 = warnings
-# (with "- ..." lines). Anything else — exit 2+, exit 1 without
-# warning lines, missing script, or output containing "错误:" — is an
-# execution failure, reported distinctly from warnings.
+# Exit-code contract of memory_audit.py: 0 = verified clean,
+# 1 = warnings (with "- ..." lines), 2 + DEGRADED line = degraded
+# (no warnings, but verification incomplete — e.g. no repo clone,
+# so deployed-vs-repo hashes were skipped; recorded as degraded,
+# never as clean, and silent: no-clone is the ordinary default,
+# so it must not wake the owner daily). Anything else — exit 3+,
+# exit 2 without a DEGRADED line, exit 1 without warning lines,
+# missing script, or output containing "错误:" — is an execution
+# failure, reported distinctly from warnings. A legacy audit that
+# still exits 0 with a WARNING downgrade is recorded degraded too.
 
 TODAY="$(TZ=Asia/Shanghai date +%F)"
 NOW_HM="$(TZ=Asia/Shanghai date +%H%M)"
@@ -63,12 +69,23 @@ print(json.dumps(lines, ensure_ascii=False))
 COUNT="$(printf '%s' "$WARNINGS_JSON" | jq 'length')"
 case "$COUNT" in ''|*[!0-9]*) COUNT=0 ;; esac
 
+IS_DEGRADED=0
+if [ "$COUNT" -eq 0 ] && printf '%s' "$OUTPUT" | grep -q '^DEGRADED:'; then
+  IS_DEGRADED=1
+elif [ "$STATUS" -eq 0 ] && [ "$COUNT" -eq 0 ] \
+    && printf '%s' "$OUTPUT" | grep -q '^WARNING:'; then
+  # Legacy deployed audit: exit 0 with a WARNING downgrade.
+  IS_DEGRADED=1
+fi
+
 IS_FAILURE=0
-if [ "$STATUS" -ne 0 ] && [ "$STATUS" -ne 1 ]; then
+if printf '%s' "$OUTPUT" | grep -q '错误[:：]'; then
+  IS_FAILURE=1
+elif [ "$IS_DEGRADED" = "1" ] && { [ "$STATUS" -eq 2 ] || [ "$STATUS" -eq 0 ]; }; then
+  IS_FAILURE=0
+elif [ "$STATUS" -ne 0 ] && [ "$STATUS" -ne 1 ]; then
   IS_FAILURE=1
 elif [ "$STATUS" -eq 1 ] && [ "$COUNT" -eq 0 ]; then
-  IS_FAILURE=1
-elif printf '%s' "$OUTPUT" | grep -q '错误[:：]'; then
   IS_FAILURE=1
 fi
 
@@ -98,6 +115,20 @@ if [ "$IS_FAILURE" = "1" ]; then
   else
     log "daily audit wake failed (will retry next poll)" "$PAYLOAD" || true
   fi
+  exit 0
+fi
+
+if [ "$IS_DEGRADED" = "1" ]; then
+  # Degraded, not clean: record it as such (payload degraded=true,
+  # status="degraded") so no record/classifier may read this run
+  # as "审计干净", but stay silent — no-clone is the ordinary
+  # default and waking daily for it would train the owner to
+  # ignore the audit. Today counts as scanned.
+  if [ "$DRY" != "1" ]; then
+    printf '%s' "$TODAY" > "$LAST_SCAN_FILE"
+  fi
+  log "daily audit degraded" "{\"date\":\"$TODAY\",\"status\":\"degraded\",\"degraded\":true,\"warnings\":0}"
+  silent "memory architecture audit degraded" "{\"date\":\"$TODAY\",\"warnings\":0,\"degraded\":true,\"status\":\"degraded\"}"
   exit 0
 fi
 

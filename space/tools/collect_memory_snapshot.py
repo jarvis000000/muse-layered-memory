@@ -19,6 +19,7 @@ import os
 import re
 import subprocess
 import sys
+import unicodedata
 from datetime import date, datetime, timedelta, timezone
 
 # Home override for tests: --home or $MEMORY_TOOLS_HOME (default real ~).
@@ -157,11 +158,29 @@ SCRIPT_RELS = {
 }
 
 
+def is_evidence_rel(rel):
+    """memory/evidence-<prefix>.md with the JS charset exactly
+    ([\\p{L}\\p{N}\\p{M}_-]: letters, numbers, combining marks,
+    "_" and "-"). Python [\\w-] excludes combining marks (category
+    M), so a decomposed-accent or Devanagari evidence name would be
+    inventoried/readonly in JS but invisible here; category checks
+    give exact parity. Keep in sync with apply_write_queue.py,
+    evidence_log.py and the side-chat cleanup hook."""
+    if not isinstance(rel, str) \
+            or not rel.startswith("memory/evidence-") \
+            or not rel.endswith(".md"):
+        return False
+    prefix = rel[len("memory/evidence-"):-len(".md")]
+    return bool(prefix) and all(
+        c in "_-" or unicodedata.category(c)[0] in "LNM"
+        for c in prefix)
+
+
 def is_script_rel(rel):
     if rel in SCRIPT_RELS:
         return True
     # Per-chat evidence logs are script-written流水: readonly display.
-    if re.match(r"^memory/evidence-[\w-]+\.md$", rel):
+    if is_evidence_rel(rel):
         return True
     # Guard directory: no file in the guard zone is ever writable
     # (mirrors isReadonlyScriptPath in pathPolicy.ts).
@@ -186,7 +205,9 @@ def is_script_rel(rel):
 # pathPolicy.ts. Filename segments are
 # Unicode-aware on both sides (TS [\p{L}\p{N}_@.:-], Python \w), so
 # a CJK topic filename is inventoried; only the cron.d patterns keep
-# ASCII \w, exactly as in pathPolicy.ts.
+# ASCII \w, exactly as in pathPolicy.ts. Evidence names are the one
+# charset where \w is not enough (JS adds \p{M} combining marks):
+# is_evidence_rel above matches them by Unicode category instead.
 # Memory-scheme hook scripts incl. platform "-2" registration copies:
 # inventoried read-only (mirror HOOK_SCRIPT_PATTERN in pathPolicy.ts).
 HOOK_SCRIPT_RE = re.compile(
@@ -254,7 +275,9 @@ POLICY_EXTRA_PATTERNS = [
         rf"^\.hermes/pending/memory/{_SEG}+\.json$",
         r"^memory/(topics|people|groups|materials)/[\w.-]+\.md$",
         r"^memory/\d{4}-\d{2}-\d{2}\.md$",
-        r"^memory/evidence-[\w-]+\.md$",
+        # memory/evidence-*.md is matched by is_evidence_rel in
+        # is_inventoried, not a regex here: the charset includes
+        # combining marks, which Python \w cannot express.
     )
 ] + [
     re.compile(p, re.ASCII) for p in (
@@ -295,6 +318,8 @@ def is_inventoried(rel, scope=None):
             or rel in POLICY_EXTRA_EXACT:
         return True
     if HOOK_SCRIPT_RE.match(rel):
+        return True
+    if is_evidence_rel(rel):
         return True
     return any(p.match(rel) for p in POLICY_EXTRA_PATTERNS)
 
@@ -991,7 +1016,7 @@ def collect_files(memory_text):
     # their chat is gone).
     evidence = sorted(
         [n for n in list_dir("memory")
-         if re.match(r"^evidence-[\w-]+\.md$", n)],
+         if is_evidence_rel("memory/" + n)],
         reverse=True,
     )
     for name in evidence:
@@ -1260,20 +1285,36 @@ def run_audit():
         return None, f"审计脚本运行失败：{e}", []
     output = (proc.stdout + proc.stderr).strip()
     warnings = [l.strip()[2:] for l in output.split("\n") if l.strip().startswith("- ")]
+    # Degraded (exit 2, or a legacy audit that still exits 0 with a
+    # WARNING downgrade): verification was incomplete — e.g. no repo
+    # clone, so deployed-vs-repo hashes were never compared. That
+    # is not a health pass: auditOk=false and the downgrade reason
+    # rides in auditWarnings so the space shows it instead of
+    # "审计干净". The WARNING/DEGRADED lines are stable text (no
+    # dates/counts), so they can also feed the fingerprint.
+    degraded = [l.strip() for l in output.split("\n")
+                if l.strip().startswith(("WARNING:", "DEGRADED:"))]
     if proc.returncode == 0 and warnings:
-        return False, output, warnings + [
+        return False, output, warnings + degraded + [
             "错误：审计 exit 0 但输出含告警行，结论不一致，未报通过"]
-    if proc.returncode == 0 and not (
-            "\nOK:" in "\n" + output or "WARNING:" in output):
+    if proc.returncode == 2 and degraded and not warnings:
+        return False, output, degraded
+    if proc.returncode == 0 and degraded:
+        # Legacy deployed audit (pre-degraded exit code): same
+        # verdict, never auditOk=true on a skipped hash check.
+        return False, output, degraded
+    if proc.returncode == 0 and "\nOK:" not in "\n" + output:
         # Exit 0 with no recognizable audit conclusion (empty or
         # truncated script, wrong file deployed): not a pass.
         tail = output.split("\n")[-1][:300] if output else "无输出"
         return False, output, warnings + [
-            f"错误：审计 exit 0 但无 OK/WARNING 结论（{tail}），未报通过"]
+            f"错误：审计 exit 0 但无 OK 结论（{tail}），未报通过"]
     if proc.returncode not in (0, 1) or (proc.returncode == 1 and not warnings):
         tail = output.split("\n")[-1][:300] if output else f"exit {proc.returncode}"
-        return False, output, warnings + [f"错误：审计执行失败（exit {proc.returncode}）：{tail}"]
-    return proc.returncode == 0, output, warnings
+        return False, output, warnings + degraded + [f"错误：审计执行失败（exit {proc.returncode}）：{tail}"]
+    # Exit 1 with warnings (degraded notes appended when the hash
+    # check was also skipped), or exit 0 verified clean.
+    return proc.returncode == 0, output, warnings + degraded
 
 
 def classify(hook_id, row):
@@ -1358,7 +1399,12 @@ def classify(hook_id, row):
         elif payload.get("error"):
             result = f"更新检查失败：{payload['error']}"
     else:
-        if isinstance(payload.get("warnings"), int):
+        if payload.get("degraded") is True \
+                or payload.get("status") == "degraded":
+            # Degraded audit (no clone: hash check skipped): ran,
+            # no warnings, but NOT clean — never "审计干净".
+            result = "审计降级（无克隆，未做部署哈希比对），告警 0，未报干净"
+        elif isinstance(payload.get("warnings"), int):
             result = ("审计干净，告警 0" if payload["warnings"] == 0
                       else f"审计告警 {payload['warnings']} 条，已唤醒 Muse 处理")
 
@@ -1383,6 +1429,7 @@ def classify(hook_id, row):
             "baseline established; pre-existing entries not retroactively cleaned": "已建立基线，部署前条目不回溯清理",
             "no unauthorized side-chat memory candidates": "无疑似未授权旁聊记忆候选",
             "memory architecture audit clean": "审计干净，告警 0",
+            "memory architecture audit degraded": "审计降级（无克隆，未做部署哈希比对），告警 0，未报干净",
             "side-chat memory cleanup candidates found": "发现候选，已唤醒 Muse 核实",
             "memory architecture audit warnings": "审计有告警，已唤醒 Muse 处理",
             "no pending pushes": "无待推送，静默零 AI",
@@ -1516,22 +1563,43 @@ def collect_hook(defn):
     }
 
 
-def snapshot_fingerprint(files, backups):
+def snapshot_fingerprint(files, backups, audit_ok=None,
+                         audit_warnings=None):
     """Content fingerprint of a collected snapshot: sha256 over the
     sorted (path, contentHash, sizeBytes) file set plus backup
-    (name, sizeBytes). Deliberately NOT time-based: unchanged memory
-    re-collected an hour (or a week) later yields the identical
-    fingerprint, so click-sync can tell "already latest" from the
-    fingerprint alone instead of capturedAt age. Hook records/audit
-    text are excluded — they churn without memory changing."""
+    (name, sizeBytes) plus the audit status. Deliberately NOT
+    time-based: unchanged memory re-collected an hour (or a week)
+    later yields the identical fingerprint, so click-sync can tell
+    "already latest" from the fingerprint alone instead of
+    capturedAt age.
+
+    hooks/logs/* files are excluded: hook logs append on every
+    poll (the pending-push watch logs every minute), so including
+    them would churn the fingerprint — and re-trigger collection —
+    without memory changing. Hook records are likewise excluded.
+    The audit *status* is included instead (auditOk tri-state plus
+    the warning texts with digit runs normalized, so an age/count
+    inside a warning does not churn it): a clean<->degraded<->
+    warnings transition changes the fingerprint, so click-sync
+    imports the fresh audit verdict instead of reporting "already
+    latest" over a stale one. Raw audit output text stays excluded
+    (it carries snapshot age and other churn)."""
     h = hashlib.sha256()
     for f in sorted(files, key=lambda f: f.get("path", "")):
+        rel = f.get("path", "").removeprefix("~/")
+        if rel.startswith("hooks/logs/"):
+            continue
         h.update("{}\0{}\0{}\n".format(
             f.get("path", ""), f.get("contentHash", ""),
             f.get("sizeBytes", 0)).encode())
     for b in sorted(backups, key=lambda b: b.get("name", "")):
         h.update("backup\0{}\0{}\n".format(
             b.get("name", ""), b.get("sizeBytes", 0)).encode())
+    status = {True: "ok", False: "not-ok"}.get(audit_ok, "unknown")
+    h.update(f"audit\0{status}\n".encode())
+    for warning in sorted(audit_warnings or []):
+        h.update("audit-warning\0{}\n".format(
+            re.sub(r"\d+", "#", str(warning))).encode())
     return h.hexdigest()
 
 
@@ -1540,7 +1608,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--home", default="")
     ap.add_argument("--fingerprint", action="store_true",
-                    help="print only the content fingerprint")
+                    help="print only the content fingerprint "
+                         "(runs the audit too: audit status is "
+                         "part of the fingerprint)")
     args = ap.parse_args(argv)
     if args.home:
         HOME = os.path.expanduser(args.home)
@@ -1557,11 +1627,15 @@ def main(argv=None):
      truncated, content_budget) = collect_files(memory_text)
     backups = collect_backups([f["path"] for f in files],
                               content_budget, scope=LAST_SCOPE)
-    fingerprint = snapshot_fingerprint(files, backups)
+    # Audit runs before the fingerprint in every mode: the audit
+    # status is part of the fingerprint (see snapshot_fingerprint),
+    # so --fingerprint must agree with a full collect.
+    audit_ok, audit_output, audit_warnings = run_audit()
+    fingerprint = snapshot_fingerprint(files, backups, audit_ok,
+                                       audit_warnings)
     if args.fingerprint:
         print(fingerprint)
         return 0
-    audit_ok, audit_output, audit_warnings = run_audit()
     snapshot = {
         "files": files,
         "groupOrder": group_order,

@@ -28,10 +28,18 @@ done
 # A fresh empty mirror stays silent zero-AI as before.
 # Change-triggered snapshot collect (zero-AI definition): every
 # minute also fingerprint everything the collector inventories
-# (path+mtime+size: L0 + memory/**.md, docs/dreams, custom skills,
-# goals, hook definitions/logs/scripts, config, backups listing,
-# scope/state json, owner-added scope entries — via the collector's
-# own is_inventoried/load_inventory_scope when importable). No change
+# EXCEPT hooks/logs (path+mtime+size: L0 + memory/**.md,
+# docs/dreams, custom skills, goals, hook definitions/scripts,
+# config, backups listing, scope/state json, owner-added scope
+# entries — via the collector's own
+# is_inventoried/load_inventory_scope when importable). Hook logs
+# are excluded on purpose: they append on every poll (this hook
+# itself logs every minute), so fingerprinting them would churn
+# and self-trigger a collect every minute without memory
+# changing; the collector's snapshot fingerprint excludes them
+# too and carries the audit status instead, and the hourly
+# snapshot hook is the backstop that refreshes log records.
+# No change
 # = no collect, silent. Changed = pure-script run the collector to
 # refresh ~/workspace/memory-tools/memory-snapshot.json (atomic,
 # chmod 600), NO AI wake; space sync then just maps/imports that
@@ -74,7 +82,7 @@ self_heal() {
 
 memory_fingerprint() {
   python3 - "$HOME" <<'PYEOF'
-import contextlib, hashlib, importlib.util, io, os, sys
+import contextlib, hashlib, importlib.util, io, os, re, sys
 home = sys.argv[1]
 roots = ["MEMORY.md", "IDENTITY.md", "USER.md", "SOUL.md", "AGENTS.md",
          "TOOLS.md", "HEARTBEAT.md", "PROACTIVE_PREFERENCES.md"]
@@ -92,7 +100,9 @@ extra = ["workspace/memory-tools/inventory-scope.json",
 # from walking whole trees every minute.
 trees = [("memory", None), ("docs", None), ("dreams", None),
          ("hooks/scripts", 1), ("hooks/definitions", 1),
-         ("hooks/logs", 1), ("hooks/state", 1),
+         # hooks/logs deliberately absent (see header): log churn
+         # must not fingerprint-trigger a collect every minute.
+         ("hooks/state", 1),
          ("workspace/system", 1), ("workspace/self_improvement", 2),
          ("workspace/custom-skills", 2), ("workspace/goals", 2),
          ("workspace/cron.d", 3), ("workspace/memory-tools", 1),
@@ -125,6 +135,13 @@ for cand in ("workspace/memory-tools/collect_memory_snapshot.py",
     break
 h = hashlib.sha256(); seen = set()
 def add(rel):
+    # hooks/logs/* is inventoried for display but never part of
+    # the change fingerprint (log appends churn every poll; the
+    # collector snapshot fingerprint excludes them too). This
+    # filter also covers the POLICY_EXTRA_EXACT log entries and
+    # any owner-added scope entry pointing into hooks/logs.
+    if rel.startswith("hooks/logs/"):
+        return
     if rel in seen:
         return
     seen.add(rel)
@@ -167,12 +184,26 @@ for tree, max_depth in trees:
             if wanted(rel):
                 add(rel)
 # Backups listing (names+mtime+size) feeds the snapshot backups
-# section; content is never read for the fingerprint.
+# section; content is never read for the fingerprint. Recognize
+# every name the collector lists as a backup — new .bak names AND
+# legacy .md backup names (e.g. MEMORY-2026-01-01-page-edit.md,
+# topic-2026-01-01.md) — or an old-style backup appearing/changing
+# would never trigger a collect. Mirror collect_backups: backup-
+# shaped name, no "..", not secret-named, not a symlink.
+SECRET_NAME_RE = re.compile(
+    r"(\.env($|\.)|^\.envrc($|\.)|credentials?|secret|token|password"
+    r"|passwd|\.(pem|key|p12|pfx|keystore|jks)($|\.)"
+    r"|^id_(rsa|ed25519|ecdsa|dsa)($|[._-])|^\.netrc($|\.)"
+    r"|(^|[-_.])keys?($|[-_.]))", re.I)
 backups = os.path.join(home, "workspace/memory-tools/backups")
 try:
     for name in sorted(os.listdir(backups)):
-        if name.endswith(".bak"):
-            add("workspace/memory-tools/backups/" + name)
+        if not re.match(r"^\.?[\w][\w.-]*$", name) or ".." in name \
+                or SECRET_NAME_RE.search(name):
+            continue
+        if os.path.islink(os.path.join(backups, name)):
+            continue
+        add("workspace/memory-tools/backups/" + name)
 except OSError:
     pass
 print(f"{h.hexdigest()} {len(seen)}")

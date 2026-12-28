@@ -186,14 +186,6 @@ describe("simplified update model (source pins)", () => {
     expect(privileged).toContain("workspace/memory-tools/scheme-version.json");
   });
 
-  test("update-check dedupe takes latest running (orderBy desc)", () => {
-    const start = actions.indexOf("async function startUpdateCheckWake");
-    const body = actions.slice(start, actions.indexOf("function buildMainChatUpdatePrompt", start));
-    expect(body).toContain(".orderBy(desc(schema.taskRuns.id))");
-    expect(body).toContain("latestOther");
-    expect(body).not.toContain(".orderBy(schema.taskRuns.id)");
-  });
-
   test("truncated metadata never backfills old full text", () => {
     // saveSnapshot files branch guard (backups already had it).
     expect(actions).toContain("old && !f.truncated && f.contentHash");

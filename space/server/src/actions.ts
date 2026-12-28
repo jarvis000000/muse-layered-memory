@@ -1,11 +1,12 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, count, desc, eq, inArray, notExists, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, inArray, notExists, sql } from "drizzle-orm";
 import { Contracts } from "@space/privileged";
 import {
   DEFAULT_INVENTORY_SCOPE,
   effectiveInventoryScope,
   hasTimestampedBackupNote,
   isAllowedBackupName,
+  isEvidenceLogPath,
   isL0Path,
   isReadonlyScriptPath,
   isRemovedDefaultPath,
@@ -18,6 +19,16 @@ import {
   type EffectiveScopeEntry,
 } from "./pathPolicy";
 import * as schema from "./schema";
+import {
+  decideUpdateCheckClaim,
+  fingerprintUpToDate,
+  mergeDeleteBackupsPayload,
+  parseAuditStateMirror,
+  pickWriteQueueLastError,
+  planRefreshMemory,
+  resolveAuditState,
+  updateCheckClaimHolder,
+} from "./serverLogic";
 
 // Owner-only memory management. The space runtime cannot read the owner's
 // home files directly (live privileged read returns empty; the privileged
@@ -659,13 +670,16 @@ function snapshotPushInstruction(
   token: string,
   runId?: number,
   sessionId?: string,
+  force = false,
 ): string {
   const binding =
     runId !== undefined && sessionId
       ? `、runId 传 ${runId}、sessionId 传 ${sessionId}（token 与本任务绑定，服务端校验三者一致）`
       : "";
   return [
-    `最后刷新空间快照（指纹判定，不看时间）：脚本持续采集 ${COLLECTED_SNAPSHOT} 并内嵌内容指纹 fingerprint（采集器 --fingerprint 可算当前指纹）。本次唤醒只因强制重新同步、或脚本快照缺失/损坏/导入失败：当场运行采集器重采真实数据（与钩子共用采集锁防并发，锁文件 ~/workspace/memory-tools/.collect.lock）：flock -w 300 ~/workspace/memory-tools/.collect.lock python3 ${COLLECTOR} > ${COLLECTED_SNAPSHOT}.tmp 后原子 mv 覆盖 ${COLLECTED_SNAPSHOT}（chmod 600），再用新文件导入（脚本读不到 ~/MEMORY.md 时会报错退出，不要推送空数据）。不要按 capturedAt 年龄决定是否重采：记忆不变时指纹恒等，旧采集也是最新。`,
+    force
+      ? `最后刷新空间快照（强制重新同步，绕过指纹判定）：用户已明确选择强制重采，禁止以指纹一致（upToDate）或 capturedAt 较新为由跳过——当场运行采集器真重采真实数据（与钩子共用采集锁防并发，锁文件 ~/workspace/memory-tools/.collect.lock）：flock -w 300 ~/workspace/memory-tools/.collect.lock python3 ${COLLECTOR} > ${COLLECTED_SNAPSHOT}.tmp 后原子 mv 覆盖 ${COLLECTED_SNAPSHOT}（chmod 600），再用新文件调用 saveSnapshot 推送（即使新指纹与已存快照一致也必须推送，刷新审计状态与采集时间；脚本读不到 ~/MEMORY.md 时会报错退出，不要推送空数据）。`
+      : `最后刷新空间快照（指纹判定，不看时间）：脚本持续采集 ${COLLECTED_SNAPSHOT} 并内嵌内容指纹 fingerprint（采集器 --fingerprint 可算当前指纹）。本次唤醒只因脚本快照缺失/损坏/导入失败或任务本身要求刷新：当场运行采集器重采真实数据（与钩子共用采集锁防并发，锁文件 ~/workspace/memory-tools/.collect.lock）：flock -w 300 ~/workspace/memory-tools/.collect.lock python3 ${COLLECTOR} > ${COLLECTED_SNAPSHOT}.tmp 后原子 mv 覆盖 ${COLLECTED_SNAPSHOT}（chmod 600），再用新文件导入（脚本读不到 ~/MEMORY.md 时会报错退出，不要推送空数据）。不要按 capturedAt 年龄决定是否重采。`,
     `然后调用 saveSnapshot 动作，参数 stateBase64 传 {"$file": "<快照文件路径>"}、token 传 ${token}${binding}。服务端按 contentHash 增量合并：未变化文件保留已存内容；尚未落盘的写队列操作会叠加在快照上显示（不要重复执行队列里的写入），打开着的页面会原地热合并新快照、不刷新。`,
     "saveSnapshot 返回 ok=false 时不要声称刷新成功，在结果摘要里写明失败原因。",
     READONLY_DEPLOY_RULE,
@@ -1016,14 +1030,12 @@ async function loadWriteQueueSummary(ctx: Ctx): Promise<WriteQueueSummary> {
     else if (r.status === "flushing") summary.flushing += 1;
     else if (r.status === "failed") {
       summary.failed += 1;
-      if (!summary.lastError && r.error) summary.lastError = r.error;
       if (r.attempts >= 3) retryExhausted = true;
-    } else if (r.status === "cancelled") {
-      // Terminal readonly refusal: not counted as waiting/failed and
-      // never retried, but its reason stays visible via lastError
-      // when nothing else failed.
-      if (!summary.lastError && r.error) summary.lastError = r.error;
     }
+    // cancelled (terminal readonly refusal) is not counted as
+    // waiting/failed and never retried; its reason only surfaces via
+    // lastError when nothing failed (pickWriteQueueLastError below —
+    // a newer cancelled row must not mask an earlier failed error).
     if (r.status === "pending" || r.status === "failed") {
       const enqueued = r.createdAt.getTime();
       if (!oldestWaiting || enqueued < oldestWaiting) oldestWaiting = enqueued;
@@ -1031,6 +1043,7 @@ async function loadWriteQueueSummary(ctx: Ctx): Promise<WriteQueueSummary> {
     if (r.status !== "done" && r.status !== "cancelled")
       latest = Math.max(latest, r.updatedAt.getTime());
   }
+  summary.lastError = pickWriteQueueLastError(rows);
   summary.total = summary.pending + summary.flushing + summary.failed;
   summary.updatedAt = latest ? fmtTime(new Date(latest)) : "";
   summary.oldestPendingAt = oldestWaiting
@@ -1819,7 +1832,7 @@ async function applyPendingWriteOpsToSnapshot(
   }
 }
 
-async function startSnapshotRefresh(ctx: Ctx, reason: string) {
+async function startSnapshotRefresh(ctx: Ctx, reason: string, force = false) {
   const db = ctx.db<typeof schema>();
   // One collect-fallback at a time: a still-running refresh run (from
   // an earlier auto/manual attempt) is the fallback; never wake a
@@ -1842,7 +1855,7 @@ async function startSnapshotRefresh(ctx: Ctx, reason: string) {
   if (!run) return { ok: false, runId: 0, deduped: false };
   const message = [
     "用户在「记忆管理」空间里要求同步记忆快照。空间运行时读不到用户 home 里的记忆文件，需要你把真实数据推送进空间。",
-    snapshotPushInstruction(token, run.id, sessionId),
+    snapshotPushInstruction(token, run.id, sessionId, force),
     `推送成功后通过 saveTaskResult 写回结果（runId=${run.id}，sessionId=${sessionId}，token=${token}，summary 写清盘点文件总数与分类数（确认 L0 含 ~/workspace/system/system_prompt.md）、MEMORY.md 字数、主题/每日流水/人物页数量、审计结果、五个钩子的状态（旁聊清理/架构审计/快照采集（每小时）/每日更新检查上次正式扫描、待推送检查上次唤醒）），不要给用户发聊天消息。`,
     "遵守 ~/AGENTS.md 的 side-chat-no-memory:v1：只同步文件清单、内容与钩子记录，不复述被清理内容。",
   ].join("\n");
@@ -1928,6 +1941,7 @@ async function storeSnapshot(
  */
 async function importCollectedSnapshot(
   ctx: Ctx,
+  opts: { force?: boolean } = {},
 ): Promise<{ ok: boolean; unchanged: boolean; upToDate: boolean; changedFiles: number; totalFiles: number; capturedAt: string; summary: string; error: string }> {
   const fail = (error: string) => ({ ok: false, unchanged: false, upToDate: false, changedFiles: 0, totalFiles: 0, capturedAt: "", summary: "", error });
   try {
@@ -1939,7 +1953,11 @@ async function importCollectedSnapshot(
     const scopeEntries = await loadEffectiveScopeEntries(ctx);
     const result = await ctx.executePrivileged(Contracts.readCollectedSnapshot, {
       scopeEntries,
-      sinceCapturedAt: stored?.capturedAt ?? "",
+      // force re-imports bypassing both verdicts: no sinceCapturedAt
+      // (privileged unchanged early-return) and no fingerprint
+      // upToDate below, so the newest collect's audit slice always
+      // lands in the stored snapshot + audit_state mirror.
+      sinceCapturedAt: opts.force ? "" : (stored?.capturedAt ?? ""),
       knownHashes: (stored?.files ?? [])
         .filter((f) => f.contentHash)
         .slice(0, 2000)
@@ -1964,15 +1982,46 @@ async function importCollectedSnapshot(
     // means memory has not changed since — already latest, import
     // nothing, however old the collect is. Legacy snapshots without
     // a fingerprint never count as equal.
-    if (
-      result.fingerprint &&
-      stored?.fingerprint &&
-      result.fingerprint === stored.fingerprint
-    ) {
+    // Audit slice follows the newest collect even when the file
+    // fingerprint is unchanged (drift/audit can move without any
+    // inventoried file changing): refresh the mirror getRuns polls,
+    // never regressing it to an older collect.
+    const refreshAuditMirror = async () => {
+      if (!stored) return;
+      const capturedMs = parseCapturedAtMs(result.capturedAt);
+      const storedMs = parseCapturedAtMs(stored.capturedAt);
+      const notOlder =
+        Number.isFinite(capturedMs) && Number.isFinite(storedMs)
+          ? capturedMs >= storedMs
+          : result.capturedAt >= stored.capturedAt;
+      if (!notOlder) return;
+      await appStateSet(ctx, "audit_state", JSON.stringify({
+        auditOk: result.auditOk, auditWarnings: result.auditWarnings,
+        capturedAt: result.capturedAt,
+      }));
+    };
+    if (fingerprintUpToDate(result.fingerprint, stored?.fingerprint, !!opts.force) && stored) {
+      await refreshAuditMirror();
       return { ok: true, unchanged: true, upToDate: true, changedFiles: 0, totalFiles: stored.files.length, capturedAt: result.capturedAt, summary: "当前已是最新（指纹一致），无需同步。", error: "" };
     }
     if (result.unchanged) {
+      await refreshAuditMirror();
       return { ok: true, unchanged: true, upToDate: false, changedFiles: 0, totalFiles: stored?.files.length ?? 0, capturedAt: result.capturedAt, summary: `快照已是最新（脚本采集于 ${fmtCapturedAt(result.capturedAt)} Asia/Shanghai），无变化文件需导入。`, error: "" };
+    }
+    if (opts.force && stored) {
+      // Forced re-import must not regress the stored snapshot to an
+      // older collect (agent may have pushed newer since): skip the
+      // store, the wake-recollect that always follows force refreshes
+      // from disk instead.
+      const capturedMs = parseCapturedAtMs(result.capturedAt);
+      const storedMs = parseCapturedAtMs(stored.capturedAt);
+      const older =
+        Number.isFinite(capturedMs) && Number.isFinite(storedMs)
+          ? capturedMs < storedMs
+          : result.capturedAt < stored.capturedAt;
+      if (older) {
+        return { ok: true, unchanged: true, upToDate: false, changedFiles: 0, totalFiles: stored.files.length, capturedAt: result.capturedAt, summary: "脚本采集快照旧于已存快照，未回退导入；强制重采将从磁盘刷新。", error: "" };
+      }
     }
     const oldFiles = new Map((stored?.files ?? []).map((f) => [f.path, f]));
     const oldBackups = new Map((stored?.backups ?? []).map((b) => [b.name, b]));
@@ -2019,7 +2068,7 @@ async function importCollectedSnapshot(
     return {
       ok: true, unchanged: false, upToDate: false, changedFiles,
       totalFiles: validated.snapshot.files.length, capturedAt: result.capturedAt,
-      summary: `已增量导入脚本采集快照（每小时采集，采集于 ${fmtCapturedAt(result.capturedAt)} Asia/Shanghai，${validated.snapshot.files.length} 个文件中 ${changedFiles} 个变化、其余未传内容，零 AI${dropped > 0 ? `；${dropped} 个已不在盘点范围的条目已过滤（不整份拒绝）` : ""}）。${summary}`,
+      summary: `${opts.force ? "已强制重新导入脚本采集快照（绕过指纹判定，审计状态已刷新）" : "已增量导入脚本采集快照"}（每小时采集，采集于 ${fmtCapturedAt(result.capturedAt)} Asia/Shanghai，${validated.snapshot.files.length} 个文件中 ${changedFiles} 个变化、其余未传内容，零 AI${dropped > 0 ? `；${dropped} 个已不在盘点范围的条目已过滤（不整份拒绝）` : ""}）。${summary}`,
       error: "",
     };
   } catch (e) {
@@ -3709,17 +3758,24 @@ async function startUpdateCheckWake(ctx: Ctx): Promise<{
 }> {
   const db = ctx.db<typeof schema>();
   await expireStaleRuns(ctx);
-  // Latest first: ascending + limit would miss a still-running check
-  // sitting behind 20 historical rows and wake a duplicate.
-  const runningOfKind = async () =>
+  // Running checks only, smallest id first: the fixed minimum id is
+  // the claim holder every concurrent starter agrees on (see
+  // decideUpdateCheckClaim — the old any-other-running rule let two
+  // starters cancel each other and leave no check running).
+  const runningIds = async (): Promise<number[]> =>
     (
       await db
-        .select()
+        .select({ id: schema.taskRuns.id })
         .from(schema.taskRuns)
-        .where(eq(schema.taskRuns.kind, "update-check"))
-        .orderBy(desc(schema.taskRuns.id))
+        .where(
+          and(
+            eq(schema.taskRuns.kind, "update-check"),
+            eq(schema.taskRuns.status, "running"),
+          ),
+        )
+        .orderBy(asc(schema.taskRuns.id))
         .limit(20)
-    ).filter((r) => r.status === "running");
+    ).map((r) => r.id);
   const reuse = (runId: number) => ({
     ok: true,
     runId,
@@ -3727,8 +3783,8 @@ async function startUpdateCheckWake(ctx: Ctx): Promise<{
     alreadyRunning: true,
     status: `已有检查更新任务在运行（任务 #${runId}），已复用该任务，未重复唤醒。`,
   });
-  const [active] = await runningOfKind();
-  if (active) return reuse(active.id);
+  const holder = updateCheckClaimHolder(await runningIds());
+  if (holder !== null) return reuse(holder);
 
   const state = await loadRepoUpdateState(ctx);
   const token = crypto.randomUUID();
@@ -3751,20 +3807,27 @@ async function startUpdateCheckWake(ctx: Ctx): Promise<{
         alreadyRunning: false, status: "failed",
       };
     }
-    // Latest OTHER running check (desc order puts our own new row
-    // first, so skip self): reuse it, cancel this duplicate wake.
-    const ownRunId = run.id;
-    const latestOther = (await runningOfKind()).find((r) => r.id !== ownRunId);
-    if (latestOther) {
+    // Claim by fixed minimum id: proceed only as the smallest
+    // running id; a later contender cancels only itself and reuses
+    // the holder, so concurrent starters can never cancel each
+    // other into zero running checks. Newer contenders behind us
+    // see us as holder and cancel themselves.
+    const claim = decideUpdateCheckClaim(await runningIds(), run.id);
+    if (!claim.proceed) {
       await db
         .update(schema.taskRuns)
         .set({
           status: "cancelled",
-          summary: `与任务 #${latestOther.id} 重复（同 kind 已有 running），已取消本次唤醒并复用该任务。`,
+          summary: `与任务 #${claim.reuseId} 重复（同 kind 已有 running），已取消本次唤醒并复用该任务。`,
           finishedAt: new Date(),
         })
-        .where(eq(schema.taskRuns.id, run.id));
-      return reuse(latestOther.id);
+        .where(
+          and(
+            eq(schema.taskRuns.id, run.id),
+            eq(schema.taskRuns.status, "running"),
+          ),
+        );
+      return reuse(claim.reuseId);
     }
     const message = [
       "用户在「记忆管理」空间的「关于」卡片点了「检查更新」。不要给用户发聊天消息，不要拉取/合并/部署任何更新，只做检查并回写。判定口径只有一个：本地与远端是否不同（有克隆比 HEAD、无克隆比版本戳 commit），不同 = 有更新，不做祖先/分叉判定。",
@@ -3915,31 +3978,31 @@ export const Actions = {
         loadWriteQueueSummary(ctx),
         snapshotVersionOf(ctx),
       ]);
-      // Audit slice mirrored by storeSnapshot; backfill once from the
-      // stored snapshot for spaces deployed before the mirror existed.
-      let auditOk: boolean | null = null;
-      let auditWarnings: string[] = [];
-      let snapshotAt = "";
+      // Audit slice mirrored by storeSnapshot; a missing OR corrupt
+      // mirror backfills from the stored snapshot (and rewrites the
+      // mirror, self-healing) instead of blanking the audit badge.
       const mirrored = await appStateGet(ctx, "audit_state");
-      if (mirrored) {
-        try {
-          const parsed = JSON.parse(mirrored) as { auditOk?: boolean | null; auditWarnings?: string[]; capturedAt?: string };
-          auditOk = parsed.auditOk ?? null;
-          auditWarnings = Array.isArray(parsed.auditWarnings) ? parsed.auditWarnings : [];
-          snapshotAt = fmtCapturedAt(parsed.capturedAt ?? "");
-        } catch { /* fall through to backfill */ }
-      }
-      if (!mirrored) {
+      let auditState = parseAuditStateMirror(mirrored);
+      if (!auditState) {
         const snap = await loadSnapshot(ctx);
-        if (snap) {
-          auditOk = snap.auditOk;
-          auditWarnings = snap.auditWarnings;
-          snapshotAt = fmtCapturedAt(snap.capturedAt);
-          await appStateSet(ctx, "audit_state", JSON.stringify({
-            auditOk, auditWarnings, capturedAt: snap.capturedAt,
-          }));
+        const resolved = resolveAuditState(
+          mirrored,
+          snap
+            ? {
+                auditOk: snap.auditOk,
+                auditWarnings: snap.auditWarnings,
+                capturedAt: snap.capturedAt,
+              }
+            : null,
+        );
+        auditState = resolved.state;
+        if (resolved.backfill) {
+          await appStateSet(ctx, "audit_state", JSON.stringify(auditState));
         }
       }
+      const auditOk = auditState.auditOk;
+      const auditWarnings = auditState.auditWarnings;
+      const snapshotAt = fmtCapturedAt(auditState.capturedAt);
       return { runs, writeQueue, snapshotVersion, auditOk, auditWarnings, snapshotAt };
     },
   }),
@@ -5215,24 +5278,16 @@ export const Actions = {
           writeQueue: await loadWriteQueueSummary(ctx),
         };
       }
-      // Merge with any already-queued backup deletion (one op
+      // Merge with an already-queued PENDING backup deletion (one op
       // total). names is the ONLY deletion list apply honours —
       // for all=true it is the snapshot expansion captured above;
       // merging unions the expanded lists, never widens to a
-      // directory listing at apply time.
+      // directory listing at apply time. A FAILED op's names are NOT
+      // merged (same pending threshold as delete-lines): a name that
+      // already failed preflight would poison every retry of the new
+      // deletion, so the fresh payload replaces the failed row alone.
       const existing = await loadPendingWriteOp(ctx, "delete-backups");
-      let payload: { names: string[]; all: boolean } = { names: targets, all: args.all };
-      if (existing) {
-        try {
-          const prev = JSON.parse(existing.payloadJson) as { names?: string[]; all?: boolean };
-          payload = {
-            names: [...new Set([...(prev.names ?? []), ...targets])],
-            all: args.all || prev.all === true,
-          };
-        } catch {
-          // Keep the fresh payload.
-        }
-      }
+      const payload = mergeDeleteBackupsPayload(existing, targets, args.all);
       const writeQueue = await enqueueWriteOp(ctx, {
         kind: "delete-backups",
         dedupeKey: "delete-backups",
@@ -5698,7 +5753,7 @@ export const Actions = {
         // Evidence logs quote past reports verbatim (restriction
         // wording included): never scan them, and drop any stale
         // cached hits from before this exclusion existed.
-        if (/^~\/memory\/evidence-[\p{L}\p{N}\p{M}_-]+\.md$/u.test(f.path)) {
+        if (isEvidenceLogPath(f.path)) {
           if (cacheByPath.has(f.path)) {
             await db
               .delete(schema.restrictionScanCache)
@@ -6619,7 +6674,7 @@ export const Actions = {
   }),
 
   refreshMemory: defineAction({
-    description: "同步记忆快照（指纹判定，不看时间）：点击先比指纹——脚本持续采集的快照内容指纹与空间已存快照指纹一致时返回 upToDate「当前已是最新（指纹一致）」，不采集、不导入、不唤醒，页面提供「强制重新同步」选项（force=true 时唤醒 Muse 当场重采再导入）；指纹不一致时直接增量导入脚本已采集的最新快照（零 AI）；脚本快照缺失/损坏/导入失败才唤醒 Muse 当场重采。已有同步任务在跑不重复唤醒，任务记录可见，完成后原地热更新、不刷新页面，同步提示条随任务结束自动消失。mode=auto 预留外部定时调用方（默认无调用方），被调用时强制检查写队列落盘；mode=manual 只落滞留超过 2 分钟的待落盘。同步没能启动时失败原因持久化 refreshError 明示（可手动关闭），不静默。",
+    description: "同步记忆快照（指纹判定，不看时间）：点击先比指纹——脚本持续采集的快照内容指纹与空间已存快照指纹一致时返回 upToDate「当前已是最新（指纹一致）」，不采集、不导入、不唤醒，页面提供「强制重新同步」选项（force=true 时绕过指纹 upToDate 判定：先强制重导入最新采集刷新审计状态，再唤醒 Muse 当场真重采再导入，指纹一致也不跳过）；指纹不一致时直接增量导入脚本已采集的最新快照（零 AI）；脚本快照缺失/损坏/导入失败才唤醒 Muse 当场重采。已有同步任务在跑不重复唤醒，任务记录可见，完成后原地热更新、不刷新页面，同步提示条随任务结束自动消失。mode=auto 预留外部定时调用方（默认无调用方），被调用时强制检查写队列落盘；mode=manual 只落滞留超过 2 分钟的待落盘。同步没能启动时失败原因持久化 refreshError 明示（可手动关闭），不静默。",
     request: z.object({
       mode: z.enum(["auto", "manual"]).default("auto"),
       force: z.boolean().default(false),
@@ -6635,44 +6690,46 @@ export const Actions = {
       await enqueuePendingMirror(ctx);
       await maybeFlushStrandedWriteQueue(ctx, args.mode === "auto");
       const snapshot = await loadSnapshot(ctx);
-      if (!args.force) {
-        // Fingerprint first: equal fingerprint = already latest
-        // (no collect/import/wake, however old capturedAt is);
-        // different = import the script-collected snapshot directly.
-        const imported = await importCollectedSnapshot(ctx);
-        if (imported.upToDate) {
-          await setRefreshError(ctx, "");
-          return {
-            ok: true,
-            snapshotAt: snapshot?.capturedAt ?? imported.capturedAt,
-            summary: "当前已是最新（指纹一致），无需同步。如需重采真实数据，可强制重新同步。",
-            upToDate: true,
-          };
-        }
-        if (imported.ok && !imported.unchanged) {
-          await setRefreshError(ctx, "");
-          return {
-            ok: true,
-            snapshotAt: imported.capturedAt,
-            summary: imported.summary,
-            upToDate: false,
-          };
-        }
-        if (imported.ok && imported.unchanged && snapshot) {
-          // Collected file no newer than stored and no fingerprint
-          // verdict available (legacy snapshot): one wake recollect
-          // embeds the fingerprint so later clicks judge by it.
-        }
-        // Missing/corrupt collected snapshot or import failure:
-        // fall through to the wake-recollect path below.
+      // Fingerprint first (non-force): equal fingerprint = already
+      // latest (no collect/import/wake, however old capturedAt is);
+      // different = import the script-collected snapshot directly.
+      // force bypasses the fingerprint upToDate verdict entirely: the
+      // newest collect is re-imported first (refreshing the stored
+      // snapshot + audit_state even when the fingerprint matches),
+      // then Muse is woken to truly re-collect from disk below —
+      // force never returns upToDate.
+      const imported = await importCollectedSnapshot(ctx, {
+        force: args.force,
+      });
+      const plan = planRefreshMemory(args.force, imported);
+      if (plan === "up-to-date") {
+        await setRefreshError(ctx, "");
+        return {
+          ok: true,
+          snapshotAt: snapshot?.capturedAt ?? imported.capturedAt,
+          summary: "当前已是最新（指纹一致），无需同步。如需重采真实数据，可强制重新同步。",
+          upToDate: true,
+        };
       }
+      if (plan === "imported") {
+        await setRefreshError(ctx, "");
+        return {
+          ok: true,
+          snapshotAt: imported.capturedAt,
+          summary: imported.summary,
+          upToDate: false,
+        };
+      }
+      // force, or missing/corrupt collected snapshot / import
+      // failure / unchanged-legacy: wake-recollect from disk.
       const started = await startSnapshotRefresh(
         ctx,
         args.force
-          ? "强制重新同步快照：当场重采真实数据再导入（指纹一致时用户选择强制）"
+          ? "强制重新同步快照：绕过指纹判定，当场真重采真实数据再导入（指纹一致也不跳过）"
           : args.mode === "auto"
             ? "自动刷新（外部定时调用）：脚本快照缺失/导入失败，当场重采真实数据再导入"
             : "手动同步快照：脚本快照缺失/导入失败，当场重采真实数据再导入",
+        args.force,
       );
       if (!started.ok) {
         await setRefreshError(ctx, "同步没能启动，快照未刷新；稍后再点「同步快照」重试，详情见任务记录。");
@@ -6681,9 +6738,12 @@ export const Actions = {
       }
       return {
         ok: started.ok,
-        snapshotAt: snapshot?.capturedAt ?? "",
+        snapshotAt:
+          imported.ok && !imported.unchanged
+            ? imported.capturedAt
+            : (snapshot?.capturedAt ?? ""),
         summary: started.ok
-          ? `${started.deduped ? "正在同步最新记忆…已有同步任务在跑，不重复唤醒" : "正在同步最新记忆…已唤醒 Muse 当场重采真实数据"}${snapshot ? `（当前快照采集于 ${fmtCapturedAt(snapshot.capturedAt)} Asia/Shanghai）` : "（当前尚无快照）"}，完成后原地热更新、不刷新页面。`
+          ? `${args.force && imported.ok && !imported.unchanged ? "已绕过指纹判定强制重导入最新采集（审计状态已刷新），" : ""}${started.deduped ? "正在同步最新记忆…已有同步任务在跑，不重复唤醒" : "正在同步最新记忆…已唤醒 Muse 当场真重采真实数据"}${snapshot ? `（当前快照采集于 ${fmtCapturedAt(snapshot.capturedAt)} Asia/Shanghai）` : "（当前尚无快照）"}，完成后原地热更新、不刷新页面。`
           : "同步没能启动，快照未刷新；稍后再点「同步快照」重试，详情见任务记录。",
         upToDate: false,
       };
