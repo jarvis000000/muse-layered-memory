@@ -40,11 +40,15 @@ import {
 } from "./serverLogic";
 import {
   buildPraiseMemorySettingOp,
+  isSupersededPraiseError,
   parsePraiseDesiredState,
+  PRAISE_SUPERSEDED_ERROR,
   praiseReconciliation,
   runGetPraiseMemorySetting,
+  runMigrateLegacyPraise,
   runSetPraiseMemorySetting,
   serializePraiseDesiredState,
+  supersededPraiseRowIds,
   type PraiseDesiredState,
   type PraisePendingStatus,
 } from "./praiseMemorySetting";
@@ -1279,6 +1283,8 @@ const writeQueuePreviewItemOut = z.object({
 });
 
 function writeQueuePreviewItem(row: WriteOpRow) {
+  const superseded =
+    row.status === "cancelled" && isSupersededPraiseError(row.error);
   return {
     id: row.id,
     kind: row.kind,
@@ -1286,11 +1292,17 @@ function writeQueuePreviewItem(row: WriteOpRow) {
     target: writeQueuePreviewTarget(row).slice(0, 500),
     summary: row.summary.slice(0, 500),
     status: row.status,
-    statusLabel: WRITE_OP_STATUS_LABELS[row.status] ?? row.status,
+    // Superseded praise rows reuse terminal "cancelled" but are
+    // not readonly refusals — label them honestly.
+    statusLabel: superseded
+      ? "已取消（被更新的夸奖开关取代）"
+      : (WRITE_OP_STATUS_LABELS[row.status] ?? row.status),
     enqueuedAt: fmtTimeFull(row.createdAt),
     updatedAt: fmtTimeFull(row.updatedAt),
     attempts: row.attempts,
-    error: row.error.slice(0, 500),
+    error: superseded
+      ? "已被更新的夸奖记忆开关设置取代，不会落盘"
+      : row.error.slice(0, 500),
   };
 }
 
@@ -1560,6 +1572,75 @@ function writeFlushMessage(
 }
 
 /**
+ * Cancel pending/failed praise-memory-setting rows superseded by
+ * the persisted desired settingId, BEFORE any flush can retry
+ * them and write the old enabled value back. Runs on every flush
+ * (leave/manual/auto) and on praise reconciliation reads — not
+ * only when the About panel happens to read a done proof. The
+ * UPDATE carries a status guard so a row concurrently claimed to
+ * flushing is never overwritten. Superseded cancelled rows are
+ * pruned to the latest few (preview history), like readonly
+ * cancellations. Returns cancelled ids.
+ */
+async function cancelSupersededPraiseOps(
+  ctx: Ctx,
+  rows?: WriteOpRow[],
+): Promise<number[]> {
+  const desired = await loadPraiseDesiredState(ctx);
+  if (!desired.settingId) return [];
+  const db = ctx.db<typeof schema>();
+  const praiseRows =
+    rows?.filter((r) => r.kind === "praise-memory-setting") ??
+    (await db
+      .select()
+      .from(schema.writeQueue)
+      .where(
+        and(
+          eq(schema.writeQueue.kind, "praise-memory-setting"),
+          inArray(schema.writeQueue.status, ["pending", "failed"]),
+        ),
+      )
+      .orderBy(desc(schema.writeQueue.id))
+      .limit(500));
+  const ids = supersededPraiseRowIds(desired, praiseRows);
+  if (ids.length === 0) return [];
+  const now = new Date();
+  for (const id of ids) {
+    await db
+      .update(schema.writeQueue)
+      .set({
+        status: "cancelled",
+        error: PRAISE_SUPERSEDED_ERROR,
+        batchId: "",
+        token: "",
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(schema.writeQueue.id, id),
+          inArray(schema.writeQueue.status, ["pending", "failed"]),
+        ),
+      );
+  }
+  // Prune old superseded rows (keep latest 5 for the preview).
+  const superseded = await db
+    .select({ id: schema.writeQueue.id })
+    .from(schema.writeQueue)
+    .where(
+      and(
+        eq(schema.writeQueue.status, "cancelled"),
+        eq(schema.writeQueue.error, PRAISE_SUPERSEDED_ERROR),
+      ),
+    )
+    .orderBy(desc(schema.writeQueue.id))
+    .limit(200);
+  for (const r of superseded.slice(5)) {
+    await db.delete(schema.writeQueue).where(eq(schema.writeQueue.id, r.id));
+  }
+  return ids;
+}
+
+/**
  * Flush the queue: mark pending (+failed when retrying) ops as one
  * batch and wake Muse ONCE to apply them to the real home. Already
  * flushing batches are never double-woken. Spawn failure marks the
@@ -1589,7 +1670,15 @@ async function flushWriteQueue(
   // to Muse — dispatching them would invite a file-tool fallback
   // write-back of stale snapshot content over deployed scripts.
   const cancelled = await cancelReadonlyWriteOps(ctx, allRows);
-  const cancelledIds = new Set(cancelled.map((r) => r.id));
+  // Superseded praise rows (old settingId) are cancelled here too,
+  // before targets are chosen: a leave/manual flush must never
+  // retry a failed old-settingId row and write the old value back,
+  // even if the About panel was never opened to reconcile.
+  const supersededIds = await cancelSupersededPraiseOps(ctx, allRows);
+  const cancelledIds = new Set([
+    ...cancelled.map((r) => r.id),
+    ...supersededIds,
+  ]);
   const rows = allRows.filter((r) => !cancelledIds.has(r.id));
   const flushing = rows.filter((r) => r.status === "flushing");
   if (flushing.length > 0) {
@@ -3351,21 +3440,15 @@ async function loadPraisePendingStatus(
   const marker =
     (await appStateGet(ctx, PRAISE_MEMORY_ENQUEUE_FAILED_KEY)) === "1";
   const status = praiseReconciliation(desired, rows, marker);
-  if (status === "" && desired.settingId) {
-    // Done proof for desired: cancel superseded active rows for
-    // OLD settingIds so a later flush/retry cannot write the old
-    // value back over the landed state. Best-effort.
-    for (const r of rows) {
-      if (r.status !== "pending" && r.status !== "failed") continue;
-      let sid: unknown;
-      try { sid = (JSON.parse(r.payloadJson) as { settingId?: unknown }).settingId; } catch { sid = undefined; }
-      if (sid === desired.settingId) continue;
-      try {
-        await db.update(schema.writeQueue)
-          .set({ status: "cancelled", error: "superseded by newer praise setting", updatedAt: new Date() })
-          .where(eq(schema.writeQueue.id, r.id));
-      } catch { /* display already correct from done proof */ }
-    }
+  if (desired.settingId) {
+    // Cancel superseded active rows for OLD settingIds whenever
+    // the desired settingId is known — not only on done proof —
+    // so a later flush/retry cannot write the old value back.
+    // (flushWriteQueue does the same pre-dispatch.) Best-effort:
+    // display is already correct from reconciliation.
+    try {
+      await cancelSupersededPraiseOps(ctx);
+    } catch { /* next flush/read retries the cancel */ }
   }
   if (status === "" && marker) {
     // Done proof supersedes the stale marker; clear best-effort
@@ -6774,7 +6857,7 @@ export const Actions = {
   }),
 
   getPraiseMemorySetting: defineAction({
-    description: "读取「夸奖记忆开关」期望状态与落盘对账：desiredEnabled/enabled 是空间 app_state 里的期望状态（true=明确夸奖时记录被夸内容，false 默认=不记录），pendingFlush/pendingStatus 是期望 settingId 与写队列 praise-memory-setting op 的对账（pending/flushing/failed/enqueue-failed/unconfirmed）；pendingFlush=true 时期望未证明落盘到本机 ~/workspace/memory-tools/praise-memory.json、未生效，Muse 仍按旧文件执行，界面按 pendingStatus 区分显示待落盘/落盘失败/入队失败/未确认并提供重试，只有 done op 的 settingId 与期望一致才显示已生效（从未切换的默认关除外）。仅用户可见。",
+    description: "读取「夸奖记忆开关」期望状态与落盘对账：desiredEnabled/enabled 是空间 app_state 里的期望状态（true=明确夸奖时记录被夸内容，false 默认=不记录），pendingFlush/pendingStatus 是期望 settingId 与写队列 praise-memory-setting op 的对账（pending/flushing/failed/enqueue-failed/unconfirmed）；pendingFlush=true 时期望未证明落盘到本机 ~/workspace/memory-tools/praise-memory.json、未生效，Muse 仍按旧文件执行，界面按 pendingStatus 区分显示待落盘/落盘失败/入队失败/未确认（失败/入队失败/未确认提供重试同步，待落盘/落盘中只轮询与刷新）；旧版裸 1/0 期望状态会在读取时自动迁移（补 settingId 并入队同步，属写副作用）；只有 done op 的 settingId 与期望一致才显示已生效（从未切换的默认关除外）。仅用户可见。",
     request: z.object({}),
     response: z.object({
       ok: z.boolean(),
@@ -6794,15 +6877,26 @@ export const Actions = {
         loadDesired: () => loadPraiseDesiredState(ctx),
         loadPendingStatus: (desired) => loadPraisePendingStatus(ctx, desired),
         loadWriteQueue: () => loadWriteQueueSummary(ctx),
-        migrateLegacy: async (legacy) => {
-          const settingId = crypto.randomUUID();
-          await appStateSet(ctx, PRAISE_MEMORY_STATE_KEY,
-            serializePraiseDesiredState(legacy.enabled, settingId));
-          await enqueuePraiseMemorySetting(ctx, legacy.enabled, settingId);
-          try { await appStateSet(ctx, PRAISE_MEMORY_ENQUEUE_FAILED_KEY, "0"); } catch { /* queue governs */ }
-          await maybeAutoFlushWriteQueue(ctx);
-          return { enabled: legacy.enabled, settingId, present: true };
-        },
+        migrateLegacy: (legacy) =>
+          runMigrateLegacyPraise(
+            {
+              mintSettingId: () => crypto.randomUUID(),
+              persist: (enabled, settingId) =>
+                appStateSet(
+                  ctx,
+                  PRAISE_MEMORY_STATE_KEY,
+                  serializePraiseDesiredState(enabled, settingId),
+                ),
+              enqueue: (enabled, settingId) =>
+                enqueuePraiseMemorySetting(ctx, enabled, settingId),
+              markEnqueueFailed: () =>
+                appStateSet(ctx, PRAISE_MEMORY_ENQUEUE_FAILED_KEY, "1"),
+              clearEnqueueFailed: () =>
+                appStateSet(ctx, PRAISE_MEMORY_ENQUEUE_FAILED_KEY, "0"),
+              maybeAutoFlush: () => maybeAutoFlushWriteQueue(ctx),
+            },
+            legacy,
+          ),
       });
     },
   }),

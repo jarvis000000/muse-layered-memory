@@ -17,6 +17,12 @@ import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { api, type ApiResponse } from "./api";
 import { Markdown, makePathResolver, type PathResolver } from "./markdown";
+import {
+  newPraisePollState,
+  praisePollInterval,
+  praisePollObserve,
+  praisePollReset,
+} from "./praisePoll";
 
 const FIELDS = actionFields<typeof Actions>();
 
@@ -4939,11 +4945,11 @@ function AboutPanel({
   // 夸奖记忆开关：app_state 持久化（默认关=不记录夸奖），变更经写队列
   // 同步到本机 ~/workspace/memory-tools/praise-memory.json；开启后用户
   // 明确夸奖时记录被夸内容。writeQueue 状态随返回原地更新。
-  // Poll cap is per pending cycle (5 min): baseline timestamp is
-  // reset whenever status leaves pending/flushing (effect below),
-  // so a long-mounted panel does not exhaust the cap forever.
-  const praisePollBaseline = useRef(0);
-  const praisePrevEnabled = useRef<boolean | null>(null);
+  // Poll cap is per pending cycle (5 min, praisePoll.ts): the
+  // baseline resets when a new pending cycle starts — including
+  // a retry click after sitting in failed past the cap, where
+  // enabled does not change — and on every toggle/retry mutate.
+  const praisePoll = useRef(newPraisePollState());
   const praiseQuery = useQuery({
     queryKey: ["praise-memory-setting"],
     queryFn: () => api.getPraiseMemorySetting({}),
@@ -4954,27 +4960,24 @@ function AboutPanel({
     // (pending/flushing), capped so a stranded op cannot poll
     // forever; failed/enqueue-failed/unconfirmed wait for the
     // owner's retry instead of spinning every 6s.
-    refetchInterval: (q) => {
-      const st = q.state.data?.pendingStatus;
-      return (st === "pending" || st === "flushing") &&
-        Date.now() - praisePollBaseline.current < 5 * 60 * 1000
-        ? 6000
-        : false;
-    },
+    refetchInterval: (q) =>
+      praisePollInterval(
+        praisePoll.current,
+        q.state.data?.pendingStatus,
+        Date.now(),
+      ),
   });
   // Desired state only: until the praise op lands in the home file
   // the old file governs, so the UI never shows a bare 当前：开/关.
   const praiseEnabled =
     praiseQuery.data?.desiredEnabled ?? praiseQuery.data?.enabled ?? false;
   useEffect(() => {
-    const st = praiseQuery.data?.pendingStatus;
-    if (
-      (st !== "pending" && st !== "flushing") ||
-      praisePrevEnabled.current !== praiseEnabled
-    ) {
-      praisePollBaseline.current = Date.now();
-      praisePrevEnabled.current = praiseEnabled;
-    }
+    praisePollObserve(
+      praisePoll.current,
+      praiseQuery.data?.pendingStatus ?? "",
+      praiseEnabled,
+      Date.now(),
+    );
   }, [praiseQuery.data?.pendingStatus, praiseQuery.dataUpdatedAt, praiseEnabled]);
   const praiseStatus = praiseQuery.data?.pendingStatus ?? "";
   // Read failure / ok=false: state is unknown, never 已生效.
@@ -5000,6 +5003,9 @@ function AboutPanel({
       praiseStatus === "unconfirmed");
   const praiseToggle = useMutation({
     mutationFn: (enabled: boolean) => api.setPraiseMemorySetting({ enabled }),
+    // Toggle AND retry (same enabled) both start a fresh pending
+    // cycle: reset the poll cap before the result lands.
+    onMutate: () => praisePollReset(praisePoll.current, Date.now()),
     onSuccess: (r) => {
       queryClient.setQueryData(["praise-memory-setting"], r);
       patchWriteQueue(queryClient, r.writeQueue);
@@ -5357,6 +5363,19 @@ function AboutPanel({
                 onClick={() => praiseToggle.mutate(praiseEnabled)}
               >
                 重试同步
+              </button>
+            )}
+            {(praiseStatus === "pending" || praiseStatus === "flushing") && (
+              <button
+                type="button"
+                className={`${BTN_GHOST} disabled:opacity-50`}
+                disabled={praiseQuery.isFetching}
+                onClick={() => {
+                  praisePollReset(praisePoll.current, Date.now());
+                  void praiseQuery.refetch();
+                }}
+              >
+                刷新状态
               </button>
             )}
             {praiseUnknown && !praiseQuery.isPending && (

@@ -60,8 +60,10 @@ export function buildPraiseMemorySettingOp(
  * "pending"/"flushing"/"failed" = the desired settingId's op is
  * in that queue state. "enqueue-failed" = desired persisted but
  * enqueue threw (marker persisted). "unconfirmed" = anything
- * else: persist/enqueue crash window, legacy desired state with
- * no settingId, an active/done op for a different settingId, or a crash window.
+ * else: persist/enqueue crash window or legacy desired state
+ * with no settingId. (An active op for a DIFFERENT settingId
+ * does not mask a matching done proof — see praiseReconciliation;
+ * such superseded rows are cancelled by the caller.)
  * NOTE: landed proves the file was written at done time; the
  * space cannot read the home file, so a manual edit AFTER that
  * receipt is not detected here (audit checks shape only). */
@@ -202,24 +204,6 @@ export function praiseReconciliation(
   return enqueueFailedMarker ? "enqueue-failed" : "unconfirmed";
 }
 
-/** @deprecated status-only derivation; kept for callers that
- * only need the latest active state. Display reconciliation
- * must use praiseReconciliation (landed needs proof). */
-export function praisePendingStatus(
-  rows: ReadonlyArray<{ status: string }>,
-): PraisePendingStatus {
-  for (const row of rows) {
-    if (
-      row.status === "pending" ||
-      row.status === "flushing" ||
-      row.status === "failed"
-    ) {
-      return row.status;
-    }
-  }
-  return "";
-}
-
 export interface PraiseMemorySettingResult<Q> {
   ok: boolean;
   /** Desired state (app_state); kept as `enabled` for compatibility.
@@ -251,6 +235,84 @@ function result<Q>(
     writeQueue,
     error,
   };
+}
+
+/** Error recorded on praise rows cancelled because a newer
+ * desired settingId superseded them. NOT a failure: display and
+ * lastError must not present it as one (see serverLogic
+ * pickWriteQueueLastError / writeQueuePreviewItem). */
+export const PRAISE_SUPERSEDED_ERROR =
+  "superseded by newer praise setting";
+
+export function isSupersededPraiseError(error: string): boolean {
+  return error === PRAISE_SUPERSEDED_ERROR;
+}
+
+export interface PraiseQueueRowWithId extends PraiseQueueRow {
+  id: number;
+}
+
+/**
+ * Ids of pending/failed praise rows superseded by the persisted
+ * desired settingId: any such row carrying a different (or
+ * unparseable) settingId must be cancelled before a flush can
+ * retry it and write the OLD enabled value back over the newer
+ * desired state. Flushing rows are excluded (already claimed;
+ * the newer op queued behind them lands after). No desired
+ * settingId = nothing proven newer, cancel nothing.
+ */
+export function supersededPraiseRowIds(
+  desired: PraiseDesiredState,
+  rows: ReadonlyArray<PraiseQueueRowWithId>,
+): number[] {
+  if (!desired.settingId) return [];
+  return rows
+    .filter((r) => r.status === "pending" || r.status === "failed")
+    .filter((r) => rowPayload(r)?.settingId !== desired.settingId)
+    .map((r) => r.id);
+}
+
+export interface MigrateLegacyPraiseDeps {
+  mintSettingId: () => string;
+  persist: (enabled: boolean, settingId: string) => Promise<void>;
+  enqueue: (enabled: boolean, settingId: string) => Promise<unknown>;
+  markEnqueueFailed: () => Promise<void>;
+  clearEnqueueFailed: () => Promise<void>;
+  maybeAutoFlush: () => Promise<void>;
+}
+
+/**
+ * Legacy bare "1"/"0" auto-migration: persist JSON desired state
+ * with a fresh settingId, then enqueue the same-state sync. If
+ * enqueue throws AFTER persist succeeded, the enqueue-failed
+ * marker is written before rethrowing — otherwise the next read
+ * sees a settingId-bearing desired state, skips migration, and
+ * reports unconfirmed instead of enqueue-failed. A persist
+ * failure writes no marker (desired is still legacy).
+ */
+export async function runMigrateLegacyPraise(
+  deps: MigrateLegacyPraiseDeps,
+  legacy: PraiseDesiredState,
+): Promise<PraiseDesiredState> {
+  const settingId = deps.mintSettingId();
+  await deps.persist(legacy.enabled, settingId);
+  try {
+    await deps.enqueue(legacy.enabled, settingId);
+  } catch (e) {
+    try {
+      await deps.markEnqueueFailed();
+    } catch {
+      // best-effort; original error still propagates
+    }
+    throw e;
+  }
+  try {
+    await deps.clearEnqueueFailed();
+  } catch {
+    // queue status governs display from here
+  }
+  await deps.maybeAutoFlush();
+  return { enabled: legacy.enabled, settingId, present: true };
 }
 
 export interface GetPraiseMemorySettingDeps<Q> {

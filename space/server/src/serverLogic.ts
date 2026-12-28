@@ -141,6 +141,10 @@ export function pickWriteQueueLastError(
   let cancelled: { id: number; error: string } | null = null;
   for (const r of rows) {
     if (!r.error) continue;
+    // A superseded praise row is not a failure and must never
+    // surface as lastError (literal mirrors
+    // praiseMemorySetting.PRAISE_SUPERSEDED_ERROR).
+    if (r.error === "superseded by newer praise setting") continue;
     if (r.status === "failed" && (!failed || r.id > failed.id)) {
       failed = { id: r.id, error: r.error };
     } else if (

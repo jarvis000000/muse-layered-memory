@@ -20,15 +20,25 @@ import { join } from "node:path";
 import {
   boolSettingReceiptNoteOk,
   parseBoolSettingEnabled,
+  pickWriteQueueLastError,
 } from "../server/src/serverLogic";
 import {
+  newPraisePollState,
+  praisePollInterval,
+  praisePollObserve,
+  praisePollReset,
+} from "../client/src/praisePoll";
+import {
   buildPraiseMemorySettingOp,
+  isSupersededPraiseError,
   parsePraiseDesiredState,
-  praisePendingStatus,
+  PRAISE_SUPERSEDED_ERROR,
   praiseReconciliation,
   runGetPraiseMemorySetting,
+  runMigrateLegacyPraise,
   runSetPraiseMemorySetting,
   serializePraiseDesiredState,
+  supersededPraiseRowIds,
 } from "../server/src/praiseMemorySetting";
 
 const ACTIONS = readFileSync(
@@ -196,7 +206,8 @@ describe("praise-memory wiring (source pinned)", () => {
     expect(APP).toContain("重试同步");
     expect(APP).toContain("读取失败，状态未知");
     expect(APP).toContain("重新读取");
-    expect(APP).toContain("Date.now() - praisePollBaseline.current < 5 * 60 * 1000");
+    expect(APP).toContain("praisePollReset(praisePoll.current, Date.now())");
+    expect(APP).toContain("刷新状态");
     expect(APP).not.toContain("q.state.data?.pendingFlush ? 6000");
     expect(APP).not.toContain("当前：开（记录被夸内容）");
     expect(APP).not.toContain("当前：关（不记录）");
@@ -436,24 +447,6 @@ describe("runSetPraiseMemorySetting (behaviour)", () => {
   });
 });
 
-describe("praisePendingStatus (behaviour)", () => {
-  const rows = (...statuses: string[]) => statuses.map((status) => ({ status }));
-  test("no rows / only terminal rows = landed, no pending marker", () => {
-    expect(praisePendingStatus([])).toBe("");
-    expect(praisePendingStatus(rows("done"))).toBe("");
-    expect(praisePendingStatus(rows("cancelled", "done"))).toBe("");
-  });
-  test("latest active op decides (rows newest first)", () => {
-    expect(praisePendingStatus(rows("pending", "done"))).toBe("pending");
-    expect(praisePendingStatus(rows("pending", "flushing"))).toBe("pending");
-    expect(praisePendingStatus(rows("flushing", "done"))).toBe("flushing");
-    expect(praisePendingStatus(rows("failed", "done"))).toBe("failed");
-    // A done row newer than an older active row does not hide it:
-    // the active op still has to land (or fail) after that receipt.
-    expect(praisePendingStatus(rows("done", "pending"))).toBe("pending");
-  });
-});
-
 describe("praiseReconciliation (behaviour)", () => {
   const row = (status: string, enabled: boolean, settingId: string) => ({
     status,
@@ -504,5 +497,134 @@ describe("praiseReconciliation (behaviour)", () => {
       enabled: false, settingId: null, present: true,
     });
     expect(parsePraiseDesiredState('{"enabled":"yes","settingId":"x"}').settingId).toBeNull();
+  });
+});
+
+describe("supersededPraiseRowIds (behaviour)", () => {
+  const row = (id: number, status: string, settingId: string | null) => ({
+    id,
+    status,
+    payloadJson:
+      settingId === null ? "not json" : JSON.stringify({ enabled: true, settingId }),
+  });
+  const desired = { enabled: false, settingId: "new", present: true };
+  test("old pending/failed rows superseded; desired/flushing/done kept", () => {
+    expect(
+      supersededPraiseRowIds(desired, [
+        row(1, "failed", "old"),
+        row(2, "pending", "old"),
+        row(3, "pending", "new"),
+        row(4, "flushing", "old"),
+        row(5, "done", "old"),
+        row(6, "failed", null),
+        row(7, "cancelled", "old"),
+      ]),
+    ).toEqual([1, 2, 6]);
+  });
+  test("no desired settingId cancels nothing", () => {
+    expect(
+      supersededPraiseRowIds(
+        { enabled: true, settingId: null, present: true },
+        [row(1, "failed", "old")],
+      ),
+    ).toEqual([]);
+  });
+  test("superseded error is not a lastError", () => {
+    expect(isSupersededPraiseError(PRAISE_SUPERSEDED_ERROR)).toBe(true);
+    expect(
+      pickWriteQueueLastError([
+        { id: 9, status: "cancelled", error: PRAISE_SUPERSEDED_ERROR },
+      ]),
+    ).toBe("");
+    expect(
+      pickWriteQueueLastError([
+        { id: 9, status: "cancelled", error: PRAISE_SUPERSEDED_ERROR },
+        { id: 3, status: "failed", error: "real failure" },
+      ]),
+    ).toBe("real failure");
+  });
+});
+
+describe("runMigrateLegacyPraise (behaviour)", () => {
+  function deps(events: string[], over: Record<string, unknown> = {}) {
+    return {
+      mintSettingId: () => "mig-1",
+      persist: async (enabled: boolean, settingId: string) => {
+        events.push(`persist:${enabled}:${settingId}`);
+      },
+      enqueue: async (enabled: boolean, settingId: string) => {
+        events.push(`enqueue:${enabled}:${settingId}`);
+      },
+      markEnqueueFailed: async () => { events.push("mark"); },
+      clearEnqueueFailed: async () => { events.push("clear"); },
+      maybeAutoFlush: async () => { events.push("flush"); },
+      ...over,
+    };
+  }
+  const legacy = { enabled: true, settingId: null, present: true };
+  test("success: persist -> enqueue -> clear -> flush", async () => {
+    const events: string[] = [];
+    await expect(runMigrateLegacyPraise(deps(events), legacy)).resolves.toEqual({
+      enabled: true, settingId: "mig-1", present: true,
+    });
+    expect(events).toEqual(["persist:true:mig-1", "enqueue:true:mig-1", "clear", "flush"]);
+  });
+  test("enqueue throws after persist: marker written, error propagates", async () => {
+    const events: string[] = [];
+    await expect(
+      runMigrateLegacyPraise(
+        deps(events, {
+          enqueue: async () => { events.push("enqueue"); throw new Error("queue down"); },
+        }),
+        legacy,
+      ),
+    ).rejects.toThrow("queue down");
+    // Marker preserves enqueue-failed semantics for the next read
+    // (desired now carries a settingId, migration will not rerun).
+    expect(events).toEqual(["persist:true:mig-1", "enqueue", "mark"]);
+  });
+  test("persist throws: no marker, nothing enqueued", async () => {
+    const events: string[] = [];
+    await expect(
+      runMigrateLegacyPraise(
+        deps(events, {
+          persist: async () => { throw new Error("db down"); },
+        }),
+        legacy,
+      ),
+    ).rejects.toThrow("db down");
+    expect(events).toEqual([]);
+  });
+});
+
+describe("praise poll cap (behaviour)", () => {
+  const MIN = 60 * 1000;
+  test("retry after >5min idle in failed gets a fresh window", () => {
+    const st = newPraisePollState();
+    praisePollObserve(st, "failed", true, 0);
+    // Idle in failed past the cap; retry click (enabled unchanged)
+    // resets via mutate, then pending is observed.
+    praisePollReset(st, 10 * MIN);
+    praisePollObserve(st, "pending", true, 10 * MIN);
+    expect(praisePollInterval(st, "pending", 10 * MIN + 1000)).toBe(6000);
+    expect(praisePollInterval(st, "pending", 14 * MIN)).toBe(6000);
+    expect(praisePollInterval(st, "pending", 16 * MIN)).toBe(false);
+  });
+  test("entering pending from failed resets even without mutate reset", () => {
+    const st = newPraisePollState();
+    praisePollObserve(st, "pending", true, 0);
+    praisePollObserve(st, "failed", true, 6 * MIN);
+    praisePollObserve(st, "pending", true, 12 * MIN);
+    expect(praisePollInterval(st, "pending", 13 * MIN)).toBe(6000);
+  });
+  test("continuous pending does not extend the cap; non-pending never polls", () => {
+    const st = newPraisePollState();
+    praisePollObserve(st, "pending", false, 0);
+    praisePollObserve(st, "flushing", false, 4 * MIN);
+    expect(praisePollInterval(st, "flushing", 4 * MIN)).toBe(6000);
+    expect(praisePollInterval(st, "flushing", 6 * MIN)).toBe(false);
+    expect(praisePollInterval(st, "failed", 1000)).toBe(false);
+    expect(praisePollInterval(st, "", 1000)).toBe(false);
+    expect(praisePollInterval(st, undefined, 1000)).toBe(false);
   });
 });
