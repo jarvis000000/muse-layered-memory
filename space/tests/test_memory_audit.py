@@ -78,6 +78,32 @@ class AuditHealthTest(unittest.TestCase):
         self.assertNotIn("deployment health checks pass",
                          out.getvalue())
 
+    def test_stamp_repo_dir_tilde_follows_home_override(self):
+        # repoDir "~/..." expands against --home, not process
+        # $HOME: archive source under this home is found (hash
+        # check runs, no degraded skip) despite a residual HOME.
+        import os
+        from unittest import mock
+        repo = self.home / "workspace/muse-layered-memory-aaaaaaaaaaaa"
+        for deployed_rel, repo_rel in audit_mod.DEPLOYED_PAIRS:
+            src = repo / repo_rel
+            src.parent.mkdir(parents=True, exist_ok=True)
+            src.write_text((self.home / deployed_rel).read_text())
+        tools = self.home / "workspace/memory-tools"
+        (tools / "scheme-version.json").write_text(json.dumps({
+            "version": 1, "commit": "a" * 40,
+            "deployedAt": "2026-12-28T00:00:00Z", "source": "archive",
+            "repoDir": "~/workspace/muse-layered-memory-aaaaaaaaaaaa"}))
+        out = io.StringIO()
+        with mock.patch.dict(os.environ,
+                             {"HOME": "/nonexistent/residual"}):
+            os.environ.pop("MEMORY_REPO_DIR", None)
+            os.environ.pop("MEMORY_TOOLS_HOME", None)
+            with contextlib.redirect_stdout(out):
+                rc = audit_mod.main(["--home", str(self.home)])
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertIn("deployment health checks pass", out.getvalue())
+
     def test_writable_deployed_script_warns_444(self):
         # 444 is the hard seal against stale-snapshot bulk
         # write-back: any writable deployed hook/tool script

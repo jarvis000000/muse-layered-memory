@@ -1283,9 +1283,17 @@ def run_audit():
             _stamp = json.load(f)
         _rd = _stamp.get("repoDir") if isinstance(_stamp, dict) else None
         if isinstance(_rd, str) and _rd:
-            repo_dir = os.path.expanduser(_rd)
-            if not os.path.isabs(repo_dir):
-                repo_dir = os.path.join(HOME, repo_dir)
+            # "~" means this collector's HOME (--home /
+            # $MEMORY_TOOLS_HOME), not the process $HOME that
+            # expanduser() would use under a home override.
+            if _rd == "~":
+                repo_dir = HOME
+            elif _rd.startswith("~/"):
+                repo_dir = os.path.join(HOME, _rd[2:])
+            else:
+                repo_dir = os.path.expanduser(_rd)
+                if not os.path.isabs(repo_dir):
+                    repo_dir = os.path.join(HOME, repo_dir)
     except Exception:
         pass
     env = dict(os.environ, HOME=HOME, MEMORY_TOOLS_HOME=HOME,

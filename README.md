@@ -101,7 +101,7 @@ Panel-style file manager (36 actions) mirroring the whole structure:
 
 ### Update (differ-only, copy-prompt)
 
-No local clone or GitHub account needed. Deployment writes a canonical deploy stamp (`scheme-version.json`: `{"version":1,"commit":...,"deployedAt":...,"source":"archive"|"clone"}`). The daily check only compares whether local differs from remote (clone HEAD, else stamp commit); inconclusive / needs-deploy-stamp are reported truthfully, never as update or up-to-date. When different, the About card shows "update available" and a **Copy update prompt** button — paste it into the main chat; the prompt first shows a change list and waits for confirmation, then backs up, preserves local modifications, deploys, verifies and reports, never overwriting memory data, never auto-dispatching (guide §8). The About card re-reads the local stamp, so a finished update shows immediately.
+No local clone or GitHub account needed. Deployment writes a canonical deploy stamp (`scheme-version.json`: `{"version":1,"commit":...,"deployedAt":...,"source":"archive"|"clone","repoDir":...}`). The daily check only compares whether local differs from remote (clone HEAD, else stamp commit); inconclusive / needs-deploy-stamp are reported truthfully, never as update or up-to-date. When different, the About card shows "update available" and a **Copy update prompt** button — paste it into the main chat; the prompt first shows a change list and waits for confirmation, then backs up, preserves local modifications, deploys, verifies and reports, never overwriting memory data, never auto-dispatching (guide §8). The About card re-reads the local stamp, so a finished update shows immediately.
 
 ![About card with update available](docs/images/about-update.png)
 
@@ -262,7 +262,7 @@ This project acknowledges and thanks the [LINUX DO](https://linux.do/) community
 
 #### 更新（只比对不同，复制提示词）
 
-不需要本地克隆或 GitHub 账号。部署写规范版本戳 `scheme-version.json`（`{"version":1,"commit":...,"deployedAt":...,"source":"archive"|"clone"}`）。每日检查只比对本地与远端是否不同（克隆 HEAD 或版本戳 commit）；inconclusive/needs_deploy_stamp 如实呈现，不误报。不同时「关于」卡片显示「有更新」与**复制更新提示词**按钮，粘贴到主聊天更新：提示词先展示变更清单等确认，再备份、保留本地修改、部署、验证汇报，绝不覆盖记忆数据、不自动派发（指南 §8）。关于卡片回读本地版本戳，更新完立即显示最新。
+不需要本地克隆或 GitHub 账号。部署写规范版本戳 `scheme-version.json`（`{"version":1,"commit":...,"deployedAt":...,"source":"archive"|"clone","repoDir":...}`）。每日检查只比对本地与远端是否不同（克隆 HEAD 或版本戳 commit）；inconclusive/needs_deploy_stamp 如实呈现，不误报。不同时「关于」卡片显示「有更新」与**复制更新提示词**按钮，粘贴到主聊天更新：提示词先展示变更清单等确认，再备份、保留本地修改、部署、验证汇报，绝不覆盖记忆数据、不自动派发（指南 §8）。关于卡片回读本地版本戳，更新完立即显示最新。
 
 ![关于卡片：有更新](docs/images/about-update.png)
 

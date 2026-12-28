@@ -7,7 +7,10 @@ import {
   auditVerdictFromRun,
   decideUpdateCheckClaim,
   fingerprintUpToDate,
+  isOlderCapturedAt,
+  isValidCapturedAt,
   mergeDeleteBackupsPayload,
+  parseCapturedAtMs,
   parseAuditStateMirror,
   pickWriteQueueLastError,
   planAuditMirrorRefresh,
@@ -291,6 +294,61 @@ describe("parseAuditStateMirror: all four fields present and typed", () => {
     ]) {
       expect(parseAuditStateMirror(JSON.stringify(bad))).toBeNull();
     }
+  });
+});
+
+describe("capturedAt validity + rollback ordering (review 3/5)", () => {
+  test("valid: UTC ISO Z (collector), offset ISO, legacy Shanghai wall time", () => {
+    for (const ok of [
+      "2026-12-28T01:00:00Z",
+      "2026-12-28T01:00:00.123456Z",
+      "2026-12-28T09:00:00+08:00",
+      "2026/12/28 09:00:00",
+    ]) {
+      expect(isValidCapturedAt(ok)).toBe(true);
+    }
+  });
+  test("invalid: empty, garbage, over-cap, nonexistent legacy wall time", () => {
+    for (const bad of [
+      "",
+      "zzzzzzzz",
+      "not-a-date",
+      "2026-12-28T01:00:00Z".padEnd(41, "x"),
+      "2026/13/28 09:00:00",
+      "2026/12/40 09:00:00",
+      "2026/12/28 99:00:00",
+      "2026/02/30 09:00:00",
+    ]) {
+      expect(isValidCapturedAt(bad)).toBe(false);
+      expect(Number.isFinite(parseCapturedAtMs(bad))).toBe(false);
+    }
+  });
+  test("mirror with invalid capturedAt is corrupt and backfills", () => {
+    const snap = {
+      auditOk: false,
+      auditWarnings: ["drift x"],
+      auditDegradedReasons: [] as string[],
+      capturedAt: "2026-12-28T00:00:00Z",
+    };
+    for (const capturedAt of ["", "zzzzzzzz", "2026-12-28T01:00:00Z".padEnd(41, "x")]) {
+      const raw = JSON.stringify({
+        auditOk: true, auditWarnings: [], auditDegradedReasons: [], capturedAt,
+      });
+      expect(parseAuditStateMirror(raw)).toBeNull();
+      expect(resolveAuditState(raw, snap)).toEqual({ state: snap, backfill: true });
+    }
+  });
+  test("isOlderCapturedAt: strict, equal stores, invalid existing heals", () => {
+    expect(isOlderCapturedAt("2026-12-28T00:00:00Z", "2026-12-28T01:00:00Z")).toBe(true);
+    expect(isOlderCapturedAt("2026-12-28T01:00:00Z", "2026-12-28T01:00:00Z")).toBe(false);
+    expect(isOlderCapturedAt("2026-12-28T02:00:00Z", "2026-12-28T01:00:00Z")).toBe(false);
+    // Legacy Shanghai 09:00 == 01:00Z: equal, not older; 08:59:59 is.
+    expect(isOlderCapturedAt("2026-12-28T01:00:00Z", "2026/12/28 09:00:00")).toBe(false);
+    expect(isOlderCapturedAt("2026-12-28T00:59:59Z", "2026/12/28 09:00:00")).toBe(true);
+    // Unparseable existing never blocks a valid incoming (heals);
+    // unparseable incoming is a validation error, not judged older.
+    expect(isOlderCapturedAt("2026-12-28T01:00:00Z", "zzzzzzzz")).toBe(false);
+    expect(isOlderCapturedAt("zzzzzzzz", "2026-12-28T01:00:00Z")).toBe(false);
   });
 });
 

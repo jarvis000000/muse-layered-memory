@@ -211,7 +211,12 @@ export function parseAuditStateMirror(
   ) {
     return null;
   }
-  if (typeof p.capturedAt !== "string") {
+  // A capturedAt that is empty, over the schema cap, or unparseable
+  // is corrupt too: it can never be ordered against a newer collect
+  // (NaN comparisons), so treating it as a valid mirror would pin
+  // the badge to a garbage instant until the next store. Backfill
+  // from the stored snapshot instead (isValidCapturedAt below).
+  if (typeof p.capturedAt !== "string" || !isValidCapturedAt(p.capturedAt)) {
     return null;
   }
   return {
@@ -335,10 +340,25 @@ export function parseCapturedAtMs(capturedAt: string): number {
   if (capturedAt.includes("T")) return Date.parse(capturedAt);
   const m = /^(\d{4})\/(\d{2})\/(\d{2}) (\d{2}):(\d{2}):(\d{2})$/.exec(capturedAt);
   if (!m) return Number.NaN;
-  return (
-    Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6])) -
-    8 * 3600_000
-  );
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  const utc = Date.UTC(year, month - 1, day, hour, minute, second);
+  // Date.UTC rolls overflow components over (month 13, day 40,
+  // hour 99) into a different instant; a wall time that does not
+  // exist is unparseable, not a future capture.
+  const d = new Date(utc);
+  if (
+    d.getUTCFullYear() !== year || d.getUTCMonth() !== month - 1 ||
+    d.getUTCDate() !== day || d.getUTCHours() !== hour ||
+    d.getUTCMinutes() !== minute || d.getUTCSeconds() !== second
+  ) {
+    return Number.NaN;
+  }
+  return utc - 8 * 3600_000;
 }
 
 /**
@@ -358,6 +378,46 @@ export const AUDIT_SLICE_CAPS = {
   capturedAtChars: 40,
   hooks: 10,
 } as const;
+
+/**
+ * A capturedAt that may be stored / mirrored / ordered against:
+ * non-empty, within the snapshot-schema cap, and parseable as an
+ * instant. Every entry path enforces this (privileged collected
+ * import, validateSnapshotData for agent pushes and merged
+ * candidates, writeAuditMirrorCas, parseAuditStateMirror): an
+ * unparseable value that lands in storage poisons every later
+ * notOlder comparison (NaN, or a lexicographic fallback that can
+ * judge legal ISO collects older forever).
+ */
+export function isValidCapturedAt(capturedAt: string): boolean {
+  return (
+    capturedAt.length > 0 &&
+    capturedAt.length <= AUDIT_SLICE_CAPS.capturedAtChars &&
+    Number.isFinite(parseCapturedAtMs(capturedAt))
+  );
+}
+
+/**
+ * Strictly-older verdict for the storeSnapshot rollback guard:
+ * true only when both instants parse and `incoming` is earlier
+ * than `existing` (equal still stores — force re-import / re-push
+ * of the same collect refreshes the audit slice). An unparseable
+ * EXISTING value heals (false: any valid incoming replaces it);
+ * an unparseable incoming is the caller's validation error, never
+ * silently judged here.
+ */
+export function isOlderCapturedAt(
+  incoming: string,
+  existing: string,
+): boolean {
+  const incomingMs = parseCapturedAtMs(incoming);
+  const existingMs = parseCapturedAtMs(existing);
+  return (
+    Number.isFinite(incomingMs) &&
+    Number.isFinite(existingMs) &&
+    incomingMs < existingMs
+  );
+}
 
 /** The audit slice + hook records of one script collect. */
 export interface CollectedAuditSlice {

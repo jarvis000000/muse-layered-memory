@@ -7,7 +7,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { access, lstat, open, readFile, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, join, relative, sep } from "node:path";
+import { basename, isAbsolute, join, relative, sep } from "node:path";
 import {
   SCRIPT_EXTRA,
   guessSourceName,
@@ -19,7 +19,11 @@ import {
   normalizeManagedPath,
   type EffectiveScopeEntry,
 } from "./pathPolicy";
-import { auditVerdictFromRun, parseCapturedAtMs } from "./serverLogic";
+import {
+  auditVerdictFromRun,
+  isValidCapturedAt,
+  parseCapturedAtMs,
+} from "./serverLogic";
 
 // Live, zero-AI READ access to the user's memory files and the memory
 // hooks on this machine. Paths are whitelist-checked here (pathPolicy.ts
@@ -559,6 +563,35 @@ function parseRouting(memoryText: string) {
   return { routes, groupOrder };
 }
 
+/**
+ * Audit repo resolution, collector/apply parity: the deploy stamp's
+ * repoDir (archive extract dir) wins, else the default clone path.
+ * "~" expands against the resolved owner home, never the privileged
+ * runtime's own $HOME. A missing/unreadable/symlink stamp falls back
+ * to the clone path (the audit then reports degraded if absent).
+ */
+async function resolveAuditRepoDir(home: string): Promise<string> {
+  const fallback = join(home, "workspace/muse-layered-memory");
+  try {
+    const abs = join(home, "workspace/memory-tools/scheme-version.json");
+    const lst = await lstat(abs);
+    if (!lst.isFile() || lst.isSymbolicLink() || lst.size > 64 * 1024) {
+      return fallback;
+    }
+    const parsed: unknown = JSON.parse(await readFile(abs, "utf8"));
+    const repoDir =
+      parsed && typeof parsed === "object"
+        ? (parsed as Record<string, unknown>).repoDir
+        : null;
+    if (typeof repoDir !== "string" || !repoDir) return fallback;
+    if (repoDir === "~") return home;
+    if (repoDir.startsWith("~/")) return join(home, repoDir.slice(2));
+    return isAbsolute(repoDir) ? repoDir : join(home, repoDir);
+  } catch {
+    return fallback;
+  }
+}
+
 async function runAudit(home: string): Promise<{ ok: boolean | null; output: string; warnings: string[]; degradedReasons: string[] }> {
   const scriptRel = "workspace/memory-tools/memory_audit.py";
   const realRel = await realpathWithin(home, join(home, scriptRel));
@@ -575,12 +608,29 @@ async function runAudit(home: string): Promise<{ ok: boolean | null; output: str
   } catch {
     return { ok: null, output: "审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）", warnings: [], degradedReasons: [] };
   }
+  // Explicit --home/--repo plus pinned env, collector parity:
+  // residual MEMORY_TOOLS_HOME/MEMORY_REPO_DIR in the privileged
+  // runtime's environment must not redirect the audit at another
+  // home or clone; archive deployments resolve via stamp repoDir.
+  const repoDir = await resolveAuditRepoDir(home);
   return new Promise((resolve) => {
     execFile(
       "python3",
-      [join(home, "workspace/memory-tools/memory_audit.py"), "--home", home],
+      [
+        join(home, "workspace/memory-tools/memory_audit.py"),
+        "--home", home,
+        "--repo", repoDir,
+      ],
       // Same 30s budget as the collector's run_audit.
-      { timeout: 30_000 },
+      {
+        timeout: 30_000,
+        env: {
+          ...process.env,
+          HOME: home,
+          MEMORY_TOOLS_HOME: home,
+          MEMORY_REPO_DIR: repoDir,
+        },
+      },
       (err, stdout, stderr) => {
         const output = `${stdout ?? ""}${stderr ?? ""}`.trim();
         // Timeout parity with the collector: subprocess timeout is
@@ -1608,6 +1658,14 @@ export const handlers = definePrivilegedHandlers(Contracts, {
     if (!capturedAt || filesIn.length === 0 || typeof data.memoryChars !== "number" || data.memoryChars <= 0) {
       return { ...empty, error: "脚本采集的快照为空或不完整，已拒绝导入。" };
     }
+    // Full-import gate (not just the unchanged/audit-slice path): an
+    // empty, over-cap, or unparseable capturedAt must never cross
+    // the channel — stored, it would poison every later notOlder
+    // comparison. Reject before the sinceCapturedAt verdict so the
+    // audit slice of a garbage collect is never mirrored either.
+    if (!isValidCapturedAt(capturedAt)) {
+      return { ...empty, error: `脚本采集的快照 capturedAt 不可解析或超过上限（${capturedAt.slice(0, 80)}），已拒绝导入。` };
+    }
     if (filesIn.length > 2000) {
       return { ...empty, error: `脚本采集的快照文件数 ${filesIn.length} 超过上限 2000，已拒绝导入。` };
     }
@@ -1616,11 +1674,14 @@ export const handlers = definePrivilegedHandlers(Contracts, {
     // legacy-format stored values still compare correctly.
     const capturedMs = parseCapturedAtMs(capturedAt);
     const sinceMs = parseCapturedAtMs(sinceCapturedAt);
+    // capturedMs is finite (gate above). An unparseable
+    // sinceCapturedAt (legacy garbage already stored) never judges
+    // this collect unchanged by string order — fall through to the
+    // full import so the stored value heals.
     if (
       sinceCapturedAt &&
-      (Number.isFinite(capturedMs) && Number.isFinite(sinceMs)
-        ? capturedMs <= sinceMs
-        : capturedAt <= sinceCapturedAt)
+      Number.isFinite(sinceMs) &&
+      capturedMs <= sinceMs
     ) {
       // No file payload crosses, but the audit slice does: a
       // fingerprint-equal import refreshes the audit_state mirror

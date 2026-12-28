@@ -306,7 +306,10 @@ EOF
 # repo->deployed and chmod 444; mode-only drift is chmod 444.
 # Version guard: a repo whose commit neither matches the deploy
 # stamp nor is proven newer (stamp ancestor of HEAD) never
-# overwrites deployed content (stale clone); overwritten files
+# overwrites deployed content (stale clone), and neither does a
+# repo whose commit is unknown while the stamp commit is known
+# (fail-closed: unproven source, mode-only repair still applies);
+# overwritten files
 # are backed up under memory-tools/backups/self-heal-*.bak first.
 # SKILL.md heals slug-preservingly; missing required deployments
 # are recreated, symlinks replaced (never followed).
@@ -398,13 +401,21 @@ def version_guard_allows():
     """Never let a stale/foreign clone overwrite a newer deployment.
 
     Allow when repo commit == stamp, or stamp is an ancestor of
-    repo HEAD (repo is same-or-newer), or either side is unknown
-    (pre-stamp deployment; backups still protect the overwrite).
-    Block known mismatches that are not ancestor-proven newer:
-    deployed-newer (HEAD ancestor of stamp) and diverged clones.
-    Mode-only 444 repair is always allowed by the caller.
+    repo HEAD (repo is same-or-newer), or the stamp side is
+    unknown (pre-stamp deployment; backups still protect the
+    overwrite). Block known mismatches that are not
+    ancestor-proven newer (deployed-newer, diverged clones) and,
+    fail-closed, an unknown repo commit against a known stamp:
+    an unproven source must not overwrite deployed content just
+    because its version could not be read (renamed archive dir,
+    broken/absent git). Mode-only 444 repair is always allowed
+    by the caller.
     """
     rc, sc = repo_commit(), stamp_commit()
+    if sc and not rc:
+        return False, (f"repo commit unknown but deploy stamp "
+                       f"{sc[:12]} is known; content self-heal "
+                       "skipped (fail-closed version guard)")
     if not rc or not sc:
         return True, ""
     if sc.startswith(rc) or rc.startswith(sc):
@@ -467,12 +478,17 @@ for rel, repo_rel, required, readonly in pairs:
         if required and not exists:
             errors.append(f"{rel}: deployed missing and repo source absent")
         elif readonly and exists and not os.path.islink(deployed) \
-                and os.path.isfile(deployed) \
-                and (os.stat(deployed).st_mode & 0o777) != 0o444:
+                and os.path.isfile(deployed):
             # No clone: content unverifiable, mode still healed.
-            if not dry:
-                os.chmod(deployed, 0o444)
-            healed.append(rel)
+            # Per-file try: one file's stat/chmod failure must not
+            # abort mode repair (or content heal) for the rest.
+            try:
+                if (os.stat(deployed).st_mode & 0o777) != 0o444:
+                    if not dry:
+                        os.chmod(deployed, 0o444)
+                    healed.append(rel)
+            except Exception as e:
+                errors.append(f"{rel}: {e}")
         continue
     try:
         with open(canonical, "rb") as f:
@@ -548,7 +564,8 @@ for rel, repo_rel, required, readonly in pairs:
                 pass
             raise
         healed.append(rel)
-    except OSError as e:
+    except Exception as e:
+        # Per-file isolation: one bad file never blocks the rest.
         errors.append(f"{rel}: {e}")
 if skipped:
     errors.append(guard_reason)

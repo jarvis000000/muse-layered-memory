@@ -112,6 +112,34 @@ class ApplyWriteQueueTest(unittest.TestCase):
         self.assertFalse(r["results"][0]["ok"])
         self.assertEqual(target.read_text(), "new\n")
 
+    def test_audit_stamp_repo_dir_tilde_follows_home(self):
+        # Stamp repoDir "~/..." expands against --home, not the
+        # residual process $HOME inherited by the applier.
+        from unittest import mock
+        tools = self.home / "workspace/memory-tools"
+        (tools / "scheme-version.json").write_text(json.dumps({
+            "version": 1, "commit": "a" * 40,
+            "deployedAt": "2026-12-28T00:00:00Z", "source": "archive",
+            "repoDir": "~/workspace/muse-layered-memory-aaaaaaaaaaaa"}))
+        (tools / "memory_audit.py").write_text(
+            "import os, sys\n"
+            f"home = {str(self.home)!r}\n"
+            "repo = home + '/workspace/muse-layered-memory-aaaaaaaaaaaa'\n"
+            "ok = (sys.argv[1:] == ['--home', home, '--repo', repo]\n"
+            "      and os.environ.get('MEMORY_REPO_DIR') == repo)\n"
+            "print('\\nOK: repoDir' if ok else 'wrong repo')\n"
+            "sys.exit(0 if ok else 3)\n")
+        target = self.home / "memory/topics/a.md"
+        target.write_text("old\n", encoding="utf8")
+        with mock.patch.dict(os.environ,
+                             {"HOME": "/nonexistent/residual"}):
+            code, r = self.run_ops(
+                [self.save_op("~/memory/topics/a.md", "new\n",
+                              sha("old\n"))])
+        self.assertEqual(code, 0, r)
+        self.assertTrue(r["audit"]["ran"], r)
+        self.assertTrue(r["audit"]["ok"], r)
+
     def test_backup_failure_aborts(self):
         target = self.home / "memory/topics/a.md"
         target.write_text("old\n", encoding="utf8")

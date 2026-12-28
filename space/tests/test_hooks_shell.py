@@ -19,6 +19,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 HOOKS = REPO / "space" / "hooks"
@@ -95,7 +96,17 @@ class HookShellTest(unittest.TestCase):
 
     def run_hook(self, name, **env_extra):
         env = dict(os.environ)
-        env.pop("HATCH_HOOK_DRY_RUN", None)
+        # Residual developer/CI env must not leak into hooks: a
+        # stray MEMORY_REPO_DIR/MEMORY_TOOLS_HOME would redirect
+        # self-heal/audit at a real deployment, COLLECT_*/FAKE_*/
+        # CHECK_JSON would fake verdicts, GIT_DIR would redirect
+        # the version guard's git, PYTHON* its imports.
+        for key in list(env):
+            if key.startswith(("MEMORY_", "HATCH_HOOK_", "COLLECT_",
+                               "FAKE_", "GIT_", "PYTHON")) \
+                    or key in ("CHECK_JSON", "RETENTION_JSON", "TZ",
+                               "WAKE_FAIL", "HOOK_EVENTS"):
+                del env[key]
         env.update({
             "HOME": str(self.home),
             "PATH": f"{self.fakebin}:{env['PATH']}",
@@ -427,8 +438,23 @@ class PendingPushChangeTest(HookShellTest):
         payload = self.last_payload("log", "self-healed")
         self.assertIn("hooks/scripts/memory-snapshot-daily.sh",
                       payload["healed"])
-        # Clean deployment: next poll heals nothing, stays silent.
-        self.run_hook("memory-pending-push-watch")
+        # Idempotent: clean polls heal nothing, rewrite nothing,
+        # add no backup and no self-heal log (success or failure).
+        backups_dir = self.home / "workspace/memory-tools/backups"
+        state_before = (
+            deployed.stat().st_mtime_ns, variant.stat().st_mtime_ns,
+            sorted(p.name for p in backups_dir.glob("self-heal-*.bak")),
+            len([1 for _k, r, _p in self.events("log")
+                 if "self-healed" in r]))
+        for _ in range(2):
+            self.run_hook("memory-pending-push-watch")
+        state_after = (
+            deployed.stat().st_mtime_ns, variant.stat().st_mtime_ns,
+            sorted(p.name for p in backups_dir.glob("self-heal-*.bak")),
+            len([1 for _k, r, _p in self.events("log")
+                 if "self-healed" in r]))
+        self.assertEqual(state_after, state_before)
+        self.assertEqual(deployed.read_text(), "new\n")
         self.assertEqual(self.events("wake"), [])
 
     def _selfheal_repo(self, files):
@@ -521,10 +547,87 @@ class PendingPushChangeTest(HookShellTest):
         scripts = self.home / "hooks/scripts"; scripts.mkdir(parents=True)
         deployed = scripts / "memory-snapshot-daily.sh"
         deployed.write_text("whatever\n"); deployed.chmod(0o660)
-        self.run_hook("memory-pending-push-watch")
+        # Residual env pointing at a real repo must be cleaned by
+        # run_hook, or this would content-heal from that repo.
+        with mock.patch.dict(os.environ, {
+                "MEMORY_REPO_DIR": str(REPO),
+                "MEMORY_TOOLS_HOME": "/nonexistent/residual",
+                "COLLECT_FAIL": "1"}):
+            self.run_hook("memory-pending-push-watch")
         self.assertEqual(deployed.read_text(), "whatever\n")
         self.assertEqual(deployed.stat().st_mode & 0o777, 0o444)
         self.assertEqual(self.events("wake"), [])
+        # Idempotent: second poll rewrites nothing, logs no heal.
+        mtime = deployed.stat().st_mtime_ns
+        logs = len([1 for _k, r, _p in self.events("log")
+                    if "self-healed" in r])
+        self.run_hook("memory-pending-push-watch")
+        self.assertEqual(deployed.stat().st_mtime_ns, mtime)
+        self.assertEqual(len([1 for _k, r, _p in self.events("log")
+                              if "self-healed" in r]), logs)
+
+    def test_self_heal_unknown_repo_commit_stamp_known_fail_closed(self):
+        # Repo source present but its commit unprovable (no SHA12
+        # suffix, no .git) while the stamp commit is known:
+        # content must NOT be overwritten (fail-closed), mode-only
+        # repair still applies, missing files are not recreated.
+        repo = self.home / "workspace/custom-repo"
+        (repo / "space/hooks").mkdir(parents=True)
+        (repo / "space/hooks/memory-snapshot-daily.sh") \
+            .write_text("unproven\n")
+        (repo / "space/hooks/memory-repo-update-check.sh") \
+            .write_text("unproven\n")
+        tools = self.home / "workspace/memory-tools"
+        (tools / "scheme-version.json").write_text(json.dumps({
+            "version": 1, "commit": "b" * 40,
+            "deployedAt": "2026-12-28T00:00:00Z", "source": "archive",
+            "repoDir": "~/workspace/custom-repo"}))
+        scripts = self.home / "hooks/scripts"; scripts.mkdir(parents=True)
+        deployed = scripts / "memory-snapshot-daily.sh"
+        deployed.write_text("deployed\n"); deployed.chmod(0o660)
+        self.run_hook("memory-pending-push-watch")
+        self.assertEqual(deployed.read_text(), "deployed\n")
+        self.assertEqual(deployed.stat().st_mode & 0o777, 0o444)
+        self.assertFalse(
+            (scripts / "memory-repo-update-check.sh").exists(),
+            "fail-closed guard must not recreate from unproven repo")
+        payload = self.last_payload("log", "self-heal")
+        self.assertIn("hooks/scripts/memory-snapshot-daily.sh",
+                      payload["skipped"])
+        self.assertTrue(any("fail-closed" in e
+                            for e in payload["errors"]), payload)
+        self.assertEqual(self.events("wake"), [])
+
+    def test_self_heal_one_bad_file_does_not_block_others(self):
+        # A deployed path that errors (directory where a script
+        # belongs) is isolated per file: mode-only repair and
+        # other content heals in the same poll still land.
+        self._selfheal_repo({
+            "space/hooks/memory-snapshot-daily.sh": "new\n",
+            "space/hooks/memory-repo-update-check.sh": "new\n",
+        })
+        scripts = self.home / "hooks/scripts"; scripts.mkdir(parents=True)
+        (scripts / "memory-snapshot-daily.sh").mkdir()
+        later = scripts / "memory-repo-update-check.sh"
+        later.write_text("old\n"); later.chmod(0o660)
+        tool = self.home / "workspace/memory-tools/memory_audit.py"
+        tool.write_text("tool\n"); tool.chmod(0o660)
+        self.run_hook("memory-pending-push-watch")
+        self.assertTrue((scripts / "memory-snapshot-daily.sh").is_dir())
+        self.assertEqual(later.read_text(), "new\n")
+        self.assertEqual(later.stat().st_mode & 0o777, 0o444)
+        # Canonical absent for the tool: mode-only still healed.
+        self.assertEqual(tool.read_text(), "tool\n")
+        self.assertEqual(tool.stat().st_mode & 0o777, 0o444)
+        self.assertEqual(self.events("wake"), [])
+        # Source pin: the canonical-absent mode-only branch itself
+        # is wrapped per file (a chmod failure there is not
+        # injectable as root, so pin the structure).
+        hook = (HOOKS / "memory-pending-push-watch.sh") \
+            .read_text(encoding="utf8")
+        branch = hook.split("# No clone: content unverifiable")[1]
+        self.assertIn("try:", branch.split("continue")[0])
+        self.assertIn("except Exception", branch.split("continue")[0])
 
     def test_fingerprint_covers_docs_and_backups(self):
         # Fingerprint scope = collector inventory, not just

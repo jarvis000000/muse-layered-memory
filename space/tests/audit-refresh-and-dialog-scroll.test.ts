@@ -51,8 +51,56 @@ describe("audit badge freshness", () => {
     expect(actions).not.toContain("if (!snapshot || snapshotAgeMs(snapshot.capturedAt) > 1800_000) {\n    const imported");
   });
   test("getRuns carries audit slice (server)", () => {
-    expect(actions).toContain('appStateSet(ctx, "audit_state"');
     expect(actions).toContain("auditDegradedReasons: z.array(z.string()),\n      snapshotAt: z.string(),");
+  });
+  test("capturedAt gates: privileged import, validate, mirror NaN guard (review 3)", () => {
+    // Privileged: invalid capturedAt rejected before the
+    // unchanged/full-import verdict, so no garbage audit slice or
+    // full payload crosses the channel.
+    const gate = privileged.indexOf("if (!isValidCapturedAt(capturedAt))");
+    expect(gate).toBeGreaterThan(-1);
+    expect(gate).toBeLessThan(privileged.indexOf("const capturedMs = parseCapturedAtMs(capturedAt)"));
+    // No lexicographic fallback judging a collect unchanged.
+    expect(privileged).not.toContain("capturedAt <= sinceCapturedAt");
+    // validateSnapshotData (agent push + merged candidate + load).
+    const vStart = actions.indexOf("function validateSnapshotData(");
+    const vSegment = actions.slice(vStart, actions.indexOf("async function loadSnapshotRow", vStart));
+    expect(vSegment).toContain("if (!isValidCapturedAt(parsed.data.capturedAt))");
+    // writeAuditMirrorCas drops an unorderable mirror outright.
+    const mStart = actions.indexOf("async function writeAuditMirrorCas");
+    const mSegment = actions.slice(mStart, actions.indexOf("async function setRefreshError", mStart));
+    expect(mSegment).toContain("if (!isValidCapturedAt(mirror.capturedAt)) return;");
+    expect(mSegment.indexOf("isValidCapturedAt")).toBeLessThan(
+      mSegment.indexOf("appStateCasSet"),
+    );
+  });
+  test("storeSnapshot refuses strictly-older rollback (review 5)", () => {
+    const start = actions.indexOf("async function storeSnapshot(");
+    const segment = actions.slice(start, actions.indexOf("async function importCollectedSnapshot", start));
+    expect(segment).toContain("if (!isValidCapturedAt(parsed.capturedAt))");
+    expect(segment).toContain(
+      "isOlderCapturedAt(parsed.capturedAt, row.snapshot.capturedAt)",
+    );
+    expect(segment).toContain("stored: false");
+    // Judged against the fresh row before the CAS write lands.
+    expect(segment.indexOf("isOlderCapturedAt")).toBeLessThan(
+      segment.indexOf("casWriteSnapshot("),
+    );
+    // Callers honour stored=false: import reports unchanged, the
+    // agent push is rejected instead of ok.
+    expect(actions).toContain("stored: storedSnapshot");
+    expect(actions).toContain("if (!storedSnapshot)");
+  });
+  test("getRuns backfills go through CAS, never bare set (review 8)", () => {
+    const start = actions.indexOf("getRuns: defineAction({");
+    const segment = actions.slice(start, actions.indexOf("listWriteQueue: defineAction({", start));
+    expect(segment).toContain("await writeAuditMirrorCas(ctx, auditState);");
+    expect(segment).not.toContain('appStateSet(ctx, "audit_state"');
+    // snapshot_version backfill (same hot path) is CAS too.
+    const vStart = actions.indexOf("async function snapshotVersionOf");
+    const vSegment = actions.slice(vStart, actions.indexOf("async function bumpSnapshotVersion", vStart));
+    expect(vSegment).toContain('appStateCasSet(ctx, "snapshot_version", "", version)');
+    expect(vSegment).not.toContain('appStateSet(ctx, "snapshot_version"');
   });
   test("refreshAuditMirror merges latest row content under its own CAS baseline", () => {
     // Behaviour of the planner itself is covered in
@@ -83,7 +131,13 @@ describe("audit badge freshness", () => {
     expect(privileged).not.toContain("ok: !err");
     // Collector parity: 30s budget, timeout inconclusive, no
     // can't-open-file pre-emption of audit content.
-    expect(privileged).toContain("{ timeout: 30_000 }");
+    expect(privileged).toContain("timeout: 30_000,");
+    // Explicit --repo resolved from the stamp repoDir (archive
+    // extract dir), ~ against the owner home, env pinned —
+    // collector parity, residual env cannot redirect the audit.
+    expect(privileged).toContain("resolveAuditRepoDir(home)");
+    expect(privileged).toContain('"--repo", repoDir');
+    expect(privileged).toContain("MEMORY_REPO_DIR: repoDir");
     expect(privileged).not.toContain("can't open file|No such file");
   });
   test("client poll patch clears fixed warnings, keeps cache identity when unchanged", () => {

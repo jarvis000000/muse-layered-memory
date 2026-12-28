@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 from datetime import date, timedelta
+from unittest import mock
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent.parent / "tools"
@@ -350,6 +351,29 @@ class CollectorTest(unittest.TestCase):
                     os.environ.pop(key, None)
                 else:
                     os.environ[key] = value
+        self.assertIs(ok, True, output)
+
+
+    def test_run_audit_stamp_repo_dir_tilde_follows_home(self):
+        # Stamp repoDir "~/..." expands against the collector
+        # HOME, not residual process $HOME.
+        tools = self.home / "workspace/memory-tools"
+        tools.mkdir(parents=True, exist_ok=True)
+        (tools / "scheme-version.json").write_text(json.dumps({
+            "version": 1, "commit": "a" * 40,
+            "deployedAt": "2026-12-28T00:00:00Z", "source": "archive",
+            "repoDir": "~/workspace/muse-layered-memory-aaaaaaaaaaaa"}))
+        (tools / "memory_audit.py").write_text(
+            "import os, sys\n"
+            f"home = {str(self.home)!r}\n"
+            "repo = home + '/workspace/muse-layered-memory-aaaaaaaaaaaa'\n"
+            "ok = (sys.argv[1:] == ['--home', home, '--repo', repo]\n"
+            "      and os.environ.get('MEMORY_REPO_DIR') == repo)\n"
+            "print('OK: repoDir' if ok else 'wrong repo ' + repr(sys.argv))\n"
+            "sys.exit(0 if ok else 3)\n")
+        with mock.patch.dict(os.environ,
+                             {"HOME": "/nonexistent/residual"}):
+            ok, output, _w, _d = collector.run_audit()
         self.assertIs(ok, True, output)
 
 

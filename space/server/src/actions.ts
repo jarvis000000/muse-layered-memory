@@ -23,6 +23,8 @@ import {
   AUDIT_SLICE_CAPS,
   decideUpdateCheckClaim,
   fingerprintUpToDate,
+  isOlderCapturedAt,
+  isValidCapturedAt,
   mergeDeleteBackupsPayload,
   parseAuditStateMirror,
   parseCapturedAtMs,
@@ -500,6 +502,18 @@ function validateSnapshotData(
       error: parsed.error.issues[0]?.message ?? "格式错误",
     };
   }
+  // The schema only bounds capturedAt length; an unparseable value
+  // (agent push, merged candidate, or a stored row re-validated on
+  // load) must not be treated as a snapshot instant — stored, it
+  // poisons every later notOlder/rollback comparison. A legacy row
+  // carrying one loads as no snapshot and heals on the next import
+  // (same as an over-cap capturedAt already did).
+  if (!isValidCapturedAt(parsed.data.capturedAt)) {
+    return {
+      ok: false,
+      error: `快照 capturedAt 不可解析（${parsed.data.capturedAt.slice(0, 80)}）`,
+    };
+  }
   const part = partitionSnapshotEntries(
     parsed.data.files,
     parsed.data.backups,
@@ -961,6 +975,11 @@ async function writeAuditMirrorCas<T extends { capturedAt: string }>(
   ctx: Ctx,
   mirror: T,
 ): Promise<void> {
+  // NaN guard: an empty/over-cap/unparseable capturedAt can never
+  // be ordered against the existing mirror, so it must never land
+  // — without this, `existingMs > newMs` is false for NaN and a
+  // garbage mirror silently overwrites a newer valid one.
+  if (!isValidCapturedAt(mirror.capturedAt)) return;
   const value = JSON.stringify(mirror);
   for (let attempt = 0; attempt < 3; attempt++) {
     const prev = await appStateGet(ctx, "audit_state");
@@ -1010,15 +1029,22 @@ async function pageRecentlyActive(ctx: Ctx): Promise<boolean> {
     capturedAt (2.6); the first call after upgrade backfills it once
     from the stored snapshot + counter. */
 async function snapshotVersionOf(ctx: Ctx): Promise<string> {
-  const stored = await appStateGet(ctx, "snapshot_version");
-  if (stored) return stored;
-  const [counter, snapshot] = await Promise.all([
-    appStateGet(ctx, "snapshot_external_version"),
-    loadSnapshot(ctx),
-  ]);
-  const version = `${snapshot?.capturedAt ?? ""}|${counter || "0"}`;
-  await appStateSet(ctx, "snapshot_version", version);
-  return version;
+  // Backfill under CAS: a concurrent bumpSnapshotVersion landing
+  // between the read and an unconditional set would be overwritten
+  // by this older composed version. Lost race = re-read the winner.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const stored = await appStateGet(ctx, "snapshot_version");
+    if (stored) return stored;
+    const [counter, snapshot] = await Promise.all([
+      appStateGet(ctx, "snapshot_external_version"),
+      loadSnapshot(ctx),
+    ]);
+    const version = `${snapshot?.capturedAt ?? ""}|${counter || "0"}`;
+    if (await appStateCasSet(ctx, "snapshot_version", "", version)) {
+      return version;
+    }
+  }
+  return appStateGet(ctx, "snapshot_version");
 }
 
 async function bumpSnapshotVersion(
@@ -1958,7 +1984,14 @@ async function startSnapshotRefresh(ctx: Ctx, reason: string, force = false) {
 async function storeSnapshot(
   ctx: Ctx,
   parsed: Snapshot,
-): Promise<{ summary: string; prunedWhitelist: number }> {
+): Promise<{ summary: string; prunedWhitelist: number; stored: boolean }> {
+  // Defence in depth: both callers validate first, but a snapshot
+  // whose capturedAt cannot be ordered must never be stored.
+  if (!isValidCapturedAt(parsed.capturedAt)) {
+    throw new Error(
+      `快照 capturedAt 不可解析（${parsed.capturedAt.slice(0, 80)}），已拒绝保存。`,
+    );
+  }
   // Hot-update rule ( owner feedback): storing a snapshot
   // NEVER broadcasts a global invalidation. A connected page must not
   // reload/refetch just because files changed; it notices the external
@@ -1971,8 +2004,23 @@ async function storeSnapshot(
   // clobbering it blindly.
   let storedOk = false;
   for (let attempt = 0; attempt < 2 && !storedOk; attempt++) {
-    await applyPendingWriteOpsToSnapshot(ctx, parsed);
     const row = await loadSnapshotRow(ctx);
+    // Rollback guard, judged against the FRESHEST row on every
+    // attempt (not the caller's import-start read): a strictly
+    // older collect/push — stale agent push, or a concurrent newer
+    // store that landed after this import began — must never
+    // overwrite the newer stored snapshot. Equal capturedAt still
+    // stores (force re-import refreshes the audit slice); an
+    // unparseable stored value heals. Skipping leaves snapshot,
+    // mirror, version and whitelist untouched.
+    if (row?.snapshot && isOlderCapturedAt(parsed.capturedAt, row.snapshot.capturedAt)) {
+      return {
+        summary: `快照采集于 ${fmtCapturedAt(parsed.capturedAt)}（Asia/Shanghai），旧于已存快照 ${fmtCapturedAt(row.snapshot.capturedAt)}（Asia/Shanghai），未回退导入。`,
+        prunedWhitelist: 0,
+        stored: false,
+      };
+    }
+    await applyPendingWriteOpsToSnapshot(ctx, parsed);
     storedOk = await casWriteSnapshot(
       ctx,
       row ? row.stateJson : null,
@@ -1999,7 +2047,7 @@ async function storeSnapshot(
   });
   await setRefreshError(ctx, "");
   await enqueuePendingMirror(ctx);
-  return { summary, prunedWhitelist: prune.pruned };
+  return { summary, prunedWhitelist: prune.pruned, stored: true };
 }
 
 /**
@@ -2115,13 +2163,7 @@ async function importCollectedSnapshot(
       // older collect (agent may have pushed newer since): skip the
       // store, the wake-recollect that always follows force refreshes
       // from disk instead.
-      const capturedMs = parseCapturedAtMs(result.capturedAt);
-      const storedMs = parseCapturedAtMs(stored.capturedAt);
-      const older =
-        Number.isFinite(capturedMs) && Number.isFinite(storedMs)
-          ? capturedMs < storedMs
-          : result.capturedAt < stored.capturedAt;
-      if (older) {
+      if (isOlderCapturedAt(result.capturedAt, stored.capturedAt)) {
         return { ok: true, unchanged: true, upToDate: false, changedFiles: 0, totalFiles: stored.files.length, capturedAt: result.capturedAt, summary: "脚本采集快照旧于已存快照，未回退导入；强制重采将从磁盘刷新。", error: "" };
       }
     }
@@ -2167,7 +2209,20 @@ async function importCollectedSnapshot(
       return fail(`脚本采集快照校验失败，已拒绝导入：${validated.error}`);
     }
     const dropped = validated.dropped + (result.droppedEntries ?? 0);
-    const { summary } = await storeSnapshot(ctx, validated.snapshot);
+    const { summary, stored: storedSnapshot } = await storeSnapshot(
+      ctx,
+      validated.snapshot,
+    );
+    if (!storedSnapshot) {
+      // A newer snapshot landed while this import was in flight;
+      // storeSnapshot refused the rollback. Report unchanged (the
+      // newest stored snapshot stands), never a landed import.
+      return {
+        ok: true, unchanged: true, upToDate: false, changedFiles: 0,
+        totalFiles: stored?.files.length ?? validated.snapshot.files.length,
+        capturedAt: result.capturedAt, summary, error: "",
+      };
+    }
     return {
       ok: true, unchanged: false, upToDate: false, changedFiles,
       totalFiles: validated.snapshot.files.length, capturedAt: result.capturedAt,
@@ -4107,7 +4162,12 @@ export const Actions = {
         );
         auditState = resolved.state;
         if (resolved.backfill) {
-          await appStateSet(ctx, "audit_state", JSON.stringify(auditState));
+          // CAS, never a bare set: a newer mirror written by a
+          // concurrent storeSnapshot between the read above and
+          // this backfill must not be clobbered by the older
+          // snapshot slice (writeAuditMirrorCas re-reads, drops
+          // the write when a strictly newer mirror stands).
+          await writeAuditMirrorCas(ctx, auditState);
         }
       }
       const auditOk = auditState.auditOk;
@@ -5754,7 +5814,11 @@ export const Actions = {
         }
       }
       try {
-        const { summary, prunedWhitelist } = await storeSnapshot(ctx, parsed);
+        const { summary, prunedWhitelist, stored: storedSnapshot } =
+          await storeSnapshot(ctx, parsed);
+        if (!storedSnapshot) {
+          return { ok: false, summary: "", error: summary, prunedWhitelist: 0 };
+        }
         return { ok: true, summary, error: "", prunedWhitelist };
       } catch (e) {
         return {

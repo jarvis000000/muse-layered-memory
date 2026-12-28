@@ -1934,9 +1934,17 @@ class Applier:
                                      encoding="utf8"))
             _rd = _stamp.get("repoDir") if isinstance(_stamp, dict) else None
             if isinstance(_rd, str) and _rd:
-                repo_dir = Path(_rd).expanduser()
-                if not repo_dir.is_absolute():
-                    repo_dir = self.home / repo_dir
+                # "~" means this applier's home (--home /
+                # $MEMORY_TOOLS_HOME), not the process $HOME that
+                # expanduser() would use under a home override.
+                if _rd == "~":
+                    repo_dir = self.home
+                elif _rd.startswith("~/"):
+                    repo_dir = self.home / _rd[2:]
+                else:
+                    repo_dir = Path(_rd).expanduser()
+                    if not repo_dir.is_absolute():
+                        repo_dir = self.home / repo_dir
         except (ValueError, OSError):
             pass
         env = dict(os.environ, HOME=str(self.home),

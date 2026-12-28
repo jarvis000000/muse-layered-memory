@@ -558,8 +558,21 @@ def main(argv=None):
     ap.add_argument("--repo", default=os.environ.get("MEMORY_REPO_DIR", ""))
     args = ap.parse_args(argv)
     home = Path(args.home).expanduser() if args.home else Path.home()
+
+    def expand_under_home(value):
+        # "~" in a repo path means the deployment home resolved
+        # above (--home / $MEMORY_TOOLS_HOME), not the process
+        # $HOME: with a home override, expanduser() would point
+        # repoDir at the real home's archive, not this home's.
+        if value == "~":
+            return home
+        if value.startswith("~/"):
+            return home / value[2:]
+        path = Path(value).expanduser()  # ~user form
+        return path if path.is_absolute() else home / path
+
     if args.repo:
-        repo = Path(args.repo).expanduser()
+        repo = expand_under_home(args.repo)
     else:
         # Archive deployments extract to muse-layered-memory-<sha12>
         # and record it as repoDir in the deploy stamp; without this
@@ -572,9 +585,7 @@ def main(argv=None):
                                     encoding="utf8"))
             repo_dir = stamp.get("repoDir") if isinstance(stamp, dict) else None
             if isinstance(repo_dir, str) and repo_dir:
-                repo = Path(repo_dir).expanduser()
-                if not repo.is_absolute():
-                    repo = home / repo
+                repo = expand_under_home(repo_dir)
         except (ValueError, OSError):
             pass
     warnings, notes = audit(home, repo)
