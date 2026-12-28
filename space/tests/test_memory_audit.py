@@ -476,5 +476,49 @@ class LayeredRoutingTest(unittest.TestCase):
         self.assertTrue(any("duplicate routing" in w for w in warnings))
 
 
+class PraiseMemoryAuditTest(AuditHealthTest):
+    """praise-memory.json audit branches: absent=note, invalid /
+    unparseable=warning, valid=silent. (Inherits the clean-home
+    fixture; each test writes only the praise file.)"""
+
+    def praise_path(self):
+        return self.home / "workspace/memory-tools/praise-memory.json"
+
+    def test_absent_is_note_not_warning(self):
+        warnings, notes = audit_mod.audit(self.home, self.home / "no-repo")
+        self.assertFalse(any("praise-memory" in w for w in warnings))
+        self.assertTrue(any("praise-memory.json absent" in n
+                            for n in notes), notes)
+
+    def test_valid_on_and_off_silent(self):
+        for enabled in (True, False):
+            self.praise_path().write_text(json.dumps(
+                {"version": 1, "enabled": enabled,
+                 "updatedAt": "2026-12-28T00:00:00Z"}))
+            warnings, notes = audit_mod.audit(
+                self.home, self.home / "no-repo")
+            self.assertFalse(any("praise-memory" in w for w in warnings),
+                             (enabled, warnings))
+            self.assertFalse(any("praise-memory" in n for n in notes),
+                             (enabled, notes))
+
+    def test_invalid_shape_warns(self):
+        for payload in ({"version": 2, "enabled": True},
+                        {"version": True, "enabled": True},
+                        {"version": 1, "enabled": "true"},
+                        {"version": 1},
+                        ["enabled"]):
+            self.praise_path().write_text(json.dumps(payload))
+            warnings, _ = audit_mod.audit(self.home, self.home / "no-repo")
+            self.assertTrue(any("praise-memory.json invalid" in w
+                                for w in warnings), (payload, warnings))
+
+    def test_unparseable_warns(self):
+        self.praise_path().write_text("{broken")
+        warnings, _ = audit_mod.audit(self.home, self.home / "no-repo")
+        self.assertTrue(any("praise-memory.json unparseable" in w
+                            for w in warnings), warnings)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -40,9 +40,12 @@ import {
 } from "./serverLogic";
 import {
   buildPraiseMemorySettingOp,
-  praisePendingStatus,
+  parsePraiseDesiredState,
+  praiseReconciliation,
   runGetPraiseMemorySetting,
   runSetPraiseMemorySetting,
+  serializePraiseDesiredState,
+  type PraiseDesiredState,
   type PraisePendingStatus,
 } from "./praiseMemorySetting";
 
@@ -3305,57 +3308,71 @@ async function enqueueEvidenceCardSetting(
 const PRAISE_MEMORY_STATE_KEY = "praise_memory_enabled";
 /** Unreconciled marker: "1" while a desired-state change failed to
  * enqueue, so no queue op exists and get/poll must keep reporting
- * 待落盘 instead of deriving 已生效 from an empty queue. Cleared
- * on the next successful enqueue (queue status then governs). */
+ * 入队失败 instead of deriving 已生效 from an empty queue. Cleared
+ * on the next successful enqueue, and by loadPraisePendingStatus
+ * once a done op proves the desired settingId landed. */
 const PRAISE_MEMORY_ENQUEUE_FAILED_KEY = "praise_memory_enqueue_failed";
 
-async function loadPraiseMemoryEnabled(ctx: Ctx): Promise<boolean> {
+async function loadPraiseDesiredState(
+  ctx: Ctx,
+): Promise<PraiseDesiredState> {
   const raw = await appStateGet(ctx, PRAISE_MEMORY_STATE_KEY);
-  return parseBoolSettingEnabled(raw, false); // default OFF = do not record
+  return parsePraiseDesiredState(raw); // absent = OFF default
 }
 
 /**
- * Pending marker for the praise toggle display: latest active
- * praise-memory-setting op (pending/flushing/failed) in the write
- * queue. The UI must show 期望：开/关（待落盘，落盘后生效）while
- * this is non-empty — app_state alone is only the desired state,
- * the home file governs until the op lands.
+ * Reconciliation for the praise toggle display: desired state
+ * (enabled + persisted settingId) vs praise queue rows + the
+ * enqueue-failed marker. 已生效 ("") requires proof — a done
+ * op carrying the desired settingId — never inferred from an
+ * empty queue (persist/enqueue crash window, legacy desired
+ * state, manual home-file edits all read 未确认/unconfirmed).
+ * When that proof exists, a stale enqueue-failed marker is
+ * cleared here (op done supersedes it), so it cannot stick
+ * the display at 待落盘 forever.
  */
 async function loadPraisePendingStatus(
   ctx: Ctx,
+  desired: PraiseDesiredState,
 ): Promise<PraisePendingStatus> {
   const db = ctx.db<typeof schema>();
   const rows = await db
-    .select({ status: schema.writeQueue.status })
+    .select({
+      status: schema.writeQueue.status,
+      payloadJson: schema.writeQueue.payloadJson,
+    })
     .from(schema.writeQueue)
-    .where(
-      and(
-        eq(schema.writeQueue.kind, "praise-memory-setting"),
-        inArray(schema.writeQueue.status, ["pending", "flushing", "failed"]),
-      ),
-    )
+    .where(eq(schema.writeQueue.kind, "praise-memory-setting"))
     .orderBy(desc(schema.writeQueue.id))
-    .limit(20);
-  const fromQueue = praisePendingStatus(rows);
-  if (fromQueue !== "") return fromQueue;
-  // No active op: only "landed" if no earlier enqueue failure left
-  // the desired state unreconciled with the home file.
-  const marker = await appStateGet(ctx, PRAISE_MEMORY_ENQUEUE_FAILED_KEY);
-  return marker === "1" ? "enqueue-failed" : "";
+    .limit(50);
+  const marker =
+    (await appStateGet(ctx, PRAISE_MEMORY_ENQUEUE_FAILED_KEY)) === "1";
+  const status = praiseReconciliation(desired, rows, marker);
+  if (status === "" && marker) {
+    // Done proof supersedes the stale marker; clear best-effort
+    // (a failed clear only re-derives "" next read, same proof).
+    try {
+      await appStateSet(ctx, PRAISE_MEMORY_ENQUEUE_FAILED_KEY, "0");
+    } catch {
+      // display already correct from the done proof
+    }
+  }
+  return status;
 }
 
 async function enqueuePraiseMemorySetting(
   ctx: Ctx,
   enabled: boolean,
+  settingId: string,
 ): Promise<WriteQueueSummary> {
   // Op shape/summary: praiseMemorySetting.buildPraiseMemorySettingOp
-  // (behaviour-tested); settingId/setAt stay freshly minted here so
-  // every toggle payload is unique (see that module).
+  // (behaviour-tested); settingId is minted by the set runner and
+  // persisted with the desired state, binding the two together.
   return enqueueWriteOp(
     ctx,
     buildPraiseMemorySettingOp(
       enabled,
-      crypto.randomUUID(),
+      settingId,
       new Date().toISOString(),
     ),
   );
@@ -6738,14 +6755,14 @@ export const Actions = {
   }),
 
   getPraiseMemorySetting: defineAction({
-    description: "读取「夸奖记忆开关」期望状态与落盘对账：desiredEnabled/enabled 是空间 app_state 里的期望状态（true=明确夸奖时记录被夸内容，false 默认=不记录），pendingFlush/pendingStatus 查写队列里待落盘的 praise-memory-setting op（pending/flushing/failed）；pendingFlush=true 时期望尚未落盘到本机 ~/workspace/memory-tools/praise-memory.json、未生效，Muse 仍按旧文件执行，界面须显示「期望：开/关（待落盘，落盘后生效）」，无待落盘 op 才显示已生效。仅用户可见。",
+    description: "读取「夸奖记忆开关」期望状态与落盘对账：desiredEnabled/enabled 是空间 app_state 里的期望状态（true=明确夸奖时记录被夸内容，false 默认=不记录），pendingFlush/pendingStatus 是期望 settingId 与写队列 praise-memory-setting op 的对账（pending/flushing/failed/enqueue-failed/unconfirmed）；pendingFlush=true 时期望未证明落盘到本机 ~/workspace/memory-tools/praise-memory.json、未生效，Muse 仍按旧文件执行，界面按 pendingStatus 区分显示待落盘/落盘失败/入队失败/未确认并提供重试，只有 done op 的 settingId 与期望一致才显示已生效（从未切换的默认关除外）。仅用户可见。",
     request: z.object({}),
     response: z.object({
       ok: z.boolean(),
       enabled: z.boolean(),
       desiredEnabled: z.boolean(),
       pendingFlush: z.boolean(),
-      pendingStatus: z.enum(["", "pending", "flushing", "failed", "enqueue-failed"]),
+      pendingStatus: z.enum(["", "pending", "flushing", "failed", "enqueue-failed", "unconfirmed"]),
       writeQueue: writeQueueOut,
       error: z.string(),
     }),
@@ -6755,15 +6772,15 @@ export const Actions = {
       return runGetPraiseMemorySetting({
         owner: isOwner(ctx),
         emptyWriteQueue: EMPTY_WRITE_QUEUE,
-        loadEnabled: () => loadPraiseMemoryEnabled(ctx),
-        loadPendingStatus: () => loadPraisePendingStatus(ctx),
+        loadDesired: () => loadPraiseDesiredState(ctx),
+        loadPendingStatus: (desired) => loadPraisePendingStatus(ctx, desired),
         loadWriteQueue: () => loadWriteQueueSummary(ctx),
       });
     },
   }),
 
   setPraiseMemorySetting: defineAction({
-    description: "设置「夸奖记忆开关」：enabled=true=用户明确夸奖时记录被夸内容，false=不记录（默认）。先持久化到空间 app_state（期望状态），再把同步到本机 ~/workspace/memory-tools/praise-memory.json 入写队列；本机文件是唯一生效状态源，落盘前 Muse 仍按旧文件执行（praise-memory-setting op，最新状态合并、离开空间/滞留超时/页面不在时统一批量落盘，与证据卡片开关同一确定性通道）；返回 desiredEnabled+pendingFlush/pendingStatus 供界面对账显示（待落盘时显示「期望：开/关（待落盘，落盘后生效）」、无待落盘 op 才显示已生效；入队失败 pendingStatus=enqueue-failed），落盘失败保留在队列重试、不静默。仅用户可触发。",
+    description: "设置「夸奖记忆开关」：enabled=true=用户明确夸奖时记录被夸内容，false=不记录（默认）。先持久化到空间 app_state（期望状态），再把同步到本机 ~/workspace/memory-tools/praise-memory.json 入写队列；本机文件是唯一生效状态源，落盘前 Muse 仍按旧文件执行（praise-memory-setting op，最新状态合并、离开空间/滞留超时/页面不在时统一批量落盘，与证据卡片开关同一确定性通道）；期望状态与 settingId 单键原子持久化、op 携带同一 settingId；返回 desiredEnabled+pendingFlush/pendingStatus 供界面对账显示（按 pendingStatus 区分待落盘/失败/未确认，只有 done op settingId 与期望一致才显示已生效；入队失败 pendingStatus=enqueue-failed），落盘失败保留在队列重试、不静默。仅用户可触发。",
     request: z.object({
       enabled: z.boolean(),
     }),
@@ -6772,7 +6789,7 @@ export const Actions = {
       enabled: z.boolean(),
       desiredEnabled: z.boolean(),
       pendingFlush: z.boolean(),
-      pendingStatus: z.enum(["", "pending", "flushing", "failed", "enqueue-failed"]),
+      pendingStatus: z.enum(["", "pending", "flushing", "failed", "enqueue-failed", "unconfirmed"]),
       writeQueue: writeQueueOut,
       error: z.string(),
     }),
@@ -6784,15 +6801,21 @@ export const Actions = {
         {
           owner: isOwner(ctx),
           emptyWriteQueue: EMPTY_WRITE_QUEUE,
-          persist: (enabled) =>
-            appStateSet(ctx, PRAISE_MEMORY_STATE_KEY, enabled ? "1" : "0"),
-          enqueue: (enabled) => enqueuePraiseMemorySetting(ctx, enabled),
+          mintSettingId: () => crypto.randomUUID(),
+          persist: (enabled, settingId) =>
+            appStateSet(
+              ctx,
+              PRAISE_MEMORY_STATE_KEY,
+              serializePraiseDesiredState(enabled, settingId),
+            ),
+          enqueue: (enabled, settingId) =>
+            enqueuePraiseMemorySetting(ctx, enabled, settingId),
           markEnqueueFailed: () =>
             appStateSet(ctx, PRAISE_MEMORY_ENQUEUE_FAILED_KEY, "1"),
           clearEnqueueFailed: () =>
             appStateSet(ctx, PRAISE_MEMORY_ENQUEUE_FAILED_KEY, "0"),
           maybeAutoFlush: () => maybeAutoFlushWriteQueue(ctx),
-          loadPendingStatus: () => loadPraisePendingStatus(ctx),
+          loadPendingStatus: (desired) => loadPraisePendingStatus(ctx, desired),
           loadWriteQueue: () => loadWriteQueueSummary(ctx),
         },
         args.enabled,

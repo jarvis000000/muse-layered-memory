@@ -111,6 +111,11 @@ named authorization. This skill covers the memory scheme only.
   writes `{"version":1,"enabled":true|false,"updatedAt":...}` via
   the write queue (OFF also writes `enabled=false`). Chat requests
   to toggle go through the space switch, never direct file edits.
+  Space reconciliation: desired state + settingId persist as one
+  app_state value, the queue op carries the same settingId, and
+  "effective" shows only when a done op matches it (or never
+  toggled); failed/enqueue-failed/unconfirmed show distinctly
+  with retry, read failure shows state unknown.
 - When ON and the user explicitly praises/表扬 something, record only
   the praised part in `~/memory/topics/praise-memory.md`: what was
   praised, the practice that earned it, the scenario, the user's

@@ -4945,15 +4945,44 @@ function AboutPanel({
     refetchOnMount: "always",
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
-    // While the desired state is still queued, poll so the chip
-    // flips 待落盘 -> 已生效 when the op lands, without a reload.
-    refetchInterval: (q) => (q.state.data?.pendingFlush ? 6000 : false),
+    // Poll only while the desired op is actively landing
+    // (pending/flushing), capped so a stranded op cannot poll
+    // forever; failed/enqueue-failed/unconfirmed wait for the
+    // owner's retry instead of spinning every 6s.
+    refetchInterval: (q) => {
+      const st = q.state.data?.pendingStatus;
+      return (st === "pending" || st === "flushing") &&
+        q.state.dataUpdateCount < 50
+        ? 6000
+        : false;
+    },
   });
   // Desired state only: until the praise op lands in the home file
   // the old file governs, so the UI never shows a bare 当前：开/关.
   const praiseEnabled =
     praiseQuery.data?.desiredEnabled ?? praiseQuery.data?.enabled ?? false;
-  const praisePending = praiseQuery.data?.pendingFlush ?? false;
+  const praiseStatus = praiseQuery.data?.pendingStatus ?? "";
+  // Read failure / ok=false: state is unknown, never 已生效.
+  const praiseUnknown =
+    praiseQuery.isError || praiseQuery.data?.ok === false;
+  const praiseChip = praiseQuery.isPending
+    ? "正在读取…"
+    : praiseUnknown
+      ? "读取失败，状态未知"
+      : praiseStatus === "pending" || praiseStatus === "flushing"
+        ? `期望：${praiseEnabled ? "开" : "关"}（待落盘，落盘后生效）`
+        : praiseStatus === "failed"
+          ? `期望：${praiseEnabled ? "开" : "关"}（落盘失败，未生效）`
+          : praiseStatus === "enqueue-failed"
+            ? `期望：${praiseEnabled ? "开" : "关"}（入队失败，未生效）`
+            : praiseStatus === "unconfirmed"
+              ? `期望：${praiseEnabled ? "开" : "关"}（未确认是否生效）`
+              : `期望：${praiseEnabled ? "开" : "关"}（已生效）`;
+  const praiseRetryable =
+    !praiseUnknown &&
+    (praiseStatus === "failed" ||
+      praiseStatus === "enqueue-failed" ||
+      praiseStatus === "unconfirmed");
   const praiseToggle = useMutation({
     mutationFn: (enabled: boolean) => api.setPraiseMemorySetting({ enabled }),
     onSuccess: (r) => {
@@ -4962,9 +4991,11 @@ function AboutPanel({
       setError(r.ok ? "" : r.error || "夸奖记忆开关同步失败。");
       setNotice(
         r.ok
-          ? r.pendingFlush
+          ? r.pendingStatus === "pending" || r.pendingStatus === "flushing"
             ? `夸奖记忆期望：${r.desiredEnabled ? "开" : "关"}（待落盘，落盘后生效），同步到本机 praise-memory.json 已入写队列，离开空间时统一落盘。`
-            : `夸奖记忆期望：${r.desiredEnabled ? "开（明确夸奖时记录被夸内容）" : "关（不记录夸奖）"}，已生效。`
+            : r.pendingFlush
+              ? `夸奖记忆期望：${r.desiredEnabled ? "开" : "关"}（${r.pendingStatus === "failed" ? "落盘失败" : r.pendingStatus === "enqueue-failed" ? "入队失败" : "未确认是否生效"}，未生效），可点「重试同步」。`
+              : `夸奖记忆期望：${r.desiredEnabled ? "开（明确夸奖时记录被夸内容）" : "关（不记录夸奖）"}，已生效。`
           : "",
       );
     },
@@ -5286,18 +5317,14 @@ function AboutPanel({
                 color: praiseEnabled ? "var(--ok)" : "var(--dim)",
               }}
             >
-              {praiseQuery.isPending
-                ? "正在读取…"
-                : praisePending
-                  ? `期望：${praiseEnabled ? "开" : "关"}（待落盘，落盘后生效）`
-                  : `期望：${praiseEnabled ? "开" : "关"}（已生效）`}
+              {praiseChip}
             </span>
             <button
               type="button"
               role="switch"
               aria-checked={praiseEnabled}
               aria-label="夸奖记忆开关"
-              disabled={praiseQuery.isPending || praiseToggle.isPending}
+              disabled={praiseQuery.isPending || praiseToggle.isPending || praiseUnknown}
               onClick={() => praiseToggle.mutate(!praiseEnabled)}
               className={`${BTN_GHOST} ml-auto disabled:opacity-50`}
             >
@@ -5307,6 +5334,26 @@ function AboutPanel({
                   ? "关闭（不记录）"
                   : "开启（记录被夸内容）"}
             </button>
+            {praiseRetryable && (
+              <button
+                type="button"
+                className={`${BTN_GHOST} disabled:opacity-50`}
+                disabled={praiseToggle.isPending}
+                onClick={() => praiseToggle.mutate(praiseEnabled)}
+              >
+                重试同步
+              </button>
+            )}
+            {praiseUnknown && !praiseQuery.isPending && (
+              <button
+                type="button"
+                className={`${BTN_GHOST} disabled:opacity-50`}
+                disabled={praiseQuery.isFetching}
+                onClick={() => void praiseQuery.refetch()}
+              >
+                重新读取
+              </button>
+            )}
           </div>
           <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
             默认关闭。开启后明确夸奖时记录被夸内容；变更同步到本机 ~/workspace/memory-tools/praise-memory.json，走写队列统一落盘；待落盘/落盘失败见顶部队列状态，失败会保留重试。

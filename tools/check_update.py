@@ -45,6 +45,7 @@ import json
 import os
 import pathlib
 import re
+import stat
 import subprocess
 import sys
 import urllib.error
@@ -203,7 +204,20 @@ def normalize_stamp(stamp):
 
 def read_stamp(stamp_path):
     """Normalized deploy stamp dict, or (None, error) when missing
-    or not in a known format. Extra fields are tolerated."""
+    or not in a known format. Extra fields are tolerated.
+    Stamp acceptance unified everywhere: regular file only, no
+    symlink, <=64 KiB — symlink/FIFO/directory/oversize is never
+    opened or followed (a FIFO open would block the update
+    check; a symlink could pull in an arbitrary large file)."""
+    try:
+        lst = stamp_path.lstat()
+    except FileNotFoundError:
+        return None, f"deploy stamp missing: {stamp_path}"
+    except OSError as exc:
+        return None, f"deploy stamp unreadable: {exc}"
+    if not stat.S_ISREG(lst.st_mode) or lst.st_size > 64 * 1024:
+        return None, ("deploy stamp is not a regular file "
+                      f"<=64KiB: {stamp_path}")
     try:
         text = stamp_path.read_text(encoding="utf-8")
     except FileNotFoundError:

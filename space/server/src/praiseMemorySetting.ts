@@ -7,8 +7,10 @@
  * plain `bun test`). No DB, no SDK: actions.ts owns the effects
  * (app_state, write queue, flush) and passes them in as deps.
  *
- * Contract (unchanged): app_state is the space-side desired state
- * (absent = OFF, the default); every change also syncs to the real
+ * Contract: app_state holds the space-side desired state as ONE
+ * JSON value {enabled, settingId} (absent = OFF default, never
+ * toggled; legacy bare "1"/"0" has no settingId and is therefore
+ * unconfirmed until re-synced); every change also syncs to the real
  * home file ~/workspace/memory-tools/praise-memory.json through
  * the write queue (kind praise-memory-setting), which is the only
  * state the agent acts on — until the op lands, the old file
@@ -51,28 +53,151 @@ export function buildPraiseMemorySettingOp(
   };
 }
 
-/** Write-queue states in which a praise-memory-setting op has not
- * landed in the home file yet. "enqueue-failed": the desired state
- * persisted but no op queued, so it is not effective either and
- * must never display as landed; the caller persists an
- * unreconciled marker (see SetPraiseMemorySettingDeps) so later
- * get/poll reads keep reporting it instead of deriving "landed"
- * from the absence of a queue op. "" = no active op and no marker. */
+/** Reconciliation states for the praise toggle display.
+ * "" = landed, PROVEN: a done praise op carries the persisted
+ * desired settingId (and matching enabled), or the desired state
+ * was never toggled (absent = OFF default, absent file = OFF).
+ * "pending"/"flushing"/"failed" = the desired settingId's op is
+ * in that queue state. "enqueue-failed" = desired persisted but
+ * enqueue threw (marker persisted). "unconfirmed" = anything
+ * else: persist/enqueue crash window, legacy desired state with
+ * no settingId, an active/done op for a different settingId, or
+ * a manually edited home file — landed is never inferred from
+ * the mere absence of queue rows/marker. */
 export type PraisePendingStatus =
   | ""
   | "pending"
   | "flushing"
   | "failed"
-  | "enqueue-failed";
+  | "enqueue-failed"
+  | "unconfirmed";
+
+export interface PraiseDesiredState {
+  enabled: boolean;
+  /** settingId minted for this desired state; null = legacy
+   * bare "1"/"0" value (pre-reconciliation) or never toggled. */
+  settingId: string | null;
+  /** False only when app_state has no value at all (default OFF,
+   * never toggled — nothing to land). */
+  present: boolean;
+}
+
+/** Parse the app_state desired value: JSON {enabled, settingId},
+ * legacy "1"/"0"/"true"/"false", absent/garbage = default OFF. */
+export function parsePraiseDesiredState(raw: string): PraiseDesiredState {
+  if (!raw) return { enabled: false, settingId: null, present: false };
+  try {
+    const v: unknown = JSON.parse(raw);
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      const o = v as Record<string, unknown>;
+      if (typeof o.enabled === "boolean") {
+        return {
+          enabled: o.enabled,
+          settingId:
+            typeof o.settingId === "string" && o.settingId
+              ? o.settingId
+              : null,
+          present: true,
+        };
+      }
+    }
+  } catch {
+    // legacy bare value below
+  }
+  return {
+    enabled: raw === "1" || raw === "true",
+    settingId: null,
+    present: true,
+  };
+}
+
+export function serializePraiseDesiredState(
+  enabled: boolean,
+  settingId: string,
+): string {
+  return JSON.stringify({ enabled, settingId });
+}
+
+export interface PraiseQueueRow {
+  status: string;
+  payloadJson: string;
+}
+
+function rowPayload(row: PraiseQueueRow): { enabled: boolean; settingId: string } | null {
+  try {
+    const v: unknown = JSON.parse(row.payloadJson);
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      const o = v as Record<string, unknown>;
+      if (typeof o.enabled === "boolean" && typeof o.settingId === "string") {
+        return { enabled: o.enabled, settingId: o.settingId };
+      }
+    }
+  } catch {
+    // corrupt payload proves nothing
+  }
+  return null;
+}
 
 /**
- * Derive the pending marker from praise-memory-setting queue rows
- * (newest first): the latest still-active op (pending / flushing /
- * failed) decides — it is the state that lands last. Done/cancelled
- * rows never count. No active op = the desired state is the landed
- * state (within this channel; the home file is the effective source
- * and only this queue writes it).
+ * Reconcile desired state against praise queue rows (newest
+ * first) + the enqueue-failed marker. Landed ("") requires
+ * proof: a done row whose settingId AND enabled match the
+ * persisted desired state — that receipt means the home file
+ * was written with exactly this state. A stale marker left by
+ * an earlier enqueue failure does not override that proof
+ * (the caller clears it; see loadPraisePendingStatus).
  */
+export function praiseReconciliation(
+  desired: PraiseDesiredState,
+  rows: ReadonlyArray<PraiseQueueRow>,
+  enqueueFailedMarker: boolean,
+): PraisePendingStatus {
+  const active = rows.find(
+    (r) => r.status === "pending" || r.status === "flushing" || r.status === "failed",
+  );
+  if (active) {
+    const payload = rowPayload(active);
+    if (
+      desired.settingId &&
+      payload &&
+      payload.settingId === desired.settingId &&
+      payload.enabled === desired.enabled
+    ) {
+      return active.status as PraisePendingStatus;
+    }
+    // An op for some other (older/newer) state is in flight; the
+    // desired state itself is not queued — never call it pending
+    // (it will not land by itself) nor landed.
+    return "unconfirmed";
+  }
+  const done = rows.find((r) => r.status === "done");
+  if (desired.settingId) {
+    const payload = done ? rowPayload(done) : null;
+    if (
+      payload &&
+      payload.settingId === desired.settingId &&
+      payload.enabled === desired.enabled
+    ) {
+      return "";
+    }
+    return enqueueFailedMarker ? "enqueue-failed" : "unconfirmed";
+  }
+  if (!desired.present) {
+    // Never toggled: OFF default, absent file = OFF. A done op
+    // saying ON would contradict that (manual edit / lost
+    // desired state) — unconfirmed, not landed.
+    const payload = done ? rowPayload(done) : null;
+    if (payload && payload.enabled) return "unconfirmed";
+    return enqueueFailedMarker ? "enqueue-failed" : "";
+  }
+  // Legacy desired state without a settingId: nothing proves
+  // the home file holds it.
+  return enqueueFailedMarker ? "enqueue-failed" : "unconfirmed";
+}
+
+/** @deprecated status-only derivation; kept for callers that
+ * only need the latest active state. Display reconciliation
+ * must use praiseReconciliation (landed needs proof). */
 export function praisePendingStatus(
   rows: ReadonlyArray<{ status: string }>,
 ): PraisePendingStatus {
@@ -124,9 +249,12 @@ function result<Q>(
 export interface GetPraiseMemorySettingDeps<Q> {
   owner: boolean;
   emptyWriteQueue: Q;
-  loadEnabled: () => Promise<boolean>;
-  /** Pending marker from the write queue (praisePendingStatus). */
-  loadPendingStatus: () => Promise<PraisePendingStatus>;
+  loadDesired: () => Promise<PraiseDesiredState>;
+  /** Reconciliation vs queue rows + marker (praiseReconciliation);
+   * receives the desired state it must prove landed. */
+  loadPendingStatus: (
+    desired: PraiseDesiredState,
+  ) => Promise<PraisePendingStatus>;
   loadWriteQueue: () => Promise<Q>;
 }
 
@@ -143,11 +271,11 @@ export async function runGetPraiseMemorySetting<Q>(
       "只有用户能查看夸奖记忆开关。",
     );
   }
-  const desiredEnabled = await deps.loadEnabled();
+  const desired = await deps.loadDesired();
   return result(
     true,
-    desiredEnabled,
-    await deps.loadPendingStatus(),
+    desired.enabled,
+    await deps.loadPendingStatus(desired),
     await deps.loadWriteQueue(),
     "",
   );
@@ -156,10 +284,14 @@ export async function runGetPraiseMemorySetting<Q>(
 export interface SetPraiseMemorySettingDeps<Q> {
   owner: boolean;
   emptyWriteQueue: Q;
-  /** Persist the desired state in app_state ("1"/"0" by caller). */
-  persist: (enabled: boolean) => Promise<void>;
-  /** Enqueue the home-file sync op for this state. */
-  enqueue: (enabled: boolean) => Promise<unknown>;
+  /** Mint the settingId binding desired state to its queue op. */
+  mintSettingId: () => string;
+  /** Persist desired state + settingId as ONE app_state value
+   * (serializePraiseDesiredState), so a crash cannot leave a
+   * desired state whose op identity is unknown. */
+  persist: (enabled: boolean, settingId: string) => Promise<void>;
+  /** Enqueue the home-file sync op carrying the same settingId. */
+  enqueue: (enabled: boolean, settingId: string) => Promise<unknown>;
   /** Persist the unreconciled marker after an enqueue failure, so
    * get/poll keeps reporting pendingFlush instead of flipping to
    * 已生效 on the next poll (no queue op exists to derive from).
@@ -171,8 +303,10 @@ export interface SetPraiseMemorySettingDeps<Q> {
   clearEnqueueFailed: () => Promise<void>;
   /** Land now when nobody is in the space; batch otherwise. */
   maybeAutoFlush: () => Promise<void>;
-  /** Pending marker re-read after enqueue/flush attempt. */
-  loadPendingStatus: () => Promise<PraisePendingStatus>;
+  /** Reconciliation re-read after enqueue/flush attempt. */
+  loadPendingStatus: (
+    desired: PraiseDesiredState,
+  ) => Promise<PraisePendingStatus>;
   loadWriteQueue: () => Promise<Q>;
 }
 
@@ -196,9 +330,11 @@ export async function runSetPraiseMemorySetting<Q>(
       "只有用户能修改夸奖记忆开关。",
     );
   }
-  await deps.persist(enabled);
+  const settingId = deps.mintSettingId();
+  const desired: PraiseDesiredState = { enabled, settingId, present: true };
+  await deps.persist(enabled, settingId);
   try {
-    await deps.enqueue(enabled);
+    await deps.enqueue(enabled, settingId);
   } catch (e) {
     // Desired state saved, nothing queued: pending, never effective.
     // Persist the marker so polling get does not flip to 已生效.
@@ -229,7 +365,7 @@ export async function runSetPraiseMemorySetting<Q>(
   return result(
     true,
     enabled,
-    await deps.loadPendingStatus(),
+    await deps.loadPendingStatus(desired),
     await deps.loadWriteQueue(),
     "",
   );

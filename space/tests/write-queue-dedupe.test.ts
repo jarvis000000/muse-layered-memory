@@ -265,20 +265,26 @@ describe("state-type payloads carry unique settingId/setAt (source pin)", () => 
     expect(body).toContain("setAt: new Date().toISOString()");
   });
   test("evidence-card / praise-memory / inventory-scope payloads stay unique", () => {
-    for (const fn of ["enqueueEvidenceCardSetting", "enqueueInventoryScopeSetting"]) {
+    // Slice to the next top-level function, not a fixed window:
+    // comment growth must not push the assertion target out.
+    const fnBody = (fn: string) => {
       const start = ACTIONS.indexOf(`async function ${fn}`);
       expect(start).toBeGreaterThan(-1);
-      const body = ACTIONS.slice(start, start + 1200);
-      expect(body).toContain("settingId: crypto.randomUUID()");
+      const next = ACTIONS.indexOf("\nasync function ", start + 1);
+      return ACTIONS.slice(start, next === -1 ? undefined : next);
+    };
+    for (const fn of ["enqueueEvidenceCardSetting", "enqueueInventoryScopeSetting"]) {
+      expect(fnBody(fn)).toContain("settingId: crypto.randomUUID()");
     }
     // Praise-memory op construction lives in praiseMemorySetting.ts
-    // (payload shape behaviour-tested in praise-memory-setting
-    // tests); actions only mints the fresh identity per toggle.
-    const start = ACTIONS.indexOf("async function enqueuePraiseMemorySetting");
-    expect(start).toBeGreaterThan(-1);
-    const body = ACTIONS.slice(start, start + 1200);
+    // (payload shape + reconciliation behaviour-tested in
+    // praise-memory-setting tests); the settingId is minted by
+    // the set runner and persisted with the desired state, the
+    // enqueue helper only carries it into the op.
+    const body = fnBody("enqueuePraiseMemorySetting");
     expect(body).toContain("buildPraiseMemorySettingOp(");
-    expect(body).toContain("crypto.randomUUID()");
+    expect(body).toContain("settingId,");
     expect(body).toContain("new Date().toISOString()");
+    expect(ACTIONS).toContain("mintSettingId: () => crypto.randomUUID()");
   });
 });

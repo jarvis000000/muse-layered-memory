@@ -8,6 +8,7 @@ the stamp as the version record with the clone optional.
 Temp dirs only; subprocess and urlopen are mocked, no network.
 """
 import importlib.util
+import os
 import json
 import tempfile
 import unittest
@@ -394,6 +395,18 @@ class BootstrapStampTest(unittest.TestCase):
         self.assertTrue(any("skill" in item and "占位" in item
                             for item in todo), todo)
 
+    def test_missing_praise_rule_is_todo(self):
+        # Negative assertion: without the praise-memory rule in
+        # AGENTS.md bootstrap must report it, not all-green.
+        write_stamp(self.home / bootstrap.STAMP_REL)
+        agents = self.home / "AGENTS.md"
+        agents.write_text(
+            agents.read_text(encoding="utf-8").replace(
+                "praise memory\n", ""),
+            encoding="utf-8")
+        _done, todo = bootstrap.inventory(self.home, self.absent_repo)
+        self.assertTrue(any("夸奖记忆" in item for item in todo), todo)
+
     def test_clone_present_still_needs_stamp(self):
         repo = Path(self.tmp.name) / "clone"
         (repo / ".git").mkdir(parents=True)
@@ -401,6 +414,58 @@ class BootstrapStampTest(unittest.TestCase):
         self.assertEqual(len(todo), 1, todo)
         self.assertIn("scheme-version.json", todo[0])
         self.assertTrue(any("仓库克隆存在" in item for item in done), done)
+
+
+class StampAcceptanceTest(unittest.TestCase):
+    """check_update/bootstrap read_stamp: regular file only,
+    no symlink, <=64KiB — FIFO/symlink/oversize never opened."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name) / "home"
+        self.stamp = self.home / bootstrap.STAMP_REL
+        self.stamp.parent.mkdir(parents=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def read_both(self):
+        cu, cu_err = check_update.read_stamp(self.stamp)
+        bs, bs_err = bootstrap.read_stamp(self.home)
+        return (cu, cu_err), (bs, bs_err)
+
+    def test_regular_stamp_reads(self):
+        write_stamp(self.stamp)
+        (cu, _), (bs, _) = self.read_both()
+        self.assertEqual(cu["commit"], LOCAL_SHA)
+        self.assertEqual(bs["commit"], LOCAL_SHA)
+
+    def test_symlink_stamp_rejected_not_followed(self):
+        target = Path(self.tmp.name) / "elsewhere.json"
+        write_stamp(target)
+        self.stamp.symlink_to(target)
+        (cu, cu_err), (bs, bs_err) = self.read_both()
+        self.assertIsNone(cu, cu_err)
+        self.assertIsNone(bs, bs_err)
+        self.assertIn("regular file", cu_err)
+        self.assertIn("regular file", bs_err)
+
+    def test_fifo_stamp_rejected_without_blocking(self):
+        os.mkfifo(self.stamp)
+        (cu, cu_err), (bs, bs_err) = self.read_both()
+        self.assertIsNone(cu, cu_err)
+        self.assertIsNone(bs, bs_err)
+
+    def test_oversize_and_directory_stamp_rejected(self):
+        write_stamp(self.stamp, padding="x" * (70 * 1024))
+        (cu, _), (bs, _) = self.read_both()
+        self.assertIsNone(cu)
+        self.assertIsNone(bs)
+        self.stamp.unlink()
+        self.stamp.mkdir()
+        (cu, _), (bs, _) = self.read_both()
+        self.assertIsNone(cu)
+        self.assertIsNone(bs)
 
 
 if __name__ == "__main__":

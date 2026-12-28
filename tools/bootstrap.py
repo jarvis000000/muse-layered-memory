@@ -28,6 +28,7 @@ import argparse
 import json
 import os
 import re
+import stat
 from pathlib import Path
 
 STAMP_REL = Path("workspace/memory-tools/scheme-version.json")
@@ -78,8 +79,19 @@ def normalize_stamp(stamp):
 
 def read_stamp(home):
     """(normalized stamp dict, "") when home's deploy stamp is
-    present and in a known format, else (None, why-not)."""
+    present and in a known format, else (None, why-not).
+    Stamp acceptance unified everywhere: regular file only, no
+    symlink, <=64 KiB — symlink/FIFO/directory/oversize is never
+    opened or followed (a FIFO open would block bootstrap)."""
     path = home / STAMP_REL
+    try:
+        lst = path.lstat()
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError as exc:
+        return None, f"unreadable: {exc}"
+    if not stat.S_ISREG(lst.st_mode) or lst.st_size > 64 * 1024:
+        return None, "not a regular file <=64KiB (symlink/FIFO/oversize)"
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:

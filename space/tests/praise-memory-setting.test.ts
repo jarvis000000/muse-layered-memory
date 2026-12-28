@@ -23,9 +23,12 @@ import {
 } from "../server/src/serverLogic";
 import {
   buildPraiseMemorySettingOp,
+  parsePraiseDesiredState,
   praisePendingStatus,
+  praiseReconciliation,
   runGetPraiseMemorySetting,
   runSetPraiseMemorySetting,
+  serializePraiseDesiredState,
 } from "../server/src/praiseMemorySetting";
 
 const ACTIONS = readFileSync(
@@ -127,20 +130,27 @@ describe("praise-memory wiring (source pinned)", () => {
     // its source text.
     expect(ACTIONS).toContain('const PRAISE_MEMORY_STATE_KEY = "praise_memory_enabled";');
     const load = ACTIONS.slice(
-      ACTIONS.indexOf("async function loadPraiseMemoryEnabled"),
+      ACTIONS.indexOf("async function loadPraiseDesiredState"),
       ACTIONS.indexOf("async function enqueuePraiseMemorySetting"),
     );
-    expect(load).toContain("parseBoolSettingEnabled(raw, false)");
+    expect(load).toContain("parsePraiseDesiredState(raw)");
+    // Reconciliation query reads payloads (settingId proof), all
+    // statuses, newest first; stale marker cleared on done proof.
+    expect(load).toContain("payloadJson: schema.writeQueue.payloadJson");
+    expect(load).toContain("praiseReconciliation(desired, rows, marker)");
+    expect(load).toContain("PRAISE_MEMORY_ENQUEUE_FAILED_KEY, \"0\"");
     const enqueue = ACTIONS.slice(
       ACTIONS.indexOf("async function enqueuePraiseMemorySetting"),
       ACTIONS.indexOf("/* ---------------- 盘点范围管理"),
     );
     expect(enqueue).toContain("buildPraiseMemorySettingOp(");
-    expect(enqueue).toContain("crypto.randomUUID()");
+    expect(enqueue).toContain("settingId,");
     expect(enqueue).toContain("new Date().toISOString()");
+    expect(ACTIONS).toContain("mintSettingId: () => crypto.randomUUID()");
+    expect(ACTIONS).toContain("serializePraiseDesiredState(enabled, settingId)");
     expect(ACTIONS).toContain("runGetPraiseMemorySetting({");
     expect(ACTIONS).toContain("runSetPraiseMemorySetting(");
-    expect(ACTIONS).toContain(
+    expect(ACTIONS).not.toContain(
       'appStateSet(ctx, PRAISE_MEMORY_STATE_KEY, enabled ? "1" : "0")',
     );
   });
@@ -176,9 +186,21 @@ describe("praise-memory wiring (source pinned)", () => {
     // never a bare 当前：开/关 that implies it already governs.
     expect(APP).toContain("（待落盘，落盘后生效）");
     expect(APP).toContain("（已生效）");
+    // pendingStatus drives distinct failure display + retry;
+    // read failure is unknown, never 已生效; polling is capped
+    // and only for pending/flushing.
+    expect(APP).toContain("praiseQuery.data?.pendingStatus");
+    expect(APP).toContain("（落盘失败，未生效）");
+    expect(APP).toContain("（入队失败，未生效）");
+    expect(APP).toContain("（未确认是否生效）");
+    expect(APP).toContain("重试同步");
+    expect(APP).toContain("读取失败，状态未知");
+    expect(APP).toContain("重新读取");
+    expect(APP).toContain("q.state.dataUpdateCount < 50");
+    expect(APP).not.toContain("q.state.data?.pendingFlush ? 6000");
     expect(APP).not.toContain("当前：开（记录被夸内容）");
     expect(APP).not.toContain("当前：关（不记录）");
-    expect(ACTIONS).toContain("loadPraisePendingStatus(ctx)");
+    expect(ACTIONS).toContain("loadPraisePendingStatus(ctx, desired)");
     expect(ACTIONS).toContain("desiredEnabled: z.boolean()");
     expect(ACTIONS).toContain("pendingFlush: z.boolean()");
   });
@@ -220,7 +242,7 @@ describe("runGetPraiseMemorySetting (behaviour)", () => {
       runGetPraiseMemorySetting({
         owner: false,
         emptyWriteQueue: empty,
-        loadEnabled: boom,
+        loadDesired: boom,
         loadPendingStatus: boom,
         loadWriteQueue: boom,
       }),
@@ -240,9 +262,10 @@ describe("runGetPraiseMemorySetting (behaviour)", () => {
       runGetPraiseMemorySetting({
         owner: true,
         emptyWriteQueue: empty,
-        // Absent app_state, parsed with the praise default.
-        loadEnabled: async () => parseBoolSettingEnabled("", false),
-        loadPendingStatus: async () => "" as const,
+        // Absent app_state = default OFF, never toggled.
+        loadDesired: async () => parsePraiseDesiredState(""),
+        loadPendingStatus: async (desired) =>
+          praiseReconciliation(desired, [], false),
         loadWriteQueue: async () => queue,
       }),
     ).resolves.toEqual({
@@ -258,8 +281,14 @@ describe("runGetPraiseMemorySetting (behaviour)", () => {
       runGetPraiseMemorySetting({
         owner: true,
         emptyWriteQueue: empty,
-        loadEnabled: async () => parseBoolSettingEnabled("1", false),
-        loadPendingStatus: async () => "pending" as const,
+        loadDesired: async () =>
+          parsePraiseDesiredState(serializePraiseDesiredState(true, "s1")),
+        loadPendingStatus: async (desired) =>
+          praiseReconciliation(
+            desired,
+            [{ status: "pending", payloadJson: JSON.stringify({ enabled: true, settingId: "s1" }) }],
+            false,
+          ),
         loadWriteQueue: async () => queue,
       }),
     ).resolves.toMatchObject({
@@ -278,11 +307,12 @@ describe("runSetPraiseMemorySetting (behaviour)", () => {
     return {
       owner: true,
       emptyWriteQueue: empty,
-      persist: async (enabled: boolean) => {
-        events.push(`persist:${enabled}`);
+      mintSettingId: () => "minted-1",
+      persist: async (enabled: boolean, settingId: string) => {
+        events.push(`persist:${enabled}:${settingId}`);
       },
-      enqueue: async (enabled: boolean) => {
-        events.push(`enqueue:${enabled}`);
+      enqueue: async (enabled: boolean, settingId: string) => {
+        events.push(`enqueue:${enabled}:${settingId}`);
       },
       markEnqueueFailed: async () => {
         events.push("mark-enqueue-failed");
@@ -293,7 +323,12 @@ describe("runSetPraiseMemorySetting (behaviour)", () => {
       maybeAutoFlush: async () => {
         events.push("flush");
       },
-      loadPendingStatus: async () => "pending" as const,
+      loadPendingStatus: async (desired) =>
+        praiseReconciliation(
+          desired,
+          [{ status: "pending", payloadJson: JSON.stringify({ enabled: desired.enabled, settingId: desired.settingId }) }],
+          false,
+        ),
       loadWriteQueue: async () => {
         events.push("queue");
         return { pending: 1 };
@@ -331,8 +366,8 @@ describe("runSetPraiseMemorySetting (behaviour)", () => {
         error: "",
       });
       expect(events).toEqual([
-        `persist:${enabled}`,
-        `enqueue:${enabled}`,
+        `persist:${enabled}:minted-1`,
+        `enqueue:${enabled}:minted-1`,
         "clear-enqueue-failed",
         "flush",
         "queue",
@@ -343,8 +378,8 @@ describe("runSetPraiseMemorySetting (behaviour)", () => {
     const events: string[] = [];
     const result = await runSetPraiseMemorySetting(
       deps(events, {
-        enqueue: async (enabled: boolean) => {
-          events.push(`enqueue:${enabled}`);
+        enqueue: async (enabled: boolean, settingId: string) => {
+          events.push(`enqueue:${enabled}:${settingId}`);
           throw new Error("queue down");
         },
       }),
@@ -361,8 +396,8 @@ describe("runSetPraiseMemorySetting (behaviour)", () => {
     // Marker persisted so polling get keeps reporting 待落盘
     // instead of flipping to 已生效 with no queue op to derive from.
     expect(events).toEqual([
-      "persist:true",
-      "enqueue:true",
+      "persist:true:minted-1",
+      "enqueue:true:minted-1",
       "mark-enqueue-failed",
       "queue",
     ]);
@@ -398,5 +433,53 @@ describe("praisePendingStatus (behaviour)", () => {
     // A done row newer than an older active row does not hide it:
     // the active op still has to land (or fail) after that receipt.
     expect(praisePendingStatus(rows("done", "pending"))).toBe("pending");
+  });
+});
+
+describe("praiseReconciliation (behaviour)", () => {
+  const row = (status: string, enabled: boolean, settingId: string) => ({
+    status,
+    payloadJson: JSON.stringify({ version: 1, enabled, settingId }),
+  });
+  const desired = (enabled: boolean, settingId: string | null, present = true) =>
+    ({ enabled, settingId, present });
+  test("landed only on done proof with matching settingId+enabled", () => {
+    expect(praiseReconciliation(desired(true, "s1"), [row("done", true, "s1")], false)).toBe("");
+    // Stale enqueue-failed marker does not override done proof
+    // (caller clears it); marker alone never sticks 已生效->pending.
+    expect(praiseReconciliation(desired(true, "s1"), [row("done", true, "s1")], true)).toBe("");
+    // Done for another settingId / opposite state proves nothing.
+    expect(praiseReconciliation(desired(true, "s2"), [row("done", true, "s1")], false)).toBe("unconfirmed");
+    expect(praiseReconciliation(desired(true, "s1"), [row("done", false, "s1")], false)).toBe("unconfirmed");
+  });
+  test("crash window / legacy / manual edit read unconfirmed, not landed", () => {
+    // Persisted desired, enqueue never happened, no marker:
+    // the old derivation reported 已生效 here.
+    expect(praiseReconciliation(desired(true, "s1"), [], false)).toBe("unconfirmed");
+    expect(praiseReconciliation(desired(true, "s1"), [], true)).toBe("enqueue-failed");
+    // Legacy bare "1" desired state: no settingId to prove.
+    expect(praiseReconciliation(parsePraiseDesiredState("1"), [row("done", true, "s1")], false)).toBe("unconfirmed");
+    expect(praiseReconciliation(parsePraiseDesiredState("0"), [], false)).toBe("unconfirmed");
+  });
+  test("active op for desired settingId reports its state; other op unconfirmed", () => {
+    for (const st of ["pending", "flushing", "failed"] as const) {
+      expect(praiseReconciliation(desired(false, "s1"), [row(st, false, "s1")], false)).toBe(st);
+    }
+    expect(praiseReconciliation(desired(true, "s2"), [row("pending", true, "s1")], false)).toBe("unconfirmed");
+    expect(praiseReconciliation(desired(true, "s1"), [{ status: "pending", payloadJson: "{corrupt" }], false)).toBe("unconfirmed");
+  });
+  test("never toggled default OFF is landed; done ON contradicts it", () => {
+    expect(praiseReconciliation(parsePraiseDesiredState(""), [], false)).toBe("");
+    expect(praiseReconciliation(parsePraiseDesiredState(""), [row("done", false, "s1")], false)).toBe("");
+    expect(praiseReconciliation(parsePraiseDesiredState(""), [row("done", true, "s1")], false)).toBe("unconfirmed");
+  });
+  test("desired state round-trips; garbage is default OFF present", () => {
+    expect(parsePraiseDesiredState(serializePraiseDesiredState(true, "abc"))).toEqual({
+      enabled: true, settingId: "abc", present: true,
+    });
+    expect(parsePraiseDesiredState("garbage")).toEqual({
+      enabled: false, settingId: null, present: true,
+    });
+    expect(parsePraiseDesiredState('{"enabled":"yes","settingId":"x"}').settingId).toBeNull();
   });
 });
