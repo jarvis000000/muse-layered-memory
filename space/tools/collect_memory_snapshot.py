@@ -1272,7 +1272,22 @@ def run_audit():
     # explicitly and pin HOME/MEMORY_TOOLS_HOME/MEMORY_REPO_DIR in
     # the child env, so residual env vars from the caller's shell
     # cannot redirect the audit at another home or clone.
+    # Archive deployments record their extract dir as repoDir in
+    # the deploy stamp (env is deliberately not consulted here:
+    # residual MEMORY_REPO_DIR must not redirect the audit).
     repo_dir = os.path.join(HOME, "workspace/muse-layered-memory")
+    try:
+        with open(os.path.join(
+                HOME, "workspace/memory-tools/scheme-version.json"),
+                encoding="utf8") as f:
+            _stamp = json.load(f)
+        _rd = _stamp.get("repoDir") if isinstance(_stamp, dict) else None
+        if isinstance(_rd, str) and _rd:
+            repo_dir = os.path.expanduser(_rd)
+            if not os.path.isabs(repo_dir):
+                repo_dir = os.path.join(HOME, repo_dir)
+    except Exception:
+        pass
     env = dict(os.environ, HOME=HOME, MEMORY_TOOLS_HOME=HOME,
                MEMORY_REPO_DIR=repo_dir)
     try:

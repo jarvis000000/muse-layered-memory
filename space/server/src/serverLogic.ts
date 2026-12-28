@@ -384,9 +384,9 @@ export type AuditMirrorRefreshPlan<TSnapshot> =
  *   read at import start: a collect older than the newest stored
  *   snapshot must not regress the mirror or the snapshot.
  * - Text/list fields over the schema caps are truncated; a
- *   capturedAt that is empty or over the cap cannot be truncated
- *   without corrupting the instant, so the whole refresh is
- *   rejected (mirror and snapshot both stay at the latest slice).
+ *   capturedAt that is empty, over the cap, or unparseable cannot
+ *   be truncated without corrupting the instant, so the whole
+ *   refresh is rejected (mirror and snapshot stay at the latest).
  * - `merged` is the latest snapshot with hooks + audit slice +
  *   capturedAt replaced, present only when the collected hooks
  *   actually differ (empty collected hooks never overwrite); the
@@ -411,11 +411,19 @@ export function planAuditMirrorRefresh<
     };
   }
   const capturedMs = parseCapturedAtMs(collected.capturedAt);
+  if (!Number.isFinite(capturedMs)) {
+    // An unparseable capturedAt must never be mirrored/merged: once
+    // stored, lexicographic fallback could judge every later legal
+    // ISO collect older forever (permanent skip-older).
+    return {
+      action: "reject",
+      reason: `采集 capturedAt 不可解析（${collected.capturedAt}）`,
+    };
+  }
   const latestMs = parseCapturedAtMs(latest.capturedAt);
-  const notOlder =
-    Number.isFinite(capturedMs) && Number.isFinite(latestMs)
-      ? capturedMs >= latestMs
-      : collected.capturedAt >= latest.capturedAt;
+  // A legacy stored snapshot with an unparseable capturedAt heals:
+  // any parseable collect is notOlder than it.
+  const notOlder = !Number.isFinite(latestMs) || capturedMs >= latestMs;
   if (!notOlder) {
     return {
       action: "skip-older",

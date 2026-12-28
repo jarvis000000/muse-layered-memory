@@ -558,8 +558,25 @@ def main(argv=None):
     ap.add_argument("--repo", default=os.environ.get("MEMORY_REPO_DIR", ""))
     args = ap.parse_args(argv)
     home = Path(args.home).expanduser() if args.home else Path.home()
-    repo = Path(args.repo).expanduser() if args.repo \
-        else home / "workspace" / "muse-layered-memory"
+    if args.repo:
+        repo = Path(args.repo).expanduser()
+    else:
+        # Archive deployments extract to muse-layered-memory-<sha12>
+        # and record it as repoDir in the deploy stamp; without this
+        # the audit would look at the default clone path, miss the
+        # archive source, and degrade forever.
+        repo = home / "workspace" / "muse-layered-memory"
+        try:
+            stamp = json.loads((home / "workspace/memory-tools"
+                                / "scheme-version.json").read_text(
+                                    encoding="utf8"))
+            repo_dir = stamp.get("repoDir") if isinstance(stamp, dict) else None
+            if isinstance(repo_dir, str) and repo_dir:
+                repo = Path(repo_dir).expanduser()
+                if not repo.is_absolute():
+                    repo = home / repo
+        except (ValueError, OSError):
+            pass
     warnings, notes = audit(home, repo)
     for note in notes:
         print(note)

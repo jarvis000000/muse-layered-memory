@@ -304,6 +304,12 @@ EOF
 # from the repo source ($MEMORY_REPO_DIR, default
 # ~/workspace/muse-layered-memory) is atomically replaced
 # repo->deployed and chmod 444; mode-only drift is chmod 444.
+# Version guard: a repo whose commit neither matches the deploy
+# stamp nor is proven newer (stamp ancestor of HEAD) never
+# overwrites deployed content (stale clone); overwritten files
+# are backed up under memory-tools/backups/self-heal-*.bak first.
+# SKILL.md heals slug-preservingly; missing required deployments
+# are recreated, symlinks replaced (never followed).
 # With no repo clone, content cannot be verified, but mode drift
 # is still healed to 444. Never wakes AI; failures only log and
 # retry next minute. Atomic rename (not in-place copy) so
@@ -311,83 +317,250 @@ EOF
 # running bash (it keeps reading the old inode).
 self_heal_scripts() {
   local result healed
-  result="$(DRY="$DRY" python3 - "$HOME" <<'PYEOF' 2>/dev/null || echo '{"healed":[],"errors":["self-heal crashed"]}'
-import hashlib, json, os, sys, tempfile
+  result="$(DRY="$DRY" python3 - "$HOME" <<'PYEOF' 2>/dev/null || echo '{"healed":[],"errors":["self-heal crashed"],"skipped":[]}'
+import hashlib, json, os, re, subprocess, sys, tempfile, time
 home = sys.argv[1]
 dry = os.environ.get("DRY") == "1"
-repo = os.environ.get("MEMORY_REPO_DIR") or os.path.join(
-    home, "workspace/muse-layered-memory")
+def _stamp():
+    path = os.path.expanduser(os.environ.get(
+        "MEMORY_SCHEME_VERSION_FILE") or os.path.join(
+            home, "workspace/memory-tools/scheme-version.json"))
+    try:
+        with open(path, encoding="utf8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+_stamp_data = _stamp()
+# Repo resolution: $MEMORY_REPO_DIR (expanduser) > stamp repoDir
+# (archive extract dir) > default clone path.
+repo = os.environ.get("MEMORY_REPO_DIR") or _stamp_data.get("repoDir") \
+    or os.path.join(home, "workspace/muse-layered-memory")
+repo = os.path.expanduser(repo)
+if not os.path.isabs(repo):
+    repo = os.path.join(home, repo)
 hooks = ["side-chat-memory-daily-cleanup", "memory-architecture-audit",
          "memory-pending-push-watch", "memory-snapshot-daily",
          "memory-repo-update-check"]
+# (deployed, canonical, required, readonly444)
 pairs = [
-    ("workspace/memory-tools/memory_audit.py", "tools/memory_audit.py"),
+    ("workspace/memory-tools/memory_audit.py", "tools/memory_audit.py", True, True),
     ("workspace/memory-tools/apply_write_queue.py",
-     "space/tools/apply_write_queue.py"),
+     "space/tools/apply_write_queue.py", True, True),
     ("workspace/memory-tools/collect_memory_snapshot.py",
-     "space/tools/collect_memory_snapshot.py"),
+     "space/tools/collect_memory_snapshot.py", True, True),
     ("workspace/memory-tools/backup_retention.py",
-     "space/tools/backup_retention.py"),
+     "space/tools/backup_retention.py", True, True),
     ("workspace/memory-tools/find_duplicates.py",
-     "tools/find_duplicates.py"),
-    ("workspace/memory-tools/check_update.py", "tools/check_update.py"),
-    ("workspace/memory-tools/evidence_log.py", "tools/evidence_log.py"),
-] + [(f"hooks/scripts/{h}.sh", f"space/hooks/{h}.sh") for h in hooks] \
-  + [(f"hooks/scripts/{h}-2.sh", f"space/hooks/{h}.sh") for h in hooks] \
+     "tools/find_duplicates.py", True, True),
+    ("workspace/memory-tools/check_update.py", "tools/check_update.py", True, True),
+    ("workspace/memory-tools/evidence_log.py", "tools/evidence_log.py", True, True),
+    ("workspace/custom-skills/memory-management/SKILL.md",
+     "skills/memory-management/SKILL.md", True, False),
+] + [(f"hooks/scripts/{h}.sh", f"space/hooks/{h}.sh", True, True) for h in hooks] \
+  + [(f"hooks/scripts/{h}-2.sh", f"space/hooks/{h}.sh", False, True) for h in hooks] \
   + [(f"workspace/ts-spaces/memory-manager/tools/{n}.py",
-      f"space/tools/{n}.py")
+      f"space/tools/{n}.py", False, True)
      for n in ("collect_memory_snapshot", "backup_retention",
                "apply_write_queue")]
-healed, errors = [], []
-def digest(p):
-    with open(p, "rb") as f:
-        return hashlib.sha256(f.read()).hexdigest()
-for rel, repo_rel in pairs:
-    deployed = os.path.join(home, rel)
-    if not os.path.isfile(deployed) or os.path.islink(deployed):
-        continue
-    canonical = os.path.join(repo, repo_rel)
+healed, errors, skipped = [], [], []
+
+def digest_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+def repo_commit():
+    # Archive extract dir carries the SHA12 suffix; a clone's HEAD
+    # is read via git (read-only). Unknown -> None.
+    m = re.search(r"muse-layered-memory-([0-9a-f]{7,40})$",
+                  os.path.basename(repo.rstrip("/")))
+    if m and not os.path.isdir(os.path.join(repo, ".git")):
+        return m.group(1)
     try:
-        mode = os.stat(deployed).st_mode & 0o777
-        differs = (os.path.isfile(canonical)
-                   and os.path.realpath(deployed)
-                   != os.path.realpath(canonical)
-                   and digest(deployed) != digest(canonical))
-        if not differs and mode == 0o444:
+        r = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"],
+                           capture_output=True, text=True, timeout=10)
+        sha = r.stdout.strip()
+        if r.returncode == 0 and re.fullmatch(r"[0-9a-f]{7,64}", sha):
+            return sha
+    except Exception:
+        pass
+    return None
+
+def stamp_commit():
+    stamp = _stamp_data
+    sha = stamp.get("commit") or stamp.get("commitSha") or ""
+    if isinstance(stamp.get("version"), str) and not sha:
+        sha = stamp["version"]
+    if isinstance(sha, str) and re.fullmatch(r"[0-9a-fA-F]{7,64}", sha):
+        return sha.lower()
+    return None
+
+def version_guard_allows():
+    """Never let a stale/foreign clone overwrite a newer deployment.
+
+    Allow when repo commit == stamp, or stamp is an ancestor of
+    repo HEAD (repo is same-or-newer), or either side is unknown
+    (pre-stamp deployment; backups still protect the overwrite).
+    Block known mismatches that are not ancestor-proven newer:
+    deployed-newer (HEAD ancestor of stamp) and diverged clones.
+    Mode-only 444 repair is always allowed by the caller.
+    """
+    rc, sc = repo_commit(), stamp_commit()
+    if not rc or not sc:
+        return True, ""
+    if sc.startswith(rc) or rc.startswith(sc):
+        return True, ""
+    try:
+        r = subprocess.run(
+            ["git", "-C", repo, "merge-base", "--is-ancestor", sc, rc],
+            capture_output=True, text=True, timeout=10)
+        if r.returncode == 0:
+            return True, ""
+    except Exception:
+        pass
+    return False, (f"repo {rc[:12]} does not match deploy stamp "
+                   f"{sc[:12]} and is not proven newer; content "
+                   "self-heal skipped (stale clone guard)")
+
+guard_ok, guard_reason = version_guard_allows()
+
+def skill_slug_match(deployed_text, repo_text):
+    # Mirror memory_audit.skill_matches_repo; returns captured slug
+    # or None. Placeholder may stay, or one identical real slug.
+    ph = "<your-space-slug>"
+    if ph not in repo_text:
+        return "" if deployed_text == repo_text else None
+    capture = r"(?P<slug><your-space-slug>|[\w-]+)"
+    pattern = re.escape(repo_text).replace(re.escape(ph), capture)
+    first = pattern.find(capture)
+    head = pattern[:first + len(capture)]
+    tail = pattern[first + len(capture):]
+    pattern = head + tail.replace(capture, "(?P=slug)")
+    m = re.fullmatch(pattern, deployed_text, re.S)
+    return m.group("slug") if m else None
+
+def backup_existing(rel, deployed):
+    # Preserve whatever is about to be overwritten (regular file
+    # content; symlink target recorded as text) under backups/,
+    # mode 600, so a wrong heal is always recoverable.
+    bdir = os.path.join(home, "workspace/memory-tools/backups")
+    os.makedirs(bdir, mode=0o700, exist_ok=True)
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "__", rel)
+    name = f"self-heal-{safe}.{time.strftime('%Y%m%d-%H%M%S')}.bak"
+    path = os.path.join(bdir, name)
+    if os.path.islink(deployed):
+        data = f"symlink -> {os.readlink(deployed)}\n".encode()
+    else:
+        with open(deployed, "rb") as f:
+            data = f.read()
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    return name
+
+for rel, repo_rel, required, readonly in pairs:
+    deployed = os.path.join(home, rel)
+    canonical = os.path.join(repo, repo_rel)
+    exists = os.path.lexists(deployed)
+    if not exists and not required:
+        continue
+    if not os.path.isfile(canonical):
+        if required and not exists:
+            errors.append(f"{rel}: deployed missing and repo source absent")
+        elif readonly and exists and not os.path.islink(deployed) \
+                and os.path.isfile(deployed) \
+                and (os.stat(deployed).st_mode & 0o777) != 0o444:
+            # No clone: content unverifiable, mode still healed.
+            if not dry:
+                os.chmod(deployed, 0o444)
+            healed.append(rel)
+        continue
+    try:
+        with open(canonical, "rb") as f:
+            canon = f.read()
+        is_skill = repo_rel == "skills/memory-management/SKILL.md"
+        slug = None
+        differs = True
+        mode = None
+        if exists and not os.path.islink(deployed) and os.path.isfile(deployed):
+            mode = os.stat(deployed).st_mode & 0o777
+            with open(deployed, "rb") as f:
+                current = f.read()
+            if is_skill:
+                slug = skill_slug_match(
+                    current.decode("utf8", "replace"),
+                    canon.decode("utf8", "replace"))
+                differs = slug is None
+                if differs:
+                    # Preserve the deployed slug if one is present.
+                    m = re.search(rb"memory-manager|[\w-]+(?=/|\"|'|\s|$)",
+                                  current)
+                    slug = None
+            else:
+                differs = digest_bytes(current) != digest_bytes(canon)
+        target_mode = 0o444 if readonly else (mode or 0o644)
+        if exists and not differs and (not readonly or mode == 0o444):
+            continue
+        if differs and not guard_ok:
+            skipped.append(rel)
+            # Mode-only repair still applies to a regular file.
+            if readonly and exists and not os.path.islink(deployed) \
+                    and os.path.isfile(deployed) and mode != 0o444:
+                if not dry:
+                    os.chmod(deployed, 0o444)
+                healed.append(rel)
             continue
         if dry:
             healed.append(rel)
             continue
-        if differs:
-            with open(canonical, "rb") as f:
-                data = f.read()
-            fd, tmp = tempfile.mkstemp(
-                dir=os.path.dirname(deployed),
-                prefix=".self-heal-", suffix=".tmp")
-            try:
-                with os.fdopen(fd, "wb") as f:
-                    f.write(data)
-                os.chmod(tmp, 0o444)
-                os.replace(tmp, deployed)
-            except BaseException:
+        data = canon
+        if is_skill:
+            # Re-apply deployed slug: extract from current file by
+            # aligning placeholder positions is overkill; reuse a
+            # slug-shaped token that appears where canonical has
+            # the placeholder context, else default memory-manager.
+            chosen = "memory-manager"
+            if exists and not os.path.islink(deployed):
                 try:
-                    os.unlink(tmp)
+                    cur = open(deployed, encoding="utf8",
+                               errors="replace").read()
+                    cand = re.findall(r"ts-spaces/([\w-]+)/", cur)
+                    if cand and len(set(cand)) == 1:
+                        chosen = cand[0]
                 except OSError:
                     pass
-                raise
-        else:
-            os.chmod(deployed, 0o444)
+            data = canon.replace(b"<your-space-slug>",
+                                 chosen.encode())
+        if exists:
+            backup_existing(rel, deployed)
+        parent = os.path.dirname(deployed)
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=parent, prefix=".self-heal-",
+                                   suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            os.chmod(tmp, target_mode)
+            os.replace(tmp, deployed)  # replaces symlink itself
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
         healed.append(rel)
     except OSError as e:
         errors.append(f"{rel}: {e}")
-print(json.dumps({"healed": healed, "errors": errors}))
+if skipped:
+    errors.append(guard_reason)
+print(json.dumps({"healed": healed, "errors": errors,
+                  "skipped": skipped}))
 PYEOF
 )"
   healed="$(printf '%s' "$result" | jq -r '.healed | length' 2>/dev/null || echo 0)"
   case "$healed" in ''|*[!0-9]*) healed=0 ;; esac
   if [ "$healed" -gt 0 ]; then
     log "deployed scripts self-healed repo->deployed" "$result" || true
-  elif printf '%s' "$result" | jq -e '.errors | length > 0' >/dev/null 2>&1; then
+  elif printf '%s' "$result" | jq -e '(.errors | length > 0) or (.skipped | length > 0)' >/dev/null 2>&1; then
     log "deployed script self-heal failed (retry next minute)" "$result" || true
   fi
   return 0

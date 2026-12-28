@@ -565,21 +565,37 @@ async function runAudit(home: string): Promise<{ ok: boolean | null; output: str
   if (!realRel || (realRel !== scriptRel && !isInventoried(realRel))) {
     return { ok: null, output: "审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）", warnings: [], degradedReasons: [] };
   }
+  // Collector parity: empty script is a failure, never ok=true.
+  try {
+    const text = await readFile(join(home, scriptRel), "utf8");
+    if (!text.trim()) {
+      const msg = "错误：审计脚本为空（~/workspace/memory-tools/memory_audit.py），未运行审计";
+      return { ok: false, output: msg, warnings: [msg], degradedReasons: [] };
+    }
+  } catch {
+    return { ok: null, output: "审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）", warnings: [], degradedReasons: [] };
+  }
   return new Promise((resolve) => {
     execFile(
       "python3",
-      [join(home, "workspace/memory-tools/memory_audit.py")],
-      { timeout: 20_000 },
+      [join(home, "workspace/memory-tools/memory_audit.py"), "--home", home],
+      // Same 30s budget as the collector's run_audit.
+      { timeout: 30_000 },
       (err, stdout, stderr) => {
         const output = `${stdout ?? ""}${stderr ?? ""}`.trim();
+        // Timeout parity with the collector: subprocess timeout is
+        // ok=null (inconclusive) regardless of partial output.
+        if (err && (err as { killed?: boolean }).killed) {
+          resolve({ ok: null, output: "审计脚本运行失败：超时（30s）", warnings: [], degradedReasons: [] });
+          return;
+        }
         if (!output && err) {
           resolve({ ok: null, output: `审计脚本运行失败：${err.message}`, warnings: [], degradedReasons: [] });
           return;
         }
-        if (/can't open file|No such file/.test(output)) {
-          resolve({ ok: null, output: "审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）", warnings: [], degradedReasons: [] });
-          return;
-        }
+        // No "can't open file" pre-emption: the script's existence
+        // was checked above, so such text in output is audit
+        // content and goes through the verdict like the collector.
         // Same verdict as the collector's run_audit, never exit-code
         // alone: exit 0 + WARNING/DEGRADED or "- " warning lines, a
         // degraded exit 2, and exit 0 with no OK conclusion are all

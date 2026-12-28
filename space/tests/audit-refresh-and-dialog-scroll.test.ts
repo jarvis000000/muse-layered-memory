@@ -73,12 +73,18 @@ describe("audit badge freshness", () => {
       "casWriteSnapshot(ctx, row.stateJson, validated.snapshot)",
     );
     expect(segment.indexOf("casWriteSnapshot")).toBeLessThan(
-      segment.indexOf('appStateSet(ctx, "audit_state"'),
+      segment.indexOf("writeAuditMirrorCas(ctx, plan.mirror)"),
     );
+    // Mirror-only branch also CAS-writes (no bare appStateSet race).
+    expect(segment).not.toContain('appStateSet(ctx, "audit_state"');
   });
   test("privileged runAudit uses the collector-parity verdict, not exit code", () => {
     expect(privileged).toContain("auditVerdictFromRun(exitCode, output)");
     expect(privileged).not.toContain("ok: !err");
+    // Collector parity: 30s budget, timeout inconclusive, no
+    // can't-open-file pre-emption of audit content.
+    expect(privileged).toContain("{ timeout: 30_000 }");
+    expect(privileged).not.toContain("can't open file|No such file");
   });
   test("client poll patch clears fixed warnings, keeps cache identity when unchanged", () => {
     const cached = {

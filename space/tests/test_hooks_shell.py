@@ -431,6 +431,101 @@ class PendingPushChangeTest(HookShellTest):
         self.run_hook("memory-pending-push-watch")
         self.assertEqual(self.events("wake"), [])
 
+    def _selfheal_repo(self, files):
+        repo = self.home / "workspace/muse-layered-memory"
+        for rel, text in files.items():
+            f = repo / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(text)
+        return repo
+
+    def test_self_heal_backup_missing_symlink_and_skill(self):
+        self._selfheal_repo({
+            "space/hooks/memory-snapshot-daily.sh": "new\n",
+            "tools/memory_audit.py": "audit-new\n",
+            "skills/memory-management/SKILL.md":
+                "slug <your-space-slug> path ts-spaces/<your-space-slug>/x\n",
+        })
+        scripts = self.home / "hooks/scripts"
+        scripts.mkdir(parents=True)
+        deployed = scripts / "memory-snapshot-daily.sh"
+        deployed.write_text("old\n"); deployed.chmod(0o660)
+        # symlink deployed tool -> replaced itself, target untouched
+        target = self.home / "elsewhere.py"; target.write_text("keep\n")
+        link = self.home / "workspace/memory-tools/memory_audit.py"
+        link.symlink_to(target)
+        # skill drifted beyond slug; deployed slug preserved
+        skill = (self.home
+                 / "workspace/custom-skills/memory-management/SKILL.md")
+        skill.parent.mkdir(parents=True)
+        skill.write_text("slug ji-yi-guan-li path ts-spaces/ji-yi-guan-li/x OLD\n")
+        self.run_hook("memory-pending-push-watch")
+        self.assertEqual(deployed.read_text(), "new\n")
+        self.assertFalse(link.is_symlink())
+        self.assertEqual(link.read_text(), "audit-new\n")
+        self.assertEqual(link.stat().st_mode & 0o777, 0o444)
+        self.assertEqual(target.read_text(), "keep\n")
+        self.assertEqual(
+            skill.read_text(),
+            "slug ji-yi-guan-li path ts-spaces/ji-yi-guan-li/x\n")
+        backups = list((self.home / "workspace/memory-tools/backups")
+                       .glob("self-heal-*.bak"))
+        self.assertTrue(any(b.read_text() == "old\n" for b in backups))
+        self.assertTrue(all(b.stat().st_mode & 0o777 == 0o600
+                            for b in backups))
+        # missing required deployment recreated
+        deployed.unlink()
+        self.run_hook("memory-pending-push-watch")
+        self.assertEqual(deployed.read_text(), "new\n")
+        # idempotent: clean poll adds no self-heal log, no rewrite
+        before_logs = len([1 for _k, r, _p in self.events("log")
+                           if "self-healed" in r])
+        mtime = deployed.stat().st_mtime_ns
+        self.run_hook("memory-pending-push-watch")
+        after_logs = len([1 for _k, r, _p in self.events("log")
+                          if "self-healed" in r])
+        self.assertEqual(after_logs, before_logs)
+        self.assertEqual(deployed.stat().st_mtime_ns, mtime)
+        self.assertEqual(self.events("wake"), [])
+
+    def test_self_heal_version_guard_and_expanduser(self):
+        # Archive repo dir named by SHA12, stamp says a different
+        # (newer) commit: content heal blocked, mode still fixed.
+        repo = (self.home
+                / "workspace/muse-layered-memory-aaaaaaaaaaaa")
+        (repo / "space/hooks").mkdir(parents=True)
+        (repo / "space/hooks/memory-snapshot-daily.sh").write_text("stale\n")
+        tools = self.home / "workspace/memory-tools"
+        (tools / "scheme-version.json").write_text(json.dumps({
+            "version": 1, "commit": "b" * 40,
+            "deployedAt": "2026-12-28T00:00:00Z", "source": "archive",
+            "repoDir": "~/workspace/muse-layered-memory-aaaaaaaaaaaa"}))
+        scripts = self.home / "hooks/scripts"; scripts.mkdir(parents=True)
+        deployed = scripts / "memory-snapshot-daily.sh"
+        deployed.write_text("newer deployed\n"); deployed.chmod(0o660)
+        self.run_hook("memory-pending-push-watch",
+                      MEMORY_REPO_DIR="~/workspace/muse-layered-memory-aaaaaaaaaaaa")
+        self.assertEqual(deployed.read_text(), "newer deployed\n")
+        self.assertEqual(deployed.stat().st_mode & 0o777, 0o444)
+        # Stamp matching the archive SHA: heal proceeds (expanduser
+        # env path resolved, not treated as literal ~).
+        (tools / "scheme-version.json").write_text(json.dumps({
+            "version": 1, "commit": "a" * 40,
+            "deployedAt": "2026-12-28T00:00:00Z", "source": "archive"}))
+        deployed.chmod(0o644); deployed.write_text("drift\n")
+        self.run_hook("memory-pending-push-watch",
+                      MEMORY_REPO_DIR="~/workspace/muse-layered-memory-aaaaaaaaaaaa")
+        self.assertEqual(deployed.read_text(), "stale\n")
+
+    def test_self_heal_no_clone_mode_only(self):
+        scripts = self.home / "hooks/scripts"; scripts.mkdir(parents=True)
+        deployed = scripts / "memory-snapshot-daily.sh"
+        deployed.write_text("whatever\n"); deployed.chmod(0o660)
+        self.run_hook("memory-pending-push-watch")
+        self.assertEqual(deployed.read_text(), "whatever\n")
+        self.assertEqual(deployed.stat().st_mode & 0o777, 0o444)
+        self.assertEqual(self.events("wake"), [])
+
     def test_fingerprint_covers_docs_and_backups(self):
         # Fingerprint scope = collector inventory, not just
         # L0+memory: a docs change (real collector importable via

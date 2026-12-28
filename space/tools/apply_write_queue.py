@@ -1926,7 +1926,19 @@ class Applier:
         # Lock the audit to this home (explicit --home/--repo plus
         # pinned env) so residual MEMORY_TOOLS_HOME/MEMORY_REPO_DIR
         # in the caller's environment cannot redirect it.
+        # Archive deployments record repoDir in the deploy stamp.
         repo_dir = self.home / "workspace/muse-layered-memory"
+        try:
+            _stamp = json.loads((self.home / "workspace/memory-tools"
+                                 / "scheme-version.json").read_text(
+                                     encoding="utf8"))
+            _rd = _stamp.get("repoDir") if isinstance(_stamp, dict) else None
+            if isinstance(_rd, str) and _rd:
+                repo_dir = Path(_rd).expanduser()
+                if not repo_dir.is_absolute():
+                    repo_dir = self.home / repo_dir
+        except (ValueError, OSError):
+            pass
         env = dict(os.environ, HOME=str(self.home),
                    MEMORY_TOOLS_HOME=str(self.home),
                    MEMORY_REPO_DIR=str(repo_dir))

@@ -439,6 +439,10 @@ describe("planAuditMirrorRefresh: latest-row content, caps, notOlder", () => {
       }).action,
     ).toBe("skip-older");
   });
+  test("unparseable stored capturedAt heals on parseable collect", () => {
+    const badLatest = { ...latest, capturedAt: "zzzzzzzz" };
+    expect(planAuditMirrorRefresh(badLatest, collected).action).toBe("apply");
+  });
   test("hooks unchanged or empty: mirror only, snapshot untouched", () => {
     for (const hooks of [latest.hooks, []]) {
       const plan = planAuditMirrorRefresh(latest, { ...collected, hooks });
@@ -482,7 +486,7 @@ describe("planAuditMirrorRefresh: latest-row content, caps, notOlder", () => {
     expect(plan.action).toBe("apply");
     if (plan.action !== "apply") throw new Error("unreachable");
     expect(plan.merged?.auditOutput).toBe("old output");
-    for (const capturedAt of ["", "2026-12-28T02:00:00Z".padEnd(41, "x")]) {
+    for (const capturedAt of ["", "2026-12-28T02:00:00Z".padEnd(41, "x"), "not-a-date", "zzzzzzzz"]) {
       expect(
         planAuditMirrorRefresh(latest, { ...collected, capturedAt }).action,
       ).toBe("reject");

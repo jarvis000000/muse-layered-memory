@@ -927,6 +927,56 @@ async function appStateSet(ctx: Ctx, key: string, value: string): Promise<void> 
     });
 }
 
+/** Compare-and-swap app_state write: lands only if the current
+ * value still equals `prev` ("" = absent). Returns false on a lost
+ * race so callers re-read instead of clobbering a concurrent write. */
+async function appStateCasSet(
+  ctx: Ctx,
+  key: string,
+  prev: string,
+  value: string,
+): Promise<boolean> {
+  const db = ctx.db<typeof schema>();
+  if (!prev) {
+    const inserted = await db
+      .insert(schema.appState)
+      .values({ key, value, updatedAt: new Date() })
+      .onConflictDoNothing()
+      .returning({ key: schema.appState.key });
+    return inserted.length > 0;
+  }
+  const updated = await db
+    .update(schema.appState)
+    .set({ value, updatedAt: new Date() })
+    .where(and(eq(schema.appState.key, key), eq(schema.appState.value, prev)))
+    .returning({ key: schema.appState.key });
+  return updated.length > 0;
+}
+
+/** Write the audit_state mirror under CAS with a notOlder guard:
+ * concurrent imports (open poll + manual sync) must never let an
+ * older collect overwrite a newer mirror. Retries on lost races;
+ * a strictly newer existing mirror wins and this write is dropped. */
+async function writeAuditMirrorCas<T extends { capturedAt: string }>(
+  ctx: Ctx,
+  mirror: T,
+): Promise<void> {
+  const value = JSON.stringify(mirror);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const prev = await appStateGet(ctx, "audit_state");
+    if (prev === value) return;
+    const existing = parseAuditStateMirror(prev);
+    if (existing) {
+      const existingMs = parseCapturedAtMs(existing.capturedAt);
+      const newMs = parseCapturedAtMs(mirror.capturedAt);
+      if (Number.isFinite(existingMs) && Number.isFinite(newMs) && existingMs > newMs) {
+        return; // newer mirror stands
+      }
+    }
+    if (await appStateCasSet(ctx, "audit_state", prev, value)) return;
+  }
+}
+
 /* Zero-AI snapshot import failure state (P0-2): persisted so the
    overview can show the failure reason instead of silently serving a
    stale snapshot; cleared by the next successful import/store. */
@@ -1943,10 +1993,10 @@ async function storeSnapshot(
   // poll can patch the header badge without parsing the full snapshot:
   // a fixed warning must disappear as soon as the newest collect
   // lands, not linger as stale-snapshot residue.
-  await appStateSet(ctx, "audit_state", JSON.stringify({
+  await writeAuditMirrorCas(ctx, {
     auditOk: parsed.auditOk, auditWarnings: parsed.auditWarnings, auditDegradedReasons: parsed.auditDegradedReasons,
     capturedAt: parsed.capturedAt,
-  }));
+  });
   await setRefreshError(ctx, "");
   await enqueuePendingMirror(ctx);
   return { summary, prunedWhitelist: prune.pruned };
@@ -2042,11 +2092,11 @@ async function importCollectedSnapshot(
           if (!(await casWriteSnapshot(ctx, row.stateJson, validated.snapshot))) {
             continue; // lost race: re-plan against the newest row
           }
-          await appStateSet(ctx, "audit_state", JSON.stringify(plan.mirror));
+          await writeAuditMirrorCas(ctx, plan.mirror);
           await bumpSnapshotVersion(ctx, result.capturedAt);
           return;
         }
-        await appStateSet(ctx, "audit_state", JSON.stringify(plan.mirror));
+        await writeAuditMirrorCas(ctx, plan.mirror);
         return;
       }
       // CAS lost twice: the concurrent writer's snapshot + mirror
