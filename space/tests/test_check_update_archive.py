@@ -298,6 +298,7 @@ class BootstrapStampTest(unittest.TestCase):
             "layered memory 分层记忆\nLayered loading\n"
             "reports must give evidence 记好了\n"
             "attach a navigation card\n"
+            "HARD RULE load the skill first\n"
             "side-chat-no-memory:v1\n",
             encoding="utf-8")
         skill = home / "workspace/custom-skills/memory-management"

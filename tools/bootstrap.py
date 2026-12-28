@@ -141,6 +141,11 @@ def inventory(home, repo):
           "按 GUIDE §2.2 补证据流水+原生导航卡片条目"
           "（evidence_log.py append + memory.item 卡片，开关读 "
           "evidence-card.json）")
+    check("AGENTS.md 先加载 skill 硬规则 (load skill first)",
+          "load the skill first" in agents_lower
+          or "先加载" in agents_text,
+          "按 GUIDE §2.2 补硬规则（记忆工作动手前必须先加载 "
+          "memory-management skill，未加载不得动手）")
     check("AGENTS.md 旁聊不记忆规则 (side-chat-no-memory:v1)",
           "side-chat-no-memory:v1" in agents_text,
           "按 GUIDE §2.3 粘贴规则节（改前备份）")

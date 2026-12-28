@@ -29,7 +29,7 @@ Everything below is implemented and tested in this repo (Python + TypeScript con
 | Layered loading, no duplicate indexing | Index topics (material library, people/groups INDEX) route internally by tag/entry; detail files are never routed from `MEMORY.md` twice |
 | Optional extensions | People/group pages, material detail files, project workspaces — created only when actually needed, never empty layers |
 | Record/activate gate | Before writing or acting on memory, check for duplicates/conflicts; show conflicts to the user, merge only with permission |
-| Evidence rule | Every memory write/edit/delete report carries file path + line number + key sentence (deletions: re-check result) — "saved" alone is not completion |
+| Evidence rule | Main reply keeps only the conclusion; evidence (path + line + key sentence, deletions: re-check) is logged via evidence_log.py with one memory.item navigation card, never inlined (toggle off = one-line brief) — "saved" alone is not completion |
 | Per-chat evidence log | `evidence_log.py` appends to `~/memory/evidence-<chat>.md` (two-level titles, newest on top); the reply attaches ONE native navigation card (`memory.item`) — no iframe cards, no anchors. Toggle in the space About card; logs older than 7 days auto-cleaned |
 
 ### Guards (script-only, zero AI when clean)
@@ -192,7 +192,7 @@ This project acknowledges and thanks the [LINUX DO](https://linux.do/) community
 | 逐层加载、不重复索引 | 素材库、人物/群组 INDEX 等索引主题内部按标签/条目路由详情；详情永不从 MEMORY.md 重复索引 |
 | 可选扩展 | 人物/群组页、素材详情、项目工作区——有需求才建，不建空层 |
 | 记录/激活冲突门 | 写入或激活记忆前查重复/冲突；冲突先给用户看，经允许才合并 |
-| 证据规则 | 记忆写入/编辑/删除汇报必带文件完整路径+行号+关键原句（删除给复查结果），只说「记好了」不算完成 |
+| 证据规则 | 正文只留结论；证据（完整路径+行号+关键原句，删除给复查结果）经 evidence_log.py 记流水并附一张 memory.item 导航卡，禁止内联铺证据（开关关时一行简述），只说「记好了」不算完成 |
 | 本对话证据流水 | `evidence_log.py` 写 `~/memory/evidence-<对话>.md`（两层标题、最新置顶），汇报附一张原生导航卡片直达；不用 iframe 卡片、不用锚点。空间「关于」可开关，超 7 天自动清理 |
 
 #### 守卫（纯脚本，干净时零 AI）

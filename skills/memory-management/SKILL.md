@@ -69,9 +69,14 @@ degraded is never reported as clean.
 
 ## Evidence rule (汇报必须给证据)
 
-After any memory write/edit/delete, the report must list each changed
-file's full path and line number and quote the key sentence written;
-for deletions, show the re-check result proving no residue. Saying
+HARD RULE: before ANY memory work (write/edit/delete/organize/audit/
+evidence report), load this skill first and follow its scheme; without
+loading it, do not start. AGENTS summaries never substitute for it.
+
+After any memory write/edit/delete: main reply keeps only the conclusion;
+evidence (each changed file's full path, line number, key sentence;
+deletions: re-check result) goes via evidence_log.py + one memory.item
+navigation card, never inlined in the reply (toggle off = one-line brief). Saying
 "记好了" alone is not completion. Canonical text: memory-architecture.md
 写入流程第 4 步.
 Presentation (navigation-card scheme, scripted): keep the main reply

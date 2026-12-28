@@ -47,7 +47,8 @@ class AgentsTemplateAlignmentTest(unittest.TestCase):
     def test_guide_template_has_all_three(self):
         template = GUIDE_ZH.split("### 2.2")[1].split("### 2.3")[0]
         for marker in ["Layered loading, no duplicate indexing",
-                       "must give evidence",
+                       "never inline the evidence list",
+                       "HARD RULE — load the skill first",
                        "navigation card",
                        "evidence_log.py append",
                        "evidence-card.json"]:
