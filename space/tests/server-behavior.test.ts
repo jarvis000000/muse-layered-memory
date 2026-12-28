@@ -154,23 +154,27 @@ describe("getRuns audit_state: corrupt mirror backfills stored snapshot", () => 
   const snap = {
     auditOk: false,
     auditWarnings: ["drift x"],
+    auditDegradedReasons: [],
     capturedAt: "2026-12-28T00:00:00Z",
   };
   test("valid mirror wins, no backfill", () => {
     const raw = JSON.stringify({
       auditOk: true,
       auditWarnings: [],
+      auditDegradedReasons: [],
       capturedAt: "2026-12-28T01:00:00Z",
     });
     expect(parseAuditStateMirror(raw)).toEqual({
       auditOk: true,
       auditWarnings: [],
+      auditDegradedReasons: [],
       capturedAt: "2026-12-28T01:00:00Z",
     });
     expect(resolveAuditState(raw, snap)).toEqual({
       state: {
         auditOk: true,
         auditWarnings: [],
+        auditDegradedReasons: [],
         capturedAt: "2026-12-28T01:00:00Z",
       },
       backfill: false,
@@ -191,6 +195,8 @@ describe("getRuns audit_state: corrupt mirror backfills stored snapshot", () => 
       JSON.stringify({ auditOk: "yes", auditWarnings: [], capturedAt: "x" }),
       JSON.stringify({ auditOk: true, auditWarnings: [1], capturedAt: "x" }),
       JSON.stringify(["not", "an", "object"]),
+      "{}",
+      JSON.stringify({ foo: 1 }),
     ]) {
       expect(resolveAuditState(raw, snap)).toEqual({
         state: snap,
@@ -200,7 +206,7 @@ describe("getRuns audit_state: corrupt mirror backfills stored snapshot", () => 
   });
   test("no mirror and no snapshot: empty state, nothing to backfill", () => {
     expect(resolveAuditState("{corrupt", null)).toEqual({
-      state: { auditOk: null, auditWarnings: [], capturedAt: "" },
+      state: { auditOk: null, auditWarnings: [], auditDegradedReasons: [], capturedAt: "" },
       backfill: false,
     });
   });

@@ -753,7 +753,9 @@ export function patchOverviewFromRunsPoll(
     JSON.stringify(cached.runs) === JSON.stringify(polled.runs) &&
     JSON.stringify(cached.writeQueue) === JSON.stringify(polled.writeQueue) &&
     cached.auditOk === polled.auditOk &&
-    JSON.stringify(cached.auditWarnings) === JSON.stringify(polled.auditWarnings)
+    JSON.stringify(cached.auditWarnings) === JSON.stringify(polled.auditWarnings) &&
+    JSON.stringify(cached.auditDegradedReasons ?? []) ===
+      JSON.stringify(polled.auditDegradedReasons ?? [])
   ) {
     return cached;
   }
@@ -763,6 +765,7 @@ export function patchOverviewFromRunsPoll(
     writeQueue: polled.writeQueue,
     auditOk: polled.auditOk,
     auditWarnings: polled.auditWarnings,
+    auditDegradedReasons: polled.auditDegradedReasons ?? [],
     snapshotAt: polled.snapshotAt || cached.snapshotAt,
   };
 }
@@ -2031,12 +2034,14 @@ export function auditDialogStaysOpen(open: boolean, warningCount: number): boole
    徽标打开，逐条列出告警详情，关闭按钮/点遮罩关闭。 */
 export function AuditWarningsDialog({
   warnings,
+  degradedReasons = [],
   snapshotAt,
   refreshing,
   onRefresh,
   onClose,
 }: {
   warnings: string[];
+  degradedReasons?: string[];
   snapshotAt: string;
   refreshing: boolean;
   onRefresh: () => void;
@@ -2044,7 +2049,7 @@ export function AuditWarningsDialog({
 }) {
   // Warnings cleared while open: render nothing (the parent also
   // resets its open state), never a 0条 empty dialog.
-  if (warnings.length === 0) return null;
+  if (warnings.length === 0 && degradedReasons.length === 0) return null;
   return createPortal(
     <div
       className="fixed inset-0 flex items-end justify-center bg-black/45 sm:items-center sm:p-4"
@@ -2059,11 +2064,19 @@ export function AuditWarningsDialog({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between px-4 pt-4">
-          <p className="text-base font-medium md:text-sm">审计告警（{warnings.length} 条）</p>
+          <p className="text-base font-medium md:text-sm">{warnings.length > 0 ? `审计告警（${warnings.length} 条）` : "审计验证不完整（降级）"}</p>
           <button type="button" onClick={onClose} aria-label="关闭审计告警" className="rounded px-2 py-1 text-sm text-[var(--dim)]" style={{ minHeight: 0 }}>关闭</button>
         </div>
         <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-4 py-3">
           <ul className="flex flex-col gap-2">
+            {warnings.length === 0 && (
+              <li className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm break-words">
+                告警 0 条，但验证不完整（例如无仓库克隆，未做部署哈希比对），不算审计通过。部署克隆或按指南处理后重新审计。
+              </li>
+            )}
+            {degradedReasons.map((w, i) => (
+              <li key={`d-${i}-${w}`} className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm break-words">{w}</li>
+            ))}
             {warnings.map((w, i) => (
               <li key={`${i}-${w}`} className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm break-words text-[var(--accent)]">{w}</li>
             ))}
@@ -2140,16 +2153,20 @@ function OverviewPanel({
   // it and reset the open state, so no 0条 empty dialog lingers and
   // a later new warning does not spontaneously reopen it.
   useEffect(() => {
-    if (!auditDialogStaysOpen(auditOpen, data.auditWarnings.length)) {
+    if (!auditDialogStaysOpen(auditOpen, data.auditWarnings.length + (data.auditDegradedReasons?.length ?? 0))) {
       setAuditOpen(false);
     }
-  }, [auditOpen, data.auditWarnings.length]);
+  }, [auditOpen, data.auditWarnings.length, data.auditDegradedReasons?.length]);
   const auditText =
     data.auditOk === true
       ? "审计通过"
-      : data.auditOk === false
+      : data.auditWarnings.length > 0
         ? `审计告警 ${data.auditWarnings.length} 条`
-        : "审计未知";
+        : (data.auditDegradedReasons?.length ?? 0) > 0
+          ? "审计验证不完整"
+          : data.auditOk === false
+            ? "审计未通过"
+            : "审计未知";
   const wakeBtns: Array<{ kind: WakeKind; short: string; full: string }> = [
     { kind: "organize", short: "整理记忆", full: "整理记忆" },
     { kind: "modify", short: "修改记忆", full: "修改记忆" },
@@ -2176,11 +2193,11 @@ function OverviewPanel({
           mobileNote="none"
           bare
         >
-          {data.auditWarnings.length > 0 ? (
+          {data.auditWarnings.length > 0 || (data.auditDegradedReasons?.length ?? 0) > 0 ? (
             <button
               type="button"
               onClick={() => setAuditOpen(true)}
-              aria-label={`查看审计告警详情，共 ${data.auditWarnings.length} 条`}
+              aria-label={data.auditWarnings.length > 0 ? `查看审计告警详情，共 ${data.auditWarnings.length} 条` : "查看审计验证不完整详情"}
               className={`${CHIP} underline decoration-dotted underline-offset-2`}
               style={{ color: "var(--accent)", background: "var(--surface-alt)", minHeight: 0 }}
             >
@@ -2337,9 +2354,10 @@ function OverviewPanel({
           onConfirm={() => sync.mutate("force-confirm")}
         />
       )}
-      {auditDialogStaysOpen(auditOpen, data.auditWarnings.length) && (
+      {auditDialogStaysOpen(auditOpen, data.auditWarnings.length + (data.auditDegradedReasons?.length ?? 0)) && (
         <AuditWarningsDialog
           warnings={data.auditWarnings}
+          degradedReasons={data.auditDegradedReasons ?? []}
           snapshotAt={data.snapshotAt}
           refreshing={sync.isPending}
           onRefresh={() => sync.mutate("audit-dialog")}

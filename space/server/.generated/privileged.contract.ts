@@ -42,6 +42,7 @@ export const Contracts = definePrivilegedContracts({
       auditOk: z.boolean().nullable(),
       auditOutput: z.string(),
       auditWarnings: z.array(z.string()),
+      auditDegradedReasons: z.array(z.string()),
       hooks: z.array(z.object({
         id: z.string(),
         kind: z.enum(["daily", "push"]),
@@ -197,6 +198,7 @@ export const Contracts = definePrivilegedContracts({
       auditOk: z.boolean().nullable(),
       auditOutput: z.string(),
       auditWarnings: z.array(z.string()),
+      auditDegradedReasons: z.array(z.string()),
       hooks: z.array(z.object({
         id: z.string(),
         kind: z.enum(["daily", "push"]),

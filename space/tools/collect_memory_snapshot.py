@@ -1257,17 +1257,17 @@ def collect_backups(managed_paths, content_budget=None, scope=None):
 def run_audit():
     script = os.path.join(HOME, "workspace/memory-tools/memory_audit.py")
     if not os.path.isfile(script):
-        return None, "审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）", []
+        return None, "审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）", [], []
     try:
         with open(script, encoding="utf8", errors="replace") as f:
             script_text = f.read()
     except OSError as e:
-        return None, f"审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）：{e}", []
+        return None, f"审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）：{e}", [], []
     if not script_text.strip():
         # An empty/whitespace-only audit script exits 0 silently;
         # that must never read as auditOk=true.
         msg = "错误：审计脚本为空（~/workspace/memory-tools/memory_audit.py），未运行审计"
-        return False, msg, [msg]
+        return False, msg, [msg], []
     # Lock the audit to this collector's HOME: pass --home/--repo
     # explicitly and pin HOME/MEMORY_TOOLS_HOME/MEMORY_REPO_DIR in
     # the child env, so residual env vars from the caller's shell
@@ -1282,39 +1282,40 @@ def run_audit():
             capture_output=True, text=True, timeout=30, env=env,
         )
     except Exception as e:  # noqa: BLE001
-        return None, f"审计脚本运行失败：{e}", []
+        return None, f"审计脚本运行失败：{e}", [], []
     output = (proc.stdout + proc.stderr).strip()
     warnings = [l.strip()[2:] for l in output.split("\n") if l.strip().startswith("- ")]
     # Degraded (exit 2, or a legacy audit that still exits 0 with a
     # WARNING downgrade): verification was incomplete — e.g. no repo
     # clone, so deployed-vs-repo hashes were never compared. That
-    # is not a health pass: auditOk=false and the downgrade reason
-    # rides in auditWarnings so the space shows it instead of
-    # "审计干净". The WARNING/DEGRADED lines are stable text (no
+    # is not a health pass, but it is also not a warning: auditOk=false,
+    # auditWarnings stays empty (告警 0) and the downgrade reasons ride
+    # separately in auditDegradedReasons so the UI shows 验证不完整,
+    # never 审计告警 N 条. The WARNING/DEGRADED lines are stable text (no
     # dates/counts), so they can also feed the fingerprint.
     degraded = [l.strip() for l in output.split("\n")
                 if l.strip().startswith(("WARNING:", "DEGRADED:"))]
     if proc.returncode == 0 and warnings:
-        return False, output, warnings + degraded + [
-            "错误：审计 exit 0 但输出含告警行，结论不一致，未报通过"]
+        return False, output, warnings + [
+            "错误：审计 exit 0 但输出含告警行，结论不一致，未报通过"], degraded
     if proc.returncode == 2 and degraded and not warnings:
-        return False, output, degraded
+        return False, output, [], degraded
     if proc.returncode == 0 and degraded:
         # Legacy deployed audit (pre-degraded exit code): same
         # verdict, never auditOk=true on a skipped hash check.
-        return False, output, degraded
+        return False, output, [], degraded
     if proc.returncode == 0 and "\nOK:" not in "\n" + output:
         # Exit 0 with no recognizable audit conclusion (empty or
         # truncated script, wrong file deployed): not a pass.
         tail = output.split("\n")[-1][:300] if output else "无输出"
         return False, output, warnings + [
-            f"错误：审计 exit 0 但无 OK 结论（{tail}），未报通过"]
+            f"错误：审计 exit 0 但无 OK 结论（{tail}），未报通过"], degraded
     if proc.returncode not in (0, 1) or (proc.returncode == 1 and not warnings):
         tail = output.split("\n")[-1][:300] if output else f"exit {proc.returncode}"
-        return False, output, warnings + degraded + [f"错误：审计执行失败（exit {proc.returncode}）：{tail}"]
+        return False, output, warnings + [f"错误：审计执行失败（exit {proc.returncode}）：{tail}"], degraded
     # Exit 1 with warnings (degraded notes appended when the hash
     # check was also skipped), or exit 0 verified clean.
-    return proc.returncode == 0, output, warnings + degraded
+    return proc.returncode == 0, output, warnings, degraded
 
 
 def classify(hook_id, row):
@@ -1564,7 +1565,7 @@ def collect_hook(defn):
 
 
 def snapshot_fingerprint(files, backups, audit_ok=None,
-                         audit_warnings=None):
+                         audit_warnings=None, audit_degraded=None):
     """Content fingerprint of a collected snapshot: sha256 over the
     sorted (path, contentHash, sizeBytes) file set plus backup
     (name, sizeBytes) plus the audit status. Deliberately NOT
@@ -1600,6 +1601,9 @@ def snapshot_fingerprint(files, backups, audit_ok=None,
     for warning in sorted(audit_warnings or []):
         h.update("audit-warning\0{}\n".format(
             re.sub(r"\d+", "#", str(warning))).encode())
+    for reason in sorted(audit_degraded or []):
+        h.update("audit-degraded\0{}\n".format(
+            re.sub(r"\d+", "#", str(reason))).encode())
     return h.hexdigest()
 
 
@@ -1630,9 +1634,9 @@ def main(argv=None):
     # Audit runs before the fingerprint in every mode: the audit
     # status is part of the fingerprint (see snapshot_fingerprint),
     # so --fingerprint must agree with a full collect.
-    audit_ok, audit_output, audit_warnings = run_audit()
+    audit_ok, audit_output, audit_warnings, audit_degraded = run_audit()
     fingerprint = snapshot_fingerprint(files, backups, audit_ok,
-                                       audit_warnings)
+                                       audit_warnings, audit_degraded)
     if args.fingerprint:
         print(fingerprint)
         return 0
@@ -1646,6 +1650,7 @@ def main(argv=None):
         "auditOk": audit_ok,
         "auditOutput": audit_output,
         "auditWarnings": audit_warnings,
+        "auditDegradedReasons": audit_degraded,
         "hooks": [collect_hook(h) for h in HOOKS],
         "backups": backups,
         "fingerprint": fingerprint,

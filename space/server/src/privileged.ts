@@ -80,6 +80,7 @@ export const Contracts = definePrivilegedContracts({
       auditOk: z.boolean().nullable(),
       auditOutput: z.string(),
       auditWarnings: z.array(z.string()),
+      auditDegradedReasons: z.array(z.string()),
       hooks: z.array(z.object({
         id: z.string(),
         kind: z.enum(["daily", "push"]),
@@ -235,6 +236,7 @@ export const Contracts = definePrivilegedContracts({
       auditOk: z.boolean().nullable(),
       auditOutput: z.string(),
       auditWarnings: z.array(z.string()),
+      auditDegradedReasons: z.array(z.string()),
       hooks: z.array(z.object({
         id: z.string(),
         kind: z.enum(["daily", "push"]),
@@ -556,11 +558,11 @@ function parseRouting(memoryText: string) {
   return { routes, groupOrder };
 }
 
-async function runAudit(home: string): Promise<{ ok: boolean | null; output: string; warnings: string[] }> {
+async function runAudit(home: string): Promise<{ ok: boolean | null; output: string; warnings: string[]; degradedReasons: string[] }> {
   const scriptRel = "workspace/memory-tools/memory_audit.py";
   const realRel = await realpathWithin(home, join(home, scriptRel));
   if (!realRel || (realRel !== scriptRel && !isInventoried(realRel))) {
-    return { ok: null, output: "审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）", warnings: [] };
+    return { ok: null, output: "审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）", warnings: [], degradedReasons: [] };
   }
   return new Promise((resolve) => {
     execFile(
@@ -570,11 +572,11 @@ async function runAudit(home: string): Promise<{ ok: boolean | null; output: str
       (err, stdout, stderr) => {
         const output = `${stdout ?? ""}${stderr ?? ""}`.trim();
         if (!output && err) {
-          resolve({ ok: null, output: `审计脚本运行失败：${err.message}`, warnings: [] });
+          resolve({ ok: null, output: `审计脚本运行失败：${err.message}`, warnings: [], degradedReasons: [] });
           return;
         }
         if (/can't open file|No such file/.test(output)) {
-          resolve({ ok: null, output: "审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）", warnings: [] });
+          resolve({ ok: null, output: "审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）", warnings: [], degradedReasons: [] });
           return;
         }
         const warnings = output
@@ -582,7 +584,9 @@ async function runAudit(home: string): Promise<{ ok: boolean | null; output: str
           .map((l) => l.trim())
           .filter((l) => l.startsWith("- "))
           .map((l) => l.slice(2));
-        resolve({ ok: !err, output, warnings });
+        const degradedReasons = output.split("\n").map((l) => l.trim())
+          .filter((l) => l.startsWith("WARNING:") || l.startsWith("DEGRADED:"));
+        resolve({ ok: !err, output, warnings, degradedReasons });
       },
     );
   });
@@ -1313,6 +1317,33 @@ function parseCapturedAtMs(value: string): number {
   );
 }
 
+function parseCollectedHooks(raw: unknown) {
+  const str = (v: unknown) => (typeof v === "string" ? v : "");
+  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+      const hooksIn = Array.isArray(raw) ? raw : [];
+      return hooksIn.flatMap((h) => {
+        if (!h || typeof h !== "object") return [];
+        const r = h as Record<string, unknown>;
+        const recordsIn = Array.isArray(r.records) ? r.records : [];
+        return [{
+          id: str(r.id),
+          kind: (r.kind === "push" ? "push" : "daily") as "daily" | "push",
+          name: str(r.name),
+          enabled: typeof r.enabled === "boolean" ? r.enabled : null,
+          pollIntervalSecs: num(r.pollIntervalSecs) || 3600,
+          triggerDesc: str(r.triggerDesc), scriptPath: str(r.scriptPath),
+          extraPaths: Array.isArray(r.extraPaths) ? r.extraPaths.map(str) : [],
+          lastPollAt: str(r.lastPollAt), lastFormalAt: str(r.lastFormalAt),
+          lastFormalResult: str(r.lastFormalResult), nextFormalAt: str(r.nextFormalAt),
+          records: recordsIn.flatMap((rec) => {
+            if (!rec || typeof rec !== "object") return [];
+            const q = rec as Record<string, unknown>;
+            return [{ at: str(q.at), label: str(q.label), result: str(q.result), dryRun: q.dryRun === true }];
+          }),
+        }];
+      });
+}
+
 export const handlers = definePrivilegedHandlers(Contracts, {
   readMemoryState: async ({ scopeEntries }) => {
     const home = await resolveHome();
@@ -1328,6 +1359,7 @@ export const handlers = definePrivilegedHandlers(Contracts, {
         auditOk: audit.ok,
         auditOutput: audit.output,
         auditWarnings: audit.warnings,
+        auditDegradedReasons: audit.degradedReasons,
         hooks,
         backups,
         backupDir: BACKUP_DIR_DISPLAY,
@@ -1348,6 +1380,7 @@ export const handlers = definePrivilegedHandlers(Contracts, {
         auditOk: null,
         auditOutput: "",
         auditWarnings: [],
+        auditDegradedReasons: [],
         hooks: [],
         backups: [],
         backupDir: BACKUP_DIR_DISPLAY,
@@ -1497,7 +1530,7 @@ export const handlers = definePrivilegedHandlers(Contracts, {
       ok: false, unchanged: false, capturedAt: "", fingerprint: "",
       groupOrder: [] as string[],
       memoryChars: 0, topicCount: 0, dailyCount: 0, peopleCount: 0,
-      auditOk: null as boolean | null, auditOutput: "", auditWarnings: [] as string[],
+      auditOk: null as boolean | null, auditOutput: "", auditWarnings: [] as string[], auditDegradedReasons: [] as string[],
       hooks: [] as Array<{
         id: string; kind: "daily" | "push"; name: string;
         enabled: boolean | null; pollIntervalSecs: number; triggerDesc: string;
@@ -1590,6 +1623,10 @@ export const handlers = definePrivilegedHandlers(Contracts, {
         auditWarnings: Array.isArray(data.auditWarnings)
           ? data.auditWarnings.filter((w): w is string => typeof w === "string")
           : [],
+        auditDegradedReasons: Array.isArray(data.auditDegradedReasons)
+          ? data.auditDegradedReasons.filter((w): w is string => typeof w === "string")
+          : [],
+        hooks: parseCollectedHooks(data.hooks),
       };
     }
     const known = new Map(knownHashes.map((k) => [k.path, k.hash]));
@@ -1660,28 +1697,7 @@ export const handlers = definePrivilegedHandlers(Contracts, {
     if (responseChars > 8_000_000) {
       return { ...empty, error: `脚本采集的快照变化内容过大（约 ${(responseChars / 1024 / 1024).toFixed(1)} MB），已拒绝导入。` };
     }
-    const hooksIn = Array.isArray(data.hooks) ? data.hooks : [];
-    const hooks = hooksIn.flatMap((h) => {
-      if (!h || typeof h !== "object") return [];
-      const r = h as Record<string, unknown>;
-      const recordsIn = Array.isArray(r.records) ? r.records : [];
-      return [{
-        id: str(r.id),
-        kind: (r.kind === "push" ? "push" : "daily") as "daily" | "push",
-        name: str(r.name),
-        enabled: typeof r.enabled === "boolean" ? r.enabled : null,
-        pollIntervalSecs: num(r.pollIntervalSecs) || 3600,
-        triggerDesc: str(r.triggerDesc), scriptPath: str(r.scriptPath),
-        extraPaths: Array.isArray(r.extraPaths) ? r.extraPaths.map(str) : [],
-        lastPollAt: str(r.lastPollAt), lastFormalAt: str(r.lastFormalAt),
-        lastFormalResult: str(r.lastFormalResult), nextFormalAt: str(r.nextFormalAt),
-        records: recordsIn.flatMap((rec) => {
-          if (!rec || typeof rec !== "object") return [];
-          const q = rec as Record<string, unknown>;
-          return [{ at: str(q.at), label: str(q.label), result: str(q.result), dryRun: q.dryRun === true }];
-        }),
-      }];
-    });
+    const hooks = parseCollectedHooks(data.hooks);
     return {
       ok: true, unchanged: false, capturedAt, fingerprint,
       groupOrder: Array.isArray(data.groupOrder) ? data.groupOrder.map(str) : [],
@@ -1690,6 +1706,7 @@ export const handlers = definePrivilegedHandlers(Contracts, {
       auditOk: typeof data.auditOk === "boolean" ? data.auditOk : null,
       auditOutput: str(data.auditOutput),
       auditWarnings: Array.isArray(data.auditWarnings) ? data.auditWarnings.map(str) : [],
+      auditDegradedReasons: Array.isArray(data.auditDegradedReasons) ? data.auditDegradedReasons.map(str) : [],
       hooks, files, backups,
       backupDir: str(data.backupDir) || BACKUP_DIR_DISPLAY,
       droppedEntries,

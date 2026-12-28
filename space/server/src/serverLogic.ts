@@ -158,6 +158,7 @@ export function pickWriteQueueLastError(
 export interface AuditStateMirror {
   auditOk: boolean | null;
   auditWarnings: string[];
+  auditDegradedReasons: string[];
   capturedAt: string;
 }
 
@@ -181,6 +182,18 @@ export function parseAuditStateMirror(
     return null;
   }
   const p = parsed as Record<string, unknown>;
+  // {} / {"foo":1} carry none of the mirror fields: corrupt, not a
+  // legitimate empty state — backfill from the snapshot instead of
+  // blanking the badge to 审计未知.
+  if (!("auditOk" in p) && !("auditWarnings" in p) &&
+      !("auditDegradedReasons" in p) && !("capturedAt" in p)) {
+    return null;
+  }
+  if (p.auditDegradedReasons !== undefined &&
+      (!Array.isArray(p.auditDegradedReasons) ||
+        !p.auditDegradedReasons.every((w) => typeof w === "string"))) {
+    return null;
+  }
   if (
     p.auditOk !== undefined &&
     p.auditOk !== null &&
@@ -203,6 +216,9 @@ export function parseAuditStateMirror(
     auditWarnings: Array.isArray(p.auditWarnings)
       ? (p.auditWarnings as string[])
       : [],
+    auditDegradedReasons: Array.isArray(p.auditDegradedReasons)
+      ? (p.auditDegradedReasons as string[])
+      : [],
     capturedAt: typeof p.capturedAt === "string" ? p.capturedAt : "",
   };
 }
@@ -220,7 +236,7 @@ export function resolveAuditState(
   if (mirrored) return { state: mirrored, backfill: false };
   if (snapshot) return { state: snapshot, backfill: true };
   return {
-    state: { auditOk: null, auditWarnings: [], capturedAt: "" },
+    state: { auditOk: null, auditWarnings: [], auditDegradedReasons: [], capturedAt: "" },
     backfill: false,
   };
 }

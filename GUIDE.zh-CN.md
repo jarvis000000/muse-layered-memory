@@ -208,7 +208,7 @@ Full design: `~/memory/topics/memory-architecture.md` — open it before changin
 
 ## 3. 定时任务与脚本（原文）
 
-共 5 个钩子，全部纯脚本、干净时静默零 AI、有异常才唤醒 Muse，时刻全部 Asia/Shanghai：旁聊清理（每小时轮询、00:30 后正式扫）、架构审计（每小时轮询、01:10 后正式扫）、待推送检查（每分钟只读镜像）、快照采集与每日维护（每小时正式采集、维护 02:20 后每日一次）、仓库更新检查（每小时轮询、每天首次轮询正式查，§3.4）。钩子脚本以仓库 `space/hooks/*.sh` 为唯一原文，部署时整文件复制到 `~/hooks/scripts/` 并 `chmod 444` 只读（平台以 bash 运行、不需执行位；444 是防旧快照批量回写的硬封堵），再注册启用，不要从本指南的节选/旧版片段拼脚本；本节只写契约与要点，脚本与本文冲突时以仓库脚本为准并同批修本文。钩子运行时由平台注入 `$HATCH_HOOK_RUNTIME`，脚本必须以 `silent "原因" '{json}'` 或 `wake "原因" '{json}'` 结尾；状态存 `$HATCH_HOOK_STATE_DIR`；`HATCH_HOOK_DRY_RUN=1` 为手动测试（dry-run 只验证、不写状态/不唤醒的口径以各脚本为准）。依赖缺失（date/jq/python3，更新检查另加 git）不静默：记录并唤醒报告缺哪个工具。
+共 5 个钩子，全部纯脚本、干净时静默零 AI、有异常才唤醒 Muse，时刻全部 Asia/Shanghai：旁聊清理（每小时轮询、00:30 后正式扫）、架构审计（每小时轮询、01:10 后正式扫）、待推送检查（每分钟只读镜像）、快照采集与每日维护（每小时正式采集、维护 02:20 后每日一次）、仓库更新检查（每小时轮询、每天首次轮询正式查，§3.4）。钩子脚本以仓库 `space/hooks/*.sh` 为唯一原文，部署时整文件复制到 `~/hooks/scripts/` 并 `chmod 444` 只读（平台以 bash 运行、不需执行位；444 是防旧快照批量回写的硬封堵），再注册启用，不要从本指南的节选/旧版片段拼脚本；本节只写契约与要点，脚本与本文冲突时以仓库脚本为准并同批修本文。钩子运行时由平台注入 `$HATCH_HOOK_RUNTIME`，脚本必须以 `silent "原因" '{json}'` 或 `wake "原因" '{json}'` 结尾；状态存 `$HATCH_HOOK_STATE_DIR`；`HATCH_HOOK_DRY_RUN=1` 为手动测试（dry-run 只验证、不写状态/不唤醒的口径以各脚本为准）。依赖缺失（date/jq/python3；更新检查无 git 时回退 GitHub API，git 不是钩子依赖）不静默：记录并唤醒报告缺哪个工具。
 
 ### 3.1 审计程序 ~/workspace/memory-tools/memory_audit.py
 

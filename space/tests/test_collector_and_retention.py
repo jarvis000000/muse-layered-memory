@@ -302,9 +302,22 @@ class CollectorTest(unittest.TestCase):
         for content in ("", "  \n# only a comment\n",
                         "import sys; sys.exit(0)\n"):
             script.write_text(content)
-            ok, _output, warnings = collector.run_audit()
+            ok, _output, warnings, _degraded = collector.run_audit()
             self.assertIs(ok, False, content)
             self.assertTrue(warnings, content)
+
+    def test_run_audit_degraded_is_not_a_warning(self):
+        tools = self.home / "workspace/memory-tools"
+        tools.mkdir(parents=True, exist_ok=True)
+        (tools / "memory_audit.py").write_text(
+            "import sys\n"
+            "print('WARNING: no clone')\n"
+            "print('DEGRADED: hashes skipped')\n"
+            "sys.exit(2)\n")
+        ok, _output, warnings, degraded = collector.run_audit()
+        self.assertIs(ok, False)
+        self.assertEqual(warnings, [])
+        self.assertEqual(len(degraded), 2)
 
     def test_run_audit_locks_home_against_residual_env(self):
         tools = self.home / "workspace/memory-tools"
@@ -330,7 +343,7 @@ class CollectorTest(unittest.TestCase):
             "MEMORY_REPO_DIR": "/nonexistent/residual-repo",
         })
         try:
-            ok, output, _warnings = collector.run_audit()
+            ok, output, _warnings, _degraded = collector.run_audit()
         finally:
             for key, value in saved.items():
                 if value is None:

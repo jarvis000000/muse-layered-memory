@@ -306,6 +306,7 @@ const overviewResponse = z.object({
   auditOk: z.boolean().nullable(),
   auditOutput: z.string(),
   auditWarnings: z.array(z.string()),
+  auditDegradedReasons: z.array(z.string()),
   hooks: z.array(hookOut),
   backups: z.array(backupOut),
   backupDir: z.string(),
@@ -340,6 +341,7 @@ const EMPTY_OVERVIEW: z.infer<typeof overviewResponse> = {
   auditOk: null,
   auditOutput: "",
   auditWarnings: [],
+  auditDegradedReasons: [],
   hooks: [],
   backups: [],
   backupDir: BACKUP_DIR,
@@ -452,6 +454,7 @@ function makeSnapshotSchema() {
   auditOk: z.boolean().nullable(),
   auditOutput: z.string().max(20_000),
   auditWarnings: z.array(z.string().max(500)).max(100),
+  auditDegradedReasons: z.array(z.string().max(500)).max(20).default([]),
   hooks: z.array(hookOut.omit({ desiredEnabled: true })).max(10),
   // Older snapshots predate backup management; default keeps them valid
   // until the next sync pushes the real backup list.
@@ -1909,7 +1912,7 @@ async function storeSnapshot(
     throw new Error("快照写入冲突：并发写入后重试仍未成功，请重新同步。");
   }
   const prune = await pruneStaleWhitelist(ctx, parsed);
-  const summary = `MEMORY.md ${parsed.memoryChars} 字 · 盘点文件 ${parsed.files.length} 个 · 分类 ${parsed.groupOrder.length} 类 · 主题 ${parsed.topicCount} · 每日流水 ${parsed.dailyCount} · 人物 ${parsed.peopleCount} · 记忆备份 ${parsed.backups.length} 个 · 审计${parsed.auditOk === true ? "干净告警 0" : parsed.auditOk === false ? `告警 ${parsed.auditWarnings.length}` : "未知"} · ${parsed.hooks.map((h) => `${h.name}上次正式扫描 ${h.lastFormalAt || "无"}`).join("；")}${prune.pruned > 0 ? ` · 已清理失效白名单 ${prune.pruned} 条（白名单同步已入写队列，离开空间时统一落盘）` : ""} · 快照采集于 ${fmtCapturedAt(parsed.capturedAt)}（Asia/Shanghai）`;
+  const summary = `MEMORY.md ${parsed.memoryChars} 字 · 盘点文件 ${parsed.files.length} 个 · 分类 ${parsed.groupOrder.length} 类 · 主题 ${parsed.topicCount} · 每日流水 ${parsed.dailyCount} · 人物 ${parsed.peopleCount} · 记忆备份 ${parsed.backups.length} 个 · 审计${parsed.auditOk === true ? "干净告警 0" : parsed.auditWarnings.length > 0 ? `告警 ${parsed.auditWarnings.length}` : parsed.auditDegradedReasons.length > 0 ? "验证不完整（降级），告警 0" : parsed.auditOk === false ? "未通过，告警 0" : "未知"} · ${parsed.hooks.map((h) => `${h.name}上次正式扫描 ${h.lastFormalAt || "无"}`).join("；")}${prune.pruned > 0 ? ` · 已清理失效白名单 ${prune.pruned} 条（白名单同步已入写队列，离开空间时统一落盘）` : ""} · 快照采集于 ${fmtCapturedAt(parsed.capturedAt)}（Asia/Shanghai）`;
   await db
     .insert(schema.meta)
     .values({ id: 1, snapshot: summary, refreshedAt: parsed.capturedAt })
@@ -1920,7 +1923,7 @@ async function storeSnapshot(
   // a fixed warning must disappear as soon as the newest collect
   // lands, not linger as stale-snapshot residue.
   await appStateSet(ctx, "audit_state", JSON.stringify({
-    auditOk: parsed.auditOk, auditWarnings: parsed.auditWarnings,
+    auditOk: parsed.auditOk, auditWarnings: parsed.auditWarnings, auditDegradedReasons: parsed.auditDegradedReasons,
     capturedAt: parsed.capturedAt,
   }));
   await setRefreshError(ctx, "");
@@ -1996,9 +1999,26 @@ async function importCollectedSnapshot(
           : result.capturedAt >= stored.capturedAt;
       if (!notOlder) return;
       await appStateSet(ctx, "audit_state", JSON.stringify({
-        auditOk: result.auditOk, auditWarnings: result.auditWarnings,
+        auditOk: result.auditOk, auditWarnings: result.auditWarnings, auditDegradedReasons: result.auditDegradedReasons,
         capturedAt: result.capturedAt,
       }));
+      // Hook records ride along too: logs are excluded from the
+      // fingerprint, so a fingerprint-equal short-circuit must still
+      // refresh stored hooks or 上次正式扫描 freezes at the old value.
+      if (result.hooks.length > 0 &&
+          JSON.stringify(result.hooks) !== JSON.stringify(stored.hooks)) {
+        const row = await loadSnapshotRow(ctx);
+        if (row) {
+          const merged = { ...stored, hooks: result.hooks,
+            auditOk: result.auditOk, auditWarnings: result.auditWarnings,
+            auditDegradedReasons: result.auditDegradedReasons,
+            auditOutput: result.auditOutput || stored.auditOutput,
+            capturedAt: result.capturedAt };
+          if (await casWriteSnapshot(ctx, row.stateJson, merged)) {
+            await bumpSnapshotVersion(ctx, result.capturedAt);
+          }
+        }
+      }
     };
     if (fingerprintUpToDate(result.fingerprint, stored?.fingerprint, !!opts.force) && stored) {
       await refreshAuditMirror();
@@ -2049,6 +2069,7 @@ async function importCollectedSnapshot(
       auditOk: result.auditOk,
       auditOutput: result.auditOutput,
       auditWarnings: result.auditWarnings,
+      auditDegradedReasons: result.auditDegradedReasons,
       hooks: result.hooks,
       backups: result.backups.map((b) => ({
         name: b.name, sizeBytes: b.sizeBytes, modifiedAt: b.modifiedAt,
@@ -2227,6 +2248,7 @@ async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>>
       auditOk: snapshot.auditOk,
       auditOutput: snapshot.auditOutput,
       auditWarnings: snapshot.auditWarnings,
+      auditDegradedReasons: snapshot.auditDegradedReasons ?? [],
       hooks: withDesired(snapshot.hooks),
       backups: snapshot.backups.map((b) => ({
         name: b.name,
@@ -2267,6 +2289,7 @@ async function loadOverview(ctx: Ctx): Promise<z.infer<typeof overviewResponse>>
         auditOk: live.auditOk,
         auditOutput: live.auditOutput,
         auditWarnings: live.auditWarnings,
+        auditDegradedReasons: live.auditDegradedReasons,
         hooks: withDesired(live.hooks),
         backups: live.backups.map((b) => ({
           ...b,
@@ -3962,11 +3985,12 @@ export const Actions = {
       snapshotVersion: z.string(),
       auditOk: z.boolean().nullable(),
       auditWarnings: z.array(z.string()),
+      auditDegradedReasons: z.array(z.string()),
       snapshotAt: z.string(),
     }),
     async handler(ctx) {
       if (!isOwner(ctx)) {
-        return { runs: [], writeQueue: EMPTY_WRITE_QUEUE, snapshotVersion: "", auditOk: null, auditWarnings: [], snapshotAt: "" };
+        return { runs: [], writeQueue: EMPTY_WRITE_QUEUE, snapshotVersion: "", auditOk: null, auditWarnings: [], auditDegradedReasons: [], snapshotAt: "" };
       }
       await touchPageSeen(ctx);
       await expireStaleRuns(ctx);
@@ -3991,6 +4015,7 @@ export const Actions = {
             ? {
                 auditOk: snap.auditOk,
                 auditWarnings: snap.auditWarnings,
+                auditDegradedReasons: snap.auditDegradedReasons ?? [],
                 capturedAt: snap.capturedAt,
               }
             : null,
@@ -4002,8 +4027,9 @@ export const Actions = {
       }
       const auditOk = auditState.auditOk;
       const auditWarnings = auditState.auditWarnings;
+      const auditDegradedReasons = auditState.auditDegradedReasons;
       const snapshotAt = fmtCapturedAt(auditState.capturedAt);
-      return { runs, writeQueue, snapshotVersion, auditOk, auditWarnings, snapshotAt };
+      return { runs, writeQueue, snapshotVersion, auditOk, auditWarnings, auditDegradedReasons, snapshotAt };
     },
   }),
 

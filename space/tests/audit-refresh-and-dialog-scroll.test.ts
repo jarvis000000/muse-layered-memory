@@ -49,7 +49,7 @@ describe("audit badge freshness", () => {
   });
   test("getRuns carries audit slice (server)", () => {
     expect(actions).toContain('appStateSet(ctx, "audit_state"');
-    expect(actions).toContain("auditWarnings: z.array(z.string()),\n      snapshotAt: z.string(),");
+    expect(actions).toContain("auditDegradedReasons: z.array(z.string()),\n      snapshotAt: z.string(),");
   });
   test("client poll patch clears fixed warnings, keeps cache identity when unchanged", () => {
     const cached = {

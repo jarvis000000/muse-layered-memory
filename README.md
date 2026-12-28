@@ -132,7 +132,7 @@ Management: "Memory Manager" space (full-stack web artifact, slug memory-manager
 
 Hand [GUIDE.zh-CN.md](GUIDE.zh-CN.md) (or [GUIDE.en.md](GUIDE.en.md)) to your Muse to **quickly replicate the complete memory space** — space, five hooks, seven tools, skill and rules, verified end to end. Deployment order (guide §5): check remote SHA first → download archive → `bootstrap.py` inventory (confirm the done/to-do list) → organize memory → seven tools → five hooks (register + enable + dry-run) → space → skill + deploy stamp → audit acceptance last.
 
-> **Warning: creating the space alone is not a deployment.** Nothing self-installs. A space-only install looks complete but is not: wake-Muse references a skill that does not exist, task cards have no hooks behind them, snapshot collection never runs. Deployment is complete only when the skill is installed, all five hooks are registered/enabled/dry-run verified, the seven tools run, the audit passes, the first manual sync shows real file counts, the write-queue chain lands a real edit (including an L0 file via the file-tool fallback) with a valid receipt, the About card matches the clone HEAD or deploy-stamp commit, and the rules are in `AGENTS.md` (guide §6 acceptance checklist).
+> **Warning: creating the space alone is not a deployment.** Nothing self-installs. A space-only install looks complete but is not: wake-Muse references a skill that does not exist, task cards have no hooks behind them, snapshot collection never runs. Deployment is complete only when the skill is installed, all five hooks are registered/enabled/dry-run verified, the seven tools run, the audit passes (or, in the ordinary no-clone deployment, reports degraded/验证不完整 with zero warnings — never counted as a pass, but not a deployment blocker), the first manual sync shows real file counts, the write-queue chain lands a real edit (including an L0 file via the file-tool fallback) with a valid receipt, the About card matches the clone HEAD or deploy-stamp commit, and the rules are in `AGENTS.md` (guide §6 acceptance checklist).
 
 Space specifics: slug must be `memory-manager` (hard-coded in 49 places; renaming is a code change, guide §4.9); the client is built only by the Muse platform pipeline (local `bun run build` ships nothing); `@hatch/space-sdk` comes from the host tarball (actual version 0.21.1, host-only). Typecheck: `bun run typecheck` under `space/`.
 
@@ -293,7 +293,7 @@ L3 每日流水（搜索召回）     ~/memory/YYYY-MM-DD.md
 
 把 [GUIDE.zh-CN.md](GUIDE.zh-CN.md) 交给你的 Muse，即可**快速复刻完整的记忆空间**——空间、五钩子、七脚本、skill 与守则一并落地并端到端验收。部署步序（指南 §5）：先查远端 SHA→下载归档→bootstrap 盘点（清单确认）→整理记忆→七脚本→五钩子（注册+启用+dry-run）→空间→skill+版本戳→审计验收放最后。
 
-> **注意：只建空间不算部署完成。** 没有任何自安装机制。只装空间看起来像装完了，其实没有：唤醒整理引用的 skill 不存在、定时任务卡后面没有钩子、快照采集不会自己跑。skill 装好、5 钩子注册启用并 dry-run 验证、七脚本可运行、审计通过、首次手动同步显示真实文件数、落盘链真实落一笔（含 L0 走文件工具兜底）且回执合法、关于卡片与克隆 HEAD 或版本戳一致、规则写进 `AGENTS.md`，才算部署完成（指南 §6 验收清单）。
+> **注意：只建空间不算部署完成。** 没有任何自安装机制。只装空间看起来像装完了，其实没有：唤醒整理引用的 skill 不存在、定时任务卡后面没有钩子、快照采集不会自己跑。skill 装好、5 钩子注册启用并 dry-run 验证、七脚本可运行、审计通过（无克隆的普通部署为降级/验证不完整、告警 0，不算通过但不阻塞部署）、首次手动同步显示真实文件数、落盘链真实落一笔（含 L0 走文件工具兜底）且回执合法、关于卡片与克隆 HEAD 或版本戳一致、规则写进 `AGENTS.md`，才算部署完成（指南 §6 验收清单）。
 
 空间须知：slug 必须 `memory-manager`（49 处硬编码，改名是代码工程，指南 §4.9）；client 只能由 Muse 平台流水线构建（本机 `bun run build` 上不了线）；`@hatch/space-sdk` 来自宿主机 tarball（实际版本 0.21.1）。类型检查在 `space/` 下跑 `bun run typecheck`。
 
