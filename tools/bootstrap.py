@@ -62,44 +62,127 @@ def loads_json_safe(raw):
         raise ValueError("JSON nesting too deep") from None
 
 
-def _read_fd_bounded(path, max_bytes):
-    """Bytes of a regular single-link file via O_NOFOLLOW fd
-    (check binds to inode read; hardlink/symlink/FIFO refused),
-    size cap enforced before reading. Raises OSError/ValueError."""
-    fd = os.open(path, os.O_RDONLY
-                 | getattr(os, "O_NOFOLLOW", 0)
-                 | getattr(os, "O_NONBLOCK", 0))
+def _read_open_fd_bounded(fd, max_bytes):
+    """(bytes, fstat) from an open fd: regular single-link only,
+    size cap enforced before/during reading. Does not close fd.
+    The stat returned is the inode the bytes came from, so mode/
+    size checks bind to the content actually inspected."""
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+        raise ValueError("not a regular single-link file")
+    if st.st_size > max_bytes:
+        raise ValueError("file over size cap")
+    chunks, total = [], 0
+    while total <= max_bytes:
+        chunk = os.read(fd, min(262144, max_bytes + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    if total > max_bytes:
+        raise ValueError("file over size cap")
+    return b"".join(chunks), st
+
+
+def _open_dir_fd(base, rel_dir):
+    """Pinned fd for base/rel_dir, walking each component with
+    O_NOFOLLOW. Bootstrap inventories a possibly-poisoned home:
+    a static is_symlink() check followed by a path-based read
+    left a swap window where a parent directory replaced by a
+    symlink redirected the read outside home. Walking dir fds
+    binds every component to the inode actually traversed; a
+    symlinked component raises ValueError("parent directory is
+    a symlink"). Base itself may be a symlink (home/repo often
+    is); components below it may not."""
+    fd = os.open(base, os.O_RDONLY
+                 | getattr(os, "O_DIRECTORY", 0))
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
-            raise ValueError("not a regular single-link file")
-        if st.st_size > max_bytes:
-            raise ValueError("file over size cap")
-        chunks, total = [], 0
-        while total <= max_bytes:
-            chunk = os.read(fd, min(262144, max_bytes + 1 - total))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-        if total > max_bytes:
-            raise ValueError("file over size cap")
-        return b"".join(chunks)
+        for part in Path(rel_dir).parts if rel_dir else ():
+            if part in ("", ".", ".."):
+                raise ValueError(f"unsafe path component: {part!r}")
+            try:
+                nxt = os.open(part, os.O_RDONLY
+                              | getattr(os, "O_DIRECTORY", 0)
+                              | getattr(os, "O_NOFOLLOW", 0)
+                              | getattr(os, "O_NONBLOCK", 0),
+                              dir_fd=fd)
+            except OSError:
+                # O_NOFOLLOW|O_DIRECTORY on a symlinked dir is
+                # ELOOP or ENOTDIR (Linux); lstat in the pinned
+                # parent tells a redirect from a non-directory.
+                try:
+                    lst = os.stat(part, dir_fd=fd,
+                                  follow_symlinks=False)
+                except OSError:
+                    lst = None
+                if lst is not None and stat.S_ISLNK(lst.st_mode):
+                    raise ValueError(
+                        "parent directory is a symlink") from None
+                raise
+            os.close(fd)
+            fd = nxt
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_rel_bounded(base, rel, max_bytes):
+    """(bytes, fstat) of base/rel via pinned parent dir fd +
+    O_NOFOLLOW final component: symlink (parent or final),
+    hardlink, FIFO and oversize are refused, and no static
+    check-then-path-read window remains. Raises OSError/
+    ValueError; FileNotFoundError when absent."""
+    rel = Path(rel)
+    dir_fd = _open_dir_fd(base, rel.parent)
+    try:
+        try:
+            fd = os.open(rel.name, os.O_RDONLY
+                         | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_NONBLOCK", 0),
+                         dir_fd=dir_fd)
+        except OSError:
+            try:
+                lst = os.stat(rel.name, dir_fd=dir_fd,
+                              follow_symlinks=False)
+            except OSError:
+                lst = None
+            if lst is not None and stat.S_ISLNK(lst.st_mode):
+                raise ValueError("file is a symlink") from None
+            raise
+    finally:
+        os.close(dir_fd)
+    try:
+        return _read_open_fd_bounded(fd, max_bytes)
     finally:
         os.close(fd)
 
 
-
-def read_bounded_text(path, max_bytes):
-    """Text of a regular non-symlink file up to max_bytes, else
-    None. Bootstrap inventories a possibly-poisoned home: a
-    symlink/FIFO/oversize AGENTS/skill/tool/definition must be
-    a to-do, never an unbounded or redirected read."""
+def _rel_text(base, rel, max_bytes):
+    """Text of base/rel (pinned read), else None."""
     try:
-        data = _read_fd_bounded(path, max_bytes)
+        data, _st = _read_rel_bounded(base, rel, max_bytes)
     except (OSError, ValueError):
         return None
     return data.decode("utf8", errors="replace")
+
+
+def _rel_lstat(base, rel):
+    """lstat of base/rel through a pinned parent, else None."""
+    rel = Path(rel)
+    try:
+        dir_fd = _open_dir_fd(base, rel.parent)
+    except (OSError, ValueError):
+        return None
+    try:
+        return os.stat(rel.name, dir_fd=dir_fd,
+                       follow_symlinks=False)
+    except OSError:
+        return None
+    finally:
+        os.close(dir_fd)
+
+
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
 
@@ -118,8 +201,17 @@ def normalize_stamp(stamp):
     if isinstance(version, bool) or isinstance(version, float) \
             or (isinstance(version, int) and version != 1):
         return None, "version is not 1"
+    # Legacy shape = any field needed normalizing (commit from
+    # commitSha/version, source from mode). Tracked for deployedAt:
+    # legacy writers stamped naive local ISO8601, and rejecting it
+    # stranded those deployments at needs_deploy_stamp forever —
+    # the compatible read must accept it (preserved verbatim; the
+    # next deploy rewrites canonical). A canonical stamp still
+    # must carry a timezone.
+    legacy = False
     commit = stamp.get("commit")
     if not isinstance(commit, str) or not _SHA_RE.match(commit):
+        legacy = True
         commit = stamp.get("commitSha")
         if not isinstance(commit, str) or not _SHA_RE.match(commit):
             commit = version if isinstance(version, str) else None
@@ -130,6 +222,7 @@ def normalize_stamp(stamp):
         return None, "version is not 1"
     source = stamp.get("source")
     if source not in ("archive", "clone"):
+        legacy = True
         mode = stamp.get("mode")
         if mode == "maintainer":
             source = "clone"
@@ -144,7 +237,7 @@ def normalize_stamp(stamp):
     try:
         parsed_at = datetime.fromisoformat(
             deployed_at.replace("Z", "+00:00"))
-        if parsed_at.tzinfo is None:
+        if parsed_at.tzinfo is None and not legacy:
             raise ValueError("no timezone")
     except ValueError:
         return None, ("deploy stamp deployedAt is not "
@@ -172,20 +265,20 @@ def read_stamp(home):
     Stamp acceptance unified everywhere: regular file only, no
     symlink, <=64 KiB — symlink/FIFO/directory/oversize is never
     opened or followed (a FIFO open would block bootstrap)."""
-    path = home / STAMP_REL
-    # Parent containment: O_NOFOLLOW covers only the final
-    # component; a symlinked workspace/memory-tools parent
-    # would let an outside stamp pass inventory as deployed.
-    _cur = home
-    for _part in STAMP_REL.parts[:-1]:
-        _cur = _cur / _part
-        if _cur.is_symlink():
-            return None, "stamp parent directory is a symlink"
+    # Parent containment via pinned dir-fd walk (no static
+    # is_symlink check then path read): a symlinked
+    # workspace/memory-tools parent — or one swapped in
+    # mid-check — would let an outside stamp pass inventory
+    # as deployed.
     try:
-        raw = _read_fd_bounded(path, 64 * 1024)
+        raw, _st = _read_rel_bounded(home, STAMP_REL, 64 * 1024)
     except FileNotFoundError:
         return None, "missing"
-    except (OSError, ValueError) as exc:
+    except ValueError as exc:
+        if "parent directory is a symlink" in str(exc):
+            return None, "stamp parent directory is a symlink"
+        return None, f"not a regular single-link file <=64KiB ({exc})"
+    except OSError as exc:
         return None, f"not a regular single-link file <=64KiB ({exc})"
     try:
         stamp = loads_json_safe(raw)
@@ -227,8 +320,8 @@ HOOK_PROMPT_SHA256 = {
         "51f77edd7a8ea5f82d6e23a2065e5e97a43e9e5012e6fe5eb4fb13027d65826e",
         "b0eebde392fce4fcefc83c8d1ca3b238f08bfb52ab4d21972ea197d732d8efd8"},
     "memory-pending-push-watch": {
-        "91a8924ce1536baec04c71536877a003f818f6c5e4d5a35783120c7377fcaeec",
-        "27d64933b01191a91d117eb04dc8e1b43dd3583faa92dc6073e276ca45e43c5f"},
+        "c863d849f4c5773dbf0b10a650f262990c4539653fac1d7113a41f00adc36e62",
+        "ee552a384713782394f84bf3b2c8d04c23c25108367695cb17ae5045454f3fac"},
     "memory-snapshot-daily": {
         "d2f3a717c9ca997ecc16949e6cb22c7e1e8390fc4aabcd89f0f42ddc56dd4766",
         "a2c153bd0c990e1cc7c1011665382086bb7dd69434019d17789a4141abc9fa74"},
@@ -238,63 +331,48 @@ HOOK_PROMPT_SHA256 = {
 }
 
 
-def _parent_symlink(home, rel):
-    """First symlinked parent component of home/rel, else None.
-    Final-component O_NOFOLLOW reads still follow a symlinked
-    parent directory to outside the lexical home path."""
-    cur = home
-    for part in Path(rel).parts[:-1]:
-        cur = cur / part
-        if cur.is_symlink():
-            return str(Path(rel).parent)
-    return None
-
-
 def _hash_drift(repo, repo_rel, deployed_bytes):
     """True/False when a repo canonical exists to compare,
     None when there is no canonical (no clone: unverifiable
     here, audit reports degraded). A present-but-unreadable or
-    symlinked canonical counts as drift (unproven source)."""
+    symlinked canonical (parent or final) counts as drift
+    (unproven source). Pinned rel read: no exists/is_symlink
+    static check followed by a path read."""
     if repo is None:
         return None
-    canonical = Path(repo) / repo_rel
-    if not canonical.exists() and not canonical.is_symlink():
+    try:
+        data, _st = _read_rel_bounded(repo, repo_rel,
+                                      8 * 1024 * 1024)
+    except (FileNotFoundError, NotADirectoryError):
         return None
-    data = None
-    if not canonical.is_symlink():
-        try:
-            data = _read_fd_bounded(canonical, 8 * 1024 * 1024)
-        except (OSError, ValueError):
-            data = None
-    if data is None:
+    except (OSError, ValueError):
         return True
     return hashlib.sha256(data).digest() != \
         hashlib.sha256(deployed_bytes).digest()
-
-
-def _script_drift(repo, hook_id, script):
-    try:
-        raw = _read_fd_bounded(script, 8 * 1024 * 1024)
-    except (OSError, ValueError):
-        return True
-    return bool(_hash_drift(repo, f"space/hooks/{hook_id}.sh", raw))
 
 
 def inventory(home, repo):
     done, todo = [], []
     def check(label, ok, fix):
         (done if ok else todo).append(label if ok else f"{label} — {fix}")
+    # Every home/repo read below is a pinned rel read (dir-fd
+    # walk + O_NOFOLLOW): no is_symlink/is_file/static check
+    # followed by a path-based read a parent swap could redirect.
+    _mem_lst = _rel_lstat(home, "MEMORY.md")
     check("MEMORY.md 路由索引存在",
-          (home / "MEMORY.md").is_file()
-          and not (home / "MEMORY.md").is_symlink(),
+          _mem_lst is not None
+          and stat.S_ISREG(_mem_lst.st_mode),
           "按 GUIDE §1.3/§2.1 建纯索引（正文迁主题文件）")
-    check("memory/topics/ 主题目录存在",
-          (home / "memory" / "topics").is_dir()
-          and not (home / "memory").is_symlink()
-          and not (home / "memory" / "topics").is_symlink(),
+    try:
+        _topics_fd = _open_dir_fd(home, "memory/topics")
+    except (OSError, ValueError):
+        _topics_ok = False
+    else:
+        os.close(_topics_fd)
+        _topics_ok = True
+    check("memory/topics/ 主题目录存在", _topics_ok,
           "按用户实际主题建主题文件并在 MEMORY.md 路由")
-    agents = home / "AGENTS.md"
-    agents_text = read_bounded_text(agents, 1_000_000) or ""
+    agents_text = _rel_text(home, "AGENTS.md", 1_000_000) or ""
     check("AGENTS.md 分层记忆核心规则",
           "layered memory" in agents_text.lower()
           or "分层记忆" in agents_text,
@@ -332,19 +410,19 @@ def inventory(home, repo):
     check("AGENTS.md 旁聊不记忆规则 (side-chat-no-memory:v1)",
           "side-chat-no-memory:v1" in agents_text,
           "按 GUIDE §2.3 粘贴规则节（改前备份）")
-    skill_path = (home / "workspace/custom-skills/memory-management"
-                  / "SKILL.md")
-    skill_text = read_bounded_text(skill_path, 1_000_000) or ""
+    # Pinned read: a symlinked parent/final component yields ""
+    # (to-do), never redirected content.
+    skill_text = _rel_text(
+        home,
+        "workspace/custom-skills/memory-management/SKILL.md",
+        1_000_000) or ""
     # Substantive check, not existence only: an installed skill that
     # still carries the <your-space-slug> placeholder points at no
     # real space, so it is a to-do, not done.
-    skill_parent_link = _parent_symlink(
-        home, "workspace/custom-skills/memory-management/SKILL.md")
     skill_drift = False
     if repo is not None and skill_text:
-        canonical_skill = read_bounded_text(
-            Path(repo) / "skills/memory-management/SKILL.md",
-            1_000_000)
+        canonical_skill = _rel_text(
+            repo, "skills/memory-management/SKILL.md", 1_000_000)
         if canonical_skill is not None:
             placeholder = "<your-space-slug>"
             if placeholder in canonical_skill:
@@ -362,76 +440,87 @@ def inventory(home, repo):
     check("memory-management skill 已安装",
           bool(skill_text.strip())
           and "<your-space-slug>" not in skill_text
-          and skill_parent_link is None and not skill_drift,
+          and not skill_drift,
           "复制 skills/memory-management/SKILL.md 到 "
           "~/workspace/custom-skills/memory-management/ 并把 "
           "<your-space-slug> 占位替换为真实空间 slug"
           + ("（当前文件仍含未替换占位）"
              if "<your-space-slug>" in skill_text else ""))
     for tool in TOOLS:
-        tool_path = home / "workspace/memory-tools" / tool
-        # Substantive check: present, non-empty, executable and
-        # syntactically valid Python — an empty/truncated/syntax-
-        # broken deployment must not inventory as done. compile()
-        # only parses; nothing is executed or written (no pycache).
+        # Substantive check: present, non-empty, syntactically
+        # valid Python, hash/mode bound to the same pinned inode
+        # the bytes came from — an empty/truncated/syntax-broken
+        # or parent-redirected deployment must not inventory as
+        # done. compile() only parses; nothing is executed.
         problem = ""
-        if _parent_symlink(
-                home, f"workspace/memory-tools/{tool}") is not None:
-            problem = "部署目录经符号链接指向别处"
-        elif tool_path.is_symlink():
-            problem = "部署文件是符号链接（须为真实 444 文件）"
-        elif not tool_path.is_file():
+        deployed_raw, tool_st = b"", None
+        try:
+            deployed_raw, tool_st = _read_rel_bounded(
+                home, f"workspace/memory-tools/{tool}",
+                8 * 1024 * 1024)
+        except FileNotFoundError:
             problem = "文件不存在"
-        else:
-            source = read_bounded_text(tool_path, 2_000_000)
-            if source is None:
-                source = ""
+        except ValueError as exc:
+            if "parent directory is a symlink" in str(exc):
+                problem = "部署目录经符号链接指向别处"
+            elif "file is a symlink" in str(exc):
+                problem = "部署文件是符号链接（须为真实 444 文件）"
+            elif "over size cap" in str(exc):
                 problem = "读不到或超过大小上限"
-            if not problem and not source.strip():
-                problem = "文件为空"
-            if not problem:
-                try:
-                    compile(source, str(tool_path), "exec")
-                except (SyntaxError, ValueError) as exc:
-                    problem = f"语法错误（{exc}）"
-            if not problem:
-                try:
-                    deployed_raw = _read_fd_bounded(
-                        tool_path, 8 * 1024 * 1024)
-                except (OSError, ValueError):
-                    deployed_raw = b""
-                    problem = "部署脚本不是普通单链接文件"
-            if not problem and _hash_drift(
-                    repo, TOOL_CANONICAL[tool], deployed_raw):
-                problem = "部署脚本与仓库 canonical 哈希不一致（漂移）"
-            if not problem and \
-                    (tool_path.stat().st_mode & 0o777) != 0o444:
-                problem = ("部署脚本须 chmod 444 只读"
-                           f"（当前 {tool_path.stat().st_mode & 0o777:03o}；"
-                           "以 python3 <路径> 运行、不需执行位）")
+            else:
+                problem = "部署脚本不是普通单链接文件"
+        except OSError:
+            problem = "读不到或超过大小上限"
+        source = ""
+        if not problem:
+            if len(deployed_raw) > 2_000_000:
+                problem = "读不到或超过大小上限"
+            else:
+                source = deployed_raw.decode(
+                    "utf8", errors="replace")
+        if not problem and not source.strip():
+            problem = "文件为空"
+        if not problem:
+            try:
+                compile(source,
+                        f"~/workspace/memory-tools/{tool}", "exec")
+            except (SyntaxError, ValueError) as exc:
+                problem = f"语法错误（{exc}）"
+        if not problem and _hash_drift(
+                repo, TOOL_CANONICAL[tool], deployed_raw):
+            problem = "部署脚本与仓库 canonical 哈希不一致（漂移）"
+        if not problem and \
+                (tool_st.st_mode & 0o777) != 0o444:
+            problem = ("部署脚本须 chmod 444 只读"
+                       f"（当前 {tool_st.st_mode & 0o777:03o}；"
+                       "以 python3 <路径> 运行、不需执行位）")
         check(f"工具脚本 {tool} 已部署", not problem,
               f"从仓库部署到 ~/workspace/memory-tools/{tool}、"
               "chmod 444 只读并实测可运行"
               + (f"（当前：{problem}）" if problem else ""))
     for hook_id in HOOK_IDS:
-        definition = home / "hooks" / "definitions" / f"{hook_id}.json"
         enabled = False
         problem = ""
-        if _parent_symlink(
-                home, f"hooks/definitions/{hook_id}.json") \
-                is not None:
-            problem = "定义目录经符号链接指向别处"
-        elif definition.is_symlink():
-            problem = "定义文件是符号链接"
-        elif not definition.is_file():
+        parsed = None
+        raw_def = None
+        try:
+            raw_bytes, _def_st = _read_rel_bounded(
+                home, f"hooks/definitions/{hook_id}.json", 262144)
+            raw_def = raw_bytes.decode("utf8", errors="replace")
+        except FileNotFoundError:
             problem = "定义文件不存在"
-        else:
-            raw_def = read_bounded_text(definition, 262144)
+        except ValueError as exc:
+            if "parent directory is a symlink" in str(exc):
+                problem = "定义目录经符号链接指向别处"
+            elif "file is a symlink" in str(exc):
+                problem = "定义文件是符号链接"
+            else:
+                problem = "定义读不到或超过大小上限"
+        except OSError:
+            problem = "定义读不到或超过大小上限"
+        if not problem:
             try:
-                parsed = loads_json_safe(raw_def) \
-                    if raw_def is not None else None
-                if raw_def is None:
-                    problem = "定义读不到或超过大小上限"
+                parsed = loads_json_safe(raw_def)
             except ValueError as exc:
                 parsed = None
                 problem = f"定义不可解析（{exc}）"
@@ -512,52 +601,55 @@ def inventory(home, repo):
                     enabled = False
                     problem = "定义 setAt fencing 字段不合法"
         script_name = f"{hook_id}.sh"
-        try:
-            if isinstance(parsed, dict) and str(
-                    parsed.get("script_path", "")).endswith("-2.sh"):
-                script_name = f"{hook_id}-2.sh"
-        except NameError:
-            pass
-        script = home / "hooks" / "scripts" / script_name
-        if enabled and _parent_symlink(
-                home, f"hooks/scripts/{script_name}") is not None:
-            enabled = False
-            problem = "钩子脚本目录经符号链接指向别处"
-        elif enabled and (script.is_symlink()
-                          or not script.is_file()):
-            enabled = False
-            problem = "钩子脚本不存在"
-        elif enabled and script.stat().st_size <= 0:
-            enabled = False
-            problem = "钩子脚本为空"
-        elif enabled and _script_drift(repo, hook_id, script):
-            enabled = False
-            problem = "钩子脚本与仓库 canonical 哈希不一致（漂移）"
-        elif enabled and (script.stat().st_mode & 0o777) != 0o444:
-            enabled = False
-            problem = ("钩子脚本须 chmod 444 只读"
-                       f"（当前 {script.stat().st_mode & 0o777:03o}；"
-                       "平台以 bash 运行、不需执行位）")
+        if isinstance(parsed, dict) and str(
+                parsed.get("script_path", "")).endswith("-2.sh"):
+            script_name = f"{hook_id}-2.sh"
+        if enabled:
+            # One pinned read: content, size and mode all bind to
+            # the same inode (no stat-then-read path race).
+            try:
+                script_raw, script_st = _read_rel_bounded(
+                    home, f"hooks/scripts/{script_name}",
+                    8 * 1024 * 1024)
+            except ValueError as exc:
+                enabled = False
+                problem = ("钩子脚本目录经符号链接指向别处"
+                           if "parent directory is a symlink"
+                           in str(exc) else "钩子脚本不存在")
+            except OSError:
+                enabled = False
+                problem = "钩子脚本不存在"
+            else:
+                if script_st.st_size <= 0:
+                    enabled = False
+                    problem = "钩子脚本为空"
+                elif _hash_drift(repo, f"space/hooks/{hook_id}.sh",
+                                 script_raw):
+                    enabled = False
+                    problem = "钩子脚本与仓库 canonical 哈希不一致（漂移）"
+                elif (script_st.st_mode & 0o777) != 0o444:
+                    enabled = False
+                    problem = ("钩子脚本须 chmod 444 只读"
+                               f"（当前 {script_st.st_mode & 0o777:03o}；"
+                               "平台以 bash 运行、不需执行位）")
         check(f"钩子 {hook_id} 已注册启用", enabled,
               f"复制 space/hooks/{hook_id}.sh 到 ~/hooks/scripts/、"
               "chmod 444 只读、注册启用并 dry-run 验证"
               + (f"（当前：{problem}）" if problem else ""))
-    snapshot_path = (home / "workspace/memory-tools"
-                     / "memory-snapshot.json")
     snapshot_problem = ""
-    if _parent_symlink(
-            home, "workspace/memory-tools/memory-snapshot.json") \
-            is not None or snapshot_path.is_symlink() \
-            or not snapshot_path.is_file():
+    try:
+        snapshot_bytes, snapshot_st = _read_rel_bounded(
+            home, "workspace/memory-tools/memory-snapshot.json",
+            64 * 1024 * 1024)
+    except (OSError, ValueError):
+        snapshot_bytes, snapshot_st = None, None
         snapshot_problem = "快照缺失或经符号链接指向别处"
-    elif (snapshot_path.stat().st_mode & 0o777) != 0o600:
+    if snapshot_st is not None and \
+            (snapshot_st.st_mode & 0o777) != 0o600:
         snapshot_problem = "快照权限须为 600（含全部记忆正文）"
-    else:
-        snapshot_raw = read_bounded_text(
-            snapshot_path, 64 * 1024 * 1024)
+    elif snapshot_bytes is not None:
         try:
-            snapshot_obj = loads_json_safe(snapshot_raw) \
-                if snapshot_raw is not None else None
+            snapshot_obj = loads_json_safe(snapshot_bytes)
         except ValueError:
             snapshot_obj = None
         if not isinstance(snapshot_obj, dict) \
@@ -606,13 +698,13 @@ def inventory(home, repo):
             '"deployedAt":"<ISO8601 时间>","source":"archive"}'
             "（从克隆部署则 source 为 \"clone\"）；"
             "无版本戳时更新检查只能报 needs_deploy_stamp")
-    git_path = Path(repo) / ".git" if repo is not None else None
+    git_lst = _rel_lstat(repo, ".git") if repo is not None else None
     git_ok = False
-    if git_path is not None and not git_path.is_symlink():
-        if git_path.is_dir():
+    if git_lst is not None and not stat.S_ISLNK(git_lst.st_mode):
+        if stat.S_ISDIR(git_lst.st_mode):
             git_ok = True
-        elif git_path.is_file():
-            git_text = read_bounded_text(git_path, 4096) or ""
+        elif stat.S_ISREG(git_lst.st_mode):
+            git_text = _rel_text(repo, ".git", 4096) or ""
             if git_text.strip().startswith("gitdir:"):
                 target = git_text.strip()[len("gitdir:"):].strip()
                 target_path = Path(target) if Path(
@@ -625,8 +717,7 @@ def inventory(home, repo):
                     git_ok = False
     if git_ok:
         done.append("仓库克隆存在（可选：更新检查比对本地 HEAD 与远端，不同即有更新）")
-    elif git_path is not None and (git_path.exists()
-                                   or git_path.is_symlink()):
+    elif git_lst is not None:
         todo.append("仓库 .git 损坏/经符号链接指向别处 — "
                     "修复克隆或删除残留 .git（无克隆是默认常态，"
                     "更新检查回退版本戳比对）")

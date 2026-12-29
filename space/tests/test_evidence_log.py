@@ -210,7 +210,13 @@ class EvidenceLogTest(unittest.TestCase):
         r = evidence_log.cleanup_evidence(
             self.home, days=365, keep_chat_ids=["keepkeep-full-id"])
         self.assertEqual(len(r["deleted"]), 50)
-        self.assertEqual(r["remaining"], 5)
+        # Shared single-run budget: the 50 evidence deletions
+        # exhaust maxDeletions, so the stale-lock sweep (the 50
+        # locks those deletions created) defers entirely instead
+        # of deleting another 50 on top.
+        self.assertEqual(r["locksDeletedCount"], 0)
+        self.assertEqual(r["locksDeferred"], 50)
+        self.assertEqual(r["remaining"], 55)
         self.assertEqual(len(r["deferred"]), 5)
         self.assertEqual(r["maxDeletions"], 50)
         # Oldest (orphan54, 56 days) deleted; youngest orphans remain.
@@ -342,6 +348,34 @@ class EvidenceLogTest(unittest.TestCase):
         files = json.loads(out.stdout)["files"]
         self.assertEqual([f["chatPrefix"] for f in files], ["5655aa1a"])
 
+
+    def test_cleanup_lock_deletions_share_total_cap(self):
+        # One single-run budget: evidence deletions + stale-lock
+        # deletions together must not exceed max_deletions (the
+        # lock sweep used to get its own full cap, 2x total).
+        mem = self.home / "memory"
+        mem.mkdir(parents=True)
+        old = time.time() - 100 * 86400
+        for i in range(3):
+            p = mem / f"evidence-aaa{i}.md"
+            p.write_text("x", encoding="utf8")
+            os.utime(p, (old, old))
+            lock = mem / f".evidence-bbb{i}.lock"
+            lock.write_text("", encoding="utf8")
+            os.utime(lock, (old, old))
+        r = evidence_log.cleanup_evidence(
+            self.home, days=30, max_deletions=2, dry_run=True)
+        self.assertEqual(r["deletedCount"], 2, r)
+        self.assertEqual(r["locksDeletedCount"], 0, r)
+        self.assertLessEqual(
+            r["deletedCount"] + r["locksDeletedCount"], 2, r)
+        self.assertEqual(r["locksDeferred"], 3, r)
+        # Real run: same total, rest deferred to the next run.
+        r = evidence_log.cleanup_evidence(
+            self.home, days=30, max_deletions=4)
+        self.assertEqual(
+            r["deletedCount"] + r["locksDeletedCount"], 4, r)
+        self.assertGreater(r["remaining"], 0, r)
 
 if __name__ == "__main__":
     unittest.main()

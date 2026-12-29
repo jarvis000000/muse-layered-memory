@@ -37,6 +37,9 @@ import {
   isValidCapturedAt,
   markPushedDecision,
   mergeDeleteBackupsPayload,
+  crossSiblingAlreadyRepaired,
+  deleteFileBaseFromPendingSave,
+  flushingDeleteLinesResidual,
   mergeFlushingFailureSiblingPayload,
   parseAuditStateMirror,
   parseBoolSettingEnabled,
@@ -1444,6 +1447,13 @@ async function failFlushingWriteOps(
         if (owned.length === 0) break;
         const guardFragments: string[] = [];
         let crossCancel = false;
+        // Files whose final state a cross-kind sibling carries.
+        // A multi-file flushing delete-lines op is only wholly
+        // superseded when every stage file is covered; a subset
+        // leaves a residual op (below) instead of cancelling
+        // the other files' stages away.
+        const crossCoveredPaths: string[] = [];
+        let hasSameKeySibling = false;
         if (chained) {
           const siblings = await db
             .select()
@@ -1457,6 +1467,7 @@ async function failFlushingWriteOps(
             )
             .orderBy(desc(schema.writeQueue.id));
           const sameKey = siblings.find((x) => x.dedupeKey === row.dedupeKey);
+          hasSameKeySibling = !!sameKey;
           if (!sameKey) guardFragments.push(queuedSiblingGuardSql(null));
           let casMissed = false;
           for (const sibling of siblings) {
@@ -1475,25 +1486,29 @@ async function failFlushingWriteOps(
             // overwriting/resurrecting over that final state.
             // delete-lines siblings do not cancel a flushing save
             // (their items were selected against its content).
-            const alreadyRepairedBase = ((): boolean => {
-              try {
-                const sp = JSON.parse(sibling.payloadJson) as Record<string, unknown>;
-                const fp = JSON.parse(row.payloadJson) as Record<string, unknown>;
-                return (
-                  typeof sp.baseHash === "string" &&
-                  sp.baseHash !== "" &&
-                  sp.baseHash === fp.baseHash
-                );
-              } catch {
-                return false;
-              }
-            })();
+            const alreadyRepairedBase = crossSiblingAlreadyRepaired({
+              flushingKind: row.kind,
+              flushingPayloadJson: row.payloadJson,
+              siblingPayloadJson: sibling.payloadJson,
+            });
             if (
               isCross &&
               (sibling.kind === "save-file" || sibling.kind === "delete-file") &&
               (merged !== null || alreadyRepairedBase)
             ) {
               crossCancel = true;
+              try {
+                const sp = JSON.parse(sibling.payloadJson) as Record<
+                  string,
+                  unknown
+                >;
+                if (typeof sp.path === "string") {
+                  crossCoveredPaths.push(sp.path);
+                }
+              } catch {
+                // Unparseable sibling path: no file proven
+                // covered; whole-op verdict stands.
+              }
             }
             if (!merged) {
               guardFragments.push(
@@ -1556,15 +1571,45 @@ async function failFlushingWriteOps(
             entry.readonlyError ?? readonlyWriteError(readonlyTargets),
           error: entry.error,
         });
+        // Multi-file delete-lines superseded for only SOME
+        // files: strip the covered stages and keep the op
+        // failed/retained with the rest, in the same guarded
+        // statement — whole-op cancellation dropped the other
+        // files' deletions silently. A same-key sibling already
+        // carries every stage (prepended), so no residual then
+        // (becoming failed would also hit the unique index).
+        const residual =
+          crossCancel &&
+          !hasSameKeySibling &&
+          row.kind === "delete-lines"
+            ? flushingDeleteLinesResidual(
+                row.payloadJson,
+                crossCoveredPaths,
+              )
+            : null;
+        const residualHash = residual
+          ? await sha256Hex(residual.payloadJson)
+          : "";
         const transitioned = await db
           .update(schema.writeQueue)
           .set({
-            status: crossCancel
-              ? sql.raw(`'cancelled'`)
-              : sql.raw(caseSql.statusSql),
-            error: crossCancel
-              ? supersededByQueuedError(entry.error)
-              : sql.raw(caseSql.errorSql),
+            status: residual
+              ? sql.raw(`'failed'`)
+              : crossCancel
+                ? sql.raw(`'cancelled'`)
+                : sql.raw(caseSql.statusSql),
+            error: residual
+              ? `${entry.error}（其中 ${crossCoveredPaths.length} 个文件已有更新排队接管，本项保留其余文件 stage 重试）`
+              : crossCancel
+                ? supersededByQueuedError(entry.error)
+                : sql.raw(caseSql.errorSql),
+            ...(residual
+              ? {
+                  payloadJson: residual.payloadJson,
+                  payloadHash: residualHash,
+                  summary: residual.summary,
+                }
+              : {}),
             batchId: "",
             token: "",
             updatedAt: new Date(),
@@ -3662,7 +3707,7 @@ function wakeMessage(
     pushToMain
       ? [
           "【推送到主聊天 · 你不用推送】用户勾选了「结论推送到主聊天」，但推送不由你执行：唤醒任务环境没有 chat.send_message（chat 命名空间只有 chat.list / chat.read_messages），此前让任务自己推送必然失败、自动补推同理。不要尝试发送聊天消息，不要在 summary 里声称已推送，也不要传任何推送回执。",
-          `你只需把结构化 summary 通过 saveTaskResult 写回空间：服务端会把结论（摘要 + 待决编号询问 + 会话 ${sessionId}）存入待推送队列，待推送镜像（只含条数、id 与 setAt fencing 时间戳）写入入写队列统一落盘（用户在空间里时攒到离开空间落盘、不在空间时立即批量落盘），每分钟静默钩子发现后唤醒有发送能力的主代理领取、推送到主聊天并回写回执（markPushed）；待推送检查仅靠这个每分钟脚本钩子、无 AI 定时检查兜底，空间据此显示待推送/已推送/推送失败。推送口径：结论摘要只作开头，全部待决项原文（编号、冲突/过时内容、文件行号、每个选项）会完整推到主聊天，使用户看完即可回复编号决策、无需回空间查看。所以 summary 的「结论」节必须一句话讲清结论与关键计数，待决事项必须逐项写全原文要点、文件:行号、编号与每个选项（1A/1B…，没有待决就明确写「无待决事项」），不要只写「详见空间」之类省略——推送内容就是这份 summary 全文。空间内仍保留完整结构化回复与历史。`,
+          `你只需把结构化 summary 通过 saveTaskResult 写回空间：服务端会把结论（摘要 + 待决编号询问 + 会话 ${sessionId}）存入待推送队列，待推送镜像（只含条数、id、setAt fencing 时间戳与 updatedAt 落盘时间戳）写入入写队列统一落盘（用户在空间里时攒到离开空间落盘、不在空间时立即批量落盘），每分钟静默钩子发现后唤醒有发送能力的主代理领取、推送到主聊天并回写回执（markPushed）；待推送检查仅靠这个每分钟脚本钩子、无 AI 定时检查兜底，空间据此显示待推送/已推送/推送失败。推送口径：结论摘要只作开头，全部待决项原文（编号、冲突/过时内容、文件行号、每个选项）会完整推到主聊天，使用户看完即可回复编号决策、无需回空间查看。所以 summary 的「结论」节必须一句话讲清结论与关键计数，待决事项必须逐项写全原文要点、文件:行号、编号与每个选项（1A/1B…，没有待决就明确写「无待决事项」），不要只写「详见空间」之类省略——推送内容就是这份 summary 全文。空间内仍保留完整结构化回复与历史。`,
         ].join("\n")
       : "用户未勾选推送：不要给用户发聊天消息，只把结构化回复写回空间。",
     snapshotPushInstruction(token, runId, sessionId),
@@ -6889,33 +6934,33 @@ export const Actions = {
         // content when it is not truncated. No verifiable version ->
         // baseHash "" and the script conflicts instead of deleting
         // sight unseen (resync, then delete again).
-        let baseHash = "";
-        const pendingSave = await loadPendingWriteOp(ctx, `save-file:${path}`);
-        if (pendingSave) {
-          try {
-            const prev = JSON.parse(pendingSave.payloadJson) as {
-              baseHash?: unknown;
-            };
-            if (typeof prev.baseHash === "string" && prev.baseHash) {
-              baseHash = prev.baseHash;
-            }
-          } catch {
-            // fall through to snapshot version below
-          }
-        }
-        if (!baseHash && deleted.file) {
+        let fallbackBaseHash = "";
+        if (deleted.file) {
           if (/^[0-9a-f]{64}$/.test(deleted.file.contentHash)) {
-            baseHash = deleted.file.contentHash;
+            fallbackBaseHash = deleted.file.contentHash;
           } else if (!deleted.file.truncated) {
-            baseHash = await sha256Hex(deleted.file.content);
+            fallbackBaseHash = await sha256Hex(deleted.file.content);
           }
         }
+        const pendingSave = await loadPendingWriteOp(ctx, `save-file:${path}`);
+        // Inherit the queued save's full proven-state set
+        // (base + altBaseHashes + landed newHash), not just its
+        // baseHash: the cancelled save may have landed, or the
+        // disk may hold an earlier chain state it accepted.
+        const { baseHash, altBaseHashes } = deleteFileBaseFromPendingSave(
+          pendingSave?.payloadJson ?? null,
+          fallbackBaseHash,
+        );
         // Deleting cancels any queued save for this file.
         cancelledSaves = await cancelPendingWriteOps(ctx, `save-file:${path}`);
         writeQueue = await enqueueWriteOp(ctx, {
           kind: "delete-file",
           dedupeKey: `delete-file:${path}`,
-          payload: { path, baseHash },
+          payload: {
+            path,
+            baseHash,
+            ...(altBaseHashes.length > 0 ? { altBaseHashes } : {}),
+          },
           summary: `删除文件 ${path}（落盘前先备份）`,
         });
       } catch (e) {
@@ -7392,7 +7437,7 @@ export const Actions = {
   }),
 
   wakeMuse: defineAction({
-    description: "唤醒 Muse 执行整理/修改/检索记忆、运行审计或立即旁聊清理扫描（派发指令引用 ~/workspace/custom-skills/memory-management/SKILL.md 作为整理/审计协议入口）；整理内置重复/冲突/过时条目整理（明确重复合并正本、冲突与无法核实/需删除的过时编号列出待用户回复编号决策、过时能核实的原地更新标注日期，历史流水不因旧而删），整理与审计的 input 为可选补充提示词（不填按默认指令，也可填上一轮待决项的编号回复如「1A 2B」）；回复强制结构化（结论先行、重复/冲突待决/过时/其他变更分节、每条文件+行号+处理结果或待决问题、待决项编号带选项，禁止原始日志倾倒）；pushToMain=true 时任务本身不推送（唤醒任务环境没有 chat.send_message，让任务自己推送必然失败）：任务只回写结构化结论，服务端把结论（摘要+待决编号询问+sessionId）存入待推送队列，由有发送能力的主代理用 listPendingPushes 领取、推送到主聊天并用 markPushed 回写回执；入队时待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数、id 与 setAt fencing 时间戳）写入入写队列统一落盘（用户离开空间时批量落盘、不在空间时立即落盘），每分钟纯脚本钩子只读镜像、空静默零 AI、有待推送才唤醒主代理领取推送（待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底）；任务改动文件后推送的新快照会原地热合并进打开着的页面（不整页刷新、不改路由、保留滚动/搜索/编辑状态，正在编辑的文件被改动时提示冲突不覆盖）；空间如实显示待推送/已推送/推送失败，用户无需操作（空间仍保留完整回复）；同一对话框多次发送共用一个 sessionId，每次发送是该会话下的一轮，派发时自动附带该会话最近 20 轮上下文（约 3 万字上限，截断会声明），结果回写到空间的任务记录。",
+    description: "唤醒 Muse 执行整理/修改/检索记忆、运行审计或立即旁聊清理扫描（派发指令引用 ~/workspace/custom-skills/memory-management/SKILL.md 作为整理/审计协议入口）；整理内置重复/冲突/过时条目整理（明确重复合并正本、冲突与无法核实/需删除的过时编号列出待用户回复编号决策、过时能核实的原地更新标注日期，历史流水不因旧而删），整理与审计的 input 为可选补充提示词（不填按默认指令，也可填上一轮待决项的编号回复如「1A 2B」）；回复强制结构化（结论先行、重复/冲突待决/过时/其他变更分节、每条文件+行号+处理结果或待决问题、待决项编号带选项，禁止原始日志倾倒）；pushToMain=true 时任务本身不推送（唤醒任务环境没有 chat.send_message，让任务自己推送必然失败）：任务只回写结构化结论，服务端把结论（摘要+待决编号询问+sessionId）存入待推送队列，由有发送能力的主代理用 listPendingPushes 领取、推送到主聊天并用 markPushed 回写回执；入队时待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数、id、setAt fencing 时间戳与 updatedAt 落盘时间戳）写入入写队列统一落盘（用户离开空间时批量落盘、不在空间时立即落盘），每分钟纯脚本钩子只读镜像、空静默零 AI、有待推送才唤醒主代理领取推送（待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底）；任务改动文件后推送的新快照会原地热合并进打开着的页面（不整页刷新、不改路由、保留滚动/搜索/编辑状态，正在编辑的文件被改动时提示冲突不覆盖）；空间如实显示待推送/已推送/推送失败，用户无需操作（空间仍保留完整回复）；同一对话框多次发送共用一个 sessionId，每次发送是该会话下的一轮，派发时自动附带该会话最近 20 轮上下文（约 3 万字上限，截断会声明），结果回写到空间的任务记录。",
     request: z.object({
       kind: z.enum(["organize", "modify", "search", "audit", "cleanup"]),
       input: z.string().max(2000).default(""),
@@ -7596,7 +7641,7 @@ export const Actions = {
   }),
 
   saveTaskResult: defineAction({
-    description: "唤醒任务完成后由 Muse 调用，把执行结果摘要写回空间的任务记录；必须带 sessionId，回复归入该会话。用户勾选了结论推送到主聊天时，任务不要自己推送（任务环境没有 chat.send_message）：只回写 summary，服务端自动把结论存入待推送队列，待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数、id 与 setAt fencing 时间戳）写入入写队列统一落盘（用户离开空间时批量落盘、不在空间时立即落盘），每分钟静默钩子发现后唤醒主代理领取推送到主聊天并回写 markPushed 回执；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底。",
+    description: "唤醒任务完成后由 Muse 调用，把执行结果摘要写回空间的任务记录；必须带 sessionId，回复归入该会话。用户勾选了结论推送到主聊天时，任务不要自己推送（任务环境没有 chat.send_message）：只回写 summary，服务端自动把结论存入待推送队列，待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数、id、setAt fencing 时间戳与 updatedAt 落盘时间戳）写入入写队列统一落盘（用户离开空间时批量落盘、不在空间时立即落盘），每分钟静默钩子发现后唤醒主代理领取推送到主聊天并回写 markPushed 回执；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底。",
     request: z.object({
       runId: z.number().int().positive(),
       sessionId: z.string().trim().min(1).max(100),
@@ -8531,6 +8576,11 @@ export const Actions = {
       // server cannot see the mirror file — a same-state landed
       // dedupe here would never rewrite a broken mirror.
       await enqueuePendingMirror(ctx, { forceResync: true });
+      // Land the mirror now when nobody is in the space (the
+      // claimer is the main agent, not the page): without this
+      // the self-heal mirror stranded in the queue and the
+      // hook kept waking on the stale/broken file.
+      await maybeAutoFlushWriteQueue(ctx);
       return {
         pushes: claimed.map((p) => ({
           id: p.id,
@@ -8553,7 +8603,7 @@ export const Actions = {
   }),
 
   markPushed: defineAction({
-    description: "主代理推送回执：把 listPendingPushes 领取的条目推送到主聊天后调用，必须回传领取时返回的 attempts（领取代次，必填）：只有 status=claimed 且 attempts 与领取代次一致的回执才生效，领取过期被他人重新领取后旧回执一律拒绝（已推送的幂等回执也须同代）。ok=true 表示已真正推送成功，空间显示「已推送主聊天」与时间；ok=false 并传 error 原因，条目保留在队列（状态推送失败）等主代理下次检查自动重试，用户无需操作。不要在未真正发送时传 ok=true。回执后服务端把待推送镜像（~/workspace/memory-tools/pending-push.json，只含剩余条数、id 与 setAt）写入入写队列、离开空间/页面不在时统一落盘，每分钟静默钩子据此空静默/有唤醒；主代理也应把镜像同步为剩余状态作双保险（手工写镜像时 count、ids、setAt、updatedAt 一并写，setAt/updatedAt 写当前时间，不含结论原文）。",
+    description: "主代理推送回执：把 listPendingPushes 领取的条目推送到主聊天后调用，必须回传领取时返回的 attempts（领取代次，必填）：只有 status=claimed 且 attempts 与领取代次一致的回执才生效，领取过期被他人重新领取后旧回执一律拒绝（已推送的幂等回执也须同代）。ok=true 表示已真正推送成功，空间显示「已推送主聊天」与时间；ok=false 并传 error 原因，条目保留在队列（状态推送失败）等主代理下次检查自动重试，用户无需操作。不要在未真正发送时传 ok=true。回执后服务端把待推送镜像（~/workspace/memory-tools/pending-push.json，只含剩余条数、id、setAt 与 updatedAt）写入入写队列、离开空间/页面不在时统一落盘，每分钟静默钩子据此空静默/有唤醒；主代理也应把镜像同步为剩余状态作双保险（手工写镜像时 count、ids、setAt、updatedAt 一并写，setAt/updatedAt 写当前时间，不含结论原文）。",
     request: z.object({
       id: z.number().int().positive(),
       ok: z.boolean(),
@@ -8578,6 +8628,7 @@ export const Actions = {
       const decision = markPushedDecision(row, args.attempts);
       if (decision === "already-pushed") {
         await enqueuePendingMirror(ctx);
+        await maybeAutoFlushWriteQueue(ctx);
         return { ok: true, status: "pushed", error: "" };
       }
       if (decision !== "transition") {
@@ -8624,6 +8675,7 @@ export const Actions = {
           markPushedDecision(current, args.attempts) === "already-pushed"
         ) {
           await enqueuePendingMirror(ctx);
+          await maybeAutoFlushWriteQueue(ctx);
           return { ok: true, status: "pushed", error: "" };
         }
         return {
@@ -8641,6 +8693,10 @@ export const Actions = {
         })
         .where(eq(schema.taskRuns.id, row.runId));
       await enqueuePendingMirror(ctx);
+      // Nobody-in-space receipt: land the remaining-state
+      // mirror immediately or the hook re-wakes on the stale
+      // non-empty mirror until the owner next opens/leaves.
+      await maybeAutoFlushWriteQueue(ctx);
       return { ok: true, status, error: "" };
     },
   }),

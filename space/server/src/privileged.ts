@@ -953,31 +953,51 @@ async function runAudit(home: string): Promise<{ ok: boolean | null; output: str
   } catch {
     return finish({ ok: null, output: "审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）", warnings: [], degradedReasons: [] });
   }
-  // Canonical hash parity: when the repo canonical exists, the
-  // deployed script must byte-match it before execution — a
+  // Canonical hash parity, fail-closed: the deployed script
+  // must byte-match the repo canonical before execution — a
   // drifted/tampered audit is never run and never reports OK.
+  // A canonical that is missing, a symlink/hardlink,
+  // unreadable, oversize, or whose real path escapes the repo
+  // (intermediate symlink) is NOT a reason to skip the check
+  // and run unverified (the old `if (canonical)` did exactly
+  // that): the audit does not run and reports the failure.
   try {
     const canonicalAbs = join(repoDir, "tools/memory_audit.py");
+    const [repoReal, canonicalReal] = await Promise.all([
+      realpath(repoDir).catch(() => null),
+      realpath(canonicalAbs).catch(() => null),
+    ]);
+    const canonicalRel =
+      repoReal && canonicalReal
+        ? relative(repoReal, canonicalReal).split(sep).join("/")
+        : "";
+    if (canonicalRel !== "tools/memory_audit.py") {
+      const msg =
+        "错误：审计 canonical 不存在或真实路径不在仓库内（完整性校验无法完成），未运行审计、未报通过；请确认仓库克隆完整后按 repo->deployed 方向同步";
+      return finish({ ok: false, output: msg, warnings: [msg], degradedReasons: [] });
+    }
     const canonical = await readBoundedBytes(canonicalAbs, 4_000_000, {
       nofollow: true,
       singleLink: true,
     });
-    if (canonical) {
-      const deployed = await readBoundedBytes(join(home, scriptRel), 4_000_000, {
-        nofollow: true,
-        singleLink: true,
-      });
-      const hash = (b: Buffer) => createHash("sha256").update(b).digest("hex");
-      if (
-        !deployed ||
-        canonical.size > 4_000_000 ||
-        deployed.size > 4_000_000 ||
-        hash(canonical.bytes) !== hash(deployed.bytes)
-      ) {
-        const msg =
-          "错误：部署审计脚本与仓库 canonical 不一致（完整性校验失败），未运行审计、未报通过；请按 repo->deployed 方向同步";
-        return finish({ ok: false, output: msg, warnings: [msg], degradedReasons: [] });
-      }
+    if (!canonical || canonical.size > 4_000_000) {
+      const msg =
+        "错误：审计 canonical 不可读（缺失/符号链接/硬链接/过大，完整性校验无法完成），未运行审计、未报通过；请确认仓库克隆完整后按 repo->deployed 方向同步";
+      return finish({ ok: false, output: msg, warnings: [msg], degradedReasons: [] });
+    }
+    const deployed = await readBoundedBytes(join(home, scriptRel), 4_000_000, {
+      nofollow: true,
+      singleLink: true,
+    });
+    const hash = (b: Buffer) => createHash("sha256").update(b).digest("hex");
+    if (
+      !deployed ||
+      deployed.size > 4_000_000 ||
+      hash(canonical.bytes) !== hash(deployed.bytes)
+    ) {
+      const msg =
+        "错误：部署审计脚本与仓库 canonical 不一致（完整性校验失败），未运行审计、未报通过；请按 repo->deployed 方向同步";
+      return finish({ ok: false, output: msg, warnings: [msg], degradedReasons: [] });
     }
   } catch {
     const msg = "错误：审计 canonical 不可信，未运行审计";
@@ -1106,7 +1126,7 @@ const HOOKS = [
     id: "memory-pending-push-watch",
     kind: "push",
     name: "待推送结论检查（每分钟）",
-    triggerDesc: "每分钟纯脚本只读待推送镜像 ~/workspace/memory-tools/pending-push.json（只含条数、id 与 setAt fencing 时间戳，不含结论原文）· 空静默零 AI，有待推送才唤醒主代理领取推送到主聊天；同一批待推送 10 分钟内不重复唤醒；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底",
+    triggerDesc: "每分钟纯脚本只读待推送镜像 ~/workspace/memory-tools/pending-push.json（只含条数、id、setAt fencing 时间戳与 updatedAt 落盘时间戳，不含结论原文）· 空静默零 AI，有待推送才唤醒主代理领取推送到主聊天；同一批待推送 10 分钟内不重复唤醒；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底",
     scriptPath: "~/hooks/scripts/memory-pending-push-watch.sh",
     extraPaths: [
       "~/workspace/memory-tools/pending-push.json",
@@ -1975,9 +1995,15 @@ export const handlers = definePrivilegedHandlers(Contracts, {
         ) {
           continue;
         }
+        // Open the CHECKED real path with O_NOFOLLOW: opening
+        // the requested path without it let a final-component
+        // swap to a symlink (after realpathWithin) escape the
+        // allowed dirs; opening realRel keeps a legitimate
+        // in-scope symlinked image readable while binding the
+        // open to the verified target.
         handle = await open(
-          join(home, rel),
-          constants.O_RDONLY | constants.O_NONBLOCK,
+          join(home, realRel),
+          constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW,
         );
         const s = await handle.stat();
         // Hardlink: the other name is unknowable (could be a

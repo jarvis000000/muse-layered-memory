@@ -252,8 +252,32 @@ class BaseHashGuardTest(unittest.TestCase):
             "path": "~/memory/topics/a.md", "baseHash": sha("old\n")}})
         self.assertIn("backups/", note)
         self.assertFalse(self.target.exists())
-        # Server enqueues the version it showed the owner.
-        self.assertIn("payload: { path, baseHash }", ACTIONS)
+        # Server enqueues the version it showed the owner, plus
+        # any proven alt states inherited from a cancelled save
+        # (deleteFileBaseFromPendingSave); alt states are omitted
+        # entirely when there are none.
+        self.assertRegex(
+            ACTIONS,
+            r"payload: \{\s+path,\s+baseHash,\s+"
+            r"\.\.\.\(altBaseHashes\.length > 0 "
+            r"\? \{ altBaseHashes \} : \{\}\),\s+\}")
+        # altBaseHashes are proven states only: a matching alt
+        # deletes, a non-matching alt still conflicts and keeps
+        # the file (never a third, unproven version).
+        self.target.write_text("old\n")
+        with self.assertRaises(apply_mod.OpError) as ctx:
+            self.applier.apply({"kind": "delete-file", "payloadJson": {
+                "path": "~/memory/topics/a.md",
+                "baseHash": sha("other\n"),
+                "altBaseHashes": [sha("third\n")]}})
+        self.assertEqual(ctx.exception.code, "conflict")
+        self.assertTrue(self.target.exists())
+        note = self.applier.apply({"kind": "delete-file", "payloadJson": {
+            "path": "~/memory/topics/a.md",
+            "baseHash": sha("other\n"),
+            "altBaseHashes": [sha("old\n")]}})
+        self.assertIn("backups/", note)
+        self.assertFalse(self.target.exists())
 
 
 class AtomicWriteModeTest(unittest.TestCase):

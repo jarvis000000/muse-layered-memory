@@ -462,6 +462,24 @@ class ApplyWriteQueueTest(unittest.TestCase):
         self.assertEqual(target.read_text(), before)
         self.assertEqual(self.backups(), [])
 
+    def test_delete_lines_long_line_prefix_not_short_circuited(self):
+        # Target is the 2000-char prefix of a longer line; an
+        # exact-length line with the same text elsewhere must not
+        # short-circuit the prefix pool and hide the longer line
+        # the context hash names.
+        target = self.home / "memory/topics/a.md"
+        long_text = "x" * 2000
+        before = ("prev\n" + long_text + "\nmid\n"
+                  + long_text + "extra\nnext\n")
+        after = "prev\n" + long_text + "\nmid\nnext\n"
+        target.write_text(before, encoding="utf8")
+        op = delete_lines_op([delete_stage(
+            "~/memory/topics/a.md", before, after,
+            [(4, long_text)])])
+        code, r = self.run_ops([op])
+        self.assertEqual(code, 0, r)
+        self.assertEqual(target.read_text(), after)
+
     def test_delete_lines_multi_stage_chain_and_retry(self):
         target = self.home / "memory/topics/a.md"
         v0 = "a\n- first\nb\n- second\nc\n"

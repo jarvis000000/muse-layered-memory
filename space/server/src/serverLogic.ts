@@ -1292,6 +1292,30 @@ export function mergeFlushingFailureSiblingPayload(input: {
   // likely holds after a long chain of failures.
   const capAlt = (priority: string[], base: string): string[] =>
     [...new Set(priority)].filter((h) => sha256Re.test(h) && h !== base).slice(0, 4);
+  // Two-level chains: the flushing op may itself be a repaired
+  // sibling carrying altBaseHashes (proven on-disk states from
+  // the PREVIOUS link, e.g. A landed but B did not). Every
+  // repair branch must union altOf(flushing) into the sibling's
+  // alternates — taking only the sibling's own alt + the
+  // flushing result dropped exactly the state the disk holds
+  // when the first link landed and the second did not, wedging
+  // the third op as a permanent conflict. Stored alt lists are
+  // oldest-first, so reversed = most recent first for the cap.
+  const flushingAlt = altOf(flushing);
+  const unionAlt = (priority: string[], base: string): string[] =>
+    capAlt(
+      [
+        ...priority,
+        // Flushing alternates outrank the sibling's own: they
+        // are the states the disk provably may hold if this
+        // flushing op did not land.
+        ...[...flushingAlt].reverse(),
+        ...[...altOf(sibling)].reverse(),
+      ],
+      base,
+    );
+  const altCovers = (have: string[], want: string[]): boolean =>
+    want.every((h) => have.includes(h));
   const validStages = (value: unknown): Array<Record<string, unknown>> | null => {
     if (!Array.isArray(value) || value.length === 0) return null;
     for (const stage of value) {
@@ -1318,21 +1342,29 @@ export function mergeFlushingFailureSiblingPayload(input: {
     if (flushing.path !== sibling.path) return null;
     const siblingBase = typeof sibling.baseHash === "string" ? sibling.baseHash : "";
     const existingAlt = altOf(sibling);
-    if (
-      siblingBase === flushing.baseHash &&
-      (siblingBase !== "" ||
-        (sibling.baseMissing === true && sibling.createIfMissing === true))
-    ) return null;
     const flushingResult =
       typeof flushing.newHash === "string" && sha256Re.test(flushing.newHash)
         ? flushing.newHash : null;
     if (
+      siblingBase === flushing.baseHash &&
+      (siblingBase !== "" ||
+        (sibling.baseMissing === true && sibling.createIfMissing === true))
+    ) {
+      // Already re-based. Repair again only when a previous
+      // (pre-union) repair carried the flushing result but
+      // dropped the flushing op's own alternates; an alt-less
+      // sibling based on the same base was authored against the
+      // pre-flushing content and is not blindly re-based.
+      const repairedBefore =
+        flushingResult !== null && existingAlt.includes(flushingResult);
+      if (!repairedBefore || altCovers(existingAlt, flushingAlt)) return null;
+    } else if (
       flushingResult !== null &&
       siblingBase !== flushingResult &&
       !existingAlt.includes(siblingBase)
     ) return null;
-    const altBaseHashes = capAlt(
-      [siblingBase, ...[...existingAlt].reverse()],
+    const altBaseHashes = unionAlt(
+      [siblingBase, ...(flushingResult ? [flushingResult] : [])],
       flushing.baseHash,
     );
     const repaired: Record<string, unknown> = {
@@ -1375,13 +1407,17 @@ export function mergeFlushingFailureSiblingPayload(input: {
     if (typeof flushing.baseHash !== "string" || !sha256Re.test(flushing.baseHash)) return null;
     const siblingBase = typeof sibling.baseHash === "string" ? sibling.baseHash : "";
     const result = typeof flushing.newHash === "string" ? flushing.newHash : "";
-    if (siblingBase === flushing.baseHash && altOf(sibling).includes(result)) return null;
+    if (
+      siblingBase === flushing.baseHash &&
+      altOf(sibling).includes(result) &&
+      altCovers(altOf(sibling), flushingAlt)
+    ) return null;
     if (siblingBase !== result && siblingBase !== flushing.baseHash) return null;
     return {
       payloadJson: JSON.stringify({
         ...sibling,
         baseHash: flushing.baseHash,
-        altBaseHashes: capAlt([result, ...[...altOf(sibling)].reverse()], flushing.baseHash),
+        altBaseHashes: unionAlt([result], flushing.baseHash),
       }),
     };
   }
@@ -1395,13 +1431,24 @@ export function mergeFlushingFailureSiblingPayload(input: {
     const deleteBase = typeof flushing.baseHash === "string" ? flushing.baseHash : "";
     if (!sha256Re.test(deleteBase)) return null;
     const siblingBase = typeof sibling.baseHash === "string" ? sibling.baseHash : "";
-    if (siblingBase === deleteBase && sibling.createIfMissing === true) return null;
+    if (
+      siblingBase === deleteBase &&
+      sibling.createIfMissing === true &&
+      altCovers(altOf(sibling), flushingAlt)
+    ) return null;
     if (siblingBase !== "" && siblingBase !== deleteBase) return null;
+    // If the delete did not land, the disk holds its base OR
+    // one of its alternates (the delete itself was a repaired
+    // sibling): the recreate save must accept all of them, not
+    // just the base, or the earlier proven state conflicts.
+    const altBaseHashes = unionAlt([], deleteBase);
     const repaired: Record<string, unknown> = {
       ...sibling,
       baseHash: deleteBase,
       createIfMissing: true,
+      ...(altBaseHashes.length > 0 ? { altBaseHashes } : {}),
     };
+    if (altBaseHashes.length === 0) delete repaired.altBaseHashes;
     delete repaired.baseMissing;
     return { payloadJson: JSON.stringify(repaired) };
   }
@@ -1419,14 +1466,30 @@ export function mergeFlushingFailureSiblingPayload(input: {
     const lastAfter = fileStages[fileStages.length - 1]!.afterHash as string;
     if (!sha256Re.test(firstBase) || !sha256Re.test(lastAfter)) return null;
     const siblingBase = typeof sibling.baseHash === "string" ? sibling.baseHash : "";
-    if (siblingBase === firstBase && altOf(sibling).includes(lastAfter)) return null;
+    // Proven states for this file: every stage's afterHash (a
+    // partially-landed chain leaves an intermediate one on
+    // disk) plus the first stage's own alternates (the
+    // delete-lines op was itself repaired onto an earlier
+    // save). All must survive into the sibling's alternates.
+    const stageAlt = altOf(fileStages[0]!);
+    const proven = [
+      ...fileStages.map((st) => st.afterHash as string).reverse(),
+      ...[...stageAlt].reverse(),
+    ];
+    if (
+      siblingBase === firstBase &&
+      altCovers(altOf(sibling), proven.filter((h) => h !== firstBase))
+    ) return null;
     if (siblingBase !== lastAfter && siblingBase !== firstBase) return null;
     if (siblingKind === "save-file" && typeof sibling.content !== "string") return null;
     return {
       payloadJson: JSON.stringify({
         ...sibling,
         baseHash: firstBase,
-        altBaseHashes: capAlt([lastAfter, ...[...altOf(sibling)].reverse()], firstBase),
+        altBaseHashes: capAlt(
+          [...proven, ...[...altOf(sibling)].reverse()],
+          firstBase,
+        ),
       }),
     };
   }
@@ -1443,12 +1506,28 @@ export function mergeFlushingFailureSiblingPayload(input: {
     if (!stages) return null;
     let changed = false;
     const repairedStages = stages.map((st) => {
-      if (st.path !== flushing.path || st.baseHash !== result) return st;
+      if (st.path !== flushing.path) return st;
+      const stageAlt = altOf(st);
+      // Fresh stage chained on the flushing result, or a stage
+      // a previous repair already re-based but without the
+      // flushing op's own alternates (two-level chain).
+      const chained = st.baseHash === result;
+      const repairedBefore =
+        st.baseHash === flushing.baseHash && stageAlt.includes(result);
+      if (!chained && !repairedBefore) return st;
+      const altBaseHashes = capAlt(
+        [result, ...[...flushingAlt].reverse(), ...[...stageAlt].reverse()],
+        flushing.baseHash as string,
+      );
+      if (
+        repairedBefore &&
+        altCovers(stageAlt, altBaseHashes)
+      ) return st;
       changed = true;
       return {
         ...st,
         baseHash: flushing.baseHash,
-        altBaseHashes: capAlt([result], flushing.baseHash as string),
+        altBaseHashes,
       };
     });
     if (!changed) return null;
@@ -1458,6 +1537,174 @@ export function mergeFlushingFailureSiblingPayload(input: {
     };
   }
   return null;
+}
+
+/**
+ * Whether a cross-kind save/delete sibling already carries the
+ * repaired base for this flushing op (merge returned null
+ * because there was nothing left to repair, not because the
+ * sibling is unrelated). The flushing-failure transition uses
+ * this to decide the flushing op is superseded by the sibling's
+ * final state. Delete-lines flushing ops have no payload-level
+ * baseHash — the sibling must sit on the first stage base for
+ * its file with the last stage result in its alternates; the
+ * old check compared against the absent payload baseHash and
+ * never matched, so an already-repaired sibling left the
+ * flushing delete-lines to retry over the final state.
+ */
+export function crossSiblingAlreadyRepaired(input: {
+  flushingKind: string;
+  flushingPayloadJson: string;
+  siblingPayloadJson: string;
+}): boolean {
+  const parse = (json: string): Record<string, unknown> | null => {
+    try {
+      const v = JSON.parse(json) as unknown;
+      return v && typeof v === "object" && !Array.isArray(v)
+        ? (v as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  };
+  const flushing = parse(input.flushingPayloadJson);
+  const sibling = parse(input.siblingPayloadJson);
+  if (!flushing || !sibling) return false;
+  const siblingBase =
+    typeof sibling.baseHash === "string" ? sibling.baseHash : "";
+  if (!siblingBase) return false;
+  const siblingAlt = Array.isArray(sibling.altBaseHashes)
+    ? sibling.altBaseHashes.filter(
+        (h): h is string => typeof h === "string",
+      )
+    : [];
+  if (input.flushingKind === "delete-lines") {
+    if (!Array.isArray(flushing.stages)) return false;
+    const fileStages = flushing.stages.filter(
+      (st): st is Record<string, unknown> =>
+        !!st &&
+        typeof st === "object" &&
+        !Array.isArray(st) &&
+        (st as Record<string, unknown>).path === sibling.path,
+    );
+    if (fileStages.length === 0) return false;
+    const firstBase = fileStages[0]!.baseHash;
+    const lastAfter = fileStages[fileStages.length - 1]!.afterHash;
+    return (
+      siblingBase === firstBase &&
+      typeof lastAfter === "string" &&
+      siblingAlt.includes(lastAfter)
+    );
+  }
+  return (
+    typeof flushing.baseHash === "string" &&
+    flushing.baseHash !== "" &&
+    siblingBase === flushing.baseHash
+  );
+}
+
+/**
+ * Residual payload for a multi-file flushing delete-lines op
+ * whose SOME files are superseded by cross-kind save/delete
+ * siblings: cancelling the whole op (the old crossCancel)
+ * silently dropped the other files' stages. The covered
+ * files' stages are stripped and the op stays failed/retained
+ * with only the uncovered stages; returns null when every
+ * stage is covered (whole-op cancellation is then correct) or
+ * the payload carries no valid stages.
+ */
+export function flushingDeleteLinesResidual(
+  flushingPayloadJson: string,
+  coveredPaths: ReadonlyArray<string>,
+): { payloadJson: string; summary: string } | null {
+  let flushing: Record<string, unknown>;
+  try {
+    const v = JSON.parse(flushingPayloadJson) as unknown;
+    if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+    flushing = v as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(flushing.stages) || flushing.stages.length === 0) {
+    return null;
+  }
+  const covered = new Set(coveredPaths);
+  const stages = flushing.stages.filter(
+    (st): st is Record<string, unknown> =>
+      !!st &&
+      typeof st === "object" &&
+      !Array.isArray(st) &&
+      typeof (st as Record<string, unknown>).path === "string" &&
+      Array.isArray((st as Record<string, unknown>).items),
+  );
+  if (stages.length !== flushing.stages.length) return null;
+  const residual = stages.filter((st) => !covered.has(st.path as string));
+  if (residual.length === 0 || residual.length === stages.length) {
+    return null;
+  }
+  const items = residual.flatMap((st) => st.items as unknown[]);
+  return {
+    payloadJson: JSON.stringify({
+      ...flushing,
+      version: 2,
+      items,
+      stages: residual,
+    }),
+    summary: `删除限制文案 ${items.length} 条（涉及 ${new Set(residual.map((st) => st.path)).size} 个文件，baseHash+上下文哈希校验，落盘前逐文件备份）`,
+  };
+}
+
+/**
+ * Version proof for a delete-file enqueued over a still-queued
+ * save of the same file. The save is cancelled, so the disk
+ * holds one of its proven states: its baseHash, one of its
+ * altBaseHashes (two-level chain), or its newHash when the
+ * save landed but the receipt was lost. Inheriting only the
+ * baseHash (the old deleteFile) wedged the delete as a
+ * conflict on exactly the alt/landed states. With no queued
+ * save (or an unparseable one) the snapshot fallback stands
+ * alone. A recreate save (baseHash "") falls back to the
+ * snapshot hash for the base and still carries its alternates.
+ */
+export function deleteFileBaseFromPendingSave(
+  pendingSavePayloadJson: string | null,
+  fallbackBaseHash: string,
+): { baseHash: string; altBaseHashes: string[] } {
+  const sha256Re = /^[0-9a-f]{64}$/;
+  const fallback = sha256Re.test(fallbackBaseHash) ? fallbackBaseHash : "";
+  if (!pendingSavePayloadJson) {
+    return { baseHash: fallback, altBaseHashes: [] };
+  }
+  let prev: Record<string, unknown>;
+  try {
+    const v = JSON.parse(pendingSavePayloadJson) as unknown;
+    if (!v || typeof v !== "object" || Array.isArray(v)) {
+      return { baseHash: fallback, altBaseHashes: [] };
+    }
+    prev = v as Record<string, unknown>;
+  } catch {
+    return { baseHash: fallback, altBaseHashes: [] };
+  }
+  const prevBase =
+    typeof prev.baseHash === "string" && sha256Re.test(prev.baseHash)
+      ? prev.baseHash
+      : "";
+  const baseHash = prevBase || fallback;
+  const prevAlt = Array.isArray(prev.altBaseHashes)
+    ? prev.altBaseHashes.filter(
+        (h): h is string => typeof h === "string" && sha256Re.test(h),
+      )
+    : [];
+  const newHash =
+    typeof prev.newHash === "string" && sha256Re.test(prev.newHash)
+      ? prev.newHash
+      : "";
+  const altBaseHashes = [
+    ...new Set([newHash, ...[...prevAlt].reverse()]),
+  ]
+    .filter((h) => sha256Re.test(h) && h !== baseHash)
+    .slice(0, 4);
+  return { baseHash, altBaseHashes };
 }
 
 /* ---------------- pending-mirror dedupe identity ----------------- */
@@ -1827,26 +2074,28 @@ export interface OverlayOpRow {
 }
 
 /**
- * Snapshot overlay order + inclusion. Active ops overlay in
- * effective-enqueue order (createdAt is bumped on payload
- * replace, so a replaced payload sorts at its replace time, not
- * its row's birth — ordering by id applied a newest save before
- * the delete-lines it was authored after). DONE file ops whose
+ * Snapshot overlay order + inclusion. DONE file ops whose
  * landing (appliedAt) is AFTER the incoming snapshot's
  * capturedAt also overlay: that collect predates the landing,
  * so without the overlay an old collect resurrects a deleted
  * file / reverts a landed save. Done ops landed before the
  * collect are already reflected in it and never overlay.
+ * ORDER is authored order (createdAt, bumped on payload
+ * replace) for done and active alike — never appliedAt for
+ * done vs createdAt for active: a save created first but
+ * landing late (appliedAt after a delete authored against its
+ * content) sorted AFTER that delete, so the overlay replayed
+ * delete-then-save and resurrected the deleted file on the old
+ * snapshot; symmetrically a late-landing delete overwrote a
+ * recreate save authored after it. appliedAt decides
+ * inclusion only; createdAt decides sequence.
  */
 export function sortOverlayOps<T extends OverlayOpRow>(
   rows: ReadonlyArray<T>,
   capturedAt: string,
 ): T[] {
   const capturedMs = parseCapturedAtMs(capturedAt);
-  const effectiveMs = (r: T): number =>
-    r.status === "done" && r.appliedAt
-      ? r.appliedAt.getTime()
-      : r.createdAt.getTime();
+  const effectiveMs = (r: T): number => r.createdAt.getTime();
   return rows
     .filter((r) => {
       if (r.status === "pending" || r.status === "flushing" || r.status === "failed") {

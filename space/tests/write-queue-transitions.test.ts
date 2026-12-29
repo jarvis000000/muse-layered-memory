@@ -26,6 +26,9 @@ import { readonlyWriteError } from "../server/src/pathPolicy.ts";
 import {
   WRITE_OP_FLUSH_TIMEOUT_ERROR,
   WRITE_OP_SUPERSEDED_BY_QUEUED_ERROR,
+  crossSiblingAlreadyRepaired,
+  deleteFileBaseFromPendingSave,
+  flushingDeleteLinesResidual,
   flushingFailureCaseSql,
   flushingFailureTransition,
   mergeFlushingFailureSiblingPayload,
@@ -437,6 +440,223 @@ describe("sibling payload repair (chained kinds)", () => {
   });
 });
 
+describe("two-level chained repair keeps the first link's alternates", () => {
+  const H = (c: string) => c.repeat(64);
+  const repair = (
+    flushingKind: string,
+    siblingKind: string,
+    flushing: unknown,
+    sibling: unknown,
+  ) => {
+    const merged = mergeFlushingFailureSiblingPayload({
+      kind: flushingKind,
+      flushingKind,
+      siblingKind,
+      flushingPayloadJson: JSON.stringify(flushing),
+      siblingPayloadJson: JSON.stringify(sibling),
+    });
+    expect(merged).not.toBeNull();
+    return JSON.parse(merged!.payloadJson) as Record<string, unknown>;
+  };
+
+  test("save -> save -> save: third op accepts every proven state", () => {
+    // A: h0 -> h1 flushing fails, B (based on h1) repaired.
+    const b = repair(
+      "save-file",
+      "save-file",
+      { path: "~/a.md", content: "v1", baseHash: H("0"), newHash: H("1") },
+      { path: "~/a.md", content: "v2", baseHash: H("1"), newHash: H("2") },
+    );
+    expect(b.baseHash).toBe(H("0"));
+    expect(b.altBaseHashes).toEqual([H("1")]);
+    // B' now flushing fails, C (based on h2) repaired: disk may
+    // hold h0 (neither landed), h1 (A landed, B did not) or h2
+    // (B landed, receipt lost). Dropping altOf(B') lost h1.
+    const c = repair("save-file", "save-file", b, {
+      path: "~/a.md", content: "v3", baseHash: H("2"), newHash: H("3"),
+    });
+    expect(c.baseHash).toBe(H("0"));
+    expect(c.altBaseHashes).toContain(H("2"));
+    expect(c.altBaseHashes).toContain(H("1"));
+  });
+
+  test("save -> delete-file -> save: recreate accepts the first save's result", () => {
+    const del = repair(
+      "save-file",
+      "delete-file",
+      { path: "~/a.md", content: "v1", baseHash: H("0"), newHash: H("1") },
+      { path: "~/a.md", baseHash: H("1") },
+    );
+    expect(del.baseHash).toBe(H("0"));
+    expect(del.altBaseHashes).toEqual([H("1")]);
+    // Delete flushing fails; recreate save queued behind it.
+    // Disk: missing (delete landed), h0, or h1 (save landed,
+    // delete did not) — all must be accepted.
+    const back = repair("delete-file", "save-file", del, {
+      path: "~/a.md", content: "back", baseHash: "",
+      baseMissing: true, createIfMissing: true,
+    });
+    expect(back.baseHash).toBe(H("0"));
+    expect(back.createIfMissing).toBe(true);
+    expect(back.altBaseHashes).toContain(H("1"));
+  });
+
+  test("save -> delete-lines -> save: stage alternates and intermediates survive", () => {
+    const stage = {
+      path: "~/a.md", baseHash: H("1"), afterHash: H("2"),
+      items: [{ contextHash: "x" }],
+    };
+    const lines = repair(
+      "save-file",
+      "delete-lines",
+      { path: "~/a.md", content: "v1", baseHash: H("0"), newHash: H("1") },
+      { version: 2, items: stage.items, stages: [stage] },
+    );
+    const repairedStage = (lines.stages as Array<Record<string, unknown>>)[0]!;
+    expect(repairedStage.baseHash).toBe(H("0"));
+    expect(repairedStage.altBaseHashes).toEqual([H("1")]);
+    // Delete-lines flushing fails; save based on its result.
+    const save = repair("delete-lines", "save-file", lines, {
+      path: "~/a.md", content: "v3", baseHash: H("2"),
+    });
+    expect(save.baseHash).toBe(H("0"));
+    expect(save.altBaseHashes).toContain(H("2"));
+    expect(save.altBaseHashes).toContain(H("1"));
+  });
+
+  test("already-repaired sibling missing first-link alt is repaired again", () => {
+    // Payload as the pre-union repair left it: base + result
+    // alt, but the flushing op's own alternate dropped.
+    const c = repair(
+      "save-file",
+      "save-file",
+      {
+        path: "~/a.md", content: "v2", baseHash: H("0"),
+        newHash: H("2"), altBaseHashes: [H("1")],
+      },
+      {
+        path: "~/a.md", content: "v3", baseHash: H("0"),
+        newHash: H("3"), altBaseHashes: [H("2")],
+      },
+    );
+    expect(c.altBaseHashes).toContain(H("2"));
+    expect(c.altBaseHashes).toContain(H("1"));
+    // Fully repaired: no-op.
+    expect(
+      mergeFlushingFailureSiblingPayload({
+        kind: "save-file",
+        flushingPayloadJson: JSON.stringify({
+          path: "~/a.md", content: "v2", baseHash: H("0"),
+          newHash: H("2"), altBaseHashes: [H("1")],
+        }),
+        siblingPayloadJson: JSON.stringify(c),
+      }),
+    ).toBeNull();
+  });
+});
+
+describe("cross-kind multi-file delete-lines residual", () => {
+  const H = (c: string) => c.repeat(64);
+  const stage = (path: string, base: string, after: string) => ({
+    path, baseHash: base, afterHash: after,
+    items: [{ contextHash: `ctx-${path}`, path, line: 1, text: "x" }],
+  });
+  const flushing = JSON.stringify({
+    version: 2,
+    items: [],
+    stages: [
+      stage("~/a.md", H("a"), H("b")),
+      stage("~/b.md", H("c"), H("d")),
+    ],
+  });
+
+  test("subset covered: residual keeps the other file's stage", () => {
+    const residual = flushingDeleteLinesResidual(flushing, ["~/a.md"]);
+    expect(residual).not.toBeNull();
+    const payload = JSON.parse(residual!.payloadJson) as {
+      stages: Array<{ path: string }>;
+      items: unknown[];
+    };
+    expect(payload.stages.map((s) => s.path)).toEqual(["~/b.md"]);
+    expect(payload.items).toHaveLength(1);
+    expect(residual!.summary).toContain("涉及 1 个文件");
+  });
+
+  test("all covered or none covered: no residual", () => {
+    expect(
+      flushingDeleteLinesResidual(flushing, ["~/a.md", "~/b.md"]),
+    ).toBeNull();
+    expect(flushingDeleteLinesResidual(flushing, [])).toBeNull();
+    expect(flushingDeleteLinesResidual("{nope", ["~/a.md"])).toBeNull();
+  });
+
+  test("already-repaired detection works for delete-lines flushing", () => {
+    expect(
+      crossSiblingAlreadyRepaired({
+        flushingKind: "delete-lines",
+        flushingPayloadJson: flushing,
+        siblingPayloadJson: JSON.stringify({
+          path: "~/a.md", baseHash: H("a"), altBaseHashes: [H("b")],
+        }),
+      }),
+    ).toBe(true);
+    // Based on the stage result, not yet repaired.
+    expect(
+      crossSiblingAlreadyRepaired({
+        flushingKind: "delete-lines",
+        flushingPayloadJson: flushing,
+        siblingPayloadJson: JSON.stringify({
+          path: "~/a.md", baseHash: H("b"),
+        }),
+      }),
+    ).toBe(false);
+    // Save flushing: sibling on the flushing base counts.
+    expect(
+      crossSiblingAlreadyRepaired({
+        flushingKind: "save-file",
+        flushingPayloadJson: JSON.stringify({
+          path: "~/a.md", baseHash: H("a"), newHash: H("b"),
+        }),
+        siblingPayloadJson: JSON.stringify({
+          path: "~/a.md", baseHash: H("a"), altBaseHashes: [H("b")],
+        }),
+      }),
+    ).toBe(true);
+  });
+
+  test("deleteFile inherits pending save base + alt + landed result", () => {
+    const got = deleteFileBaseFromPendingSave(
+      JSON.stringify({
+        path: "~/a.md", content: "v2", baseHash: H("0"),
+        newHash: H("2"), altBaseHashes: [H("1")],
+      }),
+      H("9"),
+    );
+    expect(got.baseHash).toBe(H("0"));
+    expect(got.altBaseHashes).toContain(H("2"));
+    expect(got.altBaseHashes).toContain(H("1"));
+    // Recreate save (base ""): snapshot fallback base, alt kept.
+    const recreated = deleteFileBaseFromPendingSave(
+      JSON.stringify({
+        path: "~/a.md", content: "v2", baseHash: "",
+        newHash: H("2"), altBaseHashes: [H("1")],
+      }),
+      H("2"),
+    );
+    expect(recreated.baseHash).toBe(H("2"));
+    expect(recreated.altBaseHashes).toEqual([H("1")]);
+    // No queued save: fallback stands alone.
+    expect(deleteFileBaseFromPendingSave(null, H("9"))).toEqual({
+      baseHash: H("9"),
+      altBaseHashes: [],
+    });
+    expect(deleteFileBaseFromPendingSave("{nope", H("9"))).toEqual({
+      baseHash: H("9"),
+      altBaseHashes: [],
+    });
+  });
+});
+
 describe("actions.ts wiring (source pins)", () => {
   test("failFlushingWriteOps repairs sibling, recomputes payloadHash, uses production CASE", () => {
     const start = ACTIONS.indexOf("async function failFlushingWriteOps(");
@@ -502,6 +722,29 @@ describe("actions.ts wiring (source pins)", () => {
     expect(
       ACTIONS.split("forceResync: true").length - 1,
     ).toBe(1);
+  });
+
+  test("multi-file delete-lines residual + deleteFile alt inheritance wired", () => {
+    const start = ACTIONS.indexOf("async function failFlushingWriteOps(");
+    const block = ACTIONS.slice(
+      start,
+      ACTIONS.indexOf("async function expireStaleWriteOps(", start),
+    );
+    expect(block).toContain("flushingDeleteLinesResidual(");
+    expect(block).toContain("crossSiblingAlreadyRepaired({");
+    expect(block).toContain("crossCoveredPaths");
+    expect(ACTIONS).toContain("deleteFileBaseFromPendingSave(");
+  });
+
+  test("listPendingPushes/markPushed auto-flush the mirror when page inactive", () => {
+    for (const name of ["listPendingPushes: defineAction(", "markPushed: defineAction("]) {
+      const start = ACTIONS.indexOf(name);
+      const block = ACTIONS.slice(start, start + 9000);
+      const mirrorAt = block.indexOf("enqueuePendingMirror(ctx");
+      const flushAt = block.indexOf("maybeAutoFlushWriteQueue(ctx)", mirrorAt);
+      expect(mirrorAt).toBeGreaterThan(-1);
+      expect(flushAt).toBeGreaterThan(mirrorAt);
+    }
   });
 });
 

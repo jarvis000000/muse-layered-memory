@@ -71,6 +71,7 @@ import os
 import re
 import stat
 import sys
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -178,8 +179,8 @@ HOOK_PROMPT_SHA256 = {
         "51f77edd7a8ea5f82d6e23a2065e5e97a43e9e5012e6fe5eb4fb13027d65826e",
         "b0eebde392fce4fcefc83c8d1ca3b238f08bfb52ab4d21972ea197d732d8efd8"},
     "memory-pending-push-watch": {
-        "91a8924ce1536baec04c71536877a003f818f6c5e4d5a35783120c7377fcaeec",
-        "27d64933b01191a91d117eb04dc8e1b43dd3583faa92dc6073e276ca45e43c5f"},
+        "c863d849f4c5773dbf0b10a650f262990c4539653fac1d7113a41f00adc36e62",
+        "ee552a384713782394f84bf3b2c8d04c23c25108367695cb17ae5045454f3fac"},
     "memory-snapshot-daily": {
         "d2f3a717c9ca997ecc16949e6cb22c7e1e8390fc4aabcd89f0f42ddc56dd4766",
         "a2c153bd0c990e1cc7c1011665382086bb7dd69434019d17789a4141abc9fa74"},
@@ -665,7 +666,26 @@ def _scope_safe_rel(raw):
     return rel
 
 
+def _scope_is_evidence_rel(rel):
+    """Collector is_evidence_rel parity: memory/evidence-<prefix>.md
+    where prefix is letters/numbers/combining marks (Unicode
+    categories L/N/M), "_" or "-". Evidence logs are script-written
+    readonly流水, so the collector's validate_scope_entry rejects
+    them as custom added/removed entries (fallback-invalid); the
+    audit must flag the same entries instead of passing them."""
+    if not isinstance(rel, str) \
+            or not rel.startswith("memory/evidence-") \
+            or not rel.endswith(".md"):
+        return False
+    prefix = rel[len("memory/evidence-"):-len(".md")]
+    return bool(prefix) and all(
+        c in "_-" or unicodedata.category(c)[0] in "LNM"
+        for c in prefix)
+
+
 def _scope_is_script(rel):
+    if _scope_is_evidence_rel(rel):
+        return True
     if rel.startswith("workspace/side-chat-memory-guard/"):
         return True
     if rel.startswith("hooks/scripts/") and rel.endswith(".sh"):
@@ -1193,6 +1213,19 @@ def audit(home, repo_dir, now=None):
     # present; without one it is skipped and the conclusion is
     # downgraded to DEGRADED (explicit WARNING note here, exit 2 in
     # main()) rather than reported as fully verified.
+    # One symlinked-parent warning per (file, parent): the same
+    # deployed script is visited by the existence/hash loop, the
+    # read-only-mode loop and (ts-spaces copies) the fallback loop,
+    # and each used to re-warn the identical redirect.
+    _parent_link_warned = set()
+
+    def warn_parent_link(deployed_rel, parent_link, message):
+        key = (deployed_rel, parent_link)
+        if key in _parent_link_warned:
+            return
+        _parent_link_warned.add(key)
+        warnings.append(message)
+
     repo_present = repo_dir is not None and repo_dir.is_dir()
     if not repo_present:
         notes.append("WARNING: deployed-vs-repo hash check skipped: "
@@ -1203,10 +1236,12 @@ def audit(home, repo_dir, now=None):
         deployed = home / deployed_rel
         parent_link = _parent_symlink_rel(home, deployed_rel)
         if parent_link is not None:
-            warnings.append(f"deployed file under symlinked parent: "
-                            f"~/{deployed_rel} (parent ~/{parent_link} "
-                            "is a symlink; the deployment is "
-                            "redirected elsewhere, unaudited)")
+            warn_parent_link(
+                deployed_rel, parent_link,
+                f"deployed file under symlinked parent: "
+                f"~/{deployed_rel} (parent ~/{parent_link} "
+                "is a symlink; the deployment is "
+                "redirected elsewhere, unaudited)")
             continue
         if deployed.is_symlink():
             warnings.append(f"deployed file is a symlink: "
@@ -1291,7 +1326,8 @@ def audit(home, repo_dir, now=None):
             # only skips on a symlinked parent. Absent "-2"
             # copies stay fine even under a symlinked parent
             # (the present main scripts warn there).
-            warnings.append(
+            warn_parent_link(
+                deployed_rel, parent_link,
                 f"deployed script under symlinked parent: "
                 f"~/{deployed_rel} (parent ~/{parent_link} is a "
                 "symlink; deploy a real 444 file under a real "
@@ -1373,10 +1409,12 @@ def audit(home, repo_dir, now=None):
         if parent_link is not None and os.path.lexists(deployed):
             # Present copy under a redirect warns; an absent
             # fallback stays note-only below.
-            warnings.append(f"ts-spaces fallback copy under "
-                            f"symlinked parent: ~/{deployed_rel} "
-                            f"(parent ~/{parent_link} is a symlink; "
-                            "unaudited)")
+            warn_parent_link(
+                deployed_rel, parent_link,
+                f"ts-spaces fallback copy under "
+                f"symlinked parent: ~/{deployed_rel} "
+                f"(parent ~/{parent_link} is a symlink; "
+                "unaudited)")
             continue
         if deployed.is_symlink():
             warnings.append(f"ts-spaces fallback copy is a symlink: "

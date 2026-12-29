@@ -122,6 +122,28 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(collector.guess_source_name(name),
                          "memory/topics/中文主题.md")
 
+    def test_collect_backups_same_mtime_keeps_alphabetically_first(self):
+        # Heap tie-break intent: among equal mtimes the
+        # alphabetically-first names are kept. _RevStr reversed
+        # only __lt__, so the admission `key > heap[0]` used
+        # normal str.__gt__ and inverted the tie-break.
+        backups_dir = self.home / "workspace/memory-tools/backups"
+        names = [f"{c}.md.20260101-000000-000001.pre-edit.bak"
+                 for c in "abc"]
+        stamp = 1_700_000_000
+        for order in (names[::-1], names):
+            for name in order:
+                path = backups_dir / name
+                path.write_text("x", encoding="utf8")
+                os.utime(path, (stamp, stamp))
+            with mock.patch.object(collector, "MAX_BACKUPS", 2):
+                kept = {b["name"] for b in collector.collect_backups(
+                    [], scope={"source": "default", "added": [],
+                               "removed": []})}
+            self.assertEqual(kept, set(names[:2]), order)
+            for name in names:
+                (backups_dir / name).unlink()
+
     def test_symlink_to_secret_excluded_and_script_readonly(self):
         (self.home / ".ssh").mkdir()
         (self.home / ".ssh/id_ed25519").write_text("SECRET")

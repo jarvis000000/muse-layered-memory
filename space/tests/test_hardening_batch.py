@@ -338,6 +338,32 @@ class ApplyFencingTest(HomeCase):
                       result["warnings"][0])
         self.assertIn("MEMORY_REPO_DIR", result["warnings"][0])
 
+    def test_run_audit_early_return_keeps_stamp_warning(self):
+        # Missing/empty audit script returns before the audit
+        # runs; a stamp repoDir escaping home must still surface
+        # (degraded), not be dropped with the early return.
+        tools = self.home / "workspace/memory-tools"
+        (tools / "scheme-version.json").write_text(json.dumps(
+            {"version": 1, "source": "archive", "repoDir": "/etc"}))
+        for script in (None, ""):
+            if script is None:
+                (tools / "memory_audit.py").unlink(missing_ok=True)
+            else:
+                (tools / "memory_audit.py").write_text(script)
+            applier = self.applier()
+            applier.memory_changed = True
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("MEMORY_REPO_DIR", None)
+                result = applier.run_audit()
+            self.assertFalse(result["ran"], result)
+            self.assertTrue(result["degraded"], result)
+            self.assertTrue(
+                any("stamp repoDir escapes home" in w
+                    for w in result["warnings"]), result)
+            self.assertTrue(
+                any("审计脚本" in w for w in result["warnings"]),
+                result)
+
     def test_pending_mirror_validation(self):
         applier = self.applier()
         for payload in ({"count": 2, "ids": [1]},

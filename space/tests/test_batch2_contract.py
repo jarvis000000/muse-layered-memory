@@ -68,6 +68,30 @@ class StampSchemaTest(unittest.TestCase):
             self.assertEqual(out["version"], 1)
             self.assertEqual(out["source"], "archive")
 
+    def test_legacy_naive_deployed_at_accepted_canonical_rejected(self):
+        # Legacy writers stamped naive local ISO8601; the
+        # compatible read accepts it verbatim (next deploy
+        # rewrites canonical). A canonical stamp without a
+        # timezone is still rejected.
+        for fn in self.both():
+            out = fn({"version": SHA,
+                      "deployedAt": "2026-12-26T13:36:00",
+                      "mode": "normal"})
+            self.assertEqual(out["deployedAt"],
+                             "2026-12-26T13:36:00")
+            self.assertEqual(out["source"], "archive")
+            out = fn({"repo": "x", "version": "1",
+                      "commitSha": SHA,
+                      "deployedAt": "2026-12-26T10:00:00"})
+            self.assertEqual(out["commit"], SHA)
+            self.assertIsNone(fn(
+                {"version": 1, "commit": SHA,
+                 "deployedAt": "2026-12-26T10:00:00",
+                 "source": "archive"}))
+            self.assertIsNone(fn(
+                {"version": SHA, "deployedAt": "not-a-time",
+                 "mode": "normal"}))
+
     def test_boolean_version_rejected(self):
         # True == 1 in Python; the strict int check must reject it.
         for fn in self.both():

@@ -53,26 +53,59 @@ except subprocess.TimeoutExpired:
 
 # Deployed-script execution gate: a hook must never execute a
 # deployed Python script that is a symlink (or under a symlinked
-# parent), hardlinked, not chmod 444, empty/oversize, or — when a
-# repo canonical is declared/present — hash-different from that
-# canonical. Repo resolution mirrors self-heal/audit:
-# $MEMORY_REPO_DIR (operator-declared: canonical must exist and
-# match) > deploy-stamp repoDir contained under home (declared:
-# canonical must exist and match; an escaping repoDir is
-# untrusted and fails) > default clone (canonical compared when
-# present; absent is the ordinary no-clone deployment, where the
-# 444/regular/no-symlink seal is the gate). Execution is through
-# the verified fd (/dev/fd/N, python -I) so the bytes hashed are
-# the bytes run — no verify-then-swap window.
+# parent), hardlinked, not chmod 444 (POSIX; see Windows note
+# below), empty/oversize, or hash-different from its trusted
+# anchor. The anchor is NEVER the repo working tree: a dirty
+# tree could be edited to match a tampered deployment (bypass)
+# or differ from the correct deployment (misreject), and
+# self-heal already refuses to deploy dirty bytes. Anchors, in
+# order: the deploy-stamp commit's blob in the repo (the exact
+# deployed version), else the HEAD blob. Explicit degradation
+# to the seal-only gate (regular/no-symlink/no-hardlink/444/
+# size), never a misreject, when no trusted anchor exists:
+# archive/no-git repo whose provenance does not match the
+# stamp (e.g. an archive upgrade beside an old clone that
+# lacks the stamp commit), a corrupt stamp (self-heal blocks
+# overwrites and the audit reports it; comparing against a
+# possibly-old repo would only misreject), or no repo at all.
+# An archive extract whose SHA suffix matches the stamp is
+# stamp-anchored, so its canonical file is compared. With no
+# stamp and no git, the declared/default canonical is the
+# only source self-heal would deploy from, so it is compared
+# (documented degraded trust). Repo resolution mirrors
+# self-heal/audit: $MEMORY_REPO_DIR > stamp repoDir contained
+# under home (an escaping repoDir is untrusted, ignored in
+# favour of the default clone, mirroring self-heal) >
+# default clone. The rule is uniform: an available anchor is
+# enforced; an unavailable anchor (missing commit/path/
+# canonical, no git binary) degrades to the seal — repo
+# misconfiguration is surfaced by self-heal/audit, not by
+# refusing to run every deployed tool.
+# Execution runs the verified bytes in-process (compile with
+# the deployed path as filename, __file__/argv[0] set to it):
+# the bytes hashed are the bytes run, with no verify-then-swap
+# window and no /dev/fd dependency, so __file__-relative logic
+# in deployed tools keeps working on every platform.
+# Windows degradation, explicit: POSIX mode bits only encode
+# the readonly attribute there (ACLs are the real gate), so
+# the 444 check is skipped rather than rejecting every
+# deployment; O_NOFOLLOW is absent, so the final-component
+# symlink check is a pre-open islink (a swap race remains);
+# git may be absent from PATH, which degrades a git repo to
+# seal-only instead of failing every tool. Hash anchoring,
+# symlink/hardlink/size checks still apply where available.
 DEPLOYED_SCRIPT_VERIFIER="$(cat <<'VERIFYPY'
-import hashlib, json, os, stat, sys
+import hashlib, json, os, re, stat, subprocess, sys
 mode, path, repo_rel = sys.argv[1], sys.argv[2], sys.argv[3]
 rest = sys.argv[4:]
 home = os.path.expanduser("~")
+windows = os.name == "nt"
 def fail(reason):
     print(f"deployed script unverified: {path}: {reason}",
           file=sys.stderr)
     sys.exit(126)
+if repo_rel.startswith(("/", "\\")) or ".." in repo_rel.split("/"):
+    fail(f"bad repo-relative path {repo_rel!r}")
 # Parent containment: no symlinked component between home and
 # the script (lexical path under home only; an operator path
 # outside home still gets the final-component checks below).
@@ -84,33 +117,36 @@ if path_abs == home_abs or path_abs.startswith(home_abs + os.sep):
         cur = os.path.join(cur, part)
         if os.path.islink(cur):
             fail(f"parent directory is a symlink: {cur}")
+if os.path.islink(path):
+    fail("script is a symlink")
 try:
     fd = os.open(path, os.O_RDONLY
                  | getattr(os, "O_NOFOLLOW", 0)
                  | getattr(os, "O_NONBLOCK", 0))
 except OSError as e:
     fail(f"cannot open ({e})")
+executing = [False]
 try:
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode):
         fail("not a regular file (symlink/FIFO/dir/device)")
     if st.st_nlink > 1:
         fail("hardlinked (other name unknowable)")
-    if (st.st_mode & 0o777) != 0o444:
+    if not windows and (st.st_mode & 0o777) != 0o444:
         fail(f"mode {st.st_mode & 0o777:03o} != 444")
     if st.st_size <= 0 or st.st_size > 8 * 1024 * 1024:
         fail(f"size {st.st_size} out of bounds")
-    digest = hashlib.sha256()
-    total = 0
+    chunks, total = [], 0
     while total <= 8 * 1024 * 1024:
         chunk = os.read(fd, 262144)
         if not chunk:
             break
-        digest.update(chunk)
+        chunks.append(chunk)
         total += len(chunk)
     if total != st.st_size:
         fail("size changed while hashing")
-    deployed_hash = digest.hexdigest()
+    deployed = b"".join(chunks)
+    deployed_hash = hashlib.sha256(deployed).hexdigest()
     def expand(value):
         if value == "~":
             return home
@@ -123,36 +159,75 @@ try:
             and len(value) <= 500 \
             and not any(ord(c) < 32 or ord(c) == 127
                         for c in value)
-    repo, declared = None, False
-    env_repo = os.environ.get("MEMORY_REPO_DIR")
-    if usable(env_repo):
-        repo, declared = expand(env_repo), True
-    else:
-        stamp_path = os.path.join(
-            home, "workspace/memory-tools/scheme-version.json")
-        stamp = None
+    # Deploy stamp: absent is pre-stamp; present but failing
+    # acceptance/parsing is corrupt (degrades the anchor, see
+    # header) — never silently treated as a trusted source.
+    stamp, stamp_corrupt = None, False
+    stamp_env = os.environ.get("MEMORY_SCHEME_VERSION_FILE")
+    stamp_path = expand(stamp_env) if usable(stamp_env) else \
+        os.path.join(home,
+                     "workspace/memory-tools/scheme-version.json")
+    try:
+        lst = os.lstat(stamp_path)
+    except FileNotFoundError:
+        lst = None
+    except OSError:
+        lst, stamp_corrupt = None, True
+    if lst is not None:
         try:
+            if not stat.S_ISREG(lst.st_mode) or lst.st_nlink > 1 \
+                    or lst.st_size > 64 * 1024:
+                raise ValueError("stamp non-regular/oversize")
+            if not usable(stamp_env):
+                tools_real = os.path.realpath(os.path.join(
+                    home, "workspace/memory-tools"))
+                if os.path.realpath(stamp_path) != os.path.join(
+                        tools_real, "scheme-version.json"):
+                    raise ValueError("stamp parent escapes "
+                                     "memory-tools")
             sfd = os.open(stamp_path, os.O_RDONLY
                           | getattr(os, "O_NOFOLLOW", 0)
                           | getattr(os, "O_NONBLOCK", 0))
             try:
                 sst = os.fstat(sfd)
-                if stat.S_ISREG(sst.st_mode) \
-                        and sst.st_nlink == 1 \
-                        and sst.st_size <= 64 * 1024:
-                    raw = b""
-                    while len(raw) <= 64 * 1024:
-                        chunk = os.read(sfd, 65536)
-                        if not chunk:
-                            break
-                        raw += chunk
-                    parsed = json.loads(raw.decode("utf8"))
-                    if isinstance(parsed, dict):
-                        stamp = parsed
+                if (sst.st_dev, sst.st_ino) != (lst.st_dev,
+                                                lst.st_ino):
+                    raise ValueError("stamp swapped during open")
+                raw = b""
+                while len(raw) <= 64 * 1024:
+                    chunk = os.read(sfd, 65536)
+                    if not chunk:
+                        break
+                    raw += chunk
             finally:
                 os.close(sfd)
+            after = os.lstat(stamp_path)
+            if (after.st_dev, after.st_ino, after.st_size,
+                    after.st_mtime_ns) != (lst.st_dev, lst.st_ino,
+                                           lst.st_size,
+                                           lst.st_mtime_ns):
+                raise ValueError("stamp changed during read")
+            parsed = json.loads(raw.decode("utf8"))
+            if not isinstance(parsed, dict):
+                raise ValueError("stamp not a JSON object")
+            stamp = parsed
         except (OSError, ValueError):
-            stamp = None
+            stamp, stamp_corrupt = None, True
+    def stamp_commit():
+        if not stamp:
+            return None
+        sha = stamp.get("commit") or stamp.get("commitSha") or ""
+        if isinstance(stamp.get("version"), str) and not sha:
+            sha = stamp["version"]
+        if isinstance(sha, str) \
+                and re.fullmatch(r"[0-9a-fA-F]{7,64}", sha):
+            return sha.lower()
+        return None
+    repo, declared = None, False
+    env_repo = os.environ.get("MEMORY_REPO_DIR")
+    if usable(env_repo):
+        repo, declared = expand(env_repo), True
+    else:
         stamp_repo = stamp.get("repoDir") if stamp else None
         if usable(stamp_repo):
             candidate = expand(stamp_repo)
@@ -162,13 +237,97 @@ try:
                     home_real + os.sep):
                 repo, declared = candidate, True
             else:
-                fail("stamp repoDir escapes home; hash source "
-                     "untrusted")
+                # Untrusted hash source: ignore it and fall
+                # back to the default clone (self-heal parity).
+                repo = os.path.join(
+                    home, "workspace/muse-layered-memory")
         else:
             repo = os.path.join(
                 home, "workspace/muse-layered-memory")
-    canonical = os.path.join(repo, repo_rel)
-    if os.path.lexists(canonical):
+    sc = stamp_commit()
+    anchor_hash, anchor_desc = None, ""
+    def git_dir_ok():
+        git_path = os.path.join(repo, ".git")
+        try:
+            glst = os.lstat(git_path)
+        except OSError:
+            return False
+        if stat.S_ISDIR(glst.st_mode):
+            return True
+        if not stat.S_ISREG(glst.st_mode) or glst.st_size > 4096:
+            return False
+        try:
+            gfd = os.open(git_path, os.O_RDONLY
+                          | getattr(os, "O_NOFOLLOW", 0)
+                          | getattr(os, "O_NONBLOCK", 0))
+            try:
+                text = os.read(gfd, 4096).decode("utf8").strip()
+            finally:
+                os.close(gfd)
+        except (OSError, ValueError):
+            return False
+        if not text.startswith("gitdir:"):
+            return False
+        target = text[len("gitdir:"):].strip()
+        if not os.path.isabs(target):
+            target = os.path.join(repo, target)
+        repo_real = os.path.realpath(repo)
+        target_real = os.path.realpath(target)
+        return target_real == repo_real or \
+            target_real.startswith(repo_real + os.sep)
+    git_missing = [False]
+    def git(args, text=True):
+        # Sanitized env + repo-config execution vectors pinned
+        # off (self-heal parity): a poisoned .git/config or
+        # inherited GIT_* must not run code during verification.
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("GIT_", "LD_", "DYLD_"))}
+        env.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1",
+                   GIT_CONFIG_GLOBAL=os.devnull,
+                   GIT_CONFIG_SYSTEM=os.devnull,
+                   GIT_PROTOCOL_FROM_USER="0")
+        try:
+            return subprocess.run(
+                ["git", "--no-optional-locks", "-C", repo,
+                 "-c", "core.fsmonitor=",
+                 "-c", "core.hooksPath=/dev/null",
+                 "-c", "core.pager=cat", "-c", "core.sshCommand=",
+                 "-c", "protocol.allow=never", *args],
+                capture_output=True, text=text, timeout=5, env=env)
+        except FileNotFoundError:
+            git_missing[0] = True
+            return None
+        except subprocess.TimeoutExpired:
+            fail("git timed out reading trusted blob")
+    def blob_at(rev):
+        """(status, hash): ok / missing_commit / missing_path.
+        Size is checked before the blob is read into memory."""
+        r = git(["cat-file", "-s", f"{rev}:{repo_rel}"])
+        if r is None:
+            return "missing_commit", None
+        if r.returncode != 0:
+            e = git(["cat-file", "-e", f"{rev}^{{commit}}"])
+            if e is None or e.returncode != 0:
+                return "missing_commit", None
+            return "missing_path", None
+        try:
+            size = int(r.stdout.strip())
+        except ValueError:
+            fail("git blob size unparseable")
+        if size < 0 or size > 8 * 1024 * 1024:
+            fail("trusted blob oversize")
+        r = git(["show", f"{rev}:{repo_rel}"], text=False)
+        if r is None or r.returncode != 0 \
+                or len(r.stdout) != size:
+            fail("git blob unreadable")
+        return "ok", hashlib.sha256(r.stdout).hexdigest()
+    def canonical_hash():
+        """Working-tree canonical hash, or None when absent.
+        Only used where the header documents it as the anchor
+        (stamp-matched archive, or no stamp and no git)."""
+        canonical = os.path.join(repo, repo_rel)
+        if not os.path.lexists(canonical):
+            return None
         try:
             cfd = os.open(canonical, os.O_RDONLY
                           | getattr(os, "O_NOFOLLOW", 0)
@@ -185,39 +344,109 @@ try:
                             or canon_real.startswith(
                                 repo_real + os.sep)):
                 fail("repo canonical not a contained regular file")
-            cdigest = hashlib.sha256()
-            ctotal = 0
+            cdigest, ctotal = hashlib.sha256(), 0
             while ctotal <= 8 * 1024 * 1024:
                 chunk = os.read(cfd, 262144)
                 if not chunk:
                     break
                 cdigest.update(chunk)
                 ctotal += len(chunk)
-            if ctotal != cst.st_size \
-                    or cdigest.hexdigest() != deployed_hash:
-                fail("hash differs from repo canonical "
-                     f"{repo_rel} (drifted deployment; sync "
-                     "repo->deployed and chmod 444)")
+            if ctotal != cst.st_size:
+                fail("repo canonical changed while hashing")
+            return cdigest.hexdigest()
         finally:
             os.close(cfd)
-    elif declared:
-        fail(f"declared repo canonical missing: {canonical}")
+    if stamp_corrupt:
+        pass  # explicit degradation: seal only (see header)
+    elif os.path.lexists(os.path.join(repo, ".git")):
+        if not git_dir_ok():
+            fail("repo .git is not a contained git directory; "
+                 "trusted blob unproven")
+        elif sc:
+            status, anchor_hash = blob_at(sc)
+            anchor_desc = f"deploy-stamp commit {sc[:12]} blob"
+            if status == "missing_commit":
+                # Old clone beside a newer archive deployment:
+                # the deployed version is not in this repo, so
+                # comparing to its HEAD/worktree would only
+                # misreject. Degrade to the seal.
+                anchor_hash = None
+            elif status == "missing_path":
+                anchor_hash = None  # no anchor at stamp: seal
+        else:
+            r = git(["rev-parse", "HEAD"])
+            head = r.stdout.strip() if r is not None else ""
+            if r is not None and r.returncode == 0 \
+                    and re.fullmatch(r"[0-9a-f]{7,64}", head):
+                status, anchor_hash = blob_at(head)
+                anchor_desc = f"HEAD {head[:12]} blob"
+                if status != "ok":
+                    anchor_hash = None
+            # else: no HEAD / no git binary — seal only.
+    else:
+        # Archive extract / plain copy: no git anchor exists.
+        m = re.search(r"muse-layered-memory-([0-9a-f]{7,40})$",
+                      os.path.basename(repo.rstrip("/\\")))
+        archive_sha = m.group(1) if m else None
+        if sc and archive_sha and (sc.startswith(archive_sha)
+                                   or archive_sha.startswith(sc)):
+            anchor_hash = canonical_hash()
+            anchor_desc = (f"archive canonical at deploy-stamp "
+                           f"commit {sc[:12]}")
+            # Missing canonical: no anchor, seal only.
+        elif sc:
+            pass  # provenance unproven vs known stamp: seal only
+        else:
+            anchor_hash = canonical_hash()
+            anchor_desc = "repo canonical (no stamp, no git)"
+            # Missing canonical: no anchor, seal only.
+    if anchor_hash is not None and anchor_hash != deployed_hash:
+        fail(f"hash differs from {anchor_desc} {repo_rel} "
+             "(drifted deployment; sync repo->deployed and "
+             "chmod 444)")
     if mode == "--verify":
         sys.exit(0)
-    os.lseek(fd, 0, os.SEEK_SET)
-    os.set_inheritable(fd, True)
-    os.execv(sys.executable,
-             [sys.executable, "-I", f"/dev/fd/{fd}", *rest])
+    # Execute the verified bytes with the deployed path as
+    # __file__/argv[0] (see header). Wrappers invoke this
+    # verifier under python3 -I, so no cwd/PYTHONPATH entries
+    # leak into the tool's imports.
+    os.close(fd)
+    fd = None
+    executing[0] = True
+    sys.argv = [path, *rest]
+    if "" in sys.path:
+        sys.path.remove("")
+    import importlib.machinery
+    tool_globals = {
+        "__name__": "__main__",
+        "__file__": path,
+        "__package__": "",
+        "__loader__": importlib.machinery.SourceFileLoader(
+            "__main__", path),
+        "__spec__": None,
+    }
+    exec(compile(deployed, path, "exec", dont_inherit=True),
+         tool_globals)
 except SystemExit:
     raise
 except OSError as e:
+    if executing[0]:
+        raise  # the tool's own OSError, not a verify failure
     fail(str(e))
 VERIFYPY
 )"
 # verify_deployed_script <path> <repo-rel>: 0 = verified;
 # nonzero + reason on stderr = do not execute.
 verify_deployed_script() {
-  python3 -c "$DEPLOYED_SCRIPT_VERIFIER" --verify "$1" "$2"
+  python3 -I -c "$DEPLOYED_SCRIPT_VERIFIER" --verify "$1" "$2"
+}
+# run_verified_script <secs> <path> <repo-rel> [args...]:
+# verify + execute the verified bytes under the time limiter.
+run_verified_script() {
+  local secs="$1" script_path="$2" repo_rel="$3"
+  shift 3
+  run_limited "$secs" python3 -I -c "$DEPLOYED_SCRIPT_VERIFIER" \
+    --exec "$script_path" "$repo_rel" "$@"
 }
 # run_verified_script <secs> <path> <repo-rel> [args...]:
 # verify + execute the verified bytes under the time limiter.
@@ -230,11 +459,21 @@ run_verified_script() {
 
 # Safe state-file write: tmp in same dir + rename. A symlinked
 # state file is replaced itself, never followed/truncated; a
-# symlinked state dir is refused.
+# any symlinked ancestor of the state dir is refused.
 write_state_file() {
-  local file="$1" content="$2" dir tmp
+  local file="$1" content="$2" dir tmp cur parent home_dir="${HOME%/}"
   dir="$(dirname "$file")"
-  [ -L "$dir" ] && return 1
+  # Refuse any symlinked ancestor, not just the direct dir:
+  # a planted ~/hooks symlink would otherwise redirect every
+  # state write outside home. HOME itself and above are the
+  # trusted boundary; the walk stops there.
+  cur="$dir"
+  while [ "$cur" != "$home_dir" ] && [ "$cur" != "/" ] && [ "$cur" != "." ]; do
+    [ -L "$cur" ] && return 1
+    parent="$(dirname "$cur")"
+    [ "$parent" = "$cur" ] && break
+    cur="$parent"
+  done
   tmp="$(mktemp "$dir/.state-XXXXXX")" || return 1
   if ! printf '%s' "$content" > "$tmp"; then
     rm -f "$tmp"; return 1
@@ -347,6 +586,7 @@ LAST_SELFHEAL_FILE="$STATE_DIR/last-selfheal-wake"
 LAST_SELFHEAL_SKIP_FILE="$STATE_DIR/last-selfheal-skip"
 FINGERPRINT_FILE="$STATE_DIR/memory-fingerprint"
 LAST_COLLECT_WAKE_FILE="$STATE_DIR/last-collect-wake"
+LAST_COLLECT_LOG_FILE="$STATE_DIR/last-collect-log"
 DRY="${HATCH_HOOK_DRY_RUN:-0}"
 export DRY
 NOW_EPOCH="$(date +%s)"
@@ -506,6 +746,50 @@ print(f"{h.hexdigest()} {len(seen)}")
 PYEOF
 }
 
+
+# Collect failure/skip accounting, shared by every way a
+# collect can fail (collector unverified, bad collect lock,
+# collector exit): the fingerprint is never advanced, the
+# failure is logged once per distinct error per day (this
+# hook polls every minute — a persistent failure must not
+# spam the log), and AI is woken at most once per day via
+# last-collect-wake. A merely-held lock is transient (another
+# collect is running), so it only gets the deduped log, no
+# wake. Returns normally; a successful wake exits the script
+# (platform runtime) and the EXIT trap records the wake date.
+collect_log_once() {
+  local key="$1" reason="$2" payload="$3" hash prev_key prev_at
+  hash="$(printf '%s' "$key" | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())' 2>/dev/null)"
+  prev_key=""; prev_at=0
+  if [ -f "$LAST_COLLECT_LOG_FILE" ]; then
+    read -r prev_key prev_at < "$LAST_COLLECT_LOG_FILE" 2>/dev/null || true
+    case "$prev_at" in ''|*[!0-9]*) prev_at=0 ;; esac
+  fi
+  if [ "$DRY" = "1" ] || [ -z "$hash" ] || [ "$hash" != "$prev_key" ] \
+      || [ $((NOW_EPOCH - prev_at)) -ge 86400 ]; then
+    log "$reason" "$payload" || true
+    if [ "$DRY" != "1" ] && [ -n "$hash" ]; then
+      write_state_file "$LAST_COLLECT_LOG_FILE" "$hash $NOW_EPOCH" || true
+    fi
+  fi
+}
+report_collect_failure() {
+  local key="$1" payload="$2" today
+  today="$(TZ=Asia/Shanghai date +%F)"
+  collect_log_once "$key" "memory change collect failed" "$payload"
+  if [ "$DRY" = "1" ]; then
+    wake "memory change collect failed" "$payload" || true
+  elif [ -f "$LAST_COLLECT_WAKE_FILE" ] \
+      && [ "$(cat "$LAST_COLLECT_WAKE_FILE")" = "$today" ]; then
+    : # already woken today; retry next minute, no log spam
+  else
+    WAKE_RECORD_FN=record_collect_wake
+    WAKE_RECORD_ARGS=("$today")
+    wake "memory change collect failed" "$payload" || { WAKE_RECORD_FN=""; log "memory change collect wake failed (will retry)" "$payload" || true; }
+  fi
+  return 0
+}
+
 # Pure-script collect on change; never wakes AI on success.
 # Returns normally in all cases (pending-push logic continues).
 check_memory_changes() {
@@ -513,16 +797,22 @@ check_memory_changes() {
   # Self-heal ran first; if it could not repair the collector
   # (drifted/symlinked/mode != 444, guard-blocked, dirty repo),
   # the collector is unverified and must not be imported for the
-  # fingerprint nor executed for a collect. Skip this poll
-  # without advancing the fingerprint; self-heal retries next
-  # minute and the hourly snapshot hook reports the failure.
+  # fingerprint nor executed for a collect. This is a collect
+  # failure like any other: fingerprint not advanced, deduped
+  # log, wake at most once per day — never a silent skipped
+  # log every minute with no wake ever reaching the owner.
   local collector="$HOME/workspace/memory-tools/collect_memory_snapshot.py"
   [ -e "$collector" ] || [ -L "$collector" ] \
     || collector="$HOME/workspace/ts-spaces/$SPACE_SLUG/tools/collect_memory_snapshot.py"
-  if ! verify_deployed_script "$collector" \
-        space/tools/collect_memory_snapshot.py 2>/dev/null; then
-    log "memory change collect skipped (collector unverified)" \
-      '{"memoryChanged":false,"collected":false,"collectorUnverified":true}'
+  local verify_err
+  if ! verify_err="$(verify_deployed_script "$collector" \
+        space/tools/collect_memory_snapshot.py 2>&1 >/dev/null)"; then
+    local today payload
+    today="$(TZ=Asia/Shanghai date +%F)"
+    payload="$(jq -cn --arg date "$today" \
+      --arg error "collector unverified (not imported or executed): $(printf '%s' "$verify_err" | tail -n 1 | head -c 300)" \
+      '{memoryChanged:false,collected:false,collectorUnverified:true,collectFailed:true,date:$date,error:$error}')"
+    report_collect_failure "collector-unverified:$verify_err" "$payload"
     return 0
   fi
   read -r fp count <<EOF
@@ -553,15 +843,19 @@ EOF
         || [ -L "$HOME/workspace/memory-tools/.collect.lock" ] \
         || { [ -e "$HOME/workspace/memory-tools/.collect.lock" ] \
              && [ ! -f "$HOME/workspace/memory-tools/.collect.lock" ]; }; then
-      log "memory change collect skipped (collect lock symlink/non-regular)" \
+      report_collect_failure "collect-lock-symlink" \
         "$(jq -cn --argjson files "${count:-0}" \
-          '{memoryChanged:true,files:$files,collected:false,lockSymlink:true}')"
+          --arg date "$(TZ=Asia/Shanghai date +%F)" \
+          --arg error "collect lock or memory-tools dir is a symlink/non-regular file, snapshot not collected" \
+          '{memoryChanged:true,files:$files,collected:false,lockSymlink:true,collectFailed:true,date:$date,error:$error}')"
       return 0
     fi
     if ! { exec 9<>"$HOME/workspace/memory-tools/.collect.lock"; } 2>/dev/null; then
-      log "memory change collect skipped (collect lock unopenable)" \
+      report_collect_failure "collect-lock-unopenable" \
         "$(jq -cn --argjson files "${count:-0}" \
-          '{memoryChanged:true,files:$files,collected:false,lockSymlink:true}')"
+          --arg date "$(TZ=Asia/Shanghai date +%F)" \
+          --arg error "collect lock cannot be opened, snapshot not collected" \
+          '{memoryChanged:true,files:$files,collected:false,lockSymlink:true,collectFailed:true,date:$date,error:$error}')"
       return 0
     fi
     if [ -L "$HOME/workspace/memory-tools/.collect.lock" ] \
@@ -572,14 +866,17 @@ sys.exit(0 if stat.S_ISREG(st.st_mode) and st.st_nlink == 1
          and (st.st_dev, st.st_ino) == (lst.st_dev, lst.st_ino)
          else 1)' "$HOME/workspace/memory-tools/.collect.lock"; then
       exec 9>&-
-      log "memory change collect skipped (collect lock swapped)" \
+      report_collect_failure "collect-lock-swapped" \
         "$(jq -cn --argjson files "${count:-0}" \
-          '{memoryChanged:true,files:$files,collected:false,lockSymlink:true}')"
+          --arg date "$(TZ=Asia/Shanghai date +%F)" \
+          --arg error "collect lock swapped to symlink/non-regular file, snapshot not collected" \
+          '{memoryChanged:true,files:$files,collected:false,lockSymlink:true,collectFailed:true,date:$date,error:$error}')"
       return 0
     fi
     if ! flock -n 9; then
       exec 9>&-
-      log "memory change collect skipped (collect lock held)" \
+      collect_log_once "collect-lock-held" \
+        "memory change collect skipped (collect lock held)" \
         "$(jq -cn --argjson files "${count:-0}" \
           '{memoryChanged:true,files:$files,collected:false,lockHeld:true}')"
       return 0
@@ -602,18 +899,10 @@ sys.exit(0 if stat.S_ISREG(st.st_mode) and st.st_nlink == 1
     payload="$(jq -cn --arg date "$today" --argjson files "${count:-0}" \
       --arg error "collector exit $status files=$files_count: $(printf '%s' "$err" | head -c 300)" \
       '{memoryChanged:true,files:$files,collectFailed:true,date:$date,error:$error}')"
-    log "memory change collect failed" "$payload"
-    # Fingerprint NOT updated: retry next minute. Wake at most
-    # once per day (record armed before wake, EXIT trap).
-    if [ "$DRY" = "1" ]; then
-      wake "memory change collect failed" "$payload" || true
-    elif [ -f "$LAST_COLLECT_WAKE_FILE" ] && [ "$(cat "$LAST_COLLECT_WAKE_FILE")" = "$today" ]; then
-      log "memory change collect failed (already woken today, retrying)" "$payload"
-    else
-      WAKE_RECORD_FN=record_collect_wake
-      WAKE_RECORD_ARGS=("$today")
-      wake "memory change collect failed" "$payload" || { WAKE_RECORD_FN=""; log "memory change collect wake failed (will retry)" "$payload" || true; }
-    fi
+    # Fingerprint NOT updated: retry next minute, deduped
+    # log, wake at most once per day.
+    report_collect_failure \
+      "collector-exit:$status:$files_count:$err" "$payload"
     [ "$DRY" != "1" ] && exec 9>&-
     return 0
   fi

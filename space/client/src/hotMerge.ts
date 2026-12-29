@@ -24,6 +24,20 @@
  * version arriving during backoff waits too (the poll keeps
  * re-offering the latest version, so nothing is lost), which
  * stops version churn from hammering a failing server.
+ *
+ * Reset path: success through THIS tracker is not the only
+ * proof the server is reachable again — a manual sync /
+ * foreground refresh can advance the cached overview past the
+ * merged version while backoff is running. seed() is called
+ * with the cached version on every poll; when that version
+ * differs from the merged one, the cache provably moved by
+ * another path, so seed advances the merged version and
+ * clears the backoff (the old seed only filled a null merged
+ * version, leaving the global backoff with no reset until it
+ * expired or a merge succeeded — up to MAX of stale page
+ * after a successful manual refresh). Seeding the SAME
+ * version is a no-op, so a failed merge's still-old cache
+ * never resets its own backoff.
  */
 export const HOT_MERGE_BACKOFF_BASE_MS = 6_000;
 export const HOT_MERGE_BACKOFF_MAX_MS = 300_000;
@@ -31,7 +45,13 @@ export const HOT_MERGE_BACKOFF_MAX_MS = 300_000;
 export interface HotMergeTracker {
   /** Version last merged successfully (null = none yet). */
   mergedVersion(): string | null;
-  /** Seed from the initially loaded overview (no merge needed). */
+  /**
+   * Seed from the cached overview version (called every poll):
+   * a version different from the merged one means another path
+   * (manual sync, foreground refresh) already advanced the
+   * cache — adopt it as merged and reset failure backoff.
+   * Seeding the merged version itself changes nothing.
+   */
   seed(version: string): void;
   /**
    * Observe a polled version. Returns the version to merge now,
@@ -57,10 +77,18 @@ export function createHotMergeTracker(): HotMergeTracker {
   let queued: string | null = null;
   let failures = 0;
   let retryNotBefore = 0;
+  // Cache advanced past the in-flight merge target via seed():
+  // settle() must not regress merged back to its older target.
+  let seededWhileBusy: string | null = null;
   return {
     mergedVersion: () => merged,
     seed(version: string) {
-      if (merged === null && version) merged = version;
+      if (!version || version === merged) return;
+      merged = version;
+      failures = 0;
+      retryNotBefore = 0;
+      if (queued === version) queued = null;
+      if (busy) seededWhileBusy = version;
     },
     observe(polledVersion: string, now: number = Date.now()) {
       if (!polledVersion || polledVersion === merged) return null;
@@ -76,7 +104,20 @@ export function createHotMergeTracker(): HotMergeTracker {
       busy = false;
       const next = queued;
       queued = null;
+      const seeded = seededWhileBusy;
+      seededWhileBusy = null;
       if (!ok) {
+        // The cache already advanced past this target by
+        // another path: this failure proves nothing about the
+        // current version and must not re-arm the backoff the
+        // seed just cleared.
+        if (seeded !== null && merged === seeded) {
+          failures = 0;
+          retryNotBefore = 0;
+          if (!next || next === merged) return null;
+          busy = true;
+          return next;
+        }
         failures += 1;
         const delay = Math.min(
           HOT_MERGE_BACKOFF_BASE_MS * 2 ** (failures - 1),
@@ -85,7 +126,9 @@ export function createHotMergeTracker(): HotMergeTracker {
         retryNotBefore = now + delay;
         return null;
       }
-      merged = version;
+      // Do not regress past a version seed() adopted while
+      // this merge was in flight.
+      if (seeded === null || merged !== seeded) merged = version;
       failures = 0;
       retryNotBefore = 0;
       // A queued target that is already merged needs no

@@ -1663,9 +1663,26 @@ def _hash_fd_bounded(fd, size, cap=8_000_000, mtime_ns=0):
 class _RevStr(str):
     """String with reversed ordering (heap tie-break: among equal
     mtimes the alphabetically-first names are the ones kept, so
-    the eviction candidate is the alphabetically-last)."""
+    the eviction candidate is the alphabetically-last).
+
+    All four ordering operators must reverse together: heapq only
+    uses __lt__ (eviction candidate = alphabetically-last on top),
+    but the admission test `key > heap[0][0]` uses __gt__ — with
+    only __lt__ overridden, str.__gt__ kept normal ordering and
+    the tie-break inverted (a later alphabetically-first backup
+    was refused, an alphabetically-last one evicted the kept
+    first). __eq__ stays plain str equality."""
     def __lt__(self, other):
         return str(self) > str(other)
+
+    def __le__(self, other):
+        return str(self) >= str(other)
+
+    def __gt__(self, other):
+        return str(self) < str(other)
+
+    def __ge__(self, other):
+        return str(self) <= str(other)
 
 
 def collect_backups(managed_paths, content_budget=None, scope=None,

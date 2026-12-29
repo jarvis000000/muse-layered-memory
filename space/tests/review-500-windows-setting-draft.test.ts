@@ -20,6 +20,11 @@ import {
   WHITELIST_ADD_BATCH_MAX,
   chunkArray,
 } from "../client/src/batch.ts";
+import {
+  effectiveScopeAdded,
+  isScopeDraftDirty,
+  type ScopeDraftState,
+} from "../client/src/inventoryScopeDraft.ts";
 
 const ACTIONS = readFileSync(
   join(import.meta.dir, "../server/src/actions.ts"),
@@ -280,11 +285,47 @@ describe("draft discard pins", () => {
     );
     expect(APP).toContain('window.addEventListener("beforeunload"');
   });
-  test("inventory dirty includes uncommitted input, save race kept", () => {
-    expect(APP).toContain('newEntry.trim() !== ""');
-    expect(APP).toContain("editValue !== (added[editIndex] ?? \"\")");
+  test("inventory dirty is content-based; save folds uncommitted input", () => {
+    const base: ScopeDraftState = {
+      serverAdded: ["notes/"],
+      serverRemoved: ["d1"],
+      draftAdded: null,
+      draftRemoved: null,
+      newEntry: "",
+      editIndex: -1,
+      editValue: "",
+    };
+    expect(isScopeDraftDirty(base)).toBe(false);
+    // Draft reverted to the server state is not dirty (the old
+    // draft-exists check stayed dirty and re-saved identical).
+    expect(
+      isScopeDraftDirty({
+        ...base,
+        draftAdded: ["notes/"],
+        draftRemoved: ["d1"],
+      }),
+    ).toBe(false);
+    // Typed-but-not-added entry: dirty, and the effective save
+    // list includes it (saving used to drop it silently).
+    const typed = { ...base, newEntry: "  extra.md " };
+    expect(isScopeDraftDirty(typed)).toBe(true);
+    expect(effectiveScopeAdded(typed)).toEqual(["notes/", "extra.md"]);
+    // Typed duplicate of an existing entry folds to no change.
+    expect(isScopeDraftDirty({ ...base, newEntry: "notes/" })).toBe(false);
+    // In-progress inline edit: dirty only when it changes the
+    // entry, and the effective list carries the edited value.
+    const editing = { ...base, editIndex: 0, editValue: "other/" };
+    expect(isScopeDraftDirty(editing)).toBe(true);
+    expect(effectiveScopeAdded(editing)).toEqual(["other/"]);
+    expect(
+      isScopeDraftDirty({ ...base, editIndex: 0, editValue: "notes/" }),
+    ).toBe(false);
+    // Removed-default draft differing from server is dirty.
+    expect(isScopeDraftDirty({ ...base, draftRemoved: [] })).toBe(true);
+    // Save-race guard wiring remains (newer in-flight edits
+    // survive the success callback).
     expect(APP).toContain("same(draftRef.current.added, vars.added)");
-    expect(APP).toContain("setNewEntry(\"\");\n              setEditIndex(-1);");
+    expect(APP).toContain("effectiveScopeAdded(draftState)");
   });
 });
 

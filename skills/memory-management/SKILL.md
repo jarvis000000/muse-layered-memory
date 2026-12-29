@@ -91,7 +91,7 @@ Presentation (navigation-card scheme, scripted): keep the main reply
 to the conclusion; evidence goes through the script, never
 hand-formatted. Run
 `python3 ~/workspace/memory-tools/evidence_log.py append --chat-id <this chat id> --chat-title "<this chat's title>" --request "<user's request verbatim>" --evidence "<full path:line — key sentence>"` (repeat `--evidence` per item; deletions give the re-check result; always pass `--chat-title`). It appends to the per-chat log `~/memory/evidence-<chat-id first 8>.md` with two-level titles: the file's top heading is `# 记忆证据 · <chat title>` (updated on every append, so a renamed chat syncs; omitted title keeps the existing heading, default `# 记忆证据（本对话）`), newest section on top, section title `YYYY-MM-DD HH:MM <first sentence of the request, first 20 chars>`, and prints JSON `{file, title, count}`. Then attach ONE native navigation card (`ui.create_navigation_widget`, target `memory.item`, params path = the evidence file without `~/`): title `记忆证据（N 条）`, subtitle = the section title. The card jumps straight to the real local evidence file — no snapshot lag, no new file per report (one log per chat, history kept section by section). Anchors/line jumps into a memory file are NOT supported by the client (a `#anchor` path does not even render), which is why the newest section sits on top. Do NOT use an HTML iframe foldable card (its height never shrinks back after expanding) or Markdown `<details>` (does not collapse in the Muse web client, tested). The card can be toggled in the memory space About section; before reporting evidence read `~/workspace/memory-tools/evidence-card.json` — `enabled=true` (or file missing) means append + navigation card, `enabled=false` means one-line brief evidence in the reply (still append via the script). Cleanup: the daily cleanup hook runs `evidence_log.py cleanup --days 7` script-only (expired logs deleted, zero AI); when woken for cleanup candidates, also run `evidence_log.py cleanup --keep-chat-ids <live chat ids>` so a deleted chat's evidence log is removed too. Evidence logs are inventoried read-only (`memory/evidence-*.md`, 记忆证据流水）, excluded from the side-chat cleanup scan and the restriction-copy scan; cleanup also removes stale `.evidence-*.lock` files.
-Inventory scope is editable in the space and syncs to `~/workspace/memory-tools/inventory-scope.json` (collector applies it next run; deleting a custom entry keeps a 7-day validation grace window and import filters out-of-scope entries instead of rejecting the whole snapshot; removed defaults stop being collected and stop being writable in the space, MEMORY.md excepted). **Update model (simplified, differ-only):** checks only compare whether local differs from remote — clone `HEAD`, else deploy-stamp `commit` — against remote `main` of https://github.com/jarvis000000/muse-layered-memory. No clone (archive mode) is the ordinary default — never prompt the owner to clone; only a missing deploy stamp (`needs_deploy_stamp`, hook wake reason `memory scheme deploy stamp missing`) prompts to write the stamp. Different → the About card (bottom of page) shows "update available" with local/remote versions and a "Copy update prompt" button; the owner pastes the prompt into the main chat (no auto-dispatch; legacy `update-main-chat` entries are unclaimable). The prompt first shows a change list for confirmation, then backs up, preserves local modifications, deploys, verifies and reports (GUIDE §8). Deploy stamp canonical format: `{"version":1,"commit":"<SHA>","deployedAt":"<ISO8601>","source":"archive"|"clone","repoDir":"<archive extract dir, archive mode>"} (repo resolution: $MEMORY_REPO_DIR > stamp repoDir > default clone, canonical expansion everywhere — only ~/ expands against the deployment home, ~user never expands, relative paths resolve under home not CWD; stamp accepted only as a single-link regular file under a non-symlinked parent, no symlink/hardlink, <=64 KiB, inode re-checked after read; self-heal never overwrites deployed content from a repo not matching/proven newer than the stamp, nor when the stamp exists but is corrupt/unreadable — missing stamp is pre-stamp and may heal — and backs up overwritten files)` (strict integer version; `commit` = deployed source SHA, `deployedAt` timezone-bearing ISO8601, `source` exactly archive|clone, `repoDir` required for archive; atomic write, regular file only; legacy SHA-in-version / commitSha stamps read compatibly and migrate on rewrite). GitHub updates are optional: no GitHub/clone/git still means the full scheme works (space builds from local source), only automatic update checks are off; upgrades are manual downloads per GUIDE §8.
+Inventory scope is editable in the space and syncs to `~/workspace/memory-tools/inventory-scope.json` (collector applies it next run; deleting a custom entry keeps a 7-day validation grace window and import filters out-of-scope entries instead of rejecting the whole snapshot; removed defaults stop being collected and stop being writable in the space, MEMORY.md excepted; a draft differing from the saved scope — including typed-but-not-added input and in-progress edits — is dirty with an unsaved-changes prompt and leave/discard confirmation, and reverting to the saved scope clears dirty). **Update model (simplified, differ-only):** checks only compare whether local differs from remote — clone `HEAD`, else deploy-stamp `commit` — against remote `main` of https://github.com/jarvis000000/muse-layered-memory. No clone (archive mode) is the ordinary default — never prompt the owner to clone; only a missing deploy stamp (`needs_deploy_stamp`, hook wake reason `memory scheme deploy stamp missing`) prompts to write the stamp. Different → the About card (bottom of page) shows "update available" with local/remote versions and a "Copy update prompt" button; the owner pastes the prompt into the main chat (no auto-dispatch; legacy `update-main-chat` entries are unclaimable). The prompt first shows a change list for confirmation, then backs up, preserves local modifications, deploys, verifies and reports (GUIDE §8). Deploy stamp canonical format: `{"version":1,"commit":"<SHA>","deployedAt":"<ISO8601>","source":"archive"|"clone","repoDir":"<archive extract dir, archive mode>"} (repo resolution: $MEMORY_REPO_DIR > stamp repoDir > default clone, canonical expansion everywhere — only ~/ expands against the deployment home, ~user never expands, relative paths resolve under home not CWD; stamp accepted only as a single-link regular file under a non-symlinked parent, no symlink/hardlink, <=64 KiB, inode re-checked after read; self-heal never overwrites deployed content from a repo not matching/proven newer than the stamp, nor when the stamp exists but is corrupt/unreadable — missing stamp is pre-stamp and may heal — and backs up overwritten files)` (strict integer version; `commit` = deployed source SHA, `deployedAt` timezone-bearing ISO8601, `source` exactly archive|clone, `repoDir` required for archive; atomic write, regular file only; legacy SHA-in-version / commitSha stamps read compatibly and migrate on rewrite). GitHub updates are optional: no GitHub/clone/git still means the full scheme works (space builds from local source), only automatic update checks are off; upgrades are manual downloads per GUIDE §8.
 
 ## Record / activate gate
 
@@ -145,7 +145,7 @@ named authorization. This skill covers the memory scheme only.
   (toggle off = one-line brief, still append); main reply keeps only
   the conclusion.
 
-待推送队列必须有定时检查才成立：纯脚本钩子每分钟读待推送镜像文件（条数/id），空静默零AI，有待推送才唤醒AI领取完整发主聊天并 markPushed 回执（必须回传 listPendingPushes 领取返回的 attempts 代次，必填；代次不一致的回执会被拒绝、须重新领取；手工同步镜像时 count、ids、setAt、updatedAt 一并写：count 必须等于 ids 条数，ids 为剩余待推送条目的 id 数组（正整数、不重复，只写条数/id、不含结论原文），setAt/updatedAt 写当前时间（ISO8601））。不要用AI定时检查；skill 本身不会让主聊天定时读队列。
+待推送队列必须有定时检查才成立：纯脚本钩子每分钟只读待推送镜像文件（count/ids 判待推送，updatedAt 判空镜像超 24 小时陈旧、无 updatedAt 回落 mtime；setAt 只作落盘防回滚栅栏、不参与唤醒判定），空且新鲜静默零AI，有待推送才唤醒AI领取完整发主聊天并 markPushed 回执（必须回传 listPendingPushes 领取返回的 attempts 代次，必填，失败回执同样回传；代次不一致分两种：仍 claimed 且领取过期被重新领取时旧回执拒绝、须重新领取，已 pushed 且由其他代次推送成功时旧回执拒绝且领不回来（可领取集排除 pushed）、不要重推；手工同步镜像时 count、ids、setAt、updatedAt 一并写：count 必须等于 ids 条数，ids 为剩余待推送条目的 id 数组（正整数、不重复，镜像只含 count/ids/setAt/updatedAt 四字段、不含结论原文），setAt/updatedAt 写当前时间（ISO8601））。不要用AI定时检查；skill 本身不会让主聊天定时读队列。
 
 审视清单：盘点全部唤醒AI入口（定时+事件触发），逐个问脚本能否实现；能脚本直写/直删的绝不唤醒AI（如白名单同步、文件增删、计数更新）。
 
@@ -263,9 +263,14 @@ Asia/Shanghai):
   warnings; a degraded run (exit 2, no clone) is recorded degraded,
   never clean, and stays silent.
 - `memory-pending-push-watch` — every minute, reads only the
-  pending-push mirror (count/ids) plus fingerprint/self-heal;
-  empty is silent zero-AI; collect failure wakes via the
-  `collectFailed` payload branch at most once daily.
+  pending-push mirror (count/ids for pending, updatedAt for
+  >24h staleness of an empty mirror with mtime fallback; setAt
+  is the landing fence, not a wake input) plus
+  fingerprint/self-heal; empty-and-fresh is silent zero-AI;
+  collect failure — including a collector failing the
+  verification gate (collector unverified: never imported or
+  executed) — wakes via the `collectFailed` payload branch at
+  most once daily, never a silent skip.
 - `memory-snapshot-daily` — hourly snapshot collect (pure script,
   zero AI); backup retention + hook-log rotation maintenance once
   daily after 02:20 (collect failure still runs maintenance,
@@ -300,9 +305,23 @@ on a script is never worked around by chmodding it writable. Shell
 writes to deployed scripts (chmod/cp/mv/rm/redirect) are equally
 forbidden; drift is repaired by the pending-push hook's per-minute
 pure-script self-heal (repo->deployed atomic sync + chmod 444, mode
-heal even without a clone, no AI wake; byte guard: in a git clone
-canonical bytes must equal the HEAD blob — a dirty working tree
-never overwrites deployed content; a symlinked deployed/backup
+heal even without a clone, no AI wake; canonical trust model:
+in a git clone canonical bytes anchor to the HEAD blob — a
+dirty working tree never blesses or overwrites deployed
+content — with the version reconciled against the stamp
+commit (same commit, or stamp as HEAD ancestor, only;
+unprovable versions neither overwrite nor pass unverified
+bytes); an archive extract has no git objects to anchor to
+and is a downgraded trust level (stamp commit/repoDir
+declaration + in-directory file hash + 444/regular/
+no-symlink seal, never reported as git-anchored); when the
+repo is not at the default clone path or the stamp repoDir
+is missing/escaping/stale, set MEMORY_REPO_DIR explicitly
+to the real repo/archive dir (once declared the canonical
+must exist and match — missing is fail-closed, no
+execution; undeclared with no repo at the default path
+leaves only the 444 seal, reported as downgraded); a
+symlinked deployed/backup
 parent component skips that file, never writes through it outside
 home; writes are read back byte+mode verified; degraded
 skip states — escaping stamp repoDir, version guard, dirty tree —
@@ -412,4 +431,4 @@ changes go through the host/ops channel. Times are stored in UTC and
 displayed in Asia/Shanghai; hook formal times (00:30 / 01:10 / hourly snapshot collect
 with maintenance after 02:20 / first daily poll) are Asia/Shanghai wall clock.
 
-Freshness (latest on open): snapshot hook collects hourly (pure script, zero AI; retention/log rotation still daily after 02:20); pending-push watch fingerprints the collector inventory except `hooks/logs/` every minute (log churn must not self-trigger collection; the snapshot fingerprint excludes hook logs and carries audit status instead) — no change means no collect, a change pure-script runs the collector to refresh the snapshot file (no AI wake); sync compares the collected content fingerprint with the stored one (equal = already latest, force option offered; different = import the collected file; missing/failed = wake to re-collect). Opening the space imports the newest collect; a fingerprint-equal snapshot never wakes, however old. Cost: zero AI throughout; only collect failure wakes at most once daily.
+Freshness (latest on open): snapshot hook collects hourly (pure script, zero AI; retention/log rotation still daily after 02:20); pending-push watch fingerprints the collector inventory except `hooks/logs/` every minute (log churn must not self-trigger collection; the snapshot fingerprint excludes hook logs and carries audit status instead) — no change means no collect, a change pure-script runs the collector to refresh the snapshot file (no AI wake); sync compares the collected content fingerprint with the stored one (equal = already latest, force option offered; different = import the collected file; missing/failed = wake to re-collect). Opening the space imports the newest collect; a fingerprint-equal snapshot never wakes, however old. Cost: zero AI throughout; only collect failure (including collector unverified) wakes at most once daily.

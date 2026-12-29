@@ -756,10 +756,11 @@ def cleanup_evidence(home, days=7, keep_chat_ids=None, dry_run=False,
             lock_old = _llst.st_mtime < cutoff
             if not (evidence_gone or lock_old):
                 continue
-            if len(locks_deleted) >= max_deletions:
-                # Lock deletions share the single-run cap: an
-                # unbounded stale-lock sweep is still a mass
-                # deletion in one run.
+            if len(deleted) + len(locks_deleted) >= max_deletions:
+                # Lock deletions share the single-run cap with the
+                # evidence deletions above (one budget, not one
+                # each): an unbounded stale-lock sweep is still a
+                # mass deletion in one run.
                 locks_deferred += 1
                 continue
             if dry_run:

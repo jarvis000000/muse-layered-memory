@@ -55,7 +55,7 @@ Seven tools deploy to `~/workspace/memory-tools/`: `memory_audit.py`, `collect_m
 | Fingerprint-triggered collect | Every minute the pending-push hook fingerprints the collector inventory except `hooks/logs/` (log appends churn every poll and must not self-trigger collection); on change a pure script re-collects the snapshot file — no AI wake. Hourly collect as backstop |
 | Click-to-sync fingerprint verdict | "Sync snapshot" compares fingerprints, never age: collected-snapshot content fingerprint (inventory files except `hooks/logs/`, plus backups and audit status) equal to the stored one → "already latest (fingerprint match)" with a force-re-sync option, no collect/import/wake; different → import the script-collected snapshot directly; missing/corrupt/import-failed → wake Muse to re-collect on the spot |
 | Incremental import | contentHash-incremental; out-of-scope entries filtered and counted, never whole-snapshot rejection; metadata-only entries never backfill old full text |
-| Hot update | Page merges in place — no refresh, scroll/search/edit state preserved; sync banner auto-dismisses on success, stays dismissible on failure |
+| Hot update | Page merges in place — no refresh, scroll/search/edit state preserved; consecutive hot-merge failures back off exponentially, switching views or returning to the foreground resets the backoff for an immediate retry; sync banner auto-dismisses on success, stays dismissible on failure |
 | Scroll isolation | Per-category / per-file / preview-vs-editor scroll positions; nested wheel chaining in preview and tables |
 
 ### Management space
@@ -65,7 +65,7 @@ Panel-style file manager (38 actions) mirroring the whole structure:
 | Feature | What it does |
 |---|---|
 | Category navigation | Auto-generated from the routing index plus a full VM inventory (system docs, alignment, skills, goals, hooks, config) |
-| Inventory scope panel | Lists what is included/excluded and why; scope is editable (add/remove/restore defaults) with one list kept identical on three sides (server pathPolicy / collector / apply script); deleting a custom entry never invalidates the whole snapshot (7-day retired window for import, write permission follows current scope only) |
+| Inventory scope panel | Lists what is included/excluded and why; scope is editable (add/remove/restore defaults) with one list kept identical on three sides (server pathPolicy / collector / apply script); deleting a custom entry never invalidates the whole snapshot (7-day retired window for import, write permission follows current scope only); a draft differing from the saved scope is dirty with an unsaved-changes prompt (leave/discard confirms), reverting to the saved scope clears it |
 | Edit with write queue | Memory text editable (incl. system-prompt snapshot); every edit auto-backs-up; writes queue and flush on leave via a fixed dispatch chain (`getWriteQueueBatch` → mktemp 600 ops file → token via environment, never argv → `apply_write_queue.py` → per-item receipt with server-validated note contract). Stranded >2 min flushes from polling; conflicts never force-written |
 | Flush preview | Click the pending count: modal lists every op (type, target file, summary, enqueue time, status/failure reason) before "flush now" |
 | Read-only scripts, sealed | Executable scripts are read-only display; every write path refuses them (enqueue, dispatch, batch, receipt, snapshot overlay). Deployed scripts sync only repo→deployed, never restored from snapshot/ts-spaces/backups. Permission fallback is L0-whitelist only, via file tools with the same backup/readback/receipt contract |
@@ -219,7 +219,7 @@ This project acknowledges and thanks the [LINUX DO](https://linux.do/) community
 | 指纹触发采集 | 待推送钩子每分钟指纹检测盘点范围（排除 `hooks/logs/`，日志每轮追加不能自触发采集），记忆变化即纯脚本重采快照文件，不唤醒 AI；每小时兜底采集 |
 | 点击同步指纹判定 | 点「同步快照」先比指纹不看时间：脚本快照内容指纹（盘点文件排除 `hooks/logs/`，含备份清单与审计状态）与已存快照一致→提示「当前已是最新（指纹一致）」并提供强制重新同步，不采集不导入；不一致直接增量导入脚本已采集快照；缺失/损坏/导入失败才唤醒 Muse 当场重采 |
 | 增量导入 | contentHash 增量；越界条目过滤计数不整份拒绝；元数据条目不回填旧全文 |
-| 原地热更新 | 页面原地合并、不刷新，滚动/搜索/编辑状态保留；同步提示条成功自动消失、失败保留可关 |
+| 原地热更新 | 页面原地合并、不刷新，滚动/搜索/编辑状态保留；热合并连续失败指数退避，切视图或回前台时退避重置立即重试；同步提示条成功自动消失、失败保留可关 |
 | 滚动隔离 | 按分类/按文件/预览与编辑各自记位置；预览与表格内滚轮链式滚动 |
 
 #### 记忆管理空间
@@ -229,7 +229,7 @@ This project acknowledges and thanks the [LINUX DO](https://linux.do/) community
 | 功能 | 说明 |
 |---|---|
 | 分类导航 | 按路由索引自动生成 + VM 全量盘点（系统文档、对齐综合、技能、目标、钩子、配置） |
-| 盘点范围面板 | 逐条列明收录/未收录与原因；范围可增删改，三边同一清单（服务端 pathPolicy / 采集器 / 落盘脚本）；删自定义条目不整份快照失效（7 天 retired 窗口只供导入，写权限只看当前范围） |
+| 盘点范围面板 | 逐条列明收录/未收录与原因；范围可增删改，三边同一清单（服务端 pathPolicy / 采集器 / 落盘脚本）；删自定义条目不整份快照失效（7 天 retired 窗口只供导入，写权限只看当前范围）；草稿与已保存范围不一致即 dirty 并提示未保存（离开/放弃须确认），改回一致清除 |
 | 编辑与写队列 | 记忆文本可编辑（含系统提示词快照），修改前自动备份；写操作入队、离开时按固定派发链落盘（取 ops→mktemp 600 临时文件→token 走环境变量不进 argv→落盘脚本→逐项回执，note 契约服务端校验）；滞留超 2 分钟轮询落盘，冲突永不强写 |
 | 落盘预览 | 点待落盘计数弹窗逐项看类型/目标文件/摘要/入队时间/状态与失败原因，再点立即落盘 |
 | 脚本只读全封堵 | 执行类脚本只读展示；入队/派发/批次/回执/快照叠加全路径拒绝；部署只能 repo→deployed，禁止从快照/ts-spaces/备份恢复；permission 兜底仅 L0 白名单走文件工具，同备份/回读/回执契约 |

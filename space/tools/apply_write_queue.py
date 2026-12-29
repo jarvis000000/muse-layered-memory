@@ -2353,13 +2353,29 @@ class Applier:
             if len(stripped) >= 2000:
                 by_prefix.setdefault(stripped[:2000], []).append(i)
 
+        _pool_cache = {}
+
         def pool_for(target):
-            pool = by_text.get(target)
-            if pool:
-                return pool
+            # Long targets (>=2000) match by prefix: a line whose
+            # stripped text starts with the whole target counts
+            # (_delete_line_matches), including lines longer than
+            # the target. The exact-text pool must not short-circuit
+            # that: when an exact-length line exists elsewhere, the
+            # longer prefix-matching line (the one the context hash
+            # names) was invisible and the stage conflicted. The
+            # prefix index is keyed on the first 2000 chars, so
+            # filter its bucket to true prefix matches (exact lines
+            # are a subset) instead of trusting the bucket.
+            cached = _pool_cache.get(target)
+            if cached is not None:
+                return cached
             if len(target) >= 2000:
-                return by_prefix.get(target[:2000], [])
-            return []
+                pool = [i for i in by_prefix.get(target[:2000], [])
+                        if lines[i].strip()[:len(target)] == target]
+            else:
+                pool = list(by_text.get(target, []))
+            _pool_cache[target] = pool
+            return pool
 
         _hash_cache = {}
 
@@ -2865,38 +2881,10 @@ class Applier:
         if not self.memory_changed or self.dry_run:
             return {"ran": False, "ok": None, "degraded": False,
                     "warnings": []}
-        # Execution integrity (mirror collector): fd-pinned
-        # script bytes are the bytes executed (/dev/fd/N), a
-        # present repo canonical must hash-match before running,
-        # and the audit must echo sha256(per-run token).
-        try:
-            dir_fd = open_home_dir_fd(
-                self.home, "workspace/memory-tools")
-            try:
-                script_fd = os.open(
-                    "memory_audit.py", os.O_RDONLY
-                    | getattr(os, "O_NOFOLLOW", 0)
-                    | getattr(os, "O_NONBLOCK", 0), dir_fd=dir_fd)
-            finally:
-                os.close(dir_fd)
-            _sl = os.fstat(script_fd)
-            if not stat.S_ISREG(_sl.st_mode) or _sl.st_nlink > 1 \
-                    or _sl.st_size > 4_000_000:
-                os.close(script_fd)
-                raise OSError("audit script not regular/single-link")
-            script_bytes = b""
-            while len(script_bytes) <= 4_000_000:
-                chunk = os.read(script_fd, 262144)
-                if not chunk:
-                    break
-                script_bytes += chunk
-        except OSError:
-            return {"ran": False, "ok": None, "degraded": False,
-                    "warnings": ["审计脚本不存在（~/workspace/memory-tools/memory_audit.py），未运行审计"]}
-        if not script_bytes.strip():
-            os.close(script_fd)
-            return {"ran": False, "ok": False, "degraded": False,
-                    "warnings": ["错误：审计脚本为空（~/workspace/memory-tools/memory_audit.py），未运行审计"]}
+        # Resolve repo/stamp BEFORE loading the audit script:
+        # the missing/empty-script early returns below must still
+        # surface a stamp repoDir-escape warning via finish()
+        # instead of silently dropping it.
         # Lock the audit to this home (explicit --home/--repo plus
         # pinned env) so residual MEMORY_TOOLS_HOME in the
         # caller's environment cannot redirect its home.
@@ -2983,6 +2971,40 @@ class Applier:
                 if result["ok"]:
                     result["ok"] = False
             return result
+        # Execution integrity (mirror collector): fd-pinned
+        # script bytes are the bytes executed (/dev/fd/N), a
+        # present repo canonical must hash-match before running,
+        # and the audit must echo sha256(per-run token).
+        try:
+            dir_fd = open_home_dir_fd(
+                self.home, "workspace/memory-tools")
+            try:
+                script_fd = os.open(
+                    "memory_audit.py", os.O_RDONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0), dir_fd=dir_fd)
+            finally:
+                os.close(dir_fd)
+            _sl = os.fstat(script_fd)
+            if not stat.S_ISREG(_sl.st_mode) or _sl.st_nlink > 1 \
+                    or _sl.st_size > 4_000_000:
+                os.close(script_fd)
+                raise OSError("audit script not regular/single-link")
+            script_bytes = b""
+            while len(script_bytes) <= 4_000_000:
+                chunk = os.read(script_fd, 262144)
+                if not chunk:
+                    break
+                script_bytes += chunk
+        except OSError:
+            return finish({"ran": False, "ok": None,
+                           "degraded": False,
+                           "warnings": ["审计脚本不存在（~/workspace/memory-tools/memory_audit.py），未运行审计"]})
+        if not script_bytes.strip():
+            os.close(script_fd)
+            return finish({"ran": False, "ok": False,
+                           "degraded": False,
+                           "warnings": ["错误：审计脚本为空（~/workspace/memory-tools/memory_audit.py），未运行审计"]})
         # Canonical hash gate (when a repo canonical exists).
         canonical = Path(repo_dir) / "tools/memory_audit.py"
         try:

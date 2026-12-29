@@ -453,6 +453,29 @@ class BootstrapStampTest(unittest.TestCase):
         _done, todo = bootstrap.inventory(self.home, self.absent_repo)
         self.assertTrue(any("夸奖记忆" in item for item in todo), todo)
 
+    def test_symlinked_memory_tools_parent_is_todo_not_done(self):
+        # Pinned reads: tools/snapshot/stamp under a symlinked
+        # memory-tools parent inventory as to-dos even when the
+        # outside copies are perfect (no static-check-then-read
+        # window for a parent swap to redirect).
+        write_stamp(self.home / bootstrap.STAMP_REL)
+        tools = self.home / "workspace/memory-tools"
+        outside = Path(self.tmp.name) / "outside-tools"
+        tools.rename(outside)
+        tools.symlink_to(outside, target_is_directory=True)
+        done, todo = bootstrap.inventory(self.home,
+                                         self.absent_repo)
+        self.assertTrue(
+            any("evidence_log.py" in item
+                and "符号链接" in item for item in todo), todo)
+        self.assertTrue(any("快照" in item for item in todo),
+                        todo)
+        self.assertTrue(
+            any("scheme-version.json" in item for item in todo),
+            todo)
+        self.assertFalse(
+            any("工具脚本" in item for item in done), done)
+
     def test_clone_present_still_needs_stamp(self):
         repo = Path(self.tmp.name) / "clone"
         (repo / ".git").mkdir(parents=True)
@@ -495,6 +518,22 @@ class StampAcceptanceTest(unittest.TestCase):
         self.assertIsNone(bs, bs_err)
         self.assertIn("regular single-link file", cu_err)
         self.assertIn("regular single-link file", bs_err)
+
+    def test_parent_symlink_stamp_rejected_both(self):
+        # A symlinked workspace/memory-tools parent must not let
+        # an outside stamp pass: check_update used to follow it
+        # (final-component O_NOFOLLOW only), bootstrap refused.
+        outside = Path(self.tmp.name) / "outside-tools"
+        outside.mkdir()
+        write_stamp(outside / "scheme-version.json")
+        self.stamp.parent.rmdir()
+        self.stamp.parent.symlink_to(outside,
+                                     target_is_directory=True)
+        (cu, cu_err), (bs, bs_err) = self.read_both()
+        self.assertIsNone(cu, cu_err)
+        self.assertIn("parent directory is a symlink", cu_err)
+        self.assertIsNone(bs, bs_err)
+        self.assertIn("parent directory is a symlink", bs_err)
 
     def test_fifo_stamp_rejected_without_blocking(self):
         # Subprocess with timeout: a regression that open()s the

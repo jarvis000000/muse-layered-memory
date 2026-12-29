@@ -115,6 +115,26 @@ def loads_json_safe(raw):
         raise ValueError("JSON nesting too deep") from None
 
 
+def _read_open_fd_bounded(fd, max_bytes):
+    """Bytes from an already-open fd: regular single-link only,
+    size cap enforced before/during reading. Does not close fd."""
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+        raise ValueError("not a regular single-link file")
+    if st.st_size > max_bytes:
+        raise ValueError("file over size cap")
+    chunks, total = [], 0
+    while total <= max_bytes:
+        chunk = os.read(fd, min(262144, max_bytes + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    if total > max_bytes:
+        raise ValueError("file over size cap")
+    return b"".join(chunks)
+
+
 def _read_fd_bounded(path, max_bytes):
     """Bytes of a regular single-link file via O_NOFOLLOW fd
     (check binds to inode read; hardlink/symlink/FIFO refused),
@@ -123,23 +143,79 @@ def _read_fd_bounded(path, max_bytes):
                  | getattr(os, "O_NOFOLLOW", 0)
                  | getattr(os, "O_NONBLOCK", 0))
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
-            raise ValueError("not a regular single-link file")
-        if st.st_size > max_bytes:
-            raise ValueError("file over size cap")
-        chunks, total = [], 0
-        while total <= max_bytes:
-            chunk = os.read(fd, min(262144, max_bytes + 1 - total))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-        if total > max_bytes:
-            raise ValueError("file over size cap")
-        return b"".join(chunks)
+        return _read_open_fd_bounded(fd, max_bytes)
     finally:
         os.close(fd)
+
+
+def _read_stamp_bounded(stamp_path, max_bytes):
+    """Stamp bytes with parent-directory symlink refusal.
+
+    O_NOFOLLOW on the final component alone follows a symlinked
+    parent: ~/workspace/memory-tools -> elsewhere would let an
+    outside stamp decide the update verdict (audit/bootstrap
+    already refuse this). Walk each component below the base
+    with O_NOFOLLOW dir fds, so there is no check-then-open
+    window either. The base itself may be a symlink (home often
+    is): for a stamp under home the base is home; for the
+    standard workspace/memory-tools/scheme-version.json layout
+    anywhere (tests, special deployments) the base is the
+    directory above workspace/. An explicitly configured
+    non-standard path outside home keeps the final-component
+    check only — that location is the operator's declaration."""
+    path = pathlib.Path(stamp_path)
+    if not path.is_absolute():
+        path = _canonical_expand(str(path))
+    home = pathlib.Path.home()
+    try:
+        parts = path.relative_to(home).parts
+        base = home
+    except ValueError:
+        if path.parts[-3:] != ("workspace", "memory-tools",
+                                "scheme-version.json"):
+            return _read_fd_bounded(path, max_bytes)
+        parts = path.parts[-3:]
+        base = pathlib.Path(*path.parts[:-3])
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        return _read_fd_bounded(path, max_bytes)
+    fd = os.open(base, os.O_RDONLY
+                 | getattr(os, "O_DIRECTORY", 0))
+    try:
+        for part in parts[:-1]:
+            try:
+                nxt = os.open(part, os.O_RDONLY
+                              | getattr(os, "O_DIRECTORY", 0)
+                              | getattr(os, "O_NOFOLLOW", 0)
+                              | getattr(os, "O_NONBLOCK", 0),
+                              dir_fd=fd)
+            except OSError as exc:
+                # O_NOFOLLOW|O_DIRECTORY on a symlinked dir is
+                # ELOOP on some systems, ENOTDIR on Linux; lstat
+                # the component (pinned by dir_fd) to tell a
+                # redirect from a plain non-directory.
+                try:
+                    lst = os.stat(part, dir_fd=fd,
+                                  follow_symlinks=False)
+                except OSError:
+                    lst = None
+                if lst is not None and stat.S_ISLNK(lst.st_mode):
+                    raise ValueError(
+                        "stamp parent directory is a symlink") \
+                        from None
+                raise
+            os.close(fd)
+            fd = nxt
+        file_fd = os.open(parts[-1], os.O_RDONLY
+                          | getattr(os, "O_NOFOLLOW", 0)
+                          | getattr(os, "O_NONBLOCK", 0),
+                          dir_fd=fd)
+    finally:
+        os.close(fd)
+    try:
+        return _read_open_fd_bounded(file_fd, max_bytes)
+    finally:
+        os.close(file_fd)
+
 
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
@@ -308,8 +384,17 @@ def normalize_stamp(stamp):
     if isinstance(version, bool) or isinstance(version, float) \
             or (isinstance(version, int) and version != 1):
         return None, "deploy stamp version is not 1"
+    # Legacy shape = any field needed normalizing (commit from
+    # commitSha/version, source from mode). Tracked for deployedAt:
+    # legacy writers stamped naive local ISO8601, and rejecting it
+    # stranded those deployments at needs_deploy_stamp forever —
+    # the compatible read must accept it (preserved verbatim; the
+    # next deploy rewrites canonical). A canonical stamp still
+    # must carry a timezone.
+    legacy = False
     commit = stamp.get("commit")
     if not isinstance(commit, str) or not _SHA_RE.match(commit):
+        legacy = True
         # Legacy: commitSha field, or the SHA carried in version.
         commit = stamp.get("commitSha")
         if not isinstance(commit, str) or not _SHA_RE.match(commit):
@@ -324,6 +409,7 @@ def normalize_stamp(stamp):
         return None, "deploy stamp version is not 1"
     source = stamp.get("source")
     if source not in ("archive", "clone"):
+        legacy = True
         mode = stamp.get("mode")
         if mode == "maintainer":
             source = "clone"
@@ -338,7 +424,7 @@ def normalize_stamp(stamp):
     try:
         parsed_at = datetime.fromisoformat(
             deployed_at.replace("Z", "+00:00"))
-        if parsed_at.tzinfo is None:
+        if parsed_at.tzinfo is None and not legacy:
             raise ValueError("no timezone")
     except ValueError:
         return None, ("deploy stamp deployedAt is not "
@@ -362,10 +448,11 @@ def normalize_stamp(stamp):
 
 def read_stamp(stamp_path):
     """Normalized deploy stamp dict, or (None, error). Fd-pinned
-    regular single-link <=64KiB read (symlink/hardlink/FIFO/
-    oversize/deep-JSON never followed or crashed on)."""
+    regular single-link <=64KiB read (symlink — final component
+    or parent directory — hardlink/FIFO/oversize/deep-JSON never
+    followed or crashed on)."""
     try:
-        raw = _read_fd_bounded(stamp_path, 64 * 1024)
+        raw = _read_stamp_bounded(stamp_path, 64 * 1024)
     except FileNotFoundError:
         return None, f"deploy stamp missing: {stamp_path}"
     except (OSError, ValueError) as exc:

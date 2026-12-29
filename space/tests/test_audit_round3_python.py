@@ -91,6 +91,71 @@ class AuditScopeTest(unittest.TestCase):
             {"version": 1, "added": ["../escape.md"], "removed": []})
         self.assertTrue(problems)
 
+    def test_evidence_entry_reported_like_collector(self):
+        # Collector treats memory/evidence-*.md as script-written
+        # readonly and fails closed (fallback-invalid) over a
+        # custom added/removed entry naming one; audit used to
+        # pass it clean. Both sides must agree, including the
+        # combining-mark charset; the bare pattern as a removed
+        # default stays legal, and a non-evidence lookalike
+        # (empty prefix) stays a legal custom entry.
+        for entry in ("memory/evidence-abc123.md",
+                      "memory/evidence-e\u0301.md"):
+            with self.assertRaises(ValueError):
+                collector.validate_scope_entry(entry)
+            for scope in ({"version": 1, "added": [entry],
+                           "removed": []},
+                          {"version": 1, "added": [],
+                           "removed": [entry]}):
+                problems = self.problems(scope)
+                self.assertTrue(
+                    any("evidence-" in p for p in problems),
+                    (entry, scope, problems))
+        self.assertEqual(self.problems(
+            {"version": 1, "added": [],
+             "removed": ["memory/evidence-*.md"]}), [])
+        self.assertEqual(self.problems(
+            {"version": 1, "added": ["memory/evidence-.md"],
+             "removed": []}), [])
+
+    def test_parent_symlink_warning_once_per_file(self):
+        # The same deployed file is visited by the existence,
+        # read-only-mode and ts-spaces fallback loops; one
+        # symlinked parent must warn once per file, not per loop.
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            (home / "memory/topics").mkdir(parents=True)
+            (home / "memory/topics/a.md").write_text("# a\n")
+            (home / "MEMORY.md").write_text(
+                "# MEMORY.md\nintro\nmore\nmore\n"
+                "| scene | ~/memory/topics/a.md |\n")
+            outside_mt = Path(td) / "outside-mt"
+            outside_mt.mkdir()
+            for tool in ("memory_audit.py", "apply_write_queue.py",
+                         "collect_memory_snapshot.py",
+                         "backup_retention.py", "find_duplicates.py",
+                         "check_update.py", "evidence_log.py"):
+                (outside_mt / tool).write_text("# tool\n")
+            (home / "workspace").mkdir()
+            os.symlink(outside_mt, home / "workspace/memory-tools")
+            outside_ts = Path(td) / "outside-ts"
+            outside_ts.mkdir()
+            for tool in ("collect_memory_snapshot.py",
+                         "backup_retention.py",
+                         "apply_write_queue.py"):
+                (outside_ts / tool).write_text("# tool\n")
+            ts_tools = (home / "workspace/ts-spaces/memory-manager")
+            ts_tools.mkdir(parents=True)
+            os.symlink(outside_ts, ts_tools / "tools")
+            warnings, _notes = audit.audit(home, home / "no-repo")
+            for rel in (
+                    "workspace/memory-tools/memory_audit.py",
+                    "workspace/ts-spaces/memory-manager/tools/"
+                    "collect_memory_snapshot.py"):
+                hits = [w for w in warnings
+                        if rel in w and "symlinked parent" in w]
+                self.assertEqual(len(hits), 1, (rel, hits))
+
     def test_added_removed_overlap_reported(self):
         problems = self.problems({
             "version": 1,

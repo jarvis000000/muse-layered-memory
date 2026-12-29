@@ -30,6 +30,11 @@ import {
 } from "./hotMerge";
 import { backupRestoreProblem } from "./restoreGuard";
 import {
+  effectiveScopeAdded,
+  isScopeDraftDirty,
+  type ScopeDraftState,
+} from "./inventoryScopeDraft";
+import {
   chunkArray,
   DELETE_BACKUPS_BATCH_MAX,
   DELETE_LINES_BATCH_MAX,
@@ -2406,7 +2411,7 @@ function OverviewPanel({
           <Tip
             key={h.id}
             label={`${h.name}${h.kind === "push" ? "上次唤醒" : "上次正式扫描"}`}
-            text={h.kind === "push" ? "待推送检查每分钟纯脚本只读镜像文件（只含条数、id 与 setAt fencing 时间戳）：空静默零 AI，有待推送才唤醒主代理推送到主聊天。这里是上次唤醒主代理的时间；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底。点开看脚本、触发记录与启停。" : "每日记忆钩子每小时轮询一次，到正式窗口才真正执行（旁聊清理 00:30、架构审计 01:10、快照每小时采集、维护 02:20 后每日一次，均为 Asia/Shanghai；每日仓库更新检查每天首次轮询正式检查，全部纯脚本零 AI）。这里是上次真正执行的时间，不是每小时的轮询。点开看脚本、触发记录与启停。"}
+            text={h.kind === "push" ? "待推送检查每分钟纯脚本只读镜像文件（只含条数、id、setAt fencing 时间戳与 updatedAt 落盘时间戳）：空静默零 AI，有待推送才唤醒主代理推送到主聊天。这里是上次唤醒主代理的时间；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底。点开看脚本、触发记录与启停。" : "每日记忆钩子每小时轮询一次，到正式窗口才真正执行（旁聊清理 00:30、架构审计 01:10、快照每小时采集、维护 02:20 后每日一次，均为 Asia/Shanghai；每日仓库更新检查每天首次轮询正式检查，全部纯脚本零 AI）。这里是上次真正执行的时间，不是每小时的轮询。点开看脚本、触发记录与启停。"}
             mobileNote="none"
             bare
           >
@@ -3204,18 +3209,27 @@ function InventoryScopeManager() {
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
 
-  const added =
-    draftAdded ??
-    (scope?.added.map((e) => (e.kind === "dir" ? `${e.path}/` : e.path)) ?? []);
-  const removed = draftRemoved ?? scope?.removedDefaults ?? [];
-  // Uncommitted input is draft too: typed-but-not-added entry
-  // and an in-progress inline edit must count as dirty, or
-  // leaving/abandoning silently discards them.
-  const dirty =
-    draftAdded !== null ||
-    draftRemoved !== null ||
-    newEntry.trim() !== "" ||
-    (editIndex >= 0 && editValue !== (added[editIndex] ?? ""));
+  const serverAdded =
+    scope?.added.map((e) => (e.kind === "dir" ? `${e.path}/` : e.path)) ?? [];
+  const serverRemoved = scope?.removedDefaults ?? [];
+  const added = draftAdded ?? serverAdded;
+  const removed = draftRemoved ?? serverRemoved;
+  // Dirty is a content comparison (inventoryScopeDraft): a
+  // draft reverted to the server state is not dirty, and
+  // uncommitted input (typed entry / in-progress edit) counts
+  // exactly when folding it in would change what a save
+  // submits — requestSave folds it in, so what dirty promises
+  // is what saving persists.
+  const draftState: ScopeDraftState = {
+    serverAdded,
+    serverRemoved,
+    draftAdded,
+    draftRemoved,
+    newEntry,
+    editIndex,
+    editValue,
+  };
+  const dirty = isScopeDraftDirty(draftState);
   const draftRef = useRef<{ added: string[] | null; removed: string[] | null }>({
     added: null,
     removed: null,
@@ -3270,14 +3284,25 @@ function InventoryScopeManager() {
   const requestSave = () => {
     setNotice("");
     setError("");
+    // Fold uncommitted input (typed entry / in-progress edit)
+    // into the draft first: saving must persist exactly what
+    // dirty counted, never announce success over a typed entry
+    // that was left out of the submitted list. Committing to
+    // state also makes the confirm dialog submit the same
+    // list, and a failed save keeps the folded draft.
+    const effectiveAdded = effectiveScopeAdded(draftState);
+    setDraftAdded(effectiveAdded);
+    setNewEntry("");
+    setEditIndex(-1);
+    setEditValue("");
     if (removed.length > 0) {
       setConfirmSave(
-        `将删除默认范围 ${removed.length} 条：${removed.join("、")}。下次采集起这些文件不再盘点/显示（不删文件、不影响审计路由与记忆正文）；自定义条目 ${added.length} 条一并保存。确认保存？`,
+        `将删除默认范围 ${removed.length} 条：${removed.join("、")}。下次采集起这些文件不再盘点/显示（不删文件、不影响审计路由与记忆正文）；自定义条目 ${effectiveAdded.length} 条一并保存。确认保存？`,
       );
     } else {
       save.mutate({
         confirmRemoveDefaults: false,
-        added: [...added],
+        added: effectiveAdded,
         removedDefaults: [...removed],
       });
     }
@@ -3371,7 +3396,11 @@ function InventoryScopeManager() {
             <button
               type="button"
               className={`${BTN_GHOST_SM} disabled:opacity-50`}
-              disabled={retrySync.isPending}
+              // Retry re-syncs the SAVED scope; with unsaved
+              // draft edits it would announce 已同步 over a
+              // state the page is not showing. Save first.
+              disabled={retrySync.isPending || dirty}
+              title={dirty ? "有未保存修改，先保存盘点范围再重试同步" : undefined}
               onClick={() => retrySync.mutate()}
             >
               {retrySync.isPending ? "重试中…" : "重试同步"}
@@ -3454,9 +3483,13 @@ function InventoryScopeManager() {
                     type="button"
                     className={BTN_GHOST_SM}
                     aria-label={`删除自定义条目 ${entry}`}
-                    onClick={() =>
-                      setDraftAdded(added.filter((_, j) => j !== i))
-                    }
+                    onClick={() => {
+                      setDraftAdded(added.filter((_, j) => j !== i));
+                      // Keep the inline edit pointed at the same
+                      // entry after rows above it shift up.
+                      if (editIndex > i) setEditIndex(editIndex - 1);
+                      else if (editIndex === i) setEditIndex(-1);
+                    }}
                   >
                     删除
                   </button>
@@ -5765,7 +5798,7 @@ function HookPanel({
   return (
     <section aria-label="定时任务" className="mt-2 flex min-h-0 flex-1 flex-col md:mt-0">
       <div className="flex shrink-0 flex-wrap items-baseline gap-x-2">
-        <Tip label="定时任务说明" text={"旁聊清理、架构审计每小时轮询一次（上次自动触发），到正式窗口才真正执行：00:30 / 01:10（Asia/Shanghai），下次预计是下一个正式窗口；快照采集每小时轮询即正式采集一次（下次预计为下一轮轮询，备份维护才在 02:20 后每日一次）；每日仓库更新检查每天首次轮询正式检查一次，只比对本地与远端是否不同（不同即有更新），有更新才唤醒提示、到「关于」复制更新提示词粘贴到主聊天更新，空间不自动派发、空间内不拉取、永不自动拉取。快照采集（每小时）是纯脚本零 AI：采集快照文件、执行备份保留检查（opt-in、默认关闭只报告不删；用户在 retention-config.json 显式启用后才清理：每源留最近 5 份、超 30 天清理、最新永不删；不启用时备份只靠手动删除/清空）与钩子日志轮转（保留最近 500 行），成功静默、失败才唤醒；打开空间或手动同步时增量导入，只传变化文件，不需要 AI 定时任务（refreshMemory 的 auto 模式预留外部定时调用，默认无调用方）。\n待推送检查每分钟纯脚本只读待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数、id 与 setAt fencing 时间戳、不含结论原文）：空静默零 AI、不耗性能，有待推送才唤醒主代理领取推送到主聊天，同一批 10 分钟内不重复唤醒；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底；镜像带时间戳，缺失/损坏/超过 24 小时未更新时钩子每天至多唤醒一次主代理自愈同步。\n启停在界面立即原地更新，钩子定义改动入写队列、离开空间时统一批量落盘并回读验证；顶部显示待落盘项数，落盘失败保留队列重试。\n旁聊清理与限制文案扫描共用同一白名单：白名单条目两边都排除，行内「授权」字样不算确认。"}>
+        <Tip label="定时任务说明" text={"旁聊清理、架构审计每小时轮询一次（上次自动触发），到正式窗口才真正执行：00:30 / 01:10（Asia/Shanghai），下次预计是下一个正式窗口；快照采集每小时轮询即正式采集一次（下次预计为下一轮轮询，备份维护才在 02:20 后每日一次）；每日仓库更新检查每天首次轮询正式检查一次，只比对本地与远端是否不同（不同即有更新），有更新才唤醒提示、到「关于」复制更新提示词粘贴到主聊天更新，空间不自动派发、空间内不拉取、永不自动拉取。快照采集（每小时）是纯脚本零 AI：采集快照文件、执行备份保留检查（opt-in、默认关闭只报告不删；用户在 retention-config.json 显式启用后才清理：每源留最近 5 份、超 30 天清理、最新永不删；不启用时备份只靠手动删除/清空）与钩子日志轮转（保留最近 500 行），成功静默、失败才唤醒；打开空间或手动同步时增量导入，只传变化文件，不需要 AI 定时任务（refreshMemory 的 auto 模式预留外部定时调用，默认无调用方）。\n待推送检查每分钟纯脚本只读待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数、id、setAt fencing 时间戳与 updatedAt 落盘时间戳、不含结论原文）：空静默零 AI、不耗性能，有待推送才唤醒主代理领取推送到主聊天，同一批 10 分钟内不重复唤醒；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底；镜像带时间戳，缺失/损坏/超过 24 小时未更新时钩子每天至多唤醒一次主代理自愈同步。\n启停在界面立即原地更新，钩子定义改动入写队列、离开空间时统一批量落盘并回读验证；顶部显示待落盘项数，落盘失败保留队列重试。\n旁聊清理与限制文案扫描共用同一白名单：白名单条目两边都排除，行内「授权」字样不算确认。"}>
           <h2 className="font-serif-cn text-base font-semibold">定时任务</h2>
         </Tip>
         <span className="min-w-0 md:truncate text-xs text-[var(--dim)]" role="status">
@@ -8385,7 +8418,7 @@ function WakeDialog({
               )}
               <Tip
                 label="结论推送到主聊天"
-                text="勾选后，任务完成时结论会排队，由主代理自动推送到主聊天并回写回执：结论摘要只作开头，全部待决项原文（编号、冲突/过时内容、文件行号、每个选项）完整带上，你在主聊天看完直接回复编号（如「1A 2B」）即可决策，无需回空间查看；任务本身没有发送工具、推不了，所以走主代理通道：结论入队后待推送镜像（只含条数、id 与 setAt fencing 时间戳）写入入写队列统一落盘（你在空间里时离开空间落盘、不在空间时立即落盘），每分钟纯脚本静默检查镜像（空静默零 AI），有待推送约 1 分钟内唤醒主代理推送（待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底）；空间如实显示待推送/已推送/推送失败，失败会保留队列自动重试，全程无需你操作。空间里仍保留完整结构化回复与历史。勾选状态按会话保持，新建聊天默认不勾。"
+                text="勾选后，任务完成时结论会排队，由主代理自动推送到主聊天并回写回执：结论摘要只作开头，全部待决项原文（编号、冲突/过时内容、文件行号、每个选项）完整带上，你在主聊天看完直接回复编号（如「1A 2B」）即可决策，无需回空间查看；任务本身没有发送工具、推不了，所以走主代理通道：结论入队后待推送镜像（只含条数、id、setAt fencing 时间戳与 updatedAt 落盘时间戳）写入入写队列统一落盘（你在空间里时离开空间落盘、不在空间时立即落盘），每分钟纯脚本静默检查镜像（空静默零 AI），有待推送约 1 分钟内唤醒主代理推送（待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底）；空间如实显示待推送/已推送/推送失败，失败会保留队列自动重试，全程无需你操作。空间里仍保留完整结构化回复与历史。勾选状态按会话保持，新建聊天默认不勾。"
                 mobileNote="none"
                 bare
               >

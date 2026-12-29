@@ -14,10 +14,13 @@ time-of-day gates are deterministic; wake failure is injected via
 WAKE_FAIL=1 in the fake hook runtime.
 """
 import contextlib
+import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -159,6 +162,8 @@ class HookShellTest(unittest.TestCase):
 
 
 class SnapshotHookTest(HookShellTest):
+    @unittest.skipUnless(hasattr(os, "mkfifo"),
+                         "os.mkfifo unavailable on this platform")
     def test_collect_lock_fifo_refused_not_hung(self):
         # A planted FIFO at .collect.lock must not hang the
         # hourly hook (append-open blocked forever); it is
@@ -491,9 +496,28 @@ class PendingPushChangeTest(HookShellTest):
         self.run_hook("memory-pending-push-watch")
         self.assertFalse(marker.exists())
         self.assertFalse((tools / "memory-snapshot.json").exists())
-        reasons = [r for _k, r, _p in self.events("log")]
-        self.assertTrue(any("collector unverified" in r
-                            for r in reasons), reasons)
+        # Collector unverified is a collect failure: wake once
+        # per day (not a silent skipped log every minute with
+        # no wake ever), log deduped.
+        self.assertEqual(len(self.events("wake")), 1)
+        payload = self.last_payload("wake", "collect failed")
+        self.assertIs(payload["collectorUnverified"], True)
+        self.assertIs(payload["collectFailed"], True)
+        failed_logs = [r for _k, r, _p in self.events("log")
+                       if "collect failed" in r]
+        self.assertEqual(len(failed_logs), 1)
+        # Next minute, still unverified: no second wake, no
+        # second log.
+        self.run_hook("memory-pending-push-watch")
+        self.assertEqual(len(self.events("wake")), 1)
+        failed_logs = [r for _k, r, _p in self.events("log")
+                       if "collect failed" in r]
+        self.assertEqual(len(failed_logs), 1)
+        self.assertFalse(marker.exists())
+        # Next day it wakes again.
+        self.run_hook("memory-pending-push-watch",
+                      FAKE_DAY="2026-12-27")
+        self.assertEqual(len(self.events("wake")), 2)
 
     def test_self_heals_drifted_deployed_scripts(self):
         # Old snapshot content bulk-written over a deployed script
@@ -765,6 +789,8 @@ class PendingPushChangeTest(HookShellTest):
         self.assertEqual(later.stat().st_mode & 0o777, 0o444)
         self.assertEqual(first.stat().st_mode & 0o777, 0o660)
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"),
+                         "os.mkfifo unavailable on this platform")
     def test_self_heal_corrupt_stamp_blocks_missing_stamp_allows(self):
         # Stamp exists but corrupt + repo commit unknown: content
         # overwrite refused (fail-closed), mode still healed.
@@ -1028,6 +1054,14 @@ class PendingPushChangeTest(HookShellTest):
             payload = self.last_payload("log", "collect lock held")
             self.assertIs(payload["lockHeld"], True)
             self.assertEqual(self.events("wake"), [])
+            # Still held next minute: log is deduped, not
+            # repeated every poll.
+            self.run_hook("memory-pending-push-watch",
+                          COLLECT_FILES="3")
+            held_logs = [r for _k, r, _p in self.events("log")
+                         if "collect lock held" in r]
+            self.assertEqual(len(held_logs), 1)
+            self.assertEqual(self.events("wake"), [])
             fcntl.flock(lock, fcntl.LOCK_UN)
         self.run_hook("memory-pending-push-watch", COLLECT_FILES="3")
         snap = (self.home / "workspace/memory-tools"
@@ -1045,9 +1079,13 @@ class PendingPushChangeTest(HookShellTest):
         self.run_hook("memory-pending-push-watch", COLLECT_FAIL="1")
         self.assertEqual(len(self.events("wake")), 1)
         self.assertIn("collect failed", self.events("wake")[0][1])
-        # Retry next minute: still failing, no second wake today.
+        # Retry next minute: still failing, no second wake
+        # today and no repeated failure log.
         self.run_hook("memory-pending-push-watch", COLLECT_FAIL="1")
         self.assertEqual(len(self.events("wake")), 1)
+        failed_logs = [r for _k, r, _p in self.events("log")
+                       if "collect failed" in r]
+        self.assertEqual(len(failed_logs), 1)
         # Collector recovers: fingerprint was not advanced, so the
         # pending change collects now, silently.
         snap = (self.home / "workspace/memory-tools"
@@ -1055,6 +1093,27 @@ class PendingPushChangeTest(HookShellTest):
         self.run_hook("memory-pending-push-watch", COLLECT_FILES="2")
         self.assertEqual(len(json.loads(snap.read_text())["files"]), 2)
         self.assertEqual(len(self.events("wake")), 1)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"),
+                         "os.mkfifo unavailable on this platform")
+    def test_collect_lock_bad_state_wakes_once_log_deduped(self):
+        # FIFO collect lock: persistent bad state. Wake once
+        # per day via collect-failed accounting; the log must
+        # not repeat every minute.
+        self.run_hook("memory-pending-push-watch",
+                      COLLECT_FILES="1")  # baseline
+        (self.home / "MEMORY.md").write_text("v2 longer")
+        os.mkfifo(self.home
+                  / "workspace/memory-tools/.collect.lock")
+        self.run_hook("memory-pending-push-watch")
+        self.assertEqual(len(self.events("wake")), 1)
+        payload = self.last_payload("wake", "collect failed")
+        self.assertIs(payload["lockSymlink"], True)
+        self.run_hook("memory-pending-push-watch")
+        self.assertEqual(len(self.events("wake")), 1)
+        failed_logs = [r for _k, r, _p in self.events("log")
+                       if "collect failed" in r]
+        self.assertEqual(len(failed_logs), 1)
 
 
 class SideChatCleanupTest(HookShellTest):
@@ -1128,6 +1187,41 @@ class SideChatCleanupTest(HookShellTest):
         self.assertEqual([c["type"] for c in payload["candidates"]],
                          ["rule_missing"])
 
+    def test_hash_cap_only_truncation_dropped_not_negative(self):
+        # Every entry already baselined/authorized, but distinct
+        # hashes exceed MAX_ALL_HASHES: candidate total is 0,
+        # truncation comes only from the hash cap. dropped must
+        # be the hash overflow (1), never negative, and the
+        # scan_truncated marker must be present.
+        (self.home / "AGENTS.md").write_text(
+            "side-chat-no-memory:v1\n")
+        lines = [f"- 旁聊条目 {i}" for i in range(100001)]
+        (self.home / "MEMORY.md").write_text(
+            "\n".join(lines) + "\n", encoding="utf8")
+        hashes = [hashlib.sha256(
+            f"MEMORY.md\n{line}".encode()).hexdigest()
+            for line in lines]
+        state = self.state / "side-chat-memory-daily-cleanup"
+        state.mkdir(parents=True)
+        # Split across baseline + authorized files: each list
+        # file is capped at 4 MiB by the scan.
+        (state / "baseline-hashes.txt").write_text(
+            "\n".join(hashes[:50001]) + "\n")
+        auth = (self.home
+                / "workspace/side-chat-memory-guard"
+                / "authorized-hashes.txt")
+        auth.parent.mkdir(parents=True)
+        auth.write_text("\n".join(hashes[50001:]) + "\n")
+        self.run_hook("side-chat-memory-daily-cleanup")
+        payload = self.last_payload("wake", "candidates found")
+        self.assertIs(payload["truncated"], True)
+        self.assertEqual(payload["dropped_candidates"], 1)
+        self.assertEqual(
+            [c["type"] for c in payload["candidates"]],
+            ["scan_truncated"])
+        self.assertEqual(
+            payload["candidates"][0]["dropped_candidates"], 1)
+
     def test_baseline_log_carries_dropped(self):
         self._seed_truncation_home(baseline=False)
         self.run_hook("side-chat-memory-daily-cleanup")
@@ -1137,6 +1231,202 @@ class SideChatCleanupTest(HookShellTest):
         self.assertEqual(log["dropped_candidates"], 2)
         silent = self.last_payload("silent", "baseline established")
         self.assertEqual(silent["dropped_candidates"], 2)
+
+class VerifierAnchorTest(AuditHookTest):
+    """Deployed-script gate anchors to stamp/HEAD blobs, never
+    the repo working tree; archive/no-git degrades to the seal
+    instead of misrejecting."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = self.home / "workspace/muse-layered-memory"
+        self.tools = self.home / "workspace/memory-tools"
+
+    def git(self, *args):
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("GIT_")}
+        env.update({"GIT_CONFIG_GLOBAL": os.devnull,
+                    "GIT_CONFIG_SYSTEM": os.devnull,
+                    "HOME": str(self.home)})
+        proc = subprocess.run(
+            ["git", "-C", str(self.repo), *args],
+            capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(proc.returncode, 0,
+                         f"git {args}: {proc.stderr}")
+        return proc.stdout.strip()
+
+    def commit_audit(self, text):
+        canonical = self.repo / "tools/memory_audit.py"
+        canonical.parent.mkdir(parents=True, exist_ok=True)
+        canonical.write_text(text, encoding="utf8")
+        if not (self.repo / ".git").exists():
+            self.git("init", "-q")
+            self.git("config", "user.email", "t@example.com")
+            self.git("config", "user.name", "t")
+        self.git("add", "tools/memory_audit.py")
+        self.git("commit", "-q", "-m", "audit")
+        return self.git("rev-parse", "HEAD")
+
+    def stamp(self, commit, repo_dir=None):
+        data = {"version": 1, "commit": commit,
+                "source": "archive"}
+        if repo_dir:
+            data["repoDir"] = repo_dir
+        (self.tools / "scheme-version.json").write_text(
+            json.dumps(data))
+
+    def run_audit(self):
+        state = self.state / "memory-architecture-audit"
+        for name in ("last-scan-date", "last-wake.json"):
+            (state / name).unlink(missing_ok=True)
+        self.events_file.write_text("", encoding="utf8")
+        self.run_hook("memory-architecture-audit")
+
+    @unittest.skipUnless(shutil.which("git"), "git unavailable")
+    def test_dirty_worktree_is_not_the_anchor(self):
+        good = "print('OK')\n"
+        marker = self.home / "evil-ran"
+        evil = (f"open({str(marker)!r}, 'w').write('ran')\n"
+                "print('OK')\n")
+        self.commit_audit(good)
+        # Dirty the working tree: deployed (== HEAD) must still
+        # run; the dirty canonical must not misreject it.
+        (self.repo / "tools/memory_audit.py").write_text(evil)
+        self.write_audit(good)
+        self.run_audit()
+        self.assertEqual(self.events("wake"), [])
+        self.assertFalse(marker.exists())
+        # Deployed tampered to match the dirty tree (but not
+        # HEAD): rejected, never executed. Editing the
+        # worktree cannot bless a tampered deployment.
+        self.write_audit(evil)
+        self.run_audit()
+        self.assertEqual(len(self.events("wake")), 1)
+        self.assertFalse(marker.exists())
+
+    @unittest.skipUnless(shutil.which("git"), "git unavailable")
+    def test_stamp_blob_anchor_beats_newer_head(self):
+        v1 = "print('OK')  # v1\n"
+        v2 = "print('OK')  # v2\n"
+        sha1 = self.commit_audit(v1)
+        sha2 = self.commit_audit(v2)
+        # Deployed v1 with stamp v1, HEAD already v2: the stamp
+        # blob is the anchor, no misreject.
+        self.stamp(sha1)
+        self.write_audit(v1)
+        self.run_audit()
+        self.assertEqual(self.events("wake"), [])
+        # Stamp moves to v2 but deployed is still v1: drift
+        # against the stamp blob is rejected.
+        self.stamp(sha2)
+        self.run_audit()
+        self.assertEqual(len(self.events("wake")), 1)
+
+    @unittest.skipUnless(shutil.which("git"), "git unavailable")
+    def test_archive_upgrade_old_clone_degrades(self):
+        # Stamp commit is not in the old clone at all (archive
+        # upgrade beside a stale clone): comparing the newer
+        # deployment to the old HEAD would misreject, so the
+        # gate degrades to the seal and the tool runs.
+        self.commit_audit("print('OK')  # old clone\n")
+        self.stamp("f" * 40)
+        self.write_audit("print('OK')  # archive upgrade\n")
+        self.run_audit()
+        self.assertEqual(self.events("wake"), [])
+
+    def test_archive_no_git_suffix_mismatch_degrades_match_enforces(self):
+        archive = (self.home
+                   / "workspace/muse-layered-memory-aaaaaaaaaaaa")
+        canonical = archive / "tools/memory_audit.py"
+        canonical.parent.mkdir(parents=True)
+        canonical.write_text("print('OK')  # archive\n")
+        self.write_audit("print('OK')  # deployed newer\n")
+        # Stamp commit does not match the archive suffix:
+        # provenance unproven, degrade to the seal, no misreject.
+        self.stamp("b" * 40,
+                   "~/workspace/muse-layered-memory-aaaaaaaaaaaa")
+        self.run_audit()
+        self.assertEqual(self.events("wake"), [])
+        # Stamp matches the archive suffix: the canonical is
+        # stamp-anchored and drift is rejected.
+        self.stamp("a" * 40,
+                   "~/workspace/muse-layered-memory-aaaaaaaaaaaa")
+        self.run_audit()
+        self.assertEqual(len(self.events("wake")), 1)
+
+    def test_exec_preserves_file_and_argv0(self):
+        # Verified-bytes execution must keep __file__/argv[0]
+        # pointing at the deployed script (no /dev/fd path).
+        collector = (
+            "import json, os, sys\n"
+            "assert __file__.endswith("
+            "'collect_memory_snapshot.py'), __file__\n"
+            "assert sys.argv[0] == __file__, sys.argv\n"
+            "assert os.path.basename(__file__) == "
+            "'collect_memory_snapshot.py'\n"
+            "print(json.dumps({'files': [{}], "
+            "'memoryChars': 10}))\n")
+        self.write_deployed(
+            self.tools / "collect_memory_snapshot.py", collector)
+        self.run_hook("memory-snapshot-daily")
+        payload = self.last_payload("silent", "snapshot collected")
+        self.assertEqual(payload["files"], 1)
+
+    def test_windows_mode_gate_degrades_explicitly(self):
+        # POSIX mode bits are meaningless on Windows (readonly
+        # attribute only): a 644 deployed script verifies under
+        # os.name == "nt" and is refused on POSIX.
+        hook = (HOOKS / "memory-snapshot-daily.sh").read_text(
+            encoding="utf8")
+        start = hook.index("<<'VERIFYPY'\n") + len("<<'VERIFYPY'\n")
+        code = hook[start:hook.index("\nVERIFYPY\n", start)]
+        script = self.tools / "tool.py"
+        script.write_text("print('hi')\n")
+        script.chmod(0o644)
+        argv = ["verifier", "--verify", str(script),
+                "space/tools/tool.py"]
+        for name, expected in (("nt", 0), ("posix", 126)):
+            with mock.patch.object(os, "name", name), \
+                    mock.patch.object(sys, "argv", argv), \
+                    mock.patch.dict(os.environ,
+                                    {"HOME": str(self.home)}), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as cm:
+                    exec(compile(code, "verifier", "exec"),
+                         {"__name__": "__main__"})
+            self.assertEqual(cm.exception.code, expected, name)
+
+    def test_write_state_file_refuses_symlinked_ancestor(self):
+        hook = (HOOKS / "memory-snapshot-daily.sh").read_text(
+            encoding="utf8")
+        start = hook.index("write_state_file() {")
+        fn = hook[start:hook.index("\n}\n", start) + 3]
+        elsewhere = Path(self.tmp.name) / "elsewhere/state/x"
+        elsewhere.mkdir(parents=True)
+        (self.home / "hooks").symlink_to(
+            Path(self.tmp.name) / "elsewhere",
+            target_is_directory=True)
+        target = self.home / "hooks/state/x/state.txt"
+        env = dict(os.environ, HOME=str(self.home))
+        proc = subprocess.run(
+            ["bash", "-c",
+             fn + '\nwrite_state_file "$1" "$2"\n',
+             "bash", str(target), "content"],
+            capture_output=True, text=True, env=env, timeout=10)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse((elsewhere / "state.txt").exists())
+        # A clean ancestor chain under home still writes.
+        clean = self.home / "real/state"
+        clean.mkdir(parents=True)
+        proc = subprocess.run(
+            ["bash", "-c",
+             fn + '\nwrite_state_file "$1" "$2"\n',
+             "bash", str(clean / "state.txt"), "content"],
+            capture_output=True, text=True, env=env, timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual((clean / "state.txt").read_text(),
+                         "content")
+
 
 class RunLimitedAndFifoTest(PendingPushChangeTest):
     def test_run_limited_without_timeout_binary(self):
@@ -1162,6 +1452,8 @@ class RunLimitedAndFifoTest(PendingPushChangeTest):
         self.assertLess(time.time() - start, 8)
         self.assertIn("rc=124", proc.stdout)
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"),
+                         "os.mkfifo unavailable on this platform")
     def test_self_heal_fifo_deployed_path_not_opened(self):
         # FIFO at a deployed script path: self-heal must skip it
         # with an error, never open/block or replace it blindly,

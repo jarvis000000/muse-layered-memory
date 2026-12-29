@@ -7,6 +7,8 @@ import {
   CAPTURED_AT_MAX_FUTURE_MS,
   DONE_DEDUPE_EXEMPT_KINDS,
   auditChildEnv,
+  createKeyedSerializer,
+  supersededSettingRowIds,
   isSweepableRunStatus,
   isValidCapturedAt,
   mergeFlushingFailureSiblingPayload,
@@ -196,6 +198,29 @@ describe("enqueue summary / done-dedupe / overlay / version", () => {
     const sorted = sortOverlayOps(rows, "2026-12-29T00:00:00Z");
     expect(sorted.map((r) => r.id)).toEqual([2, 1]);
   });
+  test("overlay: late-landing done save never resurrects over a later-authored delete", () => {
+    const t = (iso: string) => new Date(iso);
+    // Save authored 01:00, landed 10:00 (receipt/flush late);
+    // delete authored 05:00 against the saved content, still
+    // queued. Ordering done-by-appliedAt vs active-by-createdAt
+    // replayed delete-then-save on the old snapshot and
+    // resurrected the file; authored order replays save->delete.
+    const rows = [
+      { id: 1, kind: "save-file", status: "done", createdAt: t("2026-12-29T01:00:00Z"), appliedAt: t("2026-12-29T10:00:00Z") },
+      { id: 2, kind: "delete-file", status: "pending", createdAt: t("2026-12-29T05:00:00Z"), appliedAt: null },
+    ];
+    expect(
+      sortOverlayOps(rows, "2026-12-29T00:00:00Z").map((r) => r.id),
+    ).toEqual([1, 2]);
+    // Symmetric: late-landing delete vs recreate authored after it.
+    const rows2 = [
+      { id: 3, kind: "delete-file", status: "done", createdAt: t("2026-12-29T01:00:00Z"), appliedAt: t("2026-12-29T10:00:00Z") },
+      { id: 4, kind: "save-file", status: "pending", createdAt: t("2026-12-29T05:00:00Z"), appliedAt: null },
+    ];
+    expect(
+      sortOverlayOps(rows2, "2026-12-29T00:00:00Z").map((r) => r.id),
+    ).toEqual([3, 4]);
+  });
   test("snapshot version publish never regresses counter", () => {
     expect(snapshotVersionCounter("2026-12-29T00:00:00Z|7")).toBe(7);
     expect(shouldPublishSnapshotVersion("x|7", 6)).toBe(false);
@@ -267,38 +292,75 @@ describe("client hot-merge / restore guards", () => {
   });
 });
 
-describe("wiring pins", () => {
-  test("file-class handlers serialized on one key", () => {
-    expect(ACTIONS.match(/keyedSerializer\.run\("file-write"/g)?.length).toBe(4);
+describe("serializer / superseded-setting behaviour (was wiring pins)", () => {
+  test("same key serializes in call order; other keys run concurrently; failure does not poison", async () => {
+    const s = createKeyedSerializer();
+    const order: string[] = [];
+    const slow = s.run("file-write", async () => {
+      await new Promise((r) => setTimeout(r, 10));
+      order.push("slow");
+      return 1;
+    });
+    const queued = s.run("file-write", async () => {
+      order.push("queued");
+      return 2;
+    });
+    const otherKey = s.run("sync:whitelist", async () => {
+      order.push("other");
+      return 3;
+    });
+    await expect(otherKey).resolves.toBe(3);
+    // The other key finished while file-write was still busy,
+    // and the queued same-key run had not started.
+    expect(order).toEqual(["other"]);
+    await expect(slow).resolves.toBe(1);
+    await expect(queued).resolves.toBe(2);
+    expect(order).toEqual(["other", "slow", "queued"]);
+    await expect(
+      s.run("file-write", async () => {
+        throw new Error("boom");
+      }),
+    ).rejects.toThrow("boom");
+    await expect(s.run("file-write", async () => 4)).resolves.toBe(4);
   });
-  test("whitelist/mirror sync serialized read->enqueue", () => {
-    expect(ACTIONS).toContain('keyedSerializer.run("sync:whitelist"');
-    expect(ACTIONS).toContain('keyedSerializer.run("sync:pending-mirror"');
+
+  test("superseded setting rows: only pending/failed with a different settingId", () => {
+    const row = (id: number, status: string, settingId: string) => ({
+      id,
+      status,
+      payloadJson: JSON.stringify({ settingId }),
+    });
+    expect(
+      supersededSettingRowIds("new", [
+        row(1, "pending", "old"),
+        row(2, "failed", "old"),
+        row(3, "pending", "new"),
+        row(4, "flushing", "old"),
+        row(5, "done", "old"),
+        { id: 6, status: "pending", payloadJson: "{nope" },
+      ]),
+    ).toEqual([1, 2, 6]);
+    expect(supersededSettingRowIds(null, [row(1, "pending", "old")])).toEqual([]);
   });
-  test("enqueue replace resets attempts + createdAt; summary settles", () => {
-    expect(ACTIONS).toContain("attempts: 0,\n        createdAt: now,");
-    expect(ACTIONS).toContain("settleEnqueuedSummary(");
-    expect(ACTIONS).toContain("DONE_DEDUPE_EXEMPT_KINDS.has(kind)");
-  });
-  test("cross-kind sibling discovery + cancel", () => {
-    expect(ACTIONS).toContain("relatedKeys");
-    expect(ACTIONS).toContain("crossCancel");
-    expect(ACTIONS).toContain("flushingKind: row.kind");
-  });
-  test("superseded sweep rechecks desired at cancel time", () => {
-    expect(ACTIONS).toContain("stillSuperseded");
-    expect(ACTIONS).toContain("loadDesired(desired.kind)");
-  });
-  test("privileged audit env/maxBuffer/integrity + hardlink guards", () => {
+
+  // Remaining pins: actions.ts/privileged.ts/App.tsx cannot be
+  // imported by bun test (space SDK + @space alias), so the
+  // wiring that has no pure helper stays pinned by source text.
+  // Everything with a helper is behaviour-tested above or in
+  // write-queue-transitions / review-500 / audit-fixes.
+  test("unimportable wiring still pinned (privileged audit + client guards)", () => {
     expect(PRIVILEGED).toContain("maxBuffer: AUDIT_OUTPUT_MAX_BYTES");
     expect(PRIVILEGED).toContain("auditChildEnv(process.env, home, repoDir, integrityToken)");
     expect(PRIVILEGED).toContain("expectedIntegrity");
-    expect(PRIVILEGED).toContain("s.nlink > 1");
     expect(PRIVILEGED).toContain("singleLink: true");
-  });
-  test("client restore + conflict wiring", () => {
+    // Canonical fail-closed + image O_NOFOLLOW (round-4 fixes).
+    expect(PRIVILEGED).toContain("canonicalRel !== \"tools/memory_audit.py\"");
+    expect(PRIVILEGED).not.toContain("if (canonical) {");
+    expect(PRIVILEGED).toContain("join(home, realRel)");
     expect(APP).toContain("backupRestoreProblem(backup, read)");
     expect(APP).toContain("isOwnSaveEcho(next, ownSaveRef.current)");
     expect(APP).toContain("shouldApplyFetchedOverview(before, current)");
+    expect(ACTIONS).toContain("settleEnqueuedSummary(");
+    expect(ACTIONS).toContain("DONE_DEDUPE_EXEMPT_KINDS.has(kind)");
   });
 });

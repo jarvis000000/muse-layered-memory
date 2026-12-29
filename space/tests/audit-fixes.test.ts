@@ -601,6 +601,38 @@ describe("client hot-merge retry", () => {
     expect(t.settle("v2", false, 0)).toBeNull();
     expect(t.observe("v2", HOT_MERGE_BACKOFF_BASE_MS)).toBe("v2");
   });
+  test("seed from an externally-advanced cache resets global backoff", () => {
+    const t = createHotMergeTracker();
+    t.seed("v1");
+    expect(t.observe("v2", 0)).toBe("v2");
+    expect(t.settle("v2", false, 0)).toBeNull();
+    // Seeding the still-old cached version must NOT reset the
+    // backoff the failure just armed.
+    t.seed("v1");
+    expect(t.observe("v2", HOT_MERGE_BACKOFF_BASE_MS - 1)).toBeNull();
+    // Manual sync advanced the cache to v2: next poll seeds v2,
+    // backoff clears and v2 needs no merge; a newer v3 merges
+    // immediately instead of waiting out the old backoff.
+    t.seed("v2");
+    expect(t.mergedVersion()).toBe("v2");
+    expect(t.observe("v2", 1)).toBeNull();
+    expect(t.observe("v3", 1)).toBe("v3");
+    expect(t.settle("v3", true, 1)).toBeNull();
+  });
+  test("seed while busy: settle neither regresses merged nor re-arms backoff", () => {
+    const t = createHotMergeTracker();
+    t.seed("v1");
+    expect(t.observe("v2", 0)).toBe("v2");
+    // Foreground refresh lands v3 in cache mid-merge.
+    t.seed("v3");
+    expect(t.settle("v2", false, 0)).toBeNull();
+    expect(t.mergedVersion()).toBe("v3");
+    // No backoff from the superseded failure.
+    expect(t.observe("v4", 1)).toBe("v4");
+    t.seed("v5");
+    expect(t.settle("v4", true, 1)).toBeNull();
+    expect(t.mergedVersion()).toBe("v5");
+  });
   test("App wires the tracker and background-refresh failure retry", () => {
     expect(APP).toContain("createHotMergeTracker()");
     expect(APP).toContain("hotMergeTracker.current.observe");
