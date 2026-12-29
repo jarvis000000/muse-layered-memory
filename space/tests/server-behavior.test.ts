@@ -17,7 +17,9 @@ import {
   planAuditMirrorRefresh,
   planRefreshMemory,
   resolveAuditState,
+  repoDirWithinHome,
   resolveRepoDir,
+  stampRepoDirEscapeWarning,
   snapshotRefusalReport,
   updateCheckClaimHolder,
 } from "../server/src/serverLogic";
@@ -568,6 +570,16 @@ describe("resolveRepoDir: canonical TS/Python parity", () => {
     expect(resolveRepoDir(home, "~other/workspace/repo")).toBe(
       "/home/owner/~other/workspace/repo",
     );
+  });
+  test("escaping stamp repoDir is contained + warned once", () => {
+    expect(repoDirWithinHome(home, "/home/owner/workspace/archive")).toBe(true);
+    expect(repoDirWithinHome(home, home)).toBe(true);
+    expect(repoDirWithinHome(home, "/srv/repo")).toBe(false);
+    expect(repoDirWithinHome(home, "/home/owner/../etc")).toBe(false);
+    expect(repoDirWithinHome(home, "/home/owner2/repo")).toBe(false);
+    const warning = stampRepoDirEscapeWarning("~/../../etc");
+    expect(warning).toContain("stamp repoDir escapes home");
+    expect(warning).toContain("MEMORY_REPO_DIR");
   });
   test("absolute passes, relative under home, empty falls back", () => {
     expect(resolveRepoDir(home, "/srv/repo")).toBe("/srv/repo");

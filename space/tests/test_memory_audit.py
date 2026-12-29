@@ -35,7 +35,11 @@ class AuditHealthFixture:
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.home = Path(self.tmp.name)
+        # home is a SUBDIR of tmp: Path(self.tmp.name)/"outside*"
+        # fixtures are then truly outside home. (home == tmp root
+        # put every "outside" fixture inside home, so escape-home
+        # behaviour was never actually exercised.)
+        self.home = Path(self.tmp.name) / "home"
         (self.home / "memory/topics").mkdir(parents=True)
         (self.home / "memory/topics/a.md").write_text("# a\n")
         (self.home / "MEMORY.md").write_text(
@@ -453,6 +457,7 @@ class AuditHealthTest(AuditHealthFixture, unittest.TestCase):
         canonical.unlink()
         (repo / "tools").rename(repo / "tools-real")
         outside = Path(self.tmp.name) / "outside-tools"
+        self.assertFalse(outside.is_relative_to(self.home))
         outside.mkdir()
         (outside / "memory_audit.py").write_text("# deployed\n")
         (repo / "tools").symlink_to(outside,
@@ -487,6 +492,79 @@ class AuditHealthTest(AuditHealthFixture, unittest.TestCase):
         deployed.write_text("x" * 2_000_001)
         warnings, _ = audit_mod.audit(self.home, repo)
         self.assertTrue(
+            any("deployed skill unreadable/oversize" in w
+                for w in warnings), warnings)
+
+    def test_read_bounded_fd_no_follow(self):
+        # fd-based (O_NOFOLLOW|O_NONBLOCK + fstat): symlink and
+        # FIFO raise instead of being followed / blocking, the
+        # lstat-then-open TOCTOU swap has no window.
+        import os
+        target = self.home / "target.json"
+        target.write_text("{}")
+        self.assertEqual(audit_mod.read_bounded(target, 10), b"{}")
+        link = self.home / "link.json"
+        link.symlink_to(target)
+        with self.assertRaises(OSError):
+            audit_mod.read_bounded(link, 10)
+        fifo = self.home / "fifo.json"
+        os.mkfifo(fifo)
+        with self.assertRaises(ValueError):
+            audit_mod.read_bounded(fifo, 10)
+        with self.assertRaises(ValueError):
+            audit_mod.read_bounded(self.home / "memory", 10)
+        big = self.home / "big.json"
+        big.write_text("x" * 11)
+        with self.assertRaises(ValueError):
+            audit_mod.read_bounded(big, 10)
+
+    def test_deployed_parent_symlink_warns(self):
+        # Parent-directory redirect: memory-tools itself is a
+        # symlink to a real dir outside home holding real 444
+        # files. Final-component checks all pass; the parent
+        # check must warn instead of auditing the redirect.
+        import shutil
+        tools = self.home / "workspace/memory-tools"
+        outside = Path(self.tmp.name) / "outside-tools-dir"
+        self.assertFalse(outside.is_relative_to(self.home))
+        shutil.move(str(tools), str(outside))
+        tools.symlink_to(outside, target_is_directory=True)
+        warnings, _ = audit_mod.audit(self.home, self.home / "no-repo")
+        self.assertTrue(
+            any("symlinked parent" in w
+                and "workspace/memory-tools/memory_audit.py" in w
+                and "parent ~/workspace/memory-tools" in w
+                for w in warnings), warnings)
+        # hooks/scripts redirect: main scripts warn; absent
+        # "-2" copies under the same parent stay fine.
+        tools.unlink()
+        shutil.move(str(outside), str(tools))
+        scripts = self.home / "hooks/scripts"
+        outside_scripts = Path(self.tmp.name) / "outside-scripts"
+        shutil.move(str(scripts), str(outside_scripts))
+        scripts.symlink_to(outside_scripts, target_is_directory=True)
+        warnings, _ = audit_mod.audit(self.home, self.home / "no-repo")
+        self.assertTrue(
+            any("symlinked parent" in w
+                and "hooks/scripts/memory-snapshot-daily.sh" in w
+                for w in warnings), warnings)
+        self.assertFalse(
+            any("-2.sh" in w and "symlinked parent" in w
+                for w in warnings), warnings)
+
+    def test_skill_repo_oversize_attributed_to_repo(self):
+        # Canonical-side failure must blame the repo file, not
+        # the deployed skill (shared-try misattribution).
+        repo = self.home / "repo"
+        self._matching_repo(repo)
+        canonical = repo / "skills/memory-management/SKILL.md"
+        canonical.write_text("x" * 2_000_001)
+        warnings, _ = audit_mod.audit(self.home, repo)
+        self.assertTrue(
+            any("repo skill unreadable/oversize" in w
+                and "skills/memory-management/SKILL.md" in w
+                for w in warnings), warnings)
+        self.assertFalse(
             any("deployed skill unreadable/oversize" in w
                 for w in warnings), warnings)
 
@@ -545,6 +623,7 @@ class AuditHealthTest(AuditHealthFixture, unittest.TestCase):
         # Symlink log pointing at evidence outside: warned, and
         # the target's excluded_whitelist is NOT read as proof.
         outside = Path(self.tmp.name) / "outside.jsonl"
+        self.assertFalse(outside.is_relative_to(self.home))
         outside.write_text(json.dumps(
             {"payload": {"excluded_whitelist": 78}}) + "\n")
         log_file.symlink_to(outside)
@@ -557,6 +636,7 @@ class AuditHealthTest(AuditHealthFixture, unittest.TestCase):
         log_file.unlink()
         logs.rmdir()
         outside_dir = Path(self.tmp.name) / "outside-logs"
+        self.assertFalse(outside_dir.is_relative_to(self.home))
         outside_dir.mkdir()
         (outside_dir / "side-chat-memory-daily-cleanup.jsonl") \
             .write_text(json.dumps(
@@ -584,7 +664,11 @@ class LayeredRoutingTest(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.home = Path(self.tmp.name)
+        # home is a SUBDIR of tmp: Path(self.tmp.name)/"outside*"
+        # fixtures are then truly outside home. (home == tmp root
+        # put every "outside" fixture inside home, so escape-home
+        # behaviour was never actually exercised.)
+        self.home = Path(self.tmp.name) / "home"
         (self.home / "memory/topics").mkdir(parents=True)
         (self.home / "memory/topics/material-library.md").write_text("# lib\n")
         (self.home / "memory/materials").mkdir(parents=True)

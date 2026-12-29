@@ -10,6 +10,7 @@
 // actions.ts cannot be imported here (space SDK tarball), so its
 // wiring is pinned by source assertions.
 import { describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -17,6 +18,10 @@ import {
   readonlyWriteError,
   readonlyWriteTargets,
 } from "../server/src/pathPolicy";
+import {
+  WRITE_OP_FLUSH_TIMEOUT_ERROR,
+  flushingFailureCaseSql,
+} from "../server/src/serverLogic";
 
 const ACTIONS = readFileSync(
   join(import.meta.dir, "../server/src/actions.ts"),
@@ -158,7 +163,7 @@ describe("actions.ts wiring (source pins)", () => {
       block.indexOf("ensureWriteQueueDedupeIndex(ctx)"),
     );
     expect(block.indexOf("throw new Error")).toBeLessThan(
-      block.indexOf("enqueueWriteOpOnce(ctx, op)"),
+      block.indexOf("enqueueWriteOpOnce(ctx, op"),
     );
   });
 
@@ -213,12 +218,49 @@ describe("actions.ts wiring (source pins)", () => {
 
   test("3. saveWriteQueueResult rejects readonly ok=true, cancels op", () => {
     expect(ACTIONS).toContain("ok=true 回执已拒绝");
-    // The cancel itself is the shared failFlushingWriteOps
-    // transition (readonly verdict cancels terminally; behaviour
-    // proven in write-queue-transitions.test.ts).
-    expect(ACTIONS).toContain("async function failFlushingWriteOps(");
     expect(ACTIONS).toContain("readonlyError: problem");
     expect(ACTIONS).toContain("已取消且不会重试");
+    // Behaviour, not just pins: the shared transition the receipt
+    // path runs (production CASE fragments) terminally cancels a
+    // readonly flushing op — with the exact refusal error the
+    // receipt path records — even when a newer payload is queued
+    // behind it, and never leaves it failed-retained for retry.
+    const problem = `${readonlyWriteError([
+      "~/hooks/scripts/memory-snapshot-daily.sh",
+    ])}；ok=true 回执已拒绝`;
+    const caseSql = flushingFailureCaseSql({
+      readonly: true,
+      readonlyError: `${problem}，未置已落盘，已取消且不会重试。`,
+      error: WRITE_OP_FLUSH_TIMEOUT_ERROR,
+    });
+    const db = new Database(":memory:");
+    db.run(
+      "CREATE TABLE write_queue (id INTEGER PRIMARY KEY, dedupe_key TEXT, status TEXT, error TEXT)",
+    );
+    db.run(
+      "CREATE UNIQUE INDEX write_queue_active_dedupe_key ON write_queue (dedupe_key) WHERE status IN ('pending', 'failed')",
+    );
+    db.run(
+      "INSERT INTO write_queue VALUES (1, 'save-file:~/hooks/scripts/memory-snapshot-daily.sh', 'flushing', '')",
+    );
+    db.run(
+      "INSERT INTO write_queue VALUES (2, 'save-file:~/hooks/scripts/memory-snapshot-daily.sh', 'pending', '')",
+    );
+    const landed = db
+      .query(
+        `UPDATE write_queue SET status = ${caseSql.statusSql}, error = ${caseSql.errorSql}
+         WHERE id = 1 AND status = 'flushing'
+         RETURNING id, status, error`,
+      )
+      .all() as Array<{ id: number; status: string; error: string }>;
+    expect(landed).toEqual([
+      {
+        id: 1,
+        status: "cancelled",
+        error: `${problem}，未置已落盘，已取消且不会重试。`,
+      },
+    ]);
+    db.close();
   });
 
   test("4. snapshot overlay skips readonly save/delete/delete-lines", () => {

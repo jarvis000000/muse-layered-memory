@@ -549,6 +549,42 @@ export function resolveRepoDir(home: string, repoDir: unknown): string {
   return repoDir.startsWith("/") ? repoDir : `${home}/${repoDir}`;
 }
 
+/**
+ * Lexical containment for a resolved stamp repoDir: normalize
+ * "." / ".." segments (no filesystem access; symlink escape is
+ * the caller's realpath check) and require the result to be
+ * home itself or under it. A stamp repoDir escaping home is
+ * deployment data pointing at an attacker-chosen "repo", so
+ * every channel ignores it and falls back to the default clone
+ * path — with stampRepoDirEscapeWarning surfaced once per run,
+ * never silently (a legitimate outside-home repo must be
+ * declared via MEMORY_REPO_DIR, not the stamp).
+ */
+export function repoDirWithinHome(home: string, candidate: string): boolean {
+  const normalize = (path: string): string => {
+    const out: string[] = [];
+    for (const seg of path.split("/")) {
+      if (!seg || seg === ".") continue;
+      if (seg === "..") out.pop();
+      else out.push(seg);
+    }
+    return `/${out.join("/")}`;
+  };
+  const homeNorm = normalize(home);
+  const candNorm = normalize(candidate);
+  return candNorm === homeNorm || candNorm.startsWith(`${homeNorm}/`);
+}
+
+/** One warning per run when a stamp repoDir escapes home. */
+export function stampRepoDirEscapeWarning(repoDir: unknown): string {
+  return (
+    `WARNING: stamp repoDir escapes home (${JSON.stringify(String(repoDir))}); ` +
+    "ignored, using default repo path (degraded); a repo outside " +
+    "home must be declared explicitly via MEMORY_REPO_DIR " +
+    "(operator setting), not via stamp repoDir"
+  );
+}
+
 export type AuditMirrorCasPlan =
   | "drop-invalid"
   | "already-stored"
@@ -992,6 +1028,170 @@ export function flushingFailureTransition(input: {
     return { status: "cancelled", supersededByQueued: true };
   }
   return { status: "failed", supersededByQueued: false };
+}
+
+/** Full error recorded on the superseded-by-queued cancellation,
+ * carrying the original failure reason for the preview. */
+export function supersededByQueuedError(error: string): string {
+  return `${WRITE_OP_SUPERSEDED_BY_QUEUED_ERROR}（原失败原因：${error}）`;
+}
+
+/** Error the stale-expire sweep records on a flushing op whose
+ * agent never receipted within the flush window. */
+export const WRITE_OP_FLUSH_TIMEOUT_ERROR =
+  "落盘超时：唤醒的 Muse 超过 12 分钟未回执，已保留在队列，下次离开空间或点「立即落盘」自动重试。";
+
+function sqlStringLiteral(value: string): string {
+  // SQLite string literal: single quotes double; NUL cannot ride
+  // in a literal (it would truncate the statement), drop it.
+  return `'${value.replace(/\0/g, "").replace(/'/g, "''")}'`;
+}
+
+/**
+ * The production CASE fragments failFlushingWriteOps embeds in its
+ * single UPDATE (status + error), built HERE from
+ * flushingFailureTransition so the decision function and the SQL
+ * can never drift apart: the three branch statuses are read off
+ * the decision function, only the error text differs per branch.
+ * actions.ts embeds both fragments verbatim via sql.raw; tests
+ * execute these exact fragments against SQLite with the real
+ * partial unique index and the real production error strings.
+ */
+export function flushingFailureCaseSql(input: {
+  readonly: boolean;
+  readonlyError: string;
+  error: string;
+}): { statusSql: string; errorSql: string } {
+  const readonlyStatus = flushingFailureTransition({
+    readonly: true,
+    hasQueuedSibling: false,
+  }).status;
+  const siblingStatus = flushingFailureTransition({
+    readonly: false,
+    hasQueuedSibling: true,
+  }).status;
+  const plainStatus = flushingFailureTransition({
+    readonly: false,
+    hasQueuedSibling: false,
+  }).status;
+  const readonlyFlag = input.readonly ? 1 : 0;
+  return {
+    statusSql:
+      `case when ${readonlyFlag} = 1 then '${readonlyStatus}' ` +
+      `when ${QUEUED_SIBLING_EXISTS_SQL} then '${siblingStatus}' ` +
+      `else '${plainStatus}' end`,
+    errorSql:
+      `case when ${readonlyFlag} = 1 then ${sqlStringLiteral(input.readonlyError)} ` +
+      `when ${QUEUED_SIBLING_EXISTS_SQL} then ${sqlStringLiteral(supersededByQueuedError(input.error))} ` +
+      `else ${sqlStringLiteral(input.error)} end`,
+  };
+}
+
+/**
+ * Sibling payload repair for the superseded-by-queued branch,
+ * per kind. Cancelling the flushing op is only correct when the
+ * queued sibling is a self-contained latest state — true for the
+ * setting/mirror/whitelist kinds, false for the two chained
+ * kinds:
+ * - save-file: the sibling was saved against the snapshot AFTER
+ *   the flushing save, so its baseHash is the flushing op's
+ *   RESULT hash. If the flushing op failed without landing, the
+ *   disk still holds the flushing op's base and the sibling
+ *   would conflict forever. Rewrite the sibling's baseHash back
+ *   to the flushing op's baseHash (the true on-disk base; the
+ *   caller recomputes payloadHash). An empty flushing base
+ *   (recreate-after-delete) also re-arms the sibling's
+ *   baseMissing/createIfMissing markers.
+ * - delete-lines: the sibling's stages chain onto the flushing
+ *   op's stages (selected against the optimistic content after
+ *   them). Dropping the flushing stages would both lose those
+ *   deletions and wedge the sibling on a baseHash the disk never
+ *   reached, so the flushing stages are PREPENDED to the
+ *   sibling's (items rebuilt, summary recounted). The apply
+ *   script's chain idempotency (current hash == a stage's
+ *   afterHash = that stage and earlier ones already landed)
+ *   keeps this correct even when the flushing op did land but
+ *   its receipt was lost.
+ * Returns the repaired payloadJson (and summary when it must be
+ * recounted), or null when no repair applies / is needed
+ * (other kinds, malformed payloads, already-repaired sibling).
+ */
+export function mergeFlushingFailureSiblingPayload(input: {
+  kind: string;
+  flushingPayloadJson: string;
+  siblingPayloadJson: string;
+}): { payloadJson: string; summary?: string } | null {
+  const parseObject = (json: string): Record<string, unknown> | null => {
+    try {
+      const parsed = JSON.parse(json) as unknown;
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  };
+  const flushing = parseObject(input.flushingPayloadJson);
+  const sibling = parseObject(input.siblingPayloadJson);
+  if (!flushing || !sibling) return null;
+  if (input.kind === "save-file") {
+    if (typeof flushing.baseHash !== "string") return null;
+    if (typeof sibling.content !== "string") return null;
+    if (sibling.baseHash === flushing.baseHash) return null;
+    const repaired: Record<string, unknown> = {
+      ...sibling,
+      baseHash: flushing.baseHash,
+    };
+    if (flushing.baseHash === "") {
+      repaired.baseMissing = true;
+      repaired.createIfMissing = true;
+    }
+    return { payloadJson: JSON.stringify(repaired) };
+  }
+  if (input.kind === "delete-lines") {
+    const validStages = (value: unknown): Array<Record<string, unknown>> | null => {
+      if (!Array.isArray(value) || value.length === 0) return null;
+      for (const stage of value) {
+        if (!stage || typeof stage !== "object" || Array.isArray(stage)) {
+          return null;
+        }
+        const s = stage as Record<string, unknown>;
+        if (
+          typeof s.path !== "string" ||
+          typeof s.baseHash !== "string" ||
+          typeof s.afterHash !== "string" ||
+          !Array.isArray(s.items) ||
+          s.items.length === 0 ||
+          !s.items.every(
+            (i) =>
+              !!i &&
+              typeof i === "object" &&
+              typeof (i as Record<string, unknown>).contextHash === "string",
+          )
+        ) {
+          return null;
+        }
+      }
+      return value as Array<Record<string, unknown>>;
+    };
+    const flushingStages = validStages(flushing.stages);
+    const siblingStages = validStages(sibling.stages);
+    if (!flushingStages || !siblingStages) return null;
+    // Already repaired (a previous failure transition prepended
+    // these exact stages): never prepend twice.
+    const alreadyPrepended = flushingStages.every(
+      (stage, i) =>
+        JSON.stringify(stage) === JSON.stringify(siblingStages[i]),
+    );
+    if (alreadyPrepended) return null;
+    const stages = [...flushingStages, ...siblingStages];
+    const items = stages.flatMap((s) => s.items as unknown[]);
+    return {
+      payloadJson: JSON.stringify({ ...sibling, version: 2, items, stages }),
+      summary: `删除限制文案 ${items.length} 条（涉及 ${new Set(stages.map((s) => s.path)).size} 个文件，baseHash+上下文哈希校验，落盘前逐文件备份）`,
+    };
+  }
+  return null;
 }
 
 /* ---------------- pending-mirror dedupe identity ----------------- */

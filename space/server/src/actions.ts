@@ -21,19 +21,20 @@ import {
 import * as schema from "./schema";
 import {
   AUDIT_SLICE_CAPS,
-  QUEUED_SIBLING_EXISTS_SQL,
-  WRITE_OP_SUPERSEDED_BY_QUEUED_ERROR,
+  WRITE_OP_FLUSH_TIMEOUT_ERROR,
   boolSettingReceiptNoteOk,
   buildWriteQueuePreviewItem,
   cappedList,
   casMutate,
   decideUpdateCheckClaim,
   fingerprintUpToDate,
+  flushingFailureCaseSql,
   isOlderCapturedAt,
   isOwnerViewer,
   isValidCapturedAt,
   markPushedDecision,
   mergeDeleteBackupsPayload,
+  mergeFlushingFailureSiblingPayload,
   parseAuditStateMirror,
   parseBoolSettingEnabled,
   parseCapturedAtMs,
@@ -1179,7 +1180,8 @@ async function bumpSnapshotVersion(
  * failure rollback, whole-batch failure receipt, per-op failure
  * receipt — all four paths go through here). One UPDATE per row,
  * with the verdict computed IN the statement
- * (serverLogic.flushingFailureTransition):
+ * (serverLogic.flushingFailureCaseSql, built from
+ * flushingFailureTransition so decision and SQL cannot drift):
  * - readonly-target op: cancelled terminally, never retained for
  *   a retry that must not happen;
  * - a newer payload for the same dedupeKey is already queued
@@ -1188,15 +1190,23 @@ async function bumpSnapshotVersion(
  *   the partial unique index (one pending/failed row per
  *   dedupeKey) and throw out of the summary/flush/receipt path —
  *   and the newer queued payload is the state that must land
- *   anyway, so the old payload must never retry over it;
+ *   anyway, so the old payload must never retry over it. The
+ *   chained kinds first repair the sibling so it can actually
+ *   land without this op (mergeFlushingFailureSiblingPayload:
+ *   save-file sibling baseHash rewritten to this op's base +
+ *   payloadHash recomputed; delete-lines flushing stages
+ *   prepended to the sibling's stages) — cancelling alone left
+ *   the sibling wedged on a baseHash the disk never reached;
  * - otherwise: failed, retained for retry.
  * The EXISTS probe and the write are one statement, so a sibling
  * queued between a separate check and the update can neither
  * slip past nor cause a unique-index conflict. Returns the
  * per-row outcome; counts only rows that truly became failed /
  * cancelled (returning), never guard-missed rows.
- * `continueOnError` (stale-expire sweep) isolates per-row
- * failures so one bad row cannot block the rest of the sweep.
+ * `continueOnError` isolates per-row failures (all four callers
+ * pass it) so one bad row cannot block the rest of the batch /
+ * sweep / receipt; isolated failures are reported in `errors`
+ * and the row stays flushing for the stale-expire sweep.
  */
 async function failFlushingWriteOps(
   ctx: Ctx,
@@ -1214,9 +1224,12 @@ async function failFlushingWriteOps(
   failed: number;
   cancelled: number;
   outcomes: Map<number, "failed" | "cancelled">;
+  /** Per-row transition failures isolated by continueOnError. */
+  errors: Map<number, string>;
 }> {
   const db = ctx.db<typeof schema>();
   const outcomes = new Map<number, "failed" | "cancelled">();
+  const errors = new Map<number, string>();
   let failed = 0;
   let cancelled = 0;
   for (const entry of entries) {
@@ -1224,12 +1237,83 @@ async function failFlushingWriteOps(
     try {
       const readonlyTargets = readonlyRowTargets(row);
       const readonly = readonlyTargets.length > 0;
-      const siblingExists = sql.raw(QUEUED_SIBLING_EXISTS_SQL);
+      // Chained kinds: repair the queued sibling BEFORE cancelling
+      // this op as superseded-by-queued, so the sibling can land
+      // on the disk state this failed op left behind (save-file
+      // baseHash rewrite, delete-lines stage prepend — see
+      // mergeFlushingFailureSiblingPayload). Guarded by the exact
+      // sibling state read (kind + payloadHash + pending/failed):
+      // a sibling concurrently replaced is re-read and re-merged,
+      // one concurrently claimed/gone needs no repair (the CASE
+      // below then fails this op for retry instead of cancelling).
+      if (
+        !readonly &&
+        (row.kind === "save-file" || row.kind === "delete-lines")
+      ) {
+        for (let attempt = 0; ; attempt++) {
+          const siblings = await db
+            .select()
+            .from(schema.writeQueue)
+            .where(
+              and(
+                eq(schema.writeQueue.dedupeKey, row.dedupeKey),
+                ne(schema.writeQueue.id, row.id),
+                inArray(schema.writeQueue.status, ["pending", "failed"]),
+              ),
+            )
+            .orderBy(desc(schema.writeQueue.id))
+            .limit(1);
+          const sibling = siblings[0];
+          if (!sibling || sibling.kind !== row.kind) break;
+          const merged = mergeFlushingFailureSiblingPayload({
+            kind: row.kind,
+            flushingPayloadJson: row.payloadJson,
+            siblingPayloadJson: sibling.payloadJson,
+          });
+          if (!merged) break;
+          const repaired = await db
+            .update(schema.writeQueue)
+            .set({
+              payloadJson: merged.payloadJson,
+              payloadHash: await sha256Hex(merged.payloadJson),
+              ...(merged.summary !== undefined
+                ? { summary: merged.summary }
+                : {}),
+              // Fresh payload: a failed sibling becomes pending
+              // again (its old failure was against the unrepaired
+              // chain), attempts kept like an enqueue replace.
+              status: "pending",
+              error: "",
+              updatedAt: new Date(),
+            })
+            .where(
+              and(
+                eq(schema.writeQueue.id, sibling.id),
+                eq(schema.writeQueue.kind, sibling.kind),
+                eq(schema.writeQueue.payloadHash, sibling.payloadHash),
+                inArray(schema.writeQueue.status, ["pending", "failed"]),
+              ),
+            )
+            .returning({ id: schema.writeQueue.id });
+          if (repaired.length > 0) break;
+          if (attempt >= 2) {
+            throw new Error(
+              "排队中的更新操作并发变更，兄弟载荷修复未落定，本项保持落盘中待超时重试。",
+            );
+          }
+        }
+      }
+      const caseSql = flushingFailureCaseSql({
+        readonly,
+        readonlyError:
+          entry.readonlyError ?? readonlyWriteError(readonlyTargets),
+        error: entry.error,
+      });
       const transitioned = await db
         .update(schema.writeQueue)
         .set({
-          status: sql`case when ${readonly ? 1 : 0} = 1 then 'cancelled' when ${siblingExists} then 'cancelled' else 'failed' end`,
-          error: sql`case when ${readonly ? 1 : 0} = 1 then ${entry.readonlyError ?? readonlyWriteError(readonlyTargets)} when ${siblingExists} then ${`${WRITE_OP_SUPERSEDED_BY_QUEUED_ERROR}（原失败原因：${entry.error}）`} else ${entry.error} end`,
+          status: sql.raw(caseSql.statusSql),
+          error: sql.raw(caseSql.errorSql),
           batchId: "",
           token: "",
           updatedAt: new Date(),
@@ -1261,11 +1345,12 @@ async function failFlushingWriteOps(
       }
     } catch (e) {
       if (!opts.continueOnError) throw e;
-      // One row's failure must not block the rest of the sweep;
-      // it stays flushing and the next sweep retries it.
+      // One row's failure must not block the rest of the batch;
+      // it stays flushing and the stale-expire sweep retries it.
+      errors.set(row.id, e instanceof Error ? e.message : String(e));
     }
   }
-  return { failed, cancelled, outcomes };
+  return { failed, cancelled, outcomes, errors };
 }
 
 /** Flushing ops whose agent never receipted become failed (retained for
@@ -1287,8 +1372,7 @@ async function expireStaleWriteOps(ctx: Ctx): Promise<void> {
     ctx,
     stale.map((r) => ({
       row: r,
-      error:
-        "落盘超时：唤醒的 Muse 超过 12 分钟未回执，已保留在队列，下次离开空间或点「立即落盘」自动重试。",
+      error: WRITE_OP_FLUSH_TIMEOUT_ERROR,
       batchId: r.batchId,
     })),
     { continueOnError: true },
@@ -1567,6 +1651,7 @@ async function ensureWriteQueueDedupeIndex(ctx: Ctx): Promise<void> {
 async function enqueueWriteOp(
   ctx: Ctx,
   op: { kind: WriteOpKind; dedupeKey: string; payload: unknown; summary: string },
+  opts: { forceMirrorResync?: boolean } = {},
 ): Promise<WriteQueueSummary> {
   // Central readonly guard FIRST, before any DB work (including
   // dedupe-index creation): a readonly-target op is refused
@@ -1589,7 +1674,7 @@ async function enqueueWriteOp(
   // the newer payload with a stale-read decision.
   for (let attempt = 0; ; attempt++) {
     try {
-      return await enqueueWriteOpOnce(ctx, op);
+      return await enqueueWriteOpOnce(ctx, op, opts);
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
       const race =
@@ -1603,6 +1688,7 @@ async function enqueueWriteOp(
 async function enqueueWriteOpOnce(
   ctx: Ctx,
   op: { kind: WriteOpKind; dedupeKey: string; payload: unknown; summary: string },
+  opts: { forceMirrorResync?: boolean } = {},
 ): Promise<WriteQueueSummary> {
   // Central readonly guard (defense in depth behind the entry-point
   // checks): a save/delete/delete-lines op naming a readonly
@@ -1767,8 +1853,18 @@ async function enqueueWriteOpOnce(
           : undefined;
     const whitelistAlreadyLanded =
       !flushing && !!latestDone && sameWhitelistState(latestDone);
+    // forceMirrorResync (listPendingPushes, the hook's self-heal
+    // entry): the mirror FILE may be corrupt/missing on disk even
+    // though the same count/ids landed before — the server cannot
+    // see the file, so the claim path forces a fresh op instead
+    // of deduping against the landed row and leaving the broken
+    // mirror broken forever. A same-state pending/flushing op
+    // above still keeps/skips: it will land and heal the file.
     const mirrorAlreadyLanded =
-      !flushing && !!latestDone && sameMirrorState(latestDone);
+      !opts.forceMirrorResync &&
+      !flushing &&
+      !!latestDone &&
+      sameMirrorState(latestDone);
     if (!recentDone && !whitelistAlreadyLanded && !mirrorAlreadyLanded) {
       await db.insert(schema.writeQueue).values({
         kind,
@@ -2099,8 +2195,11 @@ async function flushWriteQueue(
     // Roll the claimed batch back through the shared transition:
     // rows a newer payload queued behind during the spawn attempt
     // cancel as superseded-by-queued instead of colliding with
-    // the unique index on becoming failed.
-    await failFlushingWriteOps(
+    // the unique index on becoming failed. Per-row isolation: one
+    // row's rollback failure must not strand the rest of the
+    // claimed batch in flushing (it stays flushing for the
+    // stale-expire sweep instead).
+    const rollback = await failFlushingWriteOps(
       ctx,
       claimed.map((row) => ({
         row,
@@ -2108,6 +2207,7 @@ async function flushWriteQueue(
         batchId,
         token,
       })),
+      { continueOnError: true },
     );
     if (run) {
       await db
@@ -2130,7 +2230,11 @@ async function flushWriteQueue(
       alreadyFlushing: false,
       runId: run?.id ?? 0,
       writeQueue: await loadWriteQueueSummary(ctx),
-      error: `唤醒 Muse 落盘失败：${result.error}`,
+      error:
+        `唤醒 Muse 落盘失败：${result.error}` +
+        (rollback.errors.size > 0
+          ? `（另有 ${rollback.errors.size} 项回滚转换失败，保持落盘中待超时重试）`
+          : ""),
     };
   }
   return {
@@ -3089,7 +3193,7 @@ function wakeMessage(
     pushToMain
       ? [
           "【推送到主聊天 · 你不用推送】用户勾选了「结论推送到主聊天」，但推送不由你执行：唤醒任务环境没有 chat.send_message（chat 命名空间只有 chat.list / chat.read_messages），此前让任务自己推送必然失败、自动补推同理。不要尝试发送聊天消息，不要在 summary 里声称已推送，也不要传任何推送回执。",
-          `你只需把结构化 summary 通过 saveTaskResult 写回空间：服务端会把结论（摘要 + 待决编号询问 + 会话 ${sessionId}）存入待推送队列，待推送镜像（只含条数与 id）写入入写队列统一落盘（用户在空间里时攒到离开空间落盘、不在空间时立即批量落盘），每分钟静默钩子发现后唤醒有发送能力的主代理领取、推送到主聊天并回写回执（markPushed）；待推送检查仅靠这个每分钟脚本钩子、无 AI 定时检查兜底，空间据此显示待推送/已推送/推送失败。推送口径：结论摘要只作开头，全部待决项原文（编号、冲突/过时内容、文件行号、每个选项）会完整推到主聊天，使用户看完即可回复编号决策、无需回空间查看。所以 summary 的「结论」节必须一句话讲清结论与关键计数，待决事项必须逐项写全原文要点、文件:行号、编号与每个选项（1A/1B…，没有待决就明确写「无待决事项」），不要只写「详见空间」之类省略——推送内容就是这份 summary 全文。空间内仍保留完整结构化回复与历史。`,
+          `你只需把结构化 summary 通过 saveTaskResult 写回空间：服务端会把结论（摘要 + 待决编号询问 + 会话 ${sessionId}）存入待推送队列，待推送镜像（只含条数、id 与 setAt fencing 时间戳）写入入写队列统一落盘（用户在空间里时攒到离开空间落盘、不在空间时立即批量落盘），每分钟静默钩子发现后唤醒有发送能力的主代理领取、推送到主聊天并回写回执（markPushed）；待推送检查仅靠这个每分钟脚本钩子、无 AI 定时检查兜底，空间据此显示待推送/已推送/推送失败。推送口径：结论摘要只作开头，全部待决项原文（编号、冲突/过时内容、文件行号、每个选项）会完整推到主聊天，使用户看完即可回复编号决策、无需回空间查看。所以 summary 的「结论」节必须一句话讲清结论与关键计数，待决事项必须逐项写全原文要点、文件:行号、编号与每个选项（1A/1B…，没有待决就明确写「无待决事项」），不要只写「详见空间」之类省略——推送内容就是这份 summary 全文。空间内仍保留完整结构化回复与历史。`,
         ].join("\n")
       : "用户未勾选推送：不要给用户发聊天消息，只把结构化回复写回空间。",
     snapshotPushInstruction(token, runId, sessionId),
@@ -3758,22 +3862,32 @@ async function enqueuePendingPush(
  * like whitelist-sync; setAt does not participate), so identical
  * mirror state already queued/landed keeps/skips and this never
  * wakes AI in a loop, while a changed count/ids replaces/inserts
- * carrying the fresh setAt.
+ * carrying the fresh setAt. `forceResync` (listPendingPushes
+ * only) bypasses the landed dedupe: that action is where the
+ * hook's missing/corrupt/stale-mirror self-heal lands, and a
+ * same-state skip there would leave a broken mirror file broken.
  * There is no periodic AI cron fallback: the per-minute script hook
  * is the only scheduled pending-push check.
  */
-async function enqueuePendingMirror(ctx: Ctx): Promise<WriteQueueSummary> {
+async function enqueuePendingMirror(
+  ctx: Ctx,
+  opts: { forceResync?: boolean } = {},
+): Promise<WriteQueueSummary> {
   const pending = await claimablePushes(ctx);
-  return enqueueWriteOp(ctx, {
-    kind: "pending-mirror",
-    dedupeKey: "pending-mirror",
-    payload: {
-      count: pending.length,
-      ids: pending.map((p) => p.id),
-      setAt: new Date().toISOString(),
+  return enqueueWriteOp(
+    ctx,
+    {
+      kind: "pending-mirror",
+      dedupeKey: "pending-mirror",
+      payload: {
+        count: pending.length,
+        ids: pending.map((p) => p.id),
+        setAt: new Date().toISOString(),
+      },
+      summary: `同步待推送镜像（待推送 ${pending.length} 条）`,
     },
-    summary: `同步待推送镜像（待推送 ${pending.length} 条）`,
-  });
+    { forceMirrorResync: opts.forceResync },
+  );
 }
 
 /* ---------------- 记忆证据卡片开关 ----------------
@@ -5128,7 +5242,9 @@ export const Actions = {
       if (!isOwner(ctx)) {
         return { items: [], capped: false, writeQueue: EMPTY_WRITE_QUEUE, error: "只有用户能查看落盘预览。" };
       }
-      await expireStaleWriteOps(ctx);
+      // Read path: a stale-sweep failure must not take the preview
+      // down (same best-effort rule as loadWriteQueueSummary).
+      await expireStaleWriteOps(ctx).catch(() => undefined);
       const db = ctx.db<typeof schema>();
       // Non-done only, newest 501: done history can no longer push
       // pending ops out of the preview window, and capped tells
@@ -5338,6 +5454,9 @@ export const Actions = {
         // superseded-by-queued (becoming failed would collide
         // with the unique index), the rest fail-retain. The
         // reported failed count is only rows that truly failed.
+        // Per-row isolation: one row's transition failure must
+        // not throw the whole-batch receipt away — it stays
+        // flushing for the stale-expire sweep and is reported.
         const outcome = await failFlushingWriteOps(
           ctx,
           [...valid.values()].map((row) => ({
@@ -5348,13 +5467,17 @@ export const Actions = {
             batchId: args.batchId,
             token: args.token,
           })),
+          { continueOnError: true },
         );
         return {
-          ok: true,
+          ok: outcome.errors.size === 0,
           done: 0,
           failed: outcome.failed,
           writeQueue: await loadWriteQueueSummary(ctx),
-          error: "",
+          error:
+            outcome.errors.size > 0
+              ? `${outcome.errors.size} 项失败转换未落定（保持落盘中待超时重试）：${[...outcome.errors.values()].join("；")}`
+              : "",
         };
       }
       const receipted = new Set(args.results.map((r) => r.opId));
@@ -5762,7 +5885,11 @@ export const Actions = {
           // superseded-by-queued (becoming failed would collide
           // with the unique index), the rest fail-retain. Only a
           // row that truly became failed counts as failed.
-          const outcome = await failFlushingWriteOps(ctx, [
+          // Per-row isolation: a transition failure here must not
+          // abort the remaining receipts in this batch.
+          const outcome = await failFlushingWriteOps(
+            ctx,
+            [
             {
               row: op,
               error: problem
@@ -5775,8 +5902,16 @@ export const Actions = {
               batchId: args.batchId,
               token: args.token,
             },
-          ]);
+            ],
+            { continueOnError: true },
+          );
           failed += outcome.failed;
+          const transitionError = outcome.errors.get(op.id);
+          if (transitionError) {
+            problems.push(
+              `opId=${op.id}（${op.kind}）失败转换未落定，保持落盘中待超时重试：${transitionError}`,
+            );
+          }
         }
       }
       // Missing opIds stay flushing (never silently done) until a
@@ -6581,7 +6716,7 @@ export const Actions = {
   }),
 
   wakeMuse: defineAction({
-    description: "唤醒 Muse 执行整理/修改/检索记忆、运行审计或立即旁聊清理扫描（派发指令引用 ~/workspace/custom-skills/memory-management/SKILL.md 作为整理/审计协议入口）；整理内置重复/冲突/过时条目整理（明确重复合并正本、冲突与无法核实/需删除的过时编号列出待用户回复编号决策、过时能核实的原地更新标注日期，历史流水不因旧而删），整理与审计的 input 为可选补充提示词（不填按默认指令，也可填上一轮待决项的编号回复如「1A 2B」）；回复强制结构化（结论先行、重复/冲突待决/过时/其他变更分节、每条文件+行号+处理结果或待决问题、待决项编号带选项，禁止原始日志倾倒）；pushToMain=true 时任务本身不推送（唤醒任务环境没有 chat.send_message，让任务自己推送必然失败）：任务只回写结构化结论，服务端把结论（摘要+待决编号询问+sessionId）存入待推送队列，由有发送能力的主代理用 listPendingPushes 领取、推送到主聊天并用 markPushed 回写回执；入队时待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数与 id）写入入写队列统一落盘（用户离开空间时批量落盘、不在空间时立即落盘），每分钟纯脚本钩子只读镜像、空静默零 AI、有待推送才唤醒主代理领取推送（待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底）；任务改动文件后推送的新快照会原地热合并进打开着的页面（不整页刷新、不改路由、保留滚动/搜索/编辑状态，正在编辑的文件被改动时提示冲突不覆盖）；空间如实显示待推送/已推送/推送失败，用户无需操作（空间仍保留完整回复）；同一对话框多次发送共用一个 sessionId，每次发送是该会话下的一轮，派发时自动附带该会话最近 20 轮上下文（约 3 万字上限，截断会声明），结果回写到空间的任务记录。",
+    description: "唤醒 Muse 执行整理/修改/检索记忆、运行审计或立即旁聊清理扫描（派发指令引用 ~/workspace/custom-skills/memory-management/SKILL.md 作为整理/审计协议入口）；整理内置重复/冲突/过时条目整理（明确重复合并正本、冲突与无法核实/需删除的过时编号列出待用户回复编号决策、过时能核实的原地更新标注日期，历史流水不因旧而删），整理与审计的 input 为可选补充提示词（不填按默认指令，也可填上一轮待决项的编号回复如「1A 2B」）；回复强制结构化（结论先行、重复/冲突待决/过时/其他变更分节、每条文件+行号+处理结果或待决问题、待决项编号带选项，禁止原始日志倾倒）；pushToMain=true 时任务本身不推送（唤醒任务环境没有 chat.send_message，让任务自己推送必然失败）：任务只回写结构化结论，服务端把结论（摘要+待决编号询问+sessionId）存入待推送队列，由有发送能力的主代理用 listPendingPushes 领取、推送到主聊天并用 markPushed 回写回执；入队时待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数、id 与 setAt fencing 时间戳）写入入写队列统一落盘（用户离开空间时批量落盘、不在空间时立即落盘），每分钟纯脚本钩子只读镜像、空静默零 AI、有待推送才唤醒主代理领取推送（待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底）；任务改动文件后推送的新快照会原地热合并进打开着的页面（不整页刷新、不改路由、保留滚动/搜索/编辑状态，正在编辑的文件被改动时提示冲突不覆盖）；空间如实显示待推送/已推送/推送失败，用户无需操作（空间仍保留完整回复）；同一对话框多次发送共用一个 sessionId，每次发送是该会话下的一轮，派发时自动附带该会话最近 20 轮上下文（约 3 万字上限，截断会声明），结果回写到空间的任务记录。",
     request: z.object({
       kind: z.enum(["organize", "modify", "search", "audit", "cleanup"]),
       input: z.string().max(2000).default(""),
@@ -6770,7 +6905,7 @@ export const Actions = {
   }),
 
   saveTaskResult: defineAction({
-    description: "唤醒任务完成后由 Muse 调用，把执行结果摘要写回空间的任务记录；必须带 sessionId，回复归入该会话。用户勾选了结论推送到主聊天时，任务不要自己推送（任务环境没有 chat.send_message）：只回写 summary，服务端自动把结论存入待推送队列，待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数与 id）写入入写队列统一落盘（用户离开空间时批量落盘、不在空间时立即落盘），每分钟静默钩子发现后唤醒主代理领取推送到主聊天并回写 markPushed 回执；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底。",
+    description: "唤醒任务完成后由 Muse 调用，把执行结果摘要写回空间的任务记录；必须带 sessionId，回复归入该会话。用户勾选了结论推送到主聊天时，任务不要自己推送（任务环境没有 chat.send_message）：只回写 summary，服务端自动把结论存入待推送队列，待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数、id 与 setAt fencing 时间戳）写入入写队列统一落盘（用户离开空间时批量落盘、不在空间时立即落盘），每分钟静默钩子发现后唤醒主代理领取推送到主聊天并回写 markPushed 回执；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底。",
     request: z.object({
       runId: z.number().int().positive(),
       sessionId: z.string().trim().min(1).max(100),
@@ -7691,7 +7826,11 @@ export const Actions = {
         if (won[0]) claimed.push(won[0]);
       }
       // Self-heal the 1-minute hook's mirror from the real queue.
-      await enqueuePendingMirror(ctx);
+      // Forced: this claim path is also the hook's
+      // missing/corrupt/stale-mirror self-heal entry, and the
+      // server cannot see the mirror file — a same-state landed
+      // dedupe here would never rewrite a broken mirror.
+      await enqueuePendingMirror(ctx, { forceResync: true });
       return {
         pushes: claimed.map((p) => ({
           id: p.id,

@@ -27,7 +27,11 @@ import {
   updateResultMayOverwrite,
   whitelistPruneVerdict,
 } from "../server/src/serverLogic.ts";
-import { createHotMergeTracker } from "../client/src/hotMerge.ts";
+import {
+  HOT_MERGE_BACKOFF_BASE_MS,
+  HOT_MERGE_BACKOFF_MAX_MS,
+  createHotMergeTracker,
+} from "../client/src/hotMerge.ts";
 
 const ACTIONS = readFileSync(
   join(import.meta.dir, "../server/src/actions.ts"),
@@ -527,17 +531,58 @@ describe("7 low-risk guards", () => {
 });
 
 describe("client hot-merge retry", () => {
-  test("failed merge does not advance; next poll re-offers target", () => {
+  test("failed merge does not advance; poll re-offers after backoff", () => {
     const t = createHotMergeTracker();
     t.seed("v1");
-    expect(t.observe("v1")).toBeNull();
-    expect(t.observe("v2")).toBe("v2");
-    expect(t.settle("v2", false)).toBeNull();
+    expect(t.observe("v1", 0)).toBeNull();
+    expect(t.observe("v2", 0)).toBe("v2");
+    expect(t.settle("v2", false, 0)).toBeNull();
     expect(t.mergedVersion()).toBe("v1");
-    expect(t.observe("v2")).toBe("v2");
-    expect(t.settle("v2", true)).toBeNull();
+    // Inside the first backoff window the poll is turned away;
+    // once it elapses the same target is re-offered.
+    expect(t.observe("v2", HOT_MERGE_BACKOFF_BASE_MS - 1)).toBeNull();
+    expect(t.observe("v2", HOT_MERGE_BACKOFF_BASE_MS)).toBe("v2");
+    expect(t.settle("v2", true, HOT_MERGE_BACKOFF_BASE_MS)).toBeNull();
     expect(t.mergedVersion()).toBe("v2");
-    expect(t.observe("v2")).toBeNull();
+    expect(t.observe("v2", HOT_MERGE_BACKOFF_BASE_MS)).toBeNull();
+  });
+  test("persistent failure backs off exponentially, capped, reset on success", () => {
+    const t = createHotMergeTracker();
+    t.seed("v1");
+    let now = 0;
+    // Delays: BASE, 2*BASE, 4*BASE, ... capped at MAX.
+    for (let failures = 1; failures <= 10; failures++) {
+      expect(t.observe("v2", now)).toBe("v2");
+      expect(t.settle("v2", false, now)).toBeNull();
+      const delay = Math.min(
+        HOT_MERGE_BACKOFF_BASE_MS * 2 ** (failures - 1),
+        HOT_MERGE_BACKOFF_MAX_MS,
+      );
+      expect(t.observe("v2", now + delay - 1)).toBeNull();
+      // A newer version during backoff waits too (no churn bypass).
+      expect(t.observe("v3", now + delay - 1)).toBeNull();
+      now += delay;
+    }
+    // Success resets: the next failure starts again at BASE.
+    expect(t.observe("v2", now)).toBe("v2");
+    expect(t.settle("v2", true, now)).toBeNull();
+    expect(t.observe("v4", now)).toBe("v4");
+    expect(t.settle("v4", false, now)).toBeNull();
+    expect(t.observe("v4", now + HOT_MERGE_BACKOFF_BASE_MS - 1)).toBeNull();
+    expect(t.observe("v4", now + HOT_MERGE_BACKOFF_BASE_MS)).toBe("v4");
+  });
+  test("queued target waits out backoff after a failed merge", () => {
+    const t = createHotMergeTracker();
+    t.seed("v1");
+    expect(t.observe("v2", 0)).toBe("v2");
+    expect(t.observe("v3", 0)).toBeNull(); // queued mid-merge
+    // Failure: queued v3 is not merged immediately; the poll
+    // re-offers the latest version once backoff elapses.
+    expect(t.settle("v2", false, 0)).toBeNull();
+    expect(t.observe("v3", HOT_MERGE_BACKOFF_BASE_MS - 1)).toBeNull();
+    expect(t.observe("v3", HOT_MERGE_BACKOFF_BASE_MS)).toBe("v3");
+    expect(t.settle("v3", true, HOT_MERGE_BACKOFF_BASE_MS)).toBeNull();
+    expect(t.mergedVersion()).toBe("v3");
   });
   test("version arriving mid-merge is queued, not dropped", () => {
     const t = createHotMergeTracker();
@@ -548,13 +593,13 @@ describe("client hot-merge retry", () => {
     expect(t.settle("v3", true)).toBeNull();
     expect(t.mergedVersion()).toBe("v3");
   });
-  test("queued target equal to failed target waits for next poll", () => {
+  test("queued target equal to failed target waits for backoff", () => {
     const t = createHotMergeTracker();
     t.seed("v1");
-    expect(t.observe("v2")).toBe("v2");
-    expect(t.observe("v2")).toBeNull();
-    expect(t.settle("v2", false)).toBeNull();
-    expect(t.observe("v2")).toBe("v2");
+    expect(t.observe("v2", 0)).toBe("v2");
+    expect(t.observe("v2", 0)).toBeNull();
+    expect(t.settle("v2", false, 0)).toBeNull();
+    expect(t.observe("v2", HOT_MERGE_BACKOFF_BASE_MS)).toBe("v2");
   });
   test("App wires the tracker and background-refresh failure retry", () => {
     expect(APP).toContain("createHotMergeTracker()");

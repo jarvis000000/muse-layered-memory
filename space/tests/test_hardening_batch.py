@@ -230,6 +230,38 @@ class CollectorCapsTest(HomeCase):
             str(self.home), "~/workspace/archive-abc", default)
         self.assertEqual(
             Path(inside), Path(self.home) / "workspace/archive-abc")
+        # Escaping repoDir: fallback + exactly one warning naming
+        # MEMORY_REPO_DIR; inside repoDir warns never.
+        warnings = []
+        resolved = collector.resolve_stamp_repo_dir(
+            str(self.home), "~/../../etc", default, warnings)
+        self.assertEqual(Path(resolved), default)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("stamp repoDir escapes home", warnings[0])
+        self.assertIn("MEMORY_REPO_DIR", warnings[0])
+        collector.resolve_stamp_repo_dir(
+            str(self.home), "~/workspace/archive-abc", default,
+            warnings)
+        self.assertEqual(len(warnings), 1)
+
+    def test_run_audit_stamp_escape_warns_once_degraded(self):
+        # Fake audit passes clean against the fallback repo; the
+        # escaping stamp repoDir must still surface once as a
+        # degraded reason naming MEMORY_REPO_DIR, never ok.
+        tools = self.home / "workspace/memory-tools"
+        (tools / "memory_audit.py").write_text(
+            "print('\\nOK: fine')\n")
+        (tools / "scheme-version.json").write_text(json.dumps(
+            {"version": 1, "source": "archive",
+             "repoDir": "~/../../etc"}))
+        ok, output, warnings, degraded = collector.run_audit()
+        self.assertIs(ok, False)
+        self.assertEqual(warnings, [])
+        self.assertEqual(len(degraded), 1)
+        self.assertIn("stamp repoDir escapes home", degraded[0])
+        self.assertIn("MEMORY_REPO_DIR", degraded[0])
+        self.assertEqual(
+            output.count("stamp repoDir escapes home"), 1)
 
 
 class ApplyFencingTest(HomeCase):
@@ -285,6 +317,23 @@ class ApplyFencingTest(HomeCase):
                            / f"{hook_id}.json").read_text())
         self.assertIs(data["enabled"], False)
 
+    def test_run_audit_stamp_escape_warns_once_degraded(self):
+        tools = self.home / "workspace/memory-tools"
+        (tools / "memory_audit.py").write_text(
+            "print('\\nOK: fine')\n")
+        (tools / "scheme-version.json").write_text(json.dumps(
+            {"version": 1, "source": "archive",
+             "repoDir": "/etc"}))
+        applier = self.applier()
+        applier.memory_changed = True
+        result = applier.run_audit()
+        self.assertIs(result["ok"], False)
+        self.assertIs(result["degraded"], True)
+        self.assertEqual(len(result["warnings"]), 1)
+        self.assertIn("stamp repoDir escapes home",
+                      result["warnings"][0])
+        self.assertIn("MEMORY_REPO_DIR", result["warnings"][0])
+
     def test_pending_mirror_validation(self):
         applier = self.applier()
         for payload in ({"count": 2, "ids": [1]},
@@ -337,12 +386,19 @@ class ApplyFencingTest(HomeCase):
         note = mirror([3], now - timedelta(hours=3))
         self.assertIn("过期跳过", note)
         self.assertEqual(json.loads(target.read_text())["ids"], [2])
-        # Legacy payload without setAt never fences.
+        # Legacy payload without setAt never fences, but the
+        # overwrite preserves the stored setAt: dropping it
+        # would disarm fencing for late older batches.
         note = mirror([4])
         self.assertNotIn("过期跳过", note)
         data = json.loads(target.read_text())
         self.assertEqual(data["ids"], [4])
-        self.assertNotIn("setAt", data)
+        self.assertEqual(data["setAt"], iso(now - timedelta(hours=1)))
+        # A late batch older than the preserved stamp still
+        # fences after the legacy overwrite.
+        note = mirror([7], now - timedelta(hours=2))
+        self.assertIn("过期跳过", note)
+        self.assertEqual(json.loads(target.read_text())["ids"], [4])
         # Legacy file without setAt carries no fencing stamp:
         # its fresh updatedAt does not block a setAt payload.
         target.write_text(json.dumps(
@@ -559,6 +615,9 @@ class AuditBlindSpotsTest(HomeCase):
              "--home", str(self.home)],
             capture_output=True, text=True, timeout=60)
         self.assertIn("stamp repoDir escapes home", proc.stdout)
+        self.assertIn("MEMORY_REPO_DIR", proc.stdout)
+        self.assertEqual(
+            proc.stdout.count("stamp repoDir escapes home"), 1)
 
 
 class LowRiskToolsTest(HomeCase):

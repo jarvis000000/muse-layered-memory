@@ -1531,14 +1531,19 @@ def cap_audit_slice(ok, output, warnings, degraded):
                           AUDIT_DEGRADED_MAX_CHARS))
 
 
-def resolve_stamp_repo_dir(home, repo_dir_value, default):
+def resolve_stamp_repo_dir(home, repo_dir_value, default,
+                           warnings=None):
     """Stamp repoDir -> path inside home, else default.
 
     Only "~"/"~/" expand (against home); "~user/..." is a plain
     relative path. The resolved realpath must stay inside home:
     a stamp pointing at /etc, ~/.. or another tree must not
     redirect the deployed-vs-repo hash comparison at an
-    attacker-chosen "repo" that trivially matches."""
+    attacker-chosen "repo" that trivially matches. An escaping
+    repoDir falls back to default AND appends one warning to
+    `warnings` (when given): the fallback must never be silent,
+    or a legitimate outside-home repo degrades forever with no
+    hint that it has to be declared via MEMORY_REPO_DIR."""
     if not isinstance(repo_dir_value, str) or not repo_dir_value \
             or len(repo_dir_value) > 500 \
             or any(ord(c) < 32 for c in repo_dir_value):
@@ -1555,37 +1560,26 @@ def resolve_stamp_repo_dir(home, repo_dir_value, default):
     real = os.path.realpath(candidate)
     if real != home_real and os.path.commonpath(
             [home_real, real]) != home_real:
+        if warnings is not None:
+            warnings.append(
+                "WARNING: stamp repoDir escapes home "
+                f"({repo_dir_value!r}); ignored, using default "
+                "repo path (degraded); a repo outside home must "
+                "be declared explicitly via MEMORY_REPO_DIR "
+                "(operator setting), not via stamp repoDir")
         return default
     return real
 
 
 
 def _run_audit_uncapped():
-    script = os.path.join(HOME, "workspace/memory-tools/memory_audit.py")
-    try:
-        _slst = os.lstat(script)
-        if not stat.S_ISREG(_slst.st_mode) or _slst.st_size > 4_000_000:
-            return None, "审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）", [], []
-    except OSError:
-        return None, "审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）", [], []
-    try:
-        with open(script, encoding="utf8", errors="replace") as f:
-            script_text = f.read(4_000_001)
-    except OSError as e:
-        return None, f"审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）：{e}", [], []
-    if not script_text.strip():
-        # An empty/whitespace-only audit script exits 0 silently;
-        # that must never read as auditOk=true.
-        msg = "错误：审计脚本为空（~/workspace/memory-tools/memory_audit.py），未运行审计"
-        return False, msg, [msg], []
-    # Lock the audit to this collector's HOME: pass --home/--repo
-    # explicitly and pin HOME/MEMORY_TOOLS_HOME/MEMORY_REPO_DIR in
-    # the child env, so residual env vars from the caller's shell
-    # cannot redirect the audit at another home or clone.
-    # Archive deployments record their extract dir as repoDir in
-    # the deploy stamp (env is deliberately not consulted here:
-    # residual MEMORY_REPO_DIR must not redirect the audit).
+    # Resolve the stamp repoDir first so an escaping repoDir's
+    # one warning rides every audit result below (including
+    # script-missing/empty early returns), not just a clean run:
+    # this collector passes --repo explicitly, so the audit
+    # subprocess itself never sees the stamp and cannot warn.
     repo_dir = os.path.join(HOME, "workspace/muse-layered-memory")
+    stamp_warnings = []
     try:
         # Stamp acceptance + repoDir resolution are unified with
         # the TS privileged channel (serverLogic.resolveRepoDir):
@@ -1602,9 +1596,49 @@ def _run_audit_uncapped():
             with open(_stamp_path, encoding="utf8") as f:
                 _stamp = json.load(f)
             _rd = _stamp.get("repoDir") if isinstance(_stamp, dict) else None
-            repo_dir = resolve_stamp_repo_dir(HOME, _rd, repo_dir)
+            repo_dir = resolve_stamp_repo_dir(
+                HOME, _rd, repo_dir, stamp_warnings)
     except Exception:
         pass
+
+    def finish(ok, output, warnings, degraded):
+        if stamp_warnings:
+            # One warning per collect, UI-visible via
+            # auditDegradedReasons + audit output; a clean
+            # verdict against the fallback repo is degraded,
+            # never a pass.
+            output = "\n".join(
+                stamp_warnings + ([output] if output else []))
+            degraded = stamp_warnings + [
+                d for d in degraded if d not in stamp_warnings]
+            if ok:
+                ok = False
+        return ok, output, warnings, degraded
+
+    script = os.path.join(HOME, "workspace/memory-tools/memory_audit.py")
+    try:
+        _slst = os.lstat(script)
+        if not stat.S_ISREG(_slst.st_mode) or _slst.st_size > 4_000_000:
+            return finish(None, "审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）", [], [])
+    except OSError:
+        return finish(None, "审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）", [], [])
+    try:
+        with open(script, encoding="utf8", errors="replace") as f:
+            script_text = f.read(4_000_001)
+    except OSError as e:
+        return finish(None, f"审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）：{e}", [], [])
+    if not script_text.strip():
+        # An empty/whitespace-only audit script exits 0 silently;
+        # that must never read as auditOk=true.
+        msg = "错误：审计脚本为空（~/workspace/memory-tools/memory_audit.py），未运行审计"
+        return finish(False, msg, [msg], [])
+    # Lock the audit to this collector's HOME: pass --home/--repo
+    # explicitly and pin HOME/MEMORY_TOOLS_HOME/MEMORY_REPO_DIR in
+    # the child env, so residual env vars from the caller's shell
+    # cannot redirect the audit at another home or clone.
+    # Archive deployments record their extract dir as repoDir in
+    # the deploy stamp (env is deliberately not consulted here:
+    # residual MEMORY_REPO_DIR must not redirect the audit).
     env = dict(os.environ, HOME=HOME, MEMORY_TOOLS_HOME=HOME,
                MEMORY_REPO_DIR=repo_dir)
     try:
@@ -1614,7 +1648,7 @@ def _run_audit_uncapped():
             capture_output=True, text=True, timeout=30, env=env,
         )
     except Exception as e:  # noqa: BLE001
-        return None, f"审计脚本运行失败：{e}", [], []
+        return finish(None, f"审计脚本运行失败：{e}", [], [])
     output = (proc.stdout + proc.stderr).strip()
     warnings = [l.strip()[2:] for l in output.split("\n") if l.strip().startswith("- ")]
     # Degraded (exit 2, or a legacy audit that still exits 0 with a
@@ -1628,26 +1662,26 @@ def _run_audit_uncapped():
     degraded = [l.strip() for l in output.split("\n")
                 if l.strip().startswith(("WARNING:", "DEGRADED:"))]
     if proc.returncode == 0 and warnings:
-        return False, output, warnings + [
-            "错误：审计 exit 0 但输出含告警行，结论不一致，未报通过"], degraded
+        return finish(False, output, warnings + [
+            "错误：审计 exit 0 但输出含告警行，结论不一致，未报通过"], degraded)
     if proc.returncode == 2 and degraded and not warnings:
-        return False, output, [], degraded
+        return finish(False, output, [], degraded)
     if proc.returncode == 0 and degraded:
         # Legacy deployed audit (pre-degraded exit code): same
         # verdict, never auditOk=true on a skipped hash check.
-        return False, output, [], degraded
+        return finish(False, output, [], degraded)
     if proc.returncode == 0 and "\nOK:" not in "\n" + output:
         # Exit 0 with no recognizable audit conclusion (empty or
         # truncated script, wrong file deployed): not a pass.
         tail = output.split("\n")[-1][:300] if output else "无输出"
-        return False, output, warnings + [
-            f"错误：审计 exit 0 但无 OK 结论（{tail}），未报通过"], degraded
+        return finish(False, output, warnings + [
+            f"错误：审计 exit 0 但无 OK 结论（{tail}），未报通过"], degraded)
     if proc.returncode not in (0, 1) or (proc.returncode == 1 and not warnings):
         tail = output.split("\n")[-1][:300] if output else f"exit {proc.returncode}"
-        return False, output, warnings + [f"错误：审计执行失败（exit {proc.returncode}）：{tail}"], degraded
+        return finish(False, output, warnings + [f"错误：审计执行失败（exit {proc.returncode}）：{tail}"], degraded)
     # Exit 1 with warnings (degraded notes appended when the hash
     # check was also skipped), or exit 0 verified clean.
-    return proc.returncode == 0, output, warnings, degraded
+    return finish(proc.returncode == 0, output, warnings, degraded)
 
 
 def run_audit():

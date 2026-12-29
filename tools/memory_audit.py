@@ -20,7 +20,9 @@ Checks:
   hook — a legitimate disable is a note, never a warning; a missing or
   non-boolean enabled still warns); the seven deployed tools, the skill
   and the five hook scripts exist whether or not a repo clone is
-  present (ordinary/no-clone mode included). Deployed scripts match
+  present (ordinary/no-clone mode included); a deployed file that
+  is itself a symlink, or sits under a symlinked parent directory
+  (redirected deployment), warns. Deployed scripts match
   the repo copies by sha256 when a clone is available (repo path
   from $MEMORY_REPO_DIR, default ~/workspace/muse-layered-memory);
   with no clone the hash comparison is skipped and the conclusion is
@@ -191,21 +193,66 @@ def read_bounded(path, max_bytes):
 
     Raises OSError/ValueError with a short reason; audit callers
     turn that into a warning instead of following a planted
-    symlink or reading an unbounded poisoned state file."""
-    lst = path.lstat()
-    if not stat.S_ISREG(lst.st_mode):
-        raise ValueError("not a regular file (symlink/FIFO/dir)")
-    if lst.st_size > max_bytes:
-        raise ValueError(f"over size cap ({lst.st_size} > {max_bytes})")
-    with open(path, "rb") as fh:
-        data = fh.read(max_bytes + 1)
-    if len(data) > max_bytes:
-        raise ValueError("over size cap")
-    return data
+    symlink or reading an unbounded poisoned state file.
+    fd-based like sha256_file (O_NOFOLLOW|O_NONBLOCK + fstat on
+    the opened descriptor): an lstat-then-open(path) sequence
+    would let a swap to symlink/FIFO between the check and the
+    open be followed (or block on a FIFO) — the check must bind
+    to the inode actually read."""
+    fd = os.open(path, os.O_RDONLY
+                 | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_NONBLOCK", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("not a regular file (symlink/FIFO/dir)")
+        if st.st_size > max_bytes:
+            raise ValueError(
+                f"over size cap ({st.st_size} > {max_bytes})")
+        chunks = []
+        total = 0
+        while total <= max_bytes:
+            chunk = os.read(fd, min(1024 * 1024,
+                                    max_bytes + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > max_bytes:
+            raise ValueError("over size cap")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
 
 
 def read_json_bounded(path, max_bytes):
     return json.loads(read_bounded(path, max_bytes).decode("utf8"))
+
+
+def _parent_symlink_rel(home, deployed_rel):
+    """First symlinked ancestor directory of home/deployed_rel
+    (relative to home), or None. Checking only the deployed
+    file's own lstat misses a redirected parent: with
+    ~/workspace/memory-tools (or ~/hooks/scripts, the skill
+    dir, ...) a symlink to elsewhere, the file inside is a
+    regular 444 file with matching hash and the audit passed
+    clean while the deployment actually lived outside home,
+    unaudited. Any symlink ancestor warns, whatever it points
+    at (same stance as the private-dir and scan-log parent
+    checks). Ancestors above home are not judged: home itself
+    may legitimately sit under a symlinked prefix."""
+    current = home
+    rel_parts = []
+    for part in Path(deployed_rel).parts[:-1]:
+        current = current / part
+        rel_parts.append(part)
+        try:
+            lst = current.lstat()
+        except OSError:
+            return None  # missing parent: missing-file warns
+        if stat.S_ISLNK(lst.st_mode):
+            return "/".join(rel_parts)
+    return None
 
 
 def parse_iso(value):
@@ -550,6 +597,13 @@ def audit(home, repo_dir, now=None):
                      "not a health pass (degraded)")
     for deployed_rel, repo_rel in DEPLOYED_PAIRS:
         deployed = home / deployed_rel
+        parent_link = _parent_symlink_rel(home, deployed_rel)
+        if parent_link is not None:
+            warnings.append(f"deployed file under symlinked parent: "
+                            f"~/{deployed_rel} (parent ~/{parent_link} "
+                            "is a symlink; the deployment is "
+                            "redirected elsewhere, unaudited)")
+            continue
         if deployed.is_symlink():
             warnings.append(f"deployed file is a symlink: "
                             f"~/{deployed_rel} (repo: {repo_rel}; "
@@ -579,17 +633,31 @@ def audit(home, repo_dir, now=None):
                             f"(~/{deployed_rel} unverified)")
             continue
         if repo_rel == "skills/memory-management/SKILL.md":
+            # Read the two sides separately: one shared try
+            # blamed every failure on the deployed skill, so an
+            # oversize/unreadable repo canonical sent the owner
+            # to fix the wrong file.
             try:
-                matches = skill_matches_repo(
-                    read_bounded(deployed, 2_000_000).decode(
-                        "utf8", errors="replace"),
-                    read_bounded(canonical, 2_000_000).decode(
-                        "utf8", errors="replace"))
+                deployed_text = read_bounded(
+                    deployed, 2_000_000).decode(
+                        "utf8", errors="replace")
             except (OSError, ValueError) as e:
                 warnings.append(
                     f"deployed skill unreadable/oversize: "
                     f"~/{deployed_rel} ({e}; unverified)")
                 continue
+            try:
+                canonical_text = read_bounded(
+                    canonical, 2_000_000).decode(
+                        "utf8", errors="replace")
+            except (OSError, ValueError) as e:
+                warnings.append(
+                    f"repo skill unreadable/oversize: "
+                    f"{repo_rel} ({e}; ~/{deployed_rel} "
+                    "unverified)")
+                continue
+            matches = skill_matches_repo(deployed_text,
+                                         canonical_text)
             if matches:
                 notes.append("deployed skill matches repo "
                              "(slug-normalized)")
@@ -612,6 +680,18 @@ def audit(home, repo_dir, now=None):
     for deployed_rel in READONLY_DEPLOYED + \
             [rel for rel, _ in HOOK_VARIANT_PAIRS]:
         deployed = home / deployed_rel
+        parent_link = _parent_symlink_rel(home, deployed_rel)
+        if parent_link is not None and os.path.lexists(deployed):
+            # Also covers "-2" copies, whose hash loop below
+            # only skips on a symlinked parent. Absent "-2"
+            # copies stay fine even under a symlinked parent
+            # (the present main scripts warn there).
+            warnings.append(
+                f"deployed script under symlinked parent: "
+                f"~/{deployed_rel} (parent ~/{parent_link} is a "
+                "symlink; deploy a real 444 file under a real "
+                "directory)")
+            continue
         if deployed.is_symlink():
             warnings.append(
                 f"deployed script is a symlink: ~/{deployed_rel} "
@@ -637,9 +717,12 @@ def audit(home, repo_dir, now=None):
     # stale copy is what the platform actually runs).
     for deployed_rel, repo_rel in HOOK_VARIANT_PAIRS:
         deployed = home / deployed_rel
-        if deployed.is_symlink() or not deployed.is_file():
-            # Absence is fine; a symlink -2 copy already warned
-            # in the read-only-mode loop above.
+        if deployed.is_symlink() or not deployed.is_file() \
+                or _parent_symlink_rel(home, deployed_rel) is not None:
+            # Absence is fine; a symlink -2 copy (or one under a
+            # symlinked parent) already warned in the
+            # read-only-mode loop above — never hash-compare
+            # through the redirect.
             continue
         if repo_present:
             canonical = repo_dir / repo_rel
@@ -676,6 +759,15 @@ def audit(home, repo_dir, now=None):
     # memory-tools deployment of the same tool.
     for deployed_rel, repo_rel in TS_SPACE_PAIRS:
         deployed = home / deployed_rel
+        parent_link = _parent_symlink_rel(home, deployed_rel)
+        if parent_link is not None and os.path.lexists(deployed):
+            # Present copy under a redirect warns; an absent
+            # fallback stays note-only below.
+            warnings.append(f"ts-spaces fallback copy under "
+                            f"symlinked parent: ~/{deployed_rel} "
+                            f"(parent ~/{parent_link} is a symlink; "
+                            "unaudited)")
+            continue
         if deployed.is_symlink():
             warnings.append(f"ts-spaces fallback copy is a symlink: "
                             f"~/{deployed_rel} (unaudited)")
@@ -1103,29 +1195,33 @@ def main(argv=None):
             # no stamp (default clone path), never followed.
             stamp_path = (home / "workspace/memory-tools"
                           / "scheme-version.json")
-            lst = stamp_path.lstat()
-            # S_ISREG on the lstat (symlink/FIFO/dir never
-            # open()ed: a FIFO open would block the audit).
-            if stat.S_ISREG(lst.st_mode) and lst.st_size <= 64 * 1024:
-                stamp = json.loads(stamp_path.read_text(encoding="utf8"))
-                repo_dir = stamp.get("repoDir") if isinstance(stamp, dict) else None
-                if isinstance(repo_dir, str) and repo_dir:
-                    candidate = expand_under_home(repo_dir)
-                    # Containment: a stamp pointing outside home
-                    # (~/.., /etc, symlink out) would hash-compare
-                    # deployed files against an attacker-chosen
-                    # "repo" and pass drift. Ignore it, fall back
-                    # to the default clone path, and degrade.
-                    home_real = Path(os.path.realpath(home))
-                    cand_real = Path(os.path.realpath(candidate))
-                    if cand_real == home_real \
-                            or home_real in cand_real.parents:
-                        repo = candidate
-                    else:
-                        stamp_warning = (
-                            "WARNING: stamp repoDir escapes home "
-                            f"({repo_dir!r}); ignored, using "
-                            "default repo path (degraded)")
+            # fd-based bounded read (symlink/FIFO/dir/oversize
+            # raise, never followed, never block on a FIFO);
+            # an lstat-then-read_text sequence would race a
+            # swap to symlink between check and open.
+            stamp = read_json_bounded(stamp_path, 64 * 1024)
+            repo_dir = stamp.get("repoDir") \
+                if isinstance(stamp, dict) else None
+            if isinstance(repo_dir, str) and repo_dir:
+                candidate = expand_under_home(repo_dir)
+                # Containment: a stamp pointing outside home
+                # (~/.., /etc, symlink out) would hash-compare
+                # deployed files against an attacker-chosen
+                # "repo" and pass drift. Ignore it, fall back
+                # to the default clone path, and degrade.
+                home_real = Path(os.path.realpath(home))
+                cand_real = Path(os.path.realpath(candidate))
+                if cand_real == home_real \
+                        or home_real in cand_real.parents:
+                    repo = candidate
+                else:
+                    stamp_warning = (
+                        "WARNING: stamp repoDir escapes home "
+                        f"({repo_dir!r}); ignored, using "
+                        "default repo path (degraded); a repo "
+                        "outside home must be declared explicitly "
+                        "via MEMORY_REPO_DIR (operator setting), "
+                        "not via stamp repoDir")
         except (ValueError, OSError):
             pass
     warnings, notes = audit(home, repo)

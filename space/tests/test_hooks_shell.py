@@ -792,6 +792,7 @@ class PendingPushChangeTest(HookShellTest):
             payload = self.last_payload("log", "self-heal")
             self.assertTrue(
                 any("stamp repoDir escapes home" in e
+                    and "MEMORY_REPO_DIR" in e
                     for e in payload["errors"]),
                 (repo_dir, payload))
         # Env explicit outside-home repo wins over the escaping
@@ -942,12 +943,13 @@ class PendingPushChangeTest(HookShellTest):
 
 
 class SideChatCleanupTest(HookShellTest):
-    def _seed_truncation_home(self, baseline):
+    def _seed_truncation_home(self, baseline, rule_ok=True):
         # 1000 memory_entry candidates + 1 scan_error (symlink
         # escaping home): over the 1000 cap, the scan_error must
         # be retained, 2 memory entries dropped and counted.
         (self.home / "AGENTS.md").write_text(
-            "side-chat-no-memory:v1\n")
+            "side-chat-no-memory:v1\n" if rule_ok
+            else "no rule section here\n")
         topics = self.home / "memory/topics"
         topics.mkdir(parents=True)
         (topics / "a.md").write_text(
@@ -972,6 +974,7 @@ class SideChatCleanupTest(HookShellTest):
         self.assertEqual(types.count("scan_truncated"), 1)
         self.assertEqual(types.count("memory_entry"), 998)
         self.assertIs(payload["truncated"], True)
+        self.assertIs(payload["rule_ok"], True)
         self.assertEqual(payload["dropped_candidates"], 2)
         marker = next(c for c in candidates
                       if c["type"] == "scan_truncated")
@@ -979,6 +982,36 @@ class SideChatCleanupTest(HookShellTest):
         log = self.last_payload("log", "daily scan")
         self.assertIs(log["truncated"], True)
         self.assertEqual(log["dropped_candidates"], 2)
+
+    def test_truncation_keeps_rule_missing_and_wake_rule_ok(self):
+        # Same flood, but the AGENTS.md rule section is gone:
+        # rule_missing must survive truncation (it used to sit
+        # at the end of the capped list and be dropped first)
+        # and the wake payload must carry rule_ok=false.
+        self._seed_truncation_home(baseline=True, rule_ok=False)
+        self.run_hook("side-chat-memory-daily-cleanup")
+        payload = self.last_payload("wake", "candidates found")
+        candidates = payload["candidates"]
+        self.assertEqual(len(candidates), 1000)
+        types = [c["type"] for c in candidates]
+        self.assertEqual(types.count("rule_missing"), 1)
+        self.assertEqual(types.count("scan_error"), 1)
+        self.assertEqual(types.count("scan_truncated"), 1)
+        self.assertEqual(types.count("memory_entry"), 997)
+        self.assertIs(payload["rule_ok"], False)
+        self.assertIs(payload["truncated"], True)
+        self.assertEqual(payload["dropped_candidates"], 3)
+
+    def test_rule_missing_alone_wakes_with_rule_ok_false(self):
+        (self.home / "AGENTS.md").write_text("no rule section\n")
+        state = self.state / "side-chat-memory-daily-cleanup"
+        state.mkdir(parents=True)
+        (state / "baseline-hashes.txt").write_text("")
+        self.run_hook("side-chat-memory-daily-cleanup")
+        payload = self.last_payload("wake", "candidates found")
+        self.assertIs(payload["rule_ok"], False)
+        self.assertEqual([c["type"] for c in payload["candidates"]],
+                         ["rule_missing"])
 
     def test_baseline_log_carries_dropped(self):
         self._seed_truncation_home(baseline=False)

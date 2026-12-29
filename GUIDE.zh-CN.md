@@ -399,7 +399,7 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 | `removeFromWhitelist` | 移除白名单条目或清空，并同步钩子共用白名单文件（入写队列） |
 | `deleteRestrictionLines` | 删除勾选的限制文案行：快照删行 + 入写队列真实删行（先备份） |
 | `listPendingPushes` | 主代理领取待推送队列（结论推送到主聊天，pushText 为可原样推送全文，领取返回 attempts 代次、回执必须回传；存量 `update-main-chat` 条目不可领取、永不自动执行） |
-| `markPushed` | 主代理推送回执（必须回传领取的 attempts 代次、只有 claimed 同代回执生效；成功显示已推送与时间，失败保留待重试） |
+| `markPushed` | 主代理推送回执（必须回传领取的 attempts 代次、只有 claimed 同代回执生效；已 pushed 的条目同代回执幂等成功、异代回执拒绝须重新领取；成功显示已推送与时间，失败保留待重试） |
 | `getEvidenceCardSetting` | 读证据导航卡片开关（关于区） |
 | `setEvidenceCardSetting` | 写证据卡片开关并入写队列同步 `evidence-card.json` |
 | `getPraiseMemorySetting` | 读夸奖记忆开关（关于区，默认关） |

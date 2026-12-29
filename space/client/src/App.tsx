@@ -1206,8 +1206,9 @@ export function App() {
           }
           ok = true;
         } catch {
-          // Version stays unmerged (tracker.settle ok=false): the
-          // next poll re-offers the same target and retries.
+          // Version stays unmerged (tracker.settle ok=false):
+          // a later poll re-offers the same target and retries,
+          // exponentially backed off on persistent failure.
           ok = false;
         }
         version = hotMergeTracker.current.settle(version, ok);
@@ -1240,8 +1241,8 @@ export function App() {
     // dataUpdatedAt is a dependency on purpose: a poll whose
     // payload is structurally identical keeps the same `data`
     // identity, and without the timestamp this effect would not
-    // re-run — a failed hot-merge would then never retry until
-    // some unrelated field changed.
+    // re-run — a failed hot-merge would then never retry (after
+    // its backoff) until some unrelated field changed.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [runsPoll.data, runsPoll.dataUpdatedAt]);
   // Leaving the space / page hidden: flush the write queue in ONE
@@ -2373,7 +2374,7 @@ function OverviewPanel({
           <Tip
             key={h.id}
             label={`${h.name}${h.kind === "push" ? "上次唤醒" : "上次正式扫描"}`}
-            text={h.kind === "push" ? "待推送检查每分钟纯脚本只读镜像文件（只含条数与 id）：空静默零 AI，有待推送才唤醒主代理推送到主聊天。这里是上次唤醒主代理的时间；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底。点开看脚本、触发记录与启停。" : "每日记忆钩子每小时轮询一次，到正式窗口才真正执行（旁聊清理 00:30、架构审计 01:10、快照每小时采集、维护 02:20 后每日一次，均为 Asia/Shanghai；每日仓库更新检查每天首次轮询正式检查，全部纯脚本零 AI）。这里是上次真正执行的时间，不是每小时的轮询。点开看脚本、触发记录与启停。"}
+            text={h.kind === "push" ? "待推送检查每分钟纯脚本只读镜像文件（只含条数、id 与 setAt fencing 时间戳）：空静默零 AI，有待推送才唤醒主代理推送到主聊天。这里是上次唤醒主代理的时间；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底。点开看脚本、触发记录与启停。" : "每日记忆钩子每小时轮询一次，到正式窗口才真正执行（旁聊清理 00:30、架构审计 01:10、快照每小时采集、维护 02:20 后每日一次，均为 Asia/Shanghai；每日仓库更新检查每天首次轮询正式检查，全部纯脚本零 AI）。这里是上次真正执行的时间，不是每小时的轮询。点开看脚本、触发记录与启停。"}
             mobileNote="none"
             bare
           >
@@ -5650,7 +5651,7 @@ function HookPanel({
   return (
     <section aria-label="定时任务" className="mt-2 flex min-h-0 flex-1 flex-col md:mt-0">
       <div className="flex shrink-0 flex-wrap items-baseline gap-x-2">
-        <Tip label="定时任务说明" text={"旁聊清理、架构审计每小时轮询一次（上次自动触发），到正式窗口才真正执行：00:30 / 01:10（Asia/Shanghai），下次预计是下一个正式窗口；快照采集每小时轮询即正式采集一次（下次预计为下一轮轮询，备份维护才在 02:20 后每日一次）；每日仓库更新检查每天首次轮询正式检查一次，只比对本地与远端是否不同（不同即有更新），有更新才唤醒提示、到「关于」复制更新提示词粘贴到主聊天更新，空间不自动派发、空间内不拉取、永不自动拉取。快照采集（每小时）是纯脚本零 AI：采集快照文件、执行备份保留检查（opt-in、默认关闭只报告不删；用户在 retention-config.json 显式启用后才清理：每源留最近 5 份、超 30 天清理、最新永不删；不启用时备份只靠手动删除/清空）与钩子日志轮转（保留最近 500 行），成功静默、失败才唤醒；打开空间或手动同步时增量导入，只传变化文件，不需要 AI 定时任务（refreshMemory 的 auto 模式预留外部定时调用，默认无调用方）。\n待推送检查每分钟纯脚本只读待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数与 id、不含结论原文）：空静默零 AI、不耗性能，有待推送才唤醒主代理领取推送到主聊天，同一批 10 分钟内不重复唤醒；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底；镜像带时间戳，缺失/损坏/超过 24 小时未更新时钩子每天至多唤醒一次主代理自愈同步。\n启停在界面立即原地更新，钩子定义改动入写队列、离开空间时统一批量落盘并回读验证；顶部显示待落盘项数，落盘失败保留队列重试。\n旁聊清理与限制文案扫描共用同一白名单：白名单条目两边都排除，行内「授权」字样不算确认。"}>
+        <Tip label="定时任务说明" text={"旁聊清理、架构审计每小时轮询一次（上次自动触发），到正式窗口才真正执行：00:30 / 01:10（Asia/Shanghai），下次预计是下一个正式窗口；快照采集每小时轮询即正式采集一次（下次预计为下一轮轮询，备份维护才在 02:20 后每日一次）；每日仓库更新检查每天首次轮询正式检查一次，只比对本地与远端是否不同（不同即有更新），有更新才唤醒提示、到「关于」复制更新提示词粘贴到主聊天更新，空间不自动派发、空间内不拉取、永不自动拉取。快照采集（每小时）是纯脚本零 AI：采集快照文件、执行备份保留检查（opt-in、默认关闭只报告不删；用户在 retention-config.json 显式启用后才清理：每源留最近 5 份、超 30 天清理、最新永不删；不启用时备份只靠手动删除/清空）与钩子日志轮转（保留最近 500 行），成功静默、失败才唤醒；打开空间或手动同步时增量导入，只传变化文件，不需要 AI 定时任务（refreshMemory 的 auto 模式预留外部定时调用，默认无调用方）。\n待推送检查每分钟纯脚本只读待推送镜像（~/workspace/memory-tools/pending-push.json，只含条数、id 与 setAt fencing 时间戳、不含结论原文）：空静默零 AI、不耗性能，有待推送才唤醒主代理领取推送到主聊天，同一批 10 分钟内不重复唤醒；待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底；镜像带时间戳，缺失/损坏/超过 24 小时未更新时钩子每天至多唤醒一次主代理自愈同步。\n启停在界面立即原地更新，钩子定义改动入写队列、离开空间时统一批量落盘并回读验证；顶部显示待落盘项数，落盘失败保留队列重试。\n旁聊清理与限制文案扫描共用同一白名单：白名单条目两边都排除，行内「授权」字样不算确认。"}>
           <h2 className="font-serif-cn text-base font-semibold">定时任务</h2>
         </Tip>
         <span className="min-w-0 md:truncate text-xs text-[var(--dim)]" role="status">
@@ -8127,7 +8128,7 @@ function WakeDialog({
               )}
               <Tip
                 label="结论推送到主聊天"
-                text="勾选后，任务完成时结论会排队，由主代理自动推送到主聊天并回写回执：结论摘要只作开头，全部待决项原文（编号、冲突/过时内容、文件行号、每个选项）完整带上，你在主聊天看完直接回复编号（如「1A 2B」）即可决策，无需回空间查看；任务本身没有发送工具、推不了，所以走主代理通道：结论入队后待推送镜像（只含条数与 id）写入入写队列统一落盘（你在空间里时离开空间落盘、不在空间时立即落盘），每分钟纯脚本静默检查镜像（空静默零 AI），有待推送约 1 分钟内唤醒主代理推送（待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底）；空间如实显示待推送/已推送/推送失败，失败会保留队列自动重试，全程无需你操作。空间里仍保留完整结构化回复与历史。勾选状态按会话保持，新建聊天默认不勾。"
+                text="勾选后，任务完成时结论会排队，由主代理自动推送到主聊天并回写回执：结论摘要只作开头，全部待决项原文（编号、冲突/过时内容、文件行号、每个选项）完整带上，你在主聊天看完直接回复编号（如「1A 2B」）即可决策，无需回空间查看；任务本身没有发送工具、推不了，所以走主代理通道：结论入队后待推送镜像（只含条数、id 与 setAt fencing 时间戳）写入入写队列统一落盘（你在空间里时离开空间落盘、不在空间时立即落盘），每分钟纯脚本静默检查镜像（空静默零 AI），有待推送约 1 分钟内唤醒主代理推送（待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底）；空间如实显示待推送/已推送/推送失败，失败会保留队列自动重试，全程无需你操作。空间里仍保留完整结构化回复与历史。勾选状态按会话保持，新建聊天默认不勾。"
                 mobileNote="none"
                 bare
               >

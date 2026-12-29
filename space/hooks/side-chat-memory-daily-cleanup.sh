@@ -49,10 +49,14 @@ run_limited() {
 # escaping file, a corrupt/oversize whitelist, or a huge tree must
 # never crash or hang the whole scan — the offending file becomes
 # a scan_error candidate (type/file only) and the rest still
-# scans. Candidate cap: scan_errors are retained first, the
+# scans. Candidate cap: rule_missing and scan_errors are retained
+# first (a flood of memory_entry candidates can crowd out
+# neither the "AGENTS.md rule section lost" signal nor the
+# "part of the tree could not be scanned" signal), the
 # over-limit remainder is counted (truncated/dropped_candidates
 # in every log/wake/baseline payload, plus a scan_truncated
-# candidate), never silently dropped. Dry-run writes nothing: candidates travel on stdout, no
+# candidate), never silently dropped. The wake payload also
+# carries rule_ok alongside the candidates. Dry-run writes nothing: candidates travel on stdout, no
 # candidates file, no baseline/scan-date/state-dir creation.
 # Evidence logs (~/memory/evidence-*.md) are never scanned: they are
 # script-written流水 quoting past reports (which legitimately mention
@@ -396,29 +400,42 @@ def main(argv):
     agents_data = read_capped(agents, MAX_FILE_BYTES)
     rule_ok = agents_data is not None and \
         b"side-chat-no-memory:v1" in agents_data
+    # rule_missing is kept OUT of the capped candidates list:
+    # appended at its end it was the first thing truncation
+    # dropped, so a candidate flood silently swallowed the
+    # "rule section lost" signal (and the wake payload carried
+    # no rule_ok to say it either). It is retained with
+    # priority, like scan_errors.
+    rule_candidates = []
     if not rule_ok:
-        add_candidate({"type": "rule_missing", "file": "AGENTS.md", "line": 0, "hash": "rule_missing"})
-    # Truncation must never silently swallow scan_errors: they
-    # are retained first (a flood of memory_entry candidates
-    # cannot crowd out the "part of the tree could not be
-    # scanned" signal), the over-limit remainder is counted in
+        rule_candidates.append(
+            {"type": "rule_missing", "file": "AGENTS.md",
+             "line": 0, "hash": "rule_missing"})
+    # Truncation must never silently swallow rule_missing or
+    # scan_errors: both are retained first (a flood of
+    # memory_entry candidates cannot crowd out either signal),
+    # the over-limit remainder is counted in
     # dropped_candidates, and one slot carries an explicit
     # scan_truncated candidate so the wake payload itself says
     # the list is incomplete.
-    total = candidate_total[0] + scan_error_total[0]
+    total = candidate_total[0] + len(rule_candidates) \
+        + scan_error_total[0]
     truncated = total > MAX_CANDIDATES
     dropped = 0
     if truncated:
-        keep_scan = min(len(scan_errors), MAX_CANDIDATES - 1)
-        keep_other = (MAX_CANDIDATES - 1) - keep_scan
-        dropped = total - (keep_scan + keep_other)
-        candidates = candidates[:keep_other] \
+        keep_rule = len(rule_candidates)
+        keep_scan = min(len(scan_errors),
+                        MAX_CANDIDATES - 1 - keep_rule)
+        keep_other = (MAX_CANDIDATES - 1 - keep_rule) - keep_scan
+        dropped = total - (keep_rule + keep_scan + keep_other)
+        candidates = rule_candidates \
+            + candidates[:keep_other] \
             + scan_errors[:keep_scan] \
             + [{"type": "scan_truncated", "file": "", "line": 0,
                 "hash": "scan_truncated",
                 "dropped_candidates": dropped}]
     else:
-        candidates = candidates + scan_errors
+        candidates = candidates + rule_candidates + scan_errors
 
     print(json.dumps(
         {"candidates": candidates, "all_hashes": all_hashes, "rule_ok": rule_ok,
@@ -476,6 +493,7 @@ fi
 
 COUNT="$(printf '%s' "$CANDIDATES_JSON" | jq '.candidates | length')"
 RULE_OK="$(printf '%s' "$CANDIDATES_JSON" | jq -r '.rule_ok')"
+case "$RULE_OK" in true|false) ;; *) RULE_OK=false ;; esac
 EXCLUDED="$(printf '%s' "$CANDIDATES_JSON" | jq -r '.excluded_whitelist // 0')"
 case "$EXCLUDED" in ''|*[!0-9]*) EXCLUDED=0 ;; esac
 TRUNCATED="$(printf '%s' "$CANDIDATES_JSON" | jq -r '.truncated // false')"
@@ -497,8 +515,12 @@ fi
 log "daily scan" "{\"date\":\"$TODAY\",\"candidates\":$COUNT,\"rule_ok\":$RULE_OK,\"excluded_whitelist\":$EXCLUDED,\"truncated\":$TRUNCATED,\"dropped_candidates\":$DROPPED}"
 
 if [ "$COUNT" -gt 0 ]; then
-  PAYLOAD="$(printf '%s' "$CANDIDATES_JSON" | jq -c --arg date "$TODAY" --argjson excluded_whitelist "$EXCLUDED" \
-    '{date:$date,candidates:.candidates,excluded_whitelist:$excluded_whitelist,truncated:(.truncated // false),dropped_candidates:(.dropped_candidates // 0)}')"
+  # rule_ok rides the wake payload too (consumers read it from
+  # the logged payload): without it a rule_missing wake — or
+  # one where truncation was in play — never said the rule
+  # section was lost.
+  PAYLOAD="$(printf '%s' "$CANDIDATES_JSON" | jq -c --arg date "$TODAY" --argjson excluded_whitelist "$EXCLUDED" --argjson rule_ok "$RULE_OK" \
+    '{date:$date,candidates:.candidates,rule_ok:$rule_ok,excluded_whitelist:$excluded_whitelist,truncated:(.truncated // false),dropped_candidates:(.dropped_candidates // 0)}')"
   # Wake first; mark today scanned only after a successful wake
   # so a failed wake retries next hour instead of swallowing the
   # candidates until tomorrow.

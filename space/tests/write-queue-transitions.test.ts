@@ -7,20 +7,38 @@
 // to throw a unique-index conflict out of expire/summary/flush/
 // receipt paths. The shared transition (failFlushingWriteOps in
 // actions.ts) computes the verdict inside the single UPDATE via
-// a CASE over QUEUED_SIBLING_EXISTS_SQL; here the decision
-// function is exercised directly and the exact SQL fragment is
-// executed against in-memory SQLite with the real index, so the
-// cancelled-instead-of-conflict behaviour is proven, not pinned.
+// the production CASE fragments (flushingFailureCaseSql, built
+// from flushingFailureTransition); here those exact fragments
+// are executed against in-memory SQLite with the real index and
+// the real production error strings (readonly refusal, stale-
+// expire timeout, superseded-by-queued with the original
+// reason), so the cancelled-instead-of-conflict behaviour is
+// proven, not pinned. The chained-kind sibling repair
+// (save-file baseHash rewrite, delete-lines stage prepend) is
+// behaviour-tested through mergeFlushingFailureSiblingPayload;
+// actions.ts wiring that cannot be imported (space SDK) is
+// pinned by source assertions at the bottom.
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { readonlyWriteError } from "../server/src/pathPolicy.ts";
 import {
-  QUEUED_SIBLING_EXISTS_SQL,
+  WRITE_OP_FLUSH_TIMEOUT_ERROR,
   WRITE_OP_SUPERSEDED_BY_QUEUED_ERROR,
+  flushingFailureCaseSql,
   flushingFailureTransition,
+  mergeFlushingFailureSiblingPayload,
   pendingMirrorStateKey,
   pickWriteQueueLastError,
   samePendingMirrorState,
+  supersededByQueuedError,
 } from "../server/src/serverLogic.ts";
+
+const ACTIONS = readFileSync(
+  join(import.meta.dir, "../server/src/actions.ts"),
+  "utf8",
+);
 
 describe("flushing failure transition decision", () => {
   test("no queued sibling: failed, retained for retry", () => {
@@ -65,24 +83,33 @@ describe("flushing failure transition decision", () => {
   });
 });
 
-describe("CASE EXISTS transition against the real unique index", () => {
-  // The exact statement shape failFlushingWriteOps issues (one
-  // UPDATE, verdict in-statement, returning the landed status).
-  const transition = (db: Database, id: number, readonly = 0) =>
-    db
+describe("production CASE transition against the real unique index", () => {
+  // The exact statement failFlushingWriteOps issues: production
+  // CASE fragments (flushingFailureCaseSql) + production error
+  // strings, one UPDATE, returning the landed status/error.
+  const READONLY_ERROR = readonlyWriteError([
+    "~/hooks/scripts/memory-snapshot-daily.sh",
+  ]);
+  const transition = (
+    db: Database,
+    id: number,
+    opts: { readonly?: boolean; error?: string } = {},
+  ) => {
+    const caseSql = flushingFailureCaseSql({
+      readonly: opts.readonly ?? false,
+      readonlyError: READONLY_ERROR,
+      error: opts.error ?? WRITE_OP_FLUSH_TIMEOUT_ERROR,
+    });
+    return db
       .query(
         `UPDATE write_queue SET
-           status = case when ${readonly} = 1 then 'cancelled'
-                         when ${QUEUED_SIBLING_EXISTS_SQL} then 'cancelled'
-                         else 'failed' end,
-           error = case when ${readonly} = 1 then 'readonly refusal'
-                        when ${QUEUED_SIBLING_EXISTS_SQL}
-                          then '${WRITE_OP_SUPERSEDED_BY_QUEUED_ERROR}'
-                        else 'boom' end
+           status = ${caseSql.statusSql},
+           error = ${caseSql.errorSql}
          WHERE id = ${id} AND status = 'flushing'
          RETURNING id, status, error`,
       )
       .all() as Array<{ id: number; status: string; error: string }>;
+  };
   const makeDb = () => {
     const db = new Database(":memory:");
     db.run(
@@ -99,10 +126,15 @@ describe("CASE EXISTS transition against the real unique index", () => {
     db.run("INSERT INTO write_queue VALUES (1, 'save-file:a', 'flushing', '')");
     db.run("INSERT INTO write_queue VALUES (2, 'save-file:a', 'pending', '')");
     // Becoming failed here would violate the unique index; the
-    // CASE verdict cancels the old payload and the queued newer
-    // payload stands.
+    // CASE verdict cancels the old payload (recording the
+    // original timeout reason) and the queued newer payload
+    // stands.
     expect(transition(db, 1)).toEqual([
-      { id: 1, status: "cancelled", error: WRITE_OP_SUPERSEDED_BY_QUEUED_ERROR },
+      {
+        id: 1,
+        status: "cancelled",
+        error: supersededByQueuedError(WRITE_OP_FLUSH_TIMEOUT_ERROR),
+      },
     ]);
     const sibling = db
       .query("SELECT status FROM write_queue WHERE id = 2")
@@ -119,9 +151,9 @@ describe("CASE EXISTS transition against the real unique index", () => {
     db.run("INSERT INTO write_queue VALUES (4, 'k3', 'pending', '')");
     expect(transition(db, 1)[0]?.status).toBe("cancelled");
     // k2 has no queued sibling (k3's pending is another key):
-    // plain failed-retained.
+    // plain failed-retained with the production timeout error.
     expect(transition(db, 3)).toEqual([
-      { id: 3, status: "failed", error: "boom" },
+      { id: 3, status: "failed", error: WRITE_OP_FLUSH_TIMEOUT_ERROR },
     ]);
     db.close();
   });
@@ -135,14 +167,267 @@ describe("CASE EXISTS transition against the real unique index", () => {
     db.close();
   });
 
-  test("readonly verdict wins over the sibling probe", () => {
+  test("readonly verdict wins over the sibling probe, exact refusal error", () => {
     const db = makeDb();
     db.run("INSERT INTO write_queue VALUES (1, 'k', 'flushing', '')");
     db.run("INSERT INTO write_queue VALUES (2, 'k', 'pending', '')");
-    expect(transition(db, 1, 1)).toEqual([
-      { id: 1, status: "cancelled", error: "readonly refusal" },
+    expect(transition(db, 1, { readonly: true })).toEqual([
+      { id: 1, status: "cancelled", error: READONLY_ERROR },
     ]);
     db.close();
+  });
+
+  test("CASE verdict agrees with flushingFailureTransition in all combos", () => {
+    for (const readonly of [false, true]) {
+      for (const siblingStatus of [null, "pending", "failed"] as const) {
+        const db = makeDb();
+        db.run("INSERT INTO write_queue VALUES (1, 'k', 'flushing', '')");
+        if (siblingStatus) {
+          db.run(
+            `INSERT INTO write_queue VALUES (2, 'k', '${siblingStatus}', '')`,
+          );
+        }
+        const decision = flushingFailureTransition({
+          readonly,
+          hasQueuedSibling: siblingStatus !== null,
+        });
+        const landed = transition(db, 1, { readonly })[0];
+        expect(landed?.status).toBe(decision.status);
+        if (decision.supersededByQueued) {
+          expect(landed?.error).toBe(
+            supersededByQueuedError(WRITE_OP_FLUSH_TIMEOUT_ERROR),
+          );
+        }
+        db.close();
+      }
+    }
+  });
+
+  test("error text with quotes survives the SQL literal", () => {
+    const db = makeDb();
+    db.run("INSERT INTO write_queue VALUES (1, 'k', 'flushing', '')");
+    const error = "落盘脚本执行失败：it's a 'quoted' failure（未注明原因）";
+    expect(transition(db, 1, { error })).toEqual([
+      { id: 1, status: "failed", error },
+    ]);
+    db.close();
+  });
+});
+
+describe("sibling payload repair (chained kinds)", () => {
+  const sha256 = (text: string) =>
+    new Bun.CryptoHasher("sha256").update(text).digest("hex");
+
+  test("save-file: sibling baseHash rewritten to the flushing base", () => {
+    // Flushing save v1 (base H0); sibling v2 saved against v1, so
+    // its baseHash is H1. The flushing op failed without landing:
+    // the sibling must re-base onto H0 or it conflicts forever.
+    const flushing = JSON.stringify({
+      path: "~/memory/topics/a.md",
+      content: "v1",
+      baseHash: "h0",
+      newHash: "h1",
+    });
+    const sibling = JSON.stringify({
+      path: "~/memory/topics/a.md",
+      content: "v2",
+      baseHash: "h1",
+      newHash: "h2",
+    });
+    const merged = mergeFlushingFailureSiblingPayload({
+      kind: "save-file",
+      flushingPayloadJson: flushing,
+      siblingPayloadJson: sibling,
+    });
+    expect(merged).not.toBeNull();
+    const payload = JSON.parse(merged!.payloadJson) as Record<
+      string,
+      unknown
+    >;
+    expect(payload.baseHash).toBe("h0");
+    expect(payload.content).toBe("v2");
+    expect(payload.newHash).toBe("h2");
+    // payloadHash is recomputed over the repaired payload by the
+    // caller; it must differ from the sibling's old hash.
+    expect(sha256(merged!.payloadJson)).not.toBe(sha256(sibling));
+    // Already on the flushing base: nothing to repair.
+    expect(
+      mergeFlushingFailureSiblingPayload({
+        kind: "save-file",
+        flushingPayloadJson: flushing,
+        siblingPayloadJson: merged!.payloadJson,
+      }),
+    ).toBeNull();
+  });
+
+  test("save-file: empty flushing base re-arms recreate markers", () => {
+    const merged = mergeFlushingFailureSiblingPayload({
+      kind: "save-file",
+      flushingPayloadJson: JSON.stringify({
+        path: "~/memory/topics/a.md",
+        content: "v1",
+        baseHash: "",
+        baseMissing: true,
+        createIfMissing: true,
+      }),
+      siblingPayloadJson: JSON.stringify({
+        path: "~/memory/topics/a.md",
+        content: "v2",
+        baseHash: "h1",
+      }),
+    });
+    const payload = JSON.parse(merged!.payloadJson) as Record<
+      string,
+      unknown
+    >;
+    expect(payload.baseHash).toBe("");
+    expect(payload.baseMissing).toBe(true);
+    expect(payload.createIfMissing).toBe(true);
+  });
+
+  test("delete-lines: flushing stages prepended, items/summary recounted", () => {
+    const stage = (base: string, after: string, text: string) => ({
+      path: "~/memory/topics/a.md",
+      baseHash: base,
+      afterHash: after,
+      items: [
+        {
+          hash: `hash-${text}`,
+          path: "~/memory/topics/a.md",
+          line: 3,
+          text,
+          contextHash: `ctx-${text}`,
+        },
+      ],
+    });
+    const flushingStage = stage("h0", "h1", "first");
+    const siblingStage = stage("h1", "h2", "second");
+    const sibling = JSON.stringify({
+      version: 2,
+      items: siblingStage.items,
+      stages: [siblingStage],
+    });
+    const merged = mergeFlushingFailureSiblingPayload({
+      kind: "delete-lines",
+      flushingPayloadJson: JSON.stringify({
+        version: 2,
+        items: flushingStage.items,
+        stages: [flushingStage],
+      }),
+      siblingPayloadJson: sibling,
+    });
+    expect(merged).not.toBeNull();
+    const payload = JSON.parse(merged!.payloadJson) as {
+      items: unknown[];
+      stages: unknown[];
+    };
+    expect(payload.stages).toEqual([flushingStage, siblingStage]);
+    expect(payload.items).toHaveLength(2);
+    expect(merged!.summary).toContain("删除限制文案 2 条");
+    expect(sha256(merged!.payloadJson)).not.toBe(sha256(sibling));
+    // Idempotent: an already-prepended sibling is not repaired
+    // a second time.
+    expect(
+      mergeFlushingFailureSiblingPayload({
+        kind: "delete-lines",
+        flushingPayloadJson: JSON.stringify({
+          version: 2,
+          items: flushingStage.items,
+          stages: [flushingStage],
+        }),
+        siblingPayloadJson: merged!.payloadJson,
+      }),
+    ).toBeNull();
+  });
+
+  test("other kinds and malformed payloads need no repair", () => {
+    for (const kind of ["pending-mirror", "whitelist-sync", "delete-file"]) {
+      expect(
+        mergeFlushingFailureSiblingPayload({
+          kind,
+          flushingPayloadJson: JSON.stringify({ baseHash: "h0" }),
+          siblingPayloadJson: JSON.stringify({ baseHash: "h1" }),
+        }),
+      ).toBeNull();
+    }
+    expect(
+      mergeFlushingFailureSiblingPayload({
+        kind: "save-file",
+        flushingPayloadJson: "{nope",
+        siblingPayloadJson: JSON.stringify({ content: "v2" }),
+      }),
+    ).toBeNull();
+    expect(
+      mergeFlushingFailureSiblingPayload({
+        kind: "delete-lines",
+        flushingPayloadJson: JSON.stringify({ stages: [{ path: "x" }] }),
+        siblingPayloadJson: JSON.stringify({ stages: [] }),
+      }),
+    ).toBeNull();
+  });
+});
+
+describe("actions.ts wiring (source pins)", () => {
+  test("failFlushingWriteOps repairs sibling, recomputes payloadHash, uses production CASE", () => {
+    const start = ACTIONS.indexOf("async function failFlushingWriteOps(");
+    const block = ACTIONS.slice(
+      start,
+      ACTIONS.indexOf("async function expireStaleWriteOps(", start),
+    );
+    expect(block).toContain("mergeFlushingFailureSiblingPayload({");
+    expect(block).toContain(
+      "payloadHash: await sha256Hex(merged.payloadJson)",
+    );
+    expect(block).toContain("flushingFailureCaseSql({");
+    expect(block).toContain("sql.raw(caseSql.statusSql)");
+    expect(block).toContain("sql.raw(caseSql.errorSql)");
+    // Sibling repair is kind-scoped and guarded by the exact
+    // sibling state read.
+    expect(block).toContain(
+      'row.kind === "save-file" || row.kind === "delete-lines"',
+    );
+    expect(block).toContain(
+      "eq(schema.writeQueue.payloadHash, sibling.payloadHash)",
+    );
+  });
+
+  test("every failFlushingWriteOps caller isolates per-row failures", () => {
+    // expire sweep + spawn rollback + whole-batch receipt +
+    // per-op receipt: all four pass continueOnError.
+    expect(
+      ACTIONS.split("{ continueOnError: true }").length - 1,
+    ).toBeGreaterThanOrEqual(4);
+    const spawn = ACTIONS.slice(
+      ACTIONS.indexOf("const rollback = await failFlushingWriteOps("),
+    );
+    expect(spawn.slice(0, 600)).toContain("{ continueOnError: true }");
+    const wholeBatch = ACTIONS.slice(
+      ACTIONS.indexOf("args.ok === false && args.results.length === 0"),
+    );
+    expect(wholeBatch.slice(0, 1200)).toContain(
+      "{ continueOnError: true }",
+    );
+    expect(wholeBatch.slice(0, 1600)).toContain("outcome.errors.size");
+  });
+
+  test("listWriteQueue stale sweep is best-effort on the read path", () => {
+    const start = ACTIONS.indexOf("listWriteQueue: defineAction(");
+    const block = ACTIONS.slice(start, start + 2000);
+    expect(block).toContain(
+      "await expireStaleWriteOps(ctx).catch(() => undefined);",
+    );
+  });
+
+  test("mirror self-heal: listPendingPushes forces re-enqueue past landed dedupe", () => {
+    expect(ACTIONS).toContain(
+      "await enqueuePendingMirror(ctx, { forceResync: true });",
+    );
+    expect(ACTIONS).toContain("!opts.forceMirrorResync &&");
+    // Only the claim/self-heal path forces; ordinary mirror
+    // enqueues keep the landed dedupe (no wake loop).
+    expect(
+      ACTIONS.split("forceResync: true").length - 1,
+    ).toBe(1);
   });
 });
 

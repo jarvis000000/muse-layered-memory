@@ -1474,7 +1474,10 @@ class Applier:
         # it mis-fences a legitimately newer mirror whose
         # batch merely landed late. A legacy payload without
         # setAt never fences, and a legacy file without setAt
-        # carries no fencing stamp.
+        # carries no fencing stamp — but a legacy overwrite
+        # must PRESERVE a stored setAt (below): dropping it
+        # would disarm fencing, letting a late pre-legacy
+        # batch with an older setAt roll the mirror back.
         set_at_dt = None
         for key in ("setAt", "updatedAt"):
             if p.get(key) is None:
@@ -1496,6 +1499,19 @@ class Applier:
             return (f"待推送镜像已过期跳过 pending-push.json "
                     f"count={count} ids={len(ids)}"
                     "（已有更新镜像，不回滚，no-op）")
+        old_bytes = target.read_bytes() \
+            if target.is_file() and not target.is_symlink() else None
+        if set_at_dt is None and old_bytes:
+            # Legacy payload (no setAt): keep the stored fencing
+            # stamp so older setAt batches stay fenced out after
+            # this overwrite. stored_set_at ignores unparseable
+            # or far-future poison stamps (those are dropped).
+            try:
+                _existing = json.loads(old_bytes.decode("utf8"))
+            except (ValueError, UnicodeDecodeError):
+                _existing = None
+            if isinstance(_existing, dict):
+                set_at_dt = stored_set_at(_existing)
         payload = {"count": count, "ids": ids,
                    "updatedAt": utc_now_iso()}
         if set_at_dt is not None:
@@ -1504,8 +1520,6 @@ class Applier:
         if self.dry_run:
             return (f"dry-run：将写 pending-push.json count={count} "
                     f"ids={len(ids)}（no-op，未写入）")
-        old_bytes = target.read_bytes() \
-            if target.is_file() and not target.is_symlink() else None
         self.atomic_write(
             target,
             (json.dumps(payload, ensure_ascii=False, indent=2)
@@ -2328,6 +2342,7 @@ class Applier:
         # in the caller's environment cannot redirect it.
         # Archive deployments record repoDir in the deploy stamp.
         repo_dir = self.home / "workspace/muse-layered-memory"
+        stamp_warning = ""
         try:
             # Stamp acceptance + repoDir resolution unified with
             # the TS privileged channel (serverLogic.resolveRepoDir):
@@ -2360,8 +2375,31 @@ class Applier:
                     if _real == self.home_real \
                             or self.home_real in _real.parents:
                         repo_dir = _candidate
+                    else:
+                        # Fallback must not be silent: this
+                        # applier passes --repo explicitly, so
+                        # the audit subprocess never sees the
+                        # stamp. One warning per audit run,
+                        # receipt/UI-visible via finish() below.
+                        stamp_warning = (
+                            "WARNING: stamp repoDir escapes home "
+                            f"({_rd!r}); ignored, using default "
+                            "repo path (degraded); a repo outside "
+                            "home must be declared explicitly via "
+                            "MEMORY_REPO_DIR (operator setting), "
+                            "not via stamp repoDir")
         except (ValueError, OSError):
             pass
+
+        def finish(result):
+            if stamp_warning:
+                result["warnings"] = [stamp_warning] + [
+                    w for w in result["warnings"]
+                    if w != stamp_warning]
+                result["degraded"] = True
+                if result["ok"]:
+                    result["ok"] = False
+            return result
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("PYTHON", "GIT_", "LD_",
                                     "DYLD_"))}
@@ -2374,8 +2412,9 @@ class Applier:
                  "--repo", str(repo_dir)],
                 capture_output=True, text=True, timeout=60, env=env)
         except Exception as e:  # noqa: BLE001
-            return {"ran": True, "ok": False, "degraded": False,
-                    "warnings": [f"错误：审计运行失败：{e}"]}
+            return finish({"ran": True, "ok": False,
+                           "degraded": False,
+                           "warnings": [f"错误：审计运行失败：{e}"]})
         output = (proc.stdout + proc.stderr).strip()[:200_000]
         warnings = [l.strip()[2:][:500]
                     for l in output.split("\n")
@@ -2389,26 +2428,29 @@ class Applier:
                         ("WARNING:", "DEGRADED:"))][:20]
         if proc.returncode == 0 and not warnings and not degraded \
                 and "\nOK:" in "\n" + output:
-            return {"ran": True, "ok": True, "degraded": False,
-                    "warnings": warnings}
+            return finish({"ran": True, "ok": True,
+                           "degraded": False,
+                           "warnings": warnings})
         if (proc.returncode == 2 and degraded and not warnings) \
                 or (proc.returncode == 0 and degraded
                     and not warnings):
-            return {"ran": True, "ok": False, "degraded": True,
-                    "warnings": degraded}
+            return finish({"ran": True, "ok": False,
+                           "degraded": True,
+                           "warnings": degraded})
         if proc.returncode == 0:
             tail = output.split("\n")[-1][:300] if output else "无输出"
-            return {"ran": True, "ok": False,
-                    "degraded": bool(degraded),
-                    "warnings": warnings + degraded + [
-                        f"错误：审计 exit 0 但无 OK 结论（{tail}），未报通过"]}
+            return finish({"ran": True, "ok": False,
+                           "degraded": bool(degraded),
+                           "warnings": warnings + degraded + [
+                               f"错误：审计 exit 0 但无 OK 结论（{tail}），未报通过"]})
         if proc.returncode == 1 and warnings:
-            return {"ran": True, "ok": False,
-                    "degraded": bool(degraded),
-                    "warnings": warnings + degraded}
+            return finish({"ran": True, "ok": False,
+                           "degraded": bool(degraded),
+                           "warnings": warnings + degraded})
         tail = output.split("\n")[-1][:300] if output else f"exit {proc.returncode}"
-        return {"ran": True, "ok": False, "degraded": bool(degraded),
-                "warnings": warnings + degraded + [f"错误：审计执行失败（exit {proc.returncode}）：{tail}"]}
+        return finish({"ran": True, "ok": False,
+                       "degraded": bool(degraded),
+                       "warnings": warnings + degraded + [f"错误：审计执行失败（exit {proc.returncode}）：{tail}"]})
 
     def apply(self, op):
         kind = op.get("kind", "")

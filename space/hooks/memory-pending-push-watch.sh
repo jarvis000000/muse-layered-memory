@@ -472,7 +472,10 @@ elif isinstance(_stamp_repo, str) and _stamp_repo:
         repo = _default_repo
         _repo_errors.append(
             f"stamp repoDir escapes home ({_stamp_repo!r}); "
-            "ignored, using default repo path")
+            "ignored, using default repo path; a repo outside "
+            "home must be declared explicitly via "
+            "MEMORY_REPO_DIR (operator setting), not via "
+            "stamp repoDir")
 else:
     repo = _default_repo
 hooks = ["side-chat-memory-daily-cleanup", "memory-architecture-audit",
