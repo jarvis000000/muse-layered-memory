@@ -24,6 +24,12 @@ import {
   praisePollReset,
 } from "./praisePoll";
 import { createHotMergeTracker } from "./hotMerge";
+import {
+  chunkArray,
+  DELETE_BACKUPS_BATCH_MAX,
+  DELETE_LINES_BATCH_MAX,
+  WHITELIST_ADD_BATCH_MAX,
+} from "./batch";
 
 const FIELDS = actionFields<typeof Actions>();
 
@@ -961,7 +967,7 @@ function WriteQueuePreviewDialog({
           </button>
         </div>
         <p className="px-4 pt-1 text-[13px] text-[var(--dim)]">
-          以下操作已在空间里生效，落盘后写入真实文件；离开空间时也会统一落盘。标「已取消（只读不可落盘）」的是指向执行类脚本/工具文件的操作，已拒绝落盘、不会重试；标「已取消（被更新的夸奖开关取代）」或「已取消（已有更新排队，旧载荷不再重试）」的是已被更新设置/更新排队载荷取代的旧操作（superseded），不会落盘、不会重试，由取代它的新操作落盘，标题计数也不含已取消项。
+          以下操作已在空间里生效，落盘后写入真实文件；离开空间时也会统一落盘。标「已取消（只读不可落盘）」的是指向执行类脚本/工具文件的操作，已拒绝落盘、不会重试；标「已取消（被更新的夸奖开关取代）」「已取消（被更新设置取代）」或「已取消（已有更新排队，旧载荷不再重试）」的是已被更新设置/更新排队载荷取代的旧操作（superseded），不会落盘、不会重试，由取代它的新操作落盘，标题计数也不含已取消项。
           {queue.expectedFlush ? `预计方式：${queue.expectedFlush}。` : ""}
           {preview.data?.capped
             ? "列表已截断：仅显示最新 500 项，更早的待落盘操作未列出（落盘时仍会全部处理）。"
@@ -3176,17 +3182,27 @@ function InventoryScopeManager() {
     draftAdded ??
     (scope?.added.map((e) => (e.kind === "dir" ? `${e.path}/` : e.path)) ?? []);
   const removed = draftRemoved ?? scope?.removedDefaults ?? [];
+  // Uncommitted input is draft too: typed-but-not-added entry
+  // and an in-progress inline edit must count as dirty, or
+  // leaving/abandoning silently discards them.
   const dirty =
-    draftAdded !== null || draftRemoved !== null;
+    draftAdded !== null ||
+    draftRemoved !== null ||
+    newEntry.trim() !== "" ||
+    (editIndex >= 0 && editValue !== (added[editIndex] ?? ""));
+  const draftRef = useRef<{ added: string[] | null; removed: string[] | null }>({
+    added: null,
+    removed: null,
+  });
+  draftRef.current = { added: draftAdded, removed: draftRemoved };
 
   const save = useMutation({
-    mutationFn: (confirmRemoveDefaults: boolean) =>
-      api.setInventoryScope({
-        added,
-        removedDefaults: removed,
-        confirmRemoveDefaults,
-      }),
-    onSuccess: (r) => {
+    mutationFn: (vars: {
+      confirmRemoveDefaults: boolean;
+      added: string[];
+      removedDefaults: string[];
+    }) => api.setInventoryScope(vars),
+    onSuccess: (r, vars) => {
       setConfirmSave("");
       if (r.needsConfirm) {
         // Server-side confirmation gate (deleting default scope):
@@ -3197,8 +3213,15 @@ function InventoryScopeManager() {
       queryClient.setQueryData(["inventory-scope"], r);
       patchWriteQueue(queryClient, r.writeQueue);
       if (r.ok) {
-        setDraftAdded(null);
-        setDraftRemoved(null);
+        // Clear only drafts still equal to what was submitted:
+        // edits made while the save was in flight are newer
+        // unsaved work and must survive the success callback.
+        const same = (a: string[] | null, b: string[]) =>
+          a !== null && a.length === b.length && a.every((x, i) => x === b[i]);
+        if (same(draftRef.current.added, vars.added)) setDraftAdded(null);
+        if (same(draftRef.current.removed, vars.removedDefaults)) {
+          setDraftRemoved(null);
+        }
         setError("");
         setNotice(
           r.pendingStatus === "pending" || r.pendingStatus === "flushing"
@@ -3226,7 +3249,11 @@ function InventoryScopeManager() {
         `将删除默认范围 ${removed.length} 条：${removed.join("、")}。下次采集起这些文件不再盘点/显示（不删文件、不影响审计路由与记忆正文）；自定义条目 ${added.length} 条一并保存。确认保存？`,
       );
     } else {
-      save.mutate(false);
+      save.mutate({
+        confirmRemoveDefaults: false,
+        added: [...added],
+        removedDefaults: [...removed],
+      });
     }
   };
 
@@ -3513,7 +3540,9 @@ function InventoryScopeManager() {
             onClick={() => {
               setDraftAdded(null);
               setDraftRemoved(null);
+              setNewEntry("");
               setEditIndex(-1);
+              setEditValue("");
               setError("");
             }}
           >
@@ -3538,7 +3567,13 @@ function InventoryScopeManager() {
           confirmLabel="确认保存（下次采集生效）"
           busy={save.isPending}
           onCancel={() => setConfirmSave("")}
-          onConfirm={() => save.mutate(true)}
+          onConfirm={() =>
+            save.mutate({
+              confirmRemoveDefaults: true,
+              added: [...added],
+              removedDefaults: [...removed],
+            })
+          }
         />
       )}
     </div>
@@ -4198,7 +4233,13 @@ function FileDetail({
   // search hit. Edit is entered only by pressing 编辑.
   const [mode, setMode] = useState<"preview" | "edit">("preview");
   const [draft, setDraft] = useState<string | null>(null);
+  const draftRef = useRef<string | null>(null);
+  draftRef.current = draft;
   const [confirmingExit, setConfirmingExit] = useState(false);
+  // Navigation requested while dirty (breadcrumb/home/group/
+  // in-file link): held until the discard confirmation, instead
+  // of unmounting the editor and silently losing the draft.
+  const pendingExitRef = useRef<(() => void) | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [deleteError, setDeleteError] = useState("");
   const [saveError, setSaveError] = useState("");
@@ -4303,6 +4344,7 @@ function FileDetail({
                   modifiedAt: result.backupModifiedAt,
                   sourcePath: path,
                   truncated: false,
+                  contentHash: "",
                 },
                 ...old.backups,
               ]
@@ -4327,9 +4369,17 @@ function FileDetail({
         };
       });
       setConflict(null);
-      setSavedMsg(msg);
       setSaveError("");
       setConfirmingExit(false);
+      pendingExitRef.current = null;
+      if (draftRef.current !== null && draftRef.current !== content) {
+        // Edited again while this save was in flight: the newer
+        // draft is unsaved work — stay in edit mode with it,
+        // only the saved baseline moved underneath.
+        setSavedMsg(`${msg}保存期间又有新的修改，仍未保存。`);
+        return;
+      }
+      setSavedMsg(msg);
       setDraft(null);
       setMode("preview");
       requestAnimationFrame(() => {
@@ -4367,6 +4417,7 @@ function FileDetail({
                   modifiedAt: result.backupModifiedAt,
                   sourcePath: path,
                   truncated: false,
+                  contentHash: "",
                 },
                 ...old.backups,
               ]
@@ -4404,6 +4455,15 @@ function FileDetail({
 
   const content = draft ?? query.data?.content ?? "";
   const dirty = draft !== null && draft !== (query.data?.content ?? "");
+
+  useEffect(() => {
+    if (!dirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [dirty]);
 
   // Hot merge of AI edits: when the cached content changes under this
   // open page (snapshot version poll patched it), preview re-renders in
@@ -4620,14 +4680,36 @@ function FileDetail({
   };
   const exitEdit = () => {
     if (dirty) {
+      pendingExitRef.current = null;
       setConfirmingExit(true);
       return;
     }
     backToPreview();
   };
+  /** Every leave-this-file navigation goes through here: dirty
+   * drafts get the same discard confirmation as 退出编辑. */
+  const guardNavigate = (action: () => void) => {
+    if (dirty) {
+      pendingExitRef.current = action;
+      setConfirmingExit(true);
+      return;
+    }
+    action();
+  };
   const confirmExit = () => {
     setConfirmingExit(false);
+    const pending = pendingExitRef.current;
+    pendingExitRef.current = null;
+    if (pending) {
+      setDraft(null);
+      pending();
+      return;
+    }
     backToPreview();
+  };
+  const cancelExit = () => {
+    pendingExitRef.current = null;
+    setConfirmingExit(false);
   };
 
   // Lazy preview chunk, expanded far enough to include the current
@@ -4645,8 +4727,10 @@ function FileDetail({
       : previewChars;
 
   const crumbs = [
-    { label: "记忆文件", onClick: onHome },
-    ...(file ? [{ label: file.group, onClick: () => onCrumbGroup(file.group) }] : []),
+    { label: "记忆文件", onClick: () => guardNavigate(onHome) },
+    ...(file
+      ? [{ label: file.group, onClick: () => guardNavigate(() => onCrumbGroup(file.group)) }]
+      : []),
     { label: fileName(path) },
   ];
 
@@ -4656,7 +4740,7 @@ function FileDetail({
       <div className="shrink-0 border-b border-[var(--border)] pb-2 pt-2">
         <div className="flex flex-wrap items-center gap-2">
           <div className="min-w-0 flex-1">
-            <DetailBreadcrumb crumbs={crumbs} onBack={onBack} backLabel={backLabel} onHome={onHome} />
+            <DetailBreadcrumb crumbs={crumbs} onBack={() => guardNavigate(onBack)} backLabel={backLabel} onHome={() => guardNavigate(onHome)} />
           </div>
           {/* 面包屑行最右侧：命中高亮开关预览/编辑两态都在（只显隐
               标记、不切状态）；预览显示「编辑」，编辑显示「保存」+
@@ -4896,7 +4980,7 @@ function FileDetail({
               <Markdown
                 text={previewContent.slice(0, effectivePreviewChars)}
                 resolvePath={resolvePath}
-                onOpenPath={onOpenPath}
+                onOpenPath={(p) => guardNavigate(() => onOpenPath(p))}
                 highlight={mdHighlight}
               />
             ) : (
@@ -4966,7 +5050,7 @@ function FileDetail({
       {confirmingExit && (
         <div
           className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 sm:items-center sm:p-4"
-          onClick={() => setConfirmingExit(false)}
+          onClick={cancelExit}
         >
           <div
             role="alertdialog"
@@ -4982,7 +5066,7 @@ function FileDetail({
             <div className="mt-4 flex shrink-0 items-center justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setConfirmingExit(false)}
+                onClick={cancelExit}
                 className={`${BTN_GHOST} flex-1 sm:flex-none`}
               >
                 取消
@@ -5756,8 +5840,15 @@ function HookDetail({
         hooks: old.hooks.map((h) =>
           h.id === hook.id
             ? r.ok
-              ? { ...h, enabled, desiredEnabled: null }
-              : { ...h, desiredEnabled: enabled === h.enabled ? null : enabled }
+              ? // Queued, not yet landed: desiredEnabled stays
+                // set (待生效 chip) until the flush receipt
+                // clears it server-side. Clearing it here
+                // presented a pending toggle as effective.
+                { ...h, enabled, desiredEnabled: enabled }
+              : // Server rolled desired back to its previous
+                // value; keep showing that, never the attempted
+                // value as a phantom 待生效.
+                { ...h, enabled: r.enabled ?? h.enabled }
             : h,
         ),
       }));
@@ -5813,10 +5904,14 @@ function HookDetail({
               type="button"
               disabled={toggle.isPending || hook.enabled === null}
               onClick={() => toggle.mutate(!(hook.desiredEnabled ?? hook.enabled))}
-              aria-label={`${hook.enabled ? "停用" : "启用"}${hook.name}`}
+              aria-label={`${(hook.desiredEnabled ?? hook.enabled) ? "停用" : "启用"}${hook.name}`}
               className={`${BTN_GHOST_SM} flex-1 md:flex-none`}
             >
-              {toggle.isPending ? "处理中…" : hook.enabled ? "停用" : "启用"}
+              {toggle.isPending
+                ? "处理中…"
+                : (hook.desiredEnabled ?? hook.enabled)
+                  ? "停用"
+                  : "启用"}
             </button>
           </div>
         </div>
@@ -6015,6 +6110,7 @@ function useRestoreBackup() {
                   modifiedAt: saved.backupModifiedAt,
                   sourcePath: backup.sourcePath,
                   truncated: false,
+                  contentHash: "",
                 },
                 ...old.backups,
               ]
@@ -6076,26 +6172,63 @@ function BackupsPanel({
   const allSelected = backups.length > 0 && selectedExisting.length === backups.length;
 
   const remove = useMutation({
-    mutationFn: (args: { names: string[]; all: boolean }) => api.deleteBackups(args),
+    // Names chunk at the server schema cap (backups list can
+    // hold 1000, one call accepts 500): sequential chunks,
+    // partial success aggregated honestly. all=true is one call
+    // (server expands the snapshot list itself).
+    mutationFn: async (args: { names: string[]; all: boolean }) => {
+      const chunks = args.all
+        ? [args]
+        : chunkArray(args.names, DELETE_BACKUPS_BATCH_MAX).map((names) => ({
+            names,
+            all: false,
+          }));
+      const deleted: string[] = [];
+      const failed: string[] = [];
+      const notes: string[] = [];
+      const errors: string[] = [];
+      let writeQueue: WriteQueue | null = null;
+      for (const chunk of chunks) {
+        try {
+          const r = await api.deleteBackups(chunk);
+          deleted.push(...r.deleted);
+          failed.push(...r.failed);
+          if (r.note) notes.push(r.note);
+          if (!r.ok && r.error) errors.push(r.error);
+          writeQueue = r.writeQueue;
+        } catch (e) {
+          failed.push(...chunk.names);
+          errors.push(e instanceof Error ? e.message : "删除失败，请重试。");
+        }
+      }
+      return {
+        ok: errors.length === 0,
+        deleted,
+        failed,
+        note: notes.join(""),
+        error: errors.join("；"),
+        writeQueue,
+      };
+    },
     onSuccess: (r) => {
-      if (!r.ok) {
+      if (r.deleted.length === 0 && !r.ok) {
         setError(r.error || "删除失败。");
         return;
       }
-      setError("");
-      setSelected([]);
+      setError(r.ok ? "" : `部分删除失败：${r.error}`);
+      const gone = new Set(r.deleted);
+      setSelected((prev) => prev.filter((n) => !gone.has(n)));
       setConfirm(null);
       setMsg(
         `已删除 ${r.deleted.length} 个备份${r.failed.length > 0 ? `，${r.failed.length} 个未找到（可能已被删）` : ""}。${r.note}`,
       );
-      const gone = new Set(r.deleted);
       patchOverview(queryClient, (old) => {
         const backups = old.backups.filter((b) => !gone.has(b.name));
         return {
           ...old,
           backups,
           backupTotalBytes: backups.reduce((sum, b) => sum + b.sizeBytes, 0),
-          writeQueue: r.writeQueue,
+          ...(r.writeQueue ? { writeQueue: r.writeQueue } : {}),
         };
       });
     },
@@ -6574,7 +6707,11 @@ function RestrictPanel({
         error: "",
         notice: `扫描完成：${r.scannedFiles} 个文件命中 ${r.totalHits} 条，已排除白名单 ${r.excludedWhitelist} 条（快照 ${r.snapshotAt}；索引缓存命中 ${r.cachedFiles} 个未变文件、重扫 ${r.rescannedFiles} 个）。${r.prunedWhitelist > 0 ? (r.pruneSyncOk ? `已清理失效白名单 ${r.prunedWhitelist} 条，白名单同步已入写队列。` : `已清理失效白名单 ${r.prunedWhitelist} 条，但白名单同步入队失败（${r.pruneSyncError || "稍后打开白名单页会重试同步"}）。`) : !r.pruneSyncOk ? `白名单同步入队失败（${r.pruneSyncError || "稍后打开白名单页会重试同步"}）。` : ""}`,
       }));
-      patchWhitelistCount(queryClient, r.whitelistCount, r.writeQueue);
+      patchWhitelistCount(
+        queryClient,
+        r.whitelistCount,
+        r.writeQueue ?? undefined,
+      );
       restoreScrollTop(keepScroll);
     },
     onError: (e) =>
@@ -6588,19 +6725,58 @@ function RestrictPanel({
   const addWhitelist = useMutation({
     // One whitelist entry per hash+file excludes every duplicate
     // occurrence; send each hash once (server dedupes too).
-    mutationFn: (items: ScanHit[]) =>
-      api.addToWhitelist({
-        items: [...new Map(items.map((h) => [h.hash, h])).values()].map((h) => ({
-          hash: h.hash, path: h.path, line: h.line, text: h.text,
-        })),
-      }),
-    onSuccess: (r, items) => {
-      if (!r.ok) {
+    // Chunked at the server cap (scan can select 3000, one call
+    // accepts 1000); only succeeded chunks leave the list.
+    mutationFn: async (items: ScanHit[]) => {
+      const unique = [...new Map(items.map((h) => [h.hash, h])).values()];
+      let added = 0;
+      let syncOk = true;
+      const syncErrors: string[] = [];
+      const errors: string[] = [];
+      const succeededHashes: string[] = [];
+      let whitelistCount = data.whitelistCount;
+      let writeQueue: WriteQueue = data.writeQueue;
+      for (const chunk of chunkArray(unique, WHITELIST_ADD_BATCH_MAX)) {
+        try {
+          const r = await api.addToWhitelist({
+            items: chunk.map((h) => ({
+              hash: h.hash, path: h.path, line: h.line, text: h.text,
+            })),
+          });
+          whitelistCount = r.whitelistCount;
+          writeQueue = r.writeQueue;
+          if (r.ok) {
+            added += r.added;
+            succeededHashes.push(...chunk.map((h) => h.hash));
+            if (!r.syncOk) {
+              syncOk = false;
+              if (r.syncError) syncErrors.push(r.syncError);
+            }
+          } else if (r.error) {
+            errors.push(r.error);
+          }
+        } catch (e) {
+          errors.push(e instanceof Error ? e.message : "加入白名单失败，请重试。");
+        }
+      }
+      return {
+        ok: errors.length === 0,
+        added,
+        syncOk,
+        syncError: syncErrors.join("；"),
+        error: errors.join("；"),
+        whitelistCount,
+        writeQueue,
+        succeededHashes,
+      };
+    },
+    onSuccess: (r) => {
+      if (r.succeededHashes.length === 0 && !r.ok) {
         setScanState((prev) => ({ ...prev, error: r.error || "加入白名单失败。", notice: "" }));
         return;
       }
       const keepScroll = getScrollTop();
-      const gone = new Set(items.map((h) => h.hash));
+      const gone = new Set(r.succeededHashes);
       setScanState((prev) => {
         // Duplicate occurrences share one hash: all of them leave the
         // list, so counts move by occurrences, not by added entries.
@@ -6618,7 +6794,7 @@ function RestrictPanel({
             }
           : prev.result,
         selected: prev.selected.filter((h) => !gone.has(h)),
-        error: "",
+        error: r.ok ? "" : `部分加入失败：${r.error}`,
         notice: r.syncOk
           ? `已把 ${r.added} 条加入白名单，扫描立即自动排除；白名单同步旁聊钩子已入写队列（待落盘 ${r.writeQueue.total} 项），离开空间时统一落盘。`
           : `已把 ${r.added} 条加入白名单（空间内已生效），但同步旁聊钩子入队失败：${r.syncError || "稍后打开白名单页会重试同步"}。`,
@@ -6636,13 +6812,60 @@ function RestrictPanel({
   });
 
   const deleteLines = useMutation({
-    mutationFn: (items: ScanHit[]) =>
-      api.deleteRestrictionLines({
-        items: items.map((h) => ({ hash: h.hash, path: h.path, line: h.line, text: h.text })),
-      }),
+    // Chunked at the server cap (scan can select 3000, one call
+    // accepts 500); failed chunks keep their selection.
+    mutationFn: async (items: ScanHit[]) => {
+      let deleted = 0;
+      let notFound = 0;
+      const files: Array<{
+        path: string;
+        deleted: number;
+        notFound: number;
+        backupPath: string;
+        error: string;
+      }> = [];
+      const notes: string[] = [];
+      const errors: string[] = [];
+      const failedHashes: string[] = [];
+      let writeQueue: WriteQueue | null = null;
+      for (const chunk of chunkArray(items, DELETE_LINES_BATCH_MAX)) {
+        try {
+          const r = await api.deleteRestrictionLines({
+            items: chunk.map((h) => ({
+              hash: h.hash, path: h.path, line: h.line, text: h.text,
+            })),
+          });
+          deleted += r.deleted;
+          notFound += r.notFound;
+          files.push(...r.files);
+          if (r.note) notes.push(r.note);
+          writeQueue = r.writeQueue;
+          if (!r.ok) {
+            if (r.error) errors.push(r.error);
+            // Ambiguous which rows of a failed chunk landed;
+            // keep them selected — the rescan prunes selection
+            // to hits that still exist.
+            failedHashes.push(...chunk.map((h) => h.hash));
+          }
+        } catch (e) {
+          errors.push(e instanceof Error ? e.message : "删除失败，请重试。");
+          failedHashes.push(...chunk.map((h) => h.hash));
+        }
+      }
+      return {
+        ok: errors.length === 0,
+        deleted,
+        notFound,
+        files,
+        note: notes.join(""),
+        error: errors.join("；"),
+        writeQueue,
+        failedHashes,
+      };
+    },
     onSuccess: (r, items) => {
       setConfirmDelete(false);
-      if (!r.ok && r.deleted === 0) {
+      if (!r.ok && r.deleted === 0 && r.notFound === 0) {
         // 没删成：列表原样保留，如实报错。
         setScanState((prev) => ({ ...prev, error: r.error || "删除失败，未删除任何条目。", notice: "" }));
         return;
@@ -6650,13 +6873,16 @@ function RestrictPanel({
       // 批量合并一次操作、一条汇总提示；空间已删行、真实删行入写
       // 队列离开时统一落盘（备份+删行+回读验证+审计），立即重扫确认。
       const fileErrors = r.files.filter((f) => f.error);
-      patchWriteQueue(queryClient, r.writeQueue);
+      if (r.writeQueue) patchWriteQueue(queryClient, r.writeQueue);
       setScanState((prev) => ({
         ...prev,
-        selected: [],
-        error: fileErrors.length
-          ? fileErrors.map((f) => `${f.path}：${f.error}`).join("；")
-          : "",
+        selected: r.failedHashes,
+        error: [
+          r.ok ? "" : `部分删除失败：${r.error}`,
+          ...fileErrors.map((f) => `${f.path}：${f.error}`),
+        ]
+          .filter(Boolean)
+          .join("；"),
         notice: `已删除 ${r.deleted} 条（涉及 ${r.files.filter((f) => f.deleted > 0).length} 个文件${r.notFound > 0 ? `；${r.notFound} 条原文已不存在、未硬删` : ""}）。${r.note}正在重新扫描…（共勾选 ${items.length} 条）`,
       }));
       // Hot update: rescan updates the list in

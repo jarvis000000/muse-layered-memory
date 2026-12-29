@@ -43,6 +43,7 @@ import math
 import stat
 import os
 import re
+import secrets
 import sys
 import time
 
@@ -78,6 +79,50 @@ def guess_source_name(name):
     return ""
 
 
+MAX_JSON_DEPTH = 100
+_JSON_STRING_RE = re.compile(r'"(?:\\.|[^"\\])*"', re.S)
+
+
+def loads_json_safe(raw):
+    text = raw.decode("utf8") if isinstance(raw, (bytes, bytearray)) \
+        else raw
+    stripped = _JSON_STRING_RE.sub('""', text)
+    depth = 0
+    for match in re.finditer(r"[\[\]{}]", stripped):
+        if match.group() in "[{":
+            depth += 1
+            if depth > MAX_JSON_DEPTH:
+                raise ValueError("JSON nesting too deep")
+        else:
+            depth -= 1
+    try:
+        return json.loads(text)
+    except RecursionError:
+        raise ValueError("JSON nesting too deep") from None
+
+
+def _open_dir_fd(home, rel_dir):
+    """Pinned fd for home/rel_dir, O_NOFOLLOW per component: a
+    symlinked workspace/memory-tools/backups (or subdir) can
+    never redirect retention deletion outside the lexical
+    backup tree. Home itself may be a symlink."""
+    fd = os.open(home, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        for part in rel_dir.split("/") if rel_dir else []:
+            if part in ("", ".", ".."):
+                raise OSError(f"unsafe component {part!r}")
+            nxt = os.open(part, os.O_RDONLY
+                          | getattr(os, "O_DIRECTORY", 0)
+                          | getattr(os, "O_NOFOLLOW", 0)
+                          | getattr(os, "O_NONBLOCK", 0), dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
@@ -93,14 +138,34 @@ def main():
     ap.add_argument("--home", default="")
     args = ap.parse_args()
     home = os.path.expanduser(args.home) if args.home else HOME
-    backup_root = os.path.realpath(
-        os.path.join(home, "workspace/memory-tools/backups"))
-    if not args.dir:
-        args.dir = backup_root
-    else:
-        resolved = os.path.realpath(os.path.expanduser(args.dir))
-        if resolved != backup_root and not resolved.startswith(
-                backup_root + os.sep):
+    backup_root = os.path.join(
+        home, "workspace/memory-tools/backups")
+    # --dir must be lexically the backup root or a subdir of it;
+    # realpath resolution would happily follow a symlinked
+    # backups dir (or subdir) and delete in the target tree.
+    sub_rel = ""
+    if args.dir:
+        # "~/..." expands against --home (the deployment home
+        # this run targets), not the process $HOME: with --home
+        # pointing elsewhere, expanduser resolved the backup
+        # dir under the wrong home and refused/mis-targeted.
+        _given = args.dir
+        if _given == "~":
+            _given = home
+        elif _given.startswith("~/"):
+            _given = os.path.join(home, _given[2:])
+        given = os.path.normpath(_given)
+        root_norm = os.path.normpath(backup_root)
+        if given == root_norm:
+            sub_rel = ""
+        elif given.startswith(root_norm + os.sep):
+            sub_rel = given[len(root_norm) + 1:].replace(os.sep, "/")
+            if any(part in ("", ".", "..")
+                   for part in sub_rel.split("/")):
+                sub_rel = None
+        else:
+            sub_rel = None
+        if sub_rel is None:
             print(json.dumps(
                 {"kept": 0, "deleted": 0, "deletedNames": [],
                  "dryRun": True, "enabled": False,
@@ -109,20 +174,39 @@ def main():
                           f"拒绝在 {args.dir} 上运行保留清理"},
                 ensure_ascii=False))
             return 2
-        args.dir = resolved
+    dir_rel = "workspace/memory-tools/backups" + (
+        "/" + sub_rel if sub_rel else "")
     # Opt-in resolution: CLI --enable > env > config file > disabled.
     config = {}
-    config_path = os.path.join(
-        home, "workspace/memory-tools/retention-config.json")
     try:
-        # Bounded, symlink-refusing config read: a planted
-        # symlink/oversize config must not steer deletion.
-        _lst = os.lstat(config_path)
-        if stat.S_ISREG(_lst.st_mode) and _lst.st_size <= 65536:
-            with open(config_path, encoding="utf8") as f:
-                loaded = json.load(f)
-            if isinstance(loaded, dict):
-                config = loaded
+        # Fd-pinned bounded config read: symlink/hardlink/
+        # oversize/deep-JSON config must not steer deletion.
+        _dir_fd = _open_dir_fd(home, "workspace/memory-tools")
+        try:
+            _cfd = os.open("retention-config.json", os.O_RDONLY
+                           | getattr(os, "O_NOFOLLOW", 0)
+                           | getattr(os, "O_NONBLOCK", 0),
+                           dir_fd=_dir_fd)
+        finally:
+            os.close(_dir_fd)
+        try:
+            _lst = os.fstat(_cfd)
+            if stat.S_ISREG(_lst.st_mode) and _lst.st_nlink == 1 \
+                    and _lst.st_size <= 65536:
+                _chunks, _total = [], 0
+                while _total <= 65536:
+                    _chunk = os.read(_cfd, 65537 - _total)
+                    if not _chunk:
+                        break
+                    _chunks.append(_chunk)
+                    _total += len(_chunk)
+                _raw = b"".join(_chunks)
+                if len(_raw) <= 65536:
+                    loaded = loads_json_safe(_raw)
+                    if isinstance(loaded, dict):
+                        config = loaded
+        finally:
+            os.close(_cfd)
     except (OSError, ValueError):
         config = {}
     enabled = bool(args.enable
@@ -171,72 +255,118 @@ def main():
     effective_dry_run = args.dry_run or not enabled
 
     try:
-        names = os.listdir(args.dir)
-    except OSError:
+        dir_fd = _open_dir_fd(home, dir_rel)
+    except FileNotFoundError:
         print(json.dumps({"kept": 0, "deleted": 0, "deletedNames": [],
                           "dryRun": effective_dry_run, "enabled": enabled}))
         return 0
+    except OSError as e:
+        # Symlinked component etc.: refuse, delete nothing.
+        print(json.dumps(
+            {"kept": 0, "deleted": 0, "deletedNames": [],
+             "dryRun": True, "enabled": False,
+             "error": f"备份目录不合法（符号链接组件/非目录），"
+                      f"拒绝运行保留清理：{e}"},
+            ensure_ascii=False))
+        return 2
+    try:
+        names = []
+        with os.scandir(dir_fd) as it:
+            for entry in it:
+                names.append(entry.name)
+                if len(names) > 50000:
+                    # Newest-per-source protection cannot be
+                    # proven over a partial scan: refuse.
+                    print(json.dumps(
+                        {"kept": 0, "deleted": 0,
+                         "deletedNames": [], "dryRun": True,
+                         "enabled": False,
+                         "error": "备份目录条目超过 50000，"
+                                  "无法证明每源最新一份受保护，"
+                                  "拒绝运行保留清理"},
+                        ensure_ascii=False))
+                    return 2
+        groups = {}
+        for name in names:
+            if not is_backup_name(name):
+                continue
+            try:
+                st = os.stat(name, dir_fd=dir_fd,
+                             follow_symlinks=False)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+                continue  # symlink/FIFO/dir/hardlink: never delete
+            source = guess_source_name(name)
+            if not source:
+                stem = re.sub(
+                    r"(\.\d{8}.*|-\d{4}-\d{2}-\d{2}.*|\.bak)$",
+                    "", name) or name
+                source = f"__unrecognized__/{stem}"
+            groups.setdefault(source, []).append(
+                (st.st_mtime, name, st.st_ino))
+        now = time.time()
+        max_age = args.max_age_days * 86400
+        kept = 0
+        deleted = []
+        for entries in groups.values():
+            entries.sort(key=lambda e: (e[0], e[1]), reverse=True)
+            for rank, (mtime, name, inode) in enumerate(entries):
+                beyond_keep = rank >= args.keep
+                too_old = (now - mtime) > max_age
+                if rank > 0 and (beyond_keep or too_old):
+                    if not effective_dry_run:
+                        # Quarantine-rename in the pinned dir,
+                        # verify inode+mtime, then unlink: a
+                        # swapped-in file is restored, never
+                        # deleted (check-then-unlink TOCTOU).
+                        qname = (f".{name}.del-{os.getpid()}-"
+                                 f"{secrets.token_hex(6)}")
+                        try:
+                            os.rename(name, qname,
+                                      src_dir_fd=dir_fd,
+                                      dst_dir_fd=dir_fd)
+                        except OSError:
+                            kept += 1
+                            continue
+                        try:
+                            lst = os.stat(
+                                qname, dir_fd=dir_fd,
+                                follow_symlinks=False)
+                        except OSError:
+                            lst = None
+                        if lst is None or lst.st_ino != inode \
+                                or lst.st_mtime != mtime \
+                                or not stat.S_ISREG(lst.st_mode) \
+                                or lst.st_nlink > 1:
+                            try:
+                                os.link(qname, name,
+                                        src_dir_fd=dir_fd,
+                                        dst_dir_fd=dir_fd)
+                                os.unlink(qname, dir_fd=dir_fd)
+                            except OSError:
+                                pass
+                            kept += 1
+                            continue
+                        try:
+                            os.unlink(qname, dir_fd=dir_fd)
+                            os.fsync(dir_fd)
+                        except OSError as e:
+                            print(f"删除备份失败 {name}: {e}",
+                                  file=sys.stderr)
+                            return 1
+                    deleted.append(name)
+                else:
+                    kept += 1
+    finally:
+        os.close(dir_fd)
 
-    groups = {}
-    for name in names[:50000]:
-        if not is_backup_name(name):
-            continue
-        abs_path = os.path.join(args.dir, name)
-        try:
-            st = os.lstat(abs_path)
-        except OSError:
-            continue
-        if not stat.S_ISREG(st.st_mode):
-            continue  # symlink/FIFO/dir: never follow or delete
-        # Unrecognized names group by stem (name minus timestamp/
-        # extension tail): grouping each under itself made every
-        # unknown backup its own newest copy, so ancient unknown
-        # backups accumulated forever despite opt-in retention.
-        source = guess_source_name(name)
-        if not source:
-            stem = re.sub(
-                r"(\.\d{8}.*|-\d{4}-\d{2}-\d{2}.*|\.bak)$",
-                "", name) or name
-            source = f"__unrecognized__/{stem}"
-        groups.setdefault(source, []).append(
-            (st.st_mtime, name, st.st_ino))
-
-    now = time.time()
-    max_age = args.max_age_days * 86400
-    kept = 0
-    deleted = []
-    for entries in groups.values():
-        entries.sort(key=lambda e: (e[0], e[1]), reverse=True)  # newest first
-        for rank, (mtime, name, inode) in enumerate(entries):
-            beyond_keep = rank >= args.keep
-            too_old = (now - mtime) > max_age
-            if rank > 0 and (beyond_keep or too_old):
-                if not effective_dry_run:
-                    # Re-verify identity immediately before
-                    # unlink: a file replaced since the scan is
-                    # not the backup retention decided on.
-                    target = os.path.join(args.dir, name)
-                    try:
-                        lst = os.lstat(target)
-                    except OSError:
-                        kept += 1
-                        continue
-                    if lst.st_ino != inode \
-                            or lst.st_mtime != mtime \
-                            or not stat.S_ISREG(lst.st_mode):
-                        kept += 1
-                        continue
-                    try:
-                        os.unlink(target)
-                    except OSError as e:
-                        print(f"删除备份失败 {name}: {e}", file=sys.stderr)
-                        return 1
-                deleted.append(name)
-            else:
-                kept += 1
-
+    # deletedNames is capped (count stays exact): a 50000-entry
+    # sweep must not emit an unbounded JSON line into hook logs.
+    _names = sorted(deleted)
     print(json.dumps({"kept": kept, "deleted": len(deleted),
-                      "deletedNames": sorted(deleted),
+                      "deletedNames": _names[:500],
+                      "deletedNamesTruncated": len(_names) > 500,
                       "dryRun": effective_dry_run, "enabled": enabled},
                      ensure_ascii=False))
     return 0

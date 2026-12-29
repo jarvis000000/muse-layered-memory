@@ -16,16 +16,57 @@ done
 # Internal budgets well under the registered script_timeout_secs
 # (600): flock wait 60 + collect 300 + retention 60 + rotation,
 # so a hung step ends as a reported failure, never a silent
-# platform kill. timeout(1) is optional; without it steps run
-# unbounded exactly as before.
+# platform kill. Without timeout(1) run_limited falls back to a
+# python3 process-group limiter — never unbounded.
 run_limited() {
   local secs="$1"; shift
   if command -v timeout >/dev/null 2>&1; then
-    timeout -k 5 "$secs" "$@"
-  else
-    "$@"
+    timeout -k 2 "$secs" "$@"
+    return $?
   fi
+  # No timeout(1): never run unbounded (a hung step would be
+  # platform-killed silently at script_timeout_secs). python3 is
+  # a checked hook dependency; the wrapper inherits stdin/stdout
+  # so heredoc-fed inline scripts keep working, and kills the
+  # whole process group on expiry (124, like timeout(1)).
+  python3 -c '
+import os, signal, subprocess, sys
+secs = float(sys.argv[1]); cmd = sys.argv[2:]
+p = subprocess.Popen(cmd, start_new_session=True)
+try:
+    sys.exit(p.wait(timeout=secs))
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(p.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        p.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        p.wait()
+    sys.exit(124)
+' "$secs" "$@"
 }
+
+# Safe state-file write: tmp in same dir + rename. A symlinked
+# state file is replaced itself, never followed/truncated; a
+# symlinked state dir is refused.
+write_state_file() {
+  local file="$1" content="$2" dir tmp
+  dir="$(dirname "$file")"
+  [ -L "$dir" ] && return 1
+  tmp="$(mktemp "$dir/.state-XXXXXX")" || return 1
+  if ! printf '%s' "$content" > "$tmp"; then
+    rm -f "$tmp"; return 1
+  fi
+  chmod 600 "$tmp" 2>/dev/null || true
+  mv "$tmp" "$file"
+}
+
 # Space slug: fresh installs are memory-manager (repo space.json);
 # an existing deployment may carry a different slug (e.g.
 # ji-yi-guan-li) — never rename/recreate it to match. Resolution:
@@ -79,10 +120,40 @@ SPACE_SLUG="$(resolve_space_slug)"
 # Dry-run validates everything, writes no state/snapshot/logs
 # (rotation is reported as logsWouldRotate, logsRotated stays 0).
 
+
+# wake()/silent() EXIT the script on success (platform runtime:
+# _hatch_hook_emit prints the result and exits 0) — code after a
+# successful wake never runs. Recording wake-suppression state
+# "after wake returns" therefore never happened and every poll
+# re-woke (update check hourly for the same SHA). Instead the
+# record step is armed before wake and run from an EXIT trap:
+# it fires exactly when wake emitted and exited, and is disarmed
+# if wake returns failure, so a failed wake still retries.
+WAKE_RECORD_FN=""
+WAKE_RECORD_ARGS=()
+_hook_exit_trap() {
+  if [ -n "$WAKE_RECORD_FN" ]; then
+    "$WAKE_RECORD_FN" "${WAKE_RECORD_ARGS[@]}" || true
+  fi
+}
+trap _hook_exit_trap EXIT
+
+TMP_SNAP=""
+TMP_ERR=""
+_hook_exit_trap() {
+  [ -n "$TMP_SNAP" ] && rm -f "$TMP_SNAP"
+  [ -n "$TMP_ERR" ] && rm -f "$TMP_ERR"
+  if [ -n "$WAKE_RECORD_FN" ]; then
+    "$WAKE_RECORD_FN" "${WAKE_RECORD_ARGS[@]}" || true
+  fi
+}
+record_snapshot_wake() {
+  write_state_file "$LAST_WAKE_FILE" "$TODAY" || true
+}
 TODAY="$(TZ=Asia/Shanghai date +%F)"
 NOW_HM="$(TZ=Asia/Shanghai date +%H%M)"
 STATE_DIR="${HATCH_HOOK_STATE_DIR:-$HOME/hooks/state/memory-snapshot-daily}"
-mkdir -p -m 700 "$STATE_DIR"
+[ "${HATCH_HOOK_DRY_RUN:-0}" = "1" ] || mkdir -p -m 700 "$STATE_DIR"
 LAST_RUN_FILE="$STATE_DIR/last-maintenance-date"
 LAST_WAKE_FILE="$STATE_DIR/last-wake-date"
 DRY="${HATCH_HOOK_DRY_RUN:-0}"
@@ -109,8 +180,8 @@ SNAPSHOT="$HOME/workspace/memory-tools/memory-snapshot.json"
 mkdir -p -m 700 "$HOME/workspace/memory-tools"
 
 # Report collected step errors: log always, wake at most once per
-# day, record last-wake only AFTER a successful wake (a failed wake
-# must not swallow the reminder — next hourly retry wakes again).
+# day; last-wake record is armed before wake (EXIT trap, wake
+# exits on success) and disarmed on wake failure for retry.
 # Returns normally; the caller decides the final silent/wake event.
 report_failure() {
   local msg="$1" payload="$2"
@@ -124,12 +195,9 @@ report_failure() {
     silent "daily snapshot failed (already woken today, retrying hourly)" "$payload"
     return 0
   fi
-  if wake "snapshot collect failed" "$payload"; then
-    printf '%s' "$TODAY" > "$LAST_WAKE_FILE" \
-      || log "daily snapshot last-wake write failed" "$payload" || true
-  else
-    log "daily snapshot wake failed (will retry next poll)" "$payload" || true
-  fi
+  WAKE_RECORD_FN=record_snapshot_wake
+  WAKE_RECORD_ARGS=()
+  wake "snapshot collect failed" "$payload" || { WAKE_RECORD_FN=""; log "daily snapshot wake failed (will retry next poll)" "$payload" || true; }
   return 0
 }
 
@@ -143,18 +211,28 @@ COLLECT_ERROR=""
 FILES_COUNT=0
 LOCK_HELD=0
 if [ "$DRY" != "1" ]; then
-  exec 9>"$HOME/workspace/memory-tools/.collect.lock"
-  if flock -w 60 9; then
-    LOCK_HELD=1
+  # Append-open, never truncate: a planted .collect.lock symlink
+  # must not truncate its target. Symlink lock/dir refused.
+  if [ -L "$HOME/workspace/memory-tools" ] || [ -L "$HOME/workspace/memory-tools/.collect.lock" ]; then
+    COLLECT_ERROR="collect lock or memory-tools dir is a symlink, snapshot not collected this poll"
   else
-    COLLECT_ERROR="collect lock held >60s, snapshot not collected this poll"
-    exec 9>&-
+    exec 9>>"$HOME/workspace/memory-tools/.collect.lock"
+    if [ -L "$HOME/workspace/memory-tools/.collect.lock" ]; then
+      COLLECT_ERROR="collect lock swapped to symlink, snapshot not collected this poll"
+      exec 9>&-
+    elif flock -w 60 9; then
+      LOCK_HELD=1
+    else
+      COLLECT_ERROR="collect lock held >60s, snapshot not collected this poll"
+      exec 9>&-
+    fi
   fi
 fi
 if [ -z "$COLLECT_ERROR" ]; then
   TMP_SNAP="$(mktemp "$HOME/workspace/memory-tools/.memory-snapshot.json.tmp-XXXXXX")"
   TMP_ERR="$(mktemp "$HOME/workspace/memory-tools/.collector-err-XXXXXX")"
-  trap 'rm -f "$TMP_SNAP" "$TMP_ERR"' EXIT
+  # EXIT trap (armed at top) removes the tmp files and records
+  # any armed wake suppression; do not replace it here.
   set +e
   run_limited 300 python3 "$COLLECTOR" > "$TMP_SNAP" 2> "$TMP_ERR"
   COLLECT_STATUS=$?
@@ -172,11 +250,11 @@ if [ -z "$COLLECT_ERROR" ]; then
     elif [ "$DRY" != "1" ]; then
       chmod 600 "$TMP_SNAP"
       mv "$TMP_SNAP" "$SNAPSHOT"
-      chmod 600 "$SNAPSHOT"
     fi
   fi
   rm -f "$TMP_SNAP" "$TMP_ERR"
-  trap - EXIT
+  TMP_SNAP=""
+  TMP_ERR=""
 fi
 [ "$LOCK_HELD" = "1" ] && exec 9>&-
 
@@ -266,7 +344,7 @@ fi
 # maintenance error retries next poll (rotation/retention are
 # idempotent), even if the collect itself succeeded.
 if [ "$DRY" != "1" ] && [ "$MAINTENANCE" = "1" ] && [ -z "$MAINT_ERROR" ]; then
-  printf '%s' "$TODAY" > "$LAST_RUN_FILE"
+  write_state_file "$LAST_RUN_FILE" "$TODAY" || true
 fi
 ERROR_ALL="$COLLECT_ERROR"
 [ -n "$MAINT_ERROR" ] && ERROR_ALL="${ERROR_ALL:+$ERROR_ALL; }$MAINT_ERROR"

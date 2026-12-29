@@ -299,7 +299,7 @@ class SnapshotPermissionTest(unittest.TestCase):
     def test_hook_chmods_and_audit_warns(self):
         hook = (REPO / "space/hooks/memory-snapshot-daily.sh") \
             .read_text(encoding="utf8")
-        self.assertIn('chmod 600 "$SNAPSHOT"', hook)
+        self.assertIn('chmod 600 "$TMP_SNAP"', hook)
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             (home / "memory/topics").mkdir(parents=True)

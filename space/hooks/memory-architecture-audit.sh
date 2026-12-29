@@ -19,10 +19,35 @@ done
 run_limited() {
   local secs="$1"; shift
   if command -v timeout >/dev/null 2>&1; then
-    timeout -k 5 "$secs" "$@"
-  else
-    "$@"
+    timeout -k 2 "$secs" "$@"
+    return $?
   fi
+  # No timeout(1): never run unbounded (a hung step would be
+  # platform-killed silently at script_timeout_secs). python3 is
+  # a checked hook dependency; the wrapper inherits stdin/stdout
+  # so heredoc-fed inline scripts keep working, and kills the
+  # whole process group on expiry (124, like timeout(1)).
+  python3 -c '
+import os, signal, subprocess, sys
+secs = float(sys.argv[1]); cmd = sys.argv[2:]
+p = subprocess.Popen(cmd, start_new_session=True)
+try:
+    sys.exit(p.wait(timeout=secs))
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(p.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        p.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        p.wait()
+    sys.exit(124)
+' "$secs" "$@"
 }
 
 # Memory architecture daily audit. Polls hourly, formally scans once
@@ -44,13 +69,58 @@ run_limited() {
 # failure, reported distinctly from warnings. A legacy audit that
 # still exits 0 with a WARNING downgrade is recorded degraded too.
 
+
+# wake()/silent() EXIT the script on success (platform runtime:
+# _hatch_hook_emit prints the result and exits 0) — code after a
+# successful wake never runs. Recording wake-suppression state
+# "after wake returns" therefore never happened and every poll
+# re-woke (update check hourly for the same SHA). Instead the
+# record step is armed before wake and run from an EXIT trap:
+# it fires exactly when wake emitted and exited, and is disarmed
+# if wake returns failure, so a failed wake still retries.
+WAKE_RECORD_FN=""
+WAKE_RECORD_ARGS=()
+_hook_exit_trap() {
+  if [ -n "$WAKE_RECORD_FN" ]; then
+    "$WAKE_RECORD_FN" "${WAKE_RECORD_ARGS[@]}" || true
+  fi
+}
+trap _hook_exit_trap EXIT
+
+# Safe state-file write: tmp in same dir + rename. A symlinked
+# state file is replaced itself, never followed/truncated; a
+# symlinked state dir is refused. (Direct `> file` followed a
+# planted symlink and truncated its target.)
+write_state_file() {
+  local file="$1" content="$2" dir tmp
+  dir="$(dirname "$file")"
+  [ -L "$dir" ] && return 1
+  tmp="$(mktemp "$dir/.state-XXXXXX")" || return 1
+  if ! printf '%s' "$content" > "$tmp"; then
+    rm -f "$tmp"; return 1
+  fi
+  chmod 600 "$tmp" 2>/dev/null || true
+  mv "$tmp" "$file"
+}
+
+record_audit_failure_wake() {
+  if [ "$DRY" != "1" ]; then
+    write_state_file "$LAST_WAKE_FILE" "$(printf '{"date":"%s","execution_failed":true}' "$TODAY")" || true
+  fi
+}
+record_audit_warnings_wake() {
+  if [ "$DRY" != "1" ]; then
+    write_state_file "$LAST_WAKE_FILE" "$(printf '{"date":"%s","hash":"%s"}' "$TODAY" "$1")" || true
+    write_state_file "$LAST_SCAN_FILE" "$TODAY" || true
+  fi
+}
 TODAY="$(TZ=Asia/Shanghai date +%F)"
 NOW_HM="$(TZ=Asia/Shanghai date +%H%M)"
 STATE_DIR="${HATCH_HOOK_STATE_DIR:-$HOME/hooks/state/memory-architecture-audit}"
-mkdir -p -m 700 "$STATE_DIR"
+DRY="${HATCH_HOOK_DRY_RUN:-0}"
+[ "$DRY" = "1" ] || mkdir -p -m 700 "$STATE_DIR"
 LAST_SCAN_FILE="$STATE_DIR/last-scan-date"
 LAST_WAKE_FILE="$STATE_DIR/last-wake.json"
-DRY="${HATCH_HOOK_DRY_RUN:-0}"
 
 if [ "$DRY" != "1" ]; then
   if [ -f "$LAST_SCAN_FILE" ] && [ "$(cat "$LAST_SCAN_FILE")" = "$TODAY" ]; then
@@ -124,16 +194,11 @@ if [ "$IS_FAILURE" = "1" ]; then
     silent "daily audit execution failed (already woken today, retrying hourly)" "$PAYLOAD"
     exit 0
   fi
-  # Record last-wake only AFTER a successful wake (same pattern as
-  # memory-repo-update-check.sh): a failed wake must not swallow
-  # the reminder — the next hourly retry wakes again.
-  if wake "memory architecture audit execution failed" "$PAYLOAD"; then
-    if [ "$DRY" != "1" ]; then
-      printf '{"date":"%s","execution_failed":true}' "$TODAY" > "$LAST_WAKE_FILE"
-    fi
-  else
-    log "daily audit wake failed (will retry next poll)" "$PAYLOAD" || true
-  fi
+  # Arm last-wake record before wake (EXIT trap records it; a
+  # failed wake disarms and retries next poll).
+  WAKE_RECORD_FN=record_audit_failure_wake
+  WAKE_RECORD_ARGS=()
+  wake "memory architecture audit execution failed" "$PAYLOAD" || { WAKE_RECORD_FN=""; log "daily audit wake failed (will retry next poll)" "$PAYLOAD" || true; }
   exit 0
 fi
 
@@ -144,7 +209,7 @@ if [ "$IS_DEGRADED" = "1" ]; then
   # default and waking daily for it would train the owner to
   # ignore the audit. Today counts as scanned.
   if [ "$DRY" != "1" ]; then
-    printf '%s' "$TODAY" > "$LAST_SCAN_FILE"
+    write_state_file "$LAST_SCAN_FILE" "$TODAY" || true
   fi
   log "daily audit degraded" "{\"date\":\"$TODAY\",\"status\":\"degraded\",\"degraded\":true,\"warnings\":0}"
   silent "memory architecture audit degraded" "{\"date\":\"$TODAY\",\"warnings\":0,\"degraded\":true,\"status\":\"degraded\"}"
@@ -153,7 +218,7 @@ fi
 
 if [ "$STATUS" -eq 0 ]; then
   if [ "$DRY" != "1" ]; then
-    printf '%s' "$TODAY" > "$LAST_SCAN_FILE"
+    write_state_file "$LAST_SCAN_FILE" "$TODAY" || true
   fi
   log "daily audit clean" "{\"date\":\"$TODAY\",\"status\":\"ok\"}"
   silent "memory architecture audit clean" "{\"date\":\"$TODAY\",\"warnings\":0}"
@@ -189,21 +254,14 @@ fi
 
 if [ "$SHOULD_WAKE" = "1" ]; then
   PAYLOAD="$(jq -cn --arg date "$TODAY" --argjson warnings "$WARNINGS_JSON" '{date:$date,warnings:$warnings}')"
-  # Wake first; only a successful wake records last-wake AND marks
-  # today scanned. On wake failure neither is written, so the next
-  # hourly poll rescans and retries the wake instead of swallowing
-  # the reminder until tomorrow (memory-repo-update-check pattern).
-  if wake "memory architecture audit warnings" "$PAYLOAD"; then
-    if [ "$DRY" != "1" ]; then
-      printf '{"date":"%s","hash":"%s"}' "$TODAY" "$HASH" > "$LAST_WAKE_FILE"
-      printf '%s' "$TODAY" > "$LAST_SCAN_FILE"
-    fi
-  else
-    log "daily audit wake failed (will retry next poll)" "$PAYLOAD" || true
-  fi
+  # Arm last-wake + scanned record before wake (EXIT trap); on
+  # wake failure neither is written and the next poll retries.
+  WAKE_RECORD_FN=record_audit_warnings_wake
+  WAKE_RECORD_ARGS=("$HASH")
+  wake "memory architecture audit warnings" "$PAYLOAD" || { WAKE_RECORD_FN=""; log "daily audit wake failed (will retry next poll)" "$PAYLOAD" || true; }
 else
   if [ "$DRY" != "1" ]; then
-    printf '%s' "$TODAY" > "$LAST_SCAN_FILE"
+    write_state_file "$LAST_SCAN_FILE" "$TODAY" || true
   fi
   silent "same warnings as last wake, within 7-day repeat window" "{\"date\":\"$TODAY\",\"warnings\":$COUNT}"
 fi

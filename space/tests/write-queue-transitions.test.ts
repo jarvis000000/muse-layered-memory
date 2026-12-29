@@ -31,6 +31,7 @@ import {
   mergeFlushingFailureSiblingPayload,
   pendingMirrorStateKey,
   pickWriteQueueLastError,
+  queuedSiblingGuardSql,
   samePendingMirrorState,
   supersededByQueuedError,
 } from "../server/src/serverLogic.ts";
@@ -340,6 +341,75 @@ describe("sibling payload repair (chained kinds)", () => {
     ).toBeNull();
   });
 
+  test("save-file: repaired sibling accepts landed AND not-landed disk", () => {
+    // Real sha256 chain: flushing v1 (base H0, result H1),
+    // sibling v2 based on H1. Failure does not prove v1 never
+    // landed, so the repair must carry H1 in altBaseHashes —
+    // base-only rewrite wedged the already-landed case.
+    const h0 = sha256("v0");
+    const h1 = sha256("v1");
+    const flushing = JSON.stringify({
+      path: "~/memory/topics/a.md", content: "v1",
+      baseHash: h0, newHash: h1,
+    });
+    const sibling = JSON.stringify({
+      path: "~/memory/topics/a.md", content: "v2",
+      baseHash: h1, newHash: sha256("v2"),
+    });
+    const merged = mergeFlushingFailureSiblingPayload({
+      kind: "save-file",
+      flushingPayloadJson: flushing,
+      siblingPayloadJson: sibling,
+    });
+    const payload = JSON.parse(merged!.payloadJson) as Record<string, unknown>;
+    expect(payload.baseHash).toBe(h0);
+    expect(payload.altBaseHashes).toEqual([h1]);
+    // Idempotent: repairing the repaired sibling is a no-op.
+    expect(mergeFlushingFailureSiblingPayload({
+      kind: "save-file",
+      flushingPayloadJson: flushing,
+      siblingPayloadJson: merged!.payloadJson,
+    })).toBeNull();
+    // A sibling based on a third state was not chained on this
+    // op: never blindly re-base it.
+    expect(mergeFlushingFailureSiblingPayload({
+      kind: "save-file",
+      flushingPayloadJson: flushing,
+      siblingPayloadJson: JSON.stringify({
+        path: "~/memory/topics/a.md", content: "vx",
+        baseHash: sha256("external"), newHash: sha256("vx"),
+      }),
+    })).toBeNull();
+  });
+
+  test("queuedSiblingGuardSql binds cancellation to the repaired state", () => {
+    const db = new Database(":memory:");
+    db.run(`CREATE TABLE write_queue (
+      id INTEGER PRIMARY KEY, dedupe_key TEXT, status TEXT,
+      payload_hash TEXT)`);
+    const hash = "a".repeat(64);
+    db.run("INSERT INTO write_queue VALUES (1, 'k', 'flushing', '')");
+    const guard = (sibling: { id: number; payloadHash: string } | null) =>
+      (db.query(
+        `SELECT count(*) AS n FROM write_queue WHERE id = 1 AND ${queuedSiblingGuardSql(sibling)}`,
+      ).get() as { n: number }).n;
+    // No sibling seen: guard holds only while none appears.
+    expect(guard(null)).toBe(1);
+    db.run(`INSERT INTO write_queue VALUES (2, 'k', 'pending', '${hash}')`);
+    expect(guard(null)).toBe(0);
+    // Exact repaired sibling: holds; replaced payload: misses.
+    expect(guard({ id: 2, payloadHash: hash })).toBe(1);
+    db.run(`UPDATE write_queue SET payload_hash = '${"b".repeat(64)}' WHERE id = 2`);
+    expect(guard({ id: 2, payloadHash: hash })).toBe(0);
+    // Claimed sibling no longer counts as queued.
+    db.run(`UPDATE write_queue SET status = 'flushing', payload_hash = '${hash}' WHERE id = 2`);
+    expect(guard({ id: 2, payloadHash: hash })).toBe(0);
+    // Malformed guard inputs never match.
+    expect(queuedSiblingGuardSql({ id: 0, payloadHash: hash })).toBe("1 = 0");
+    expect(queuedSiblingGuardSql({ id: 2, payloadHash: "x'; drop" })).toBe("1 = 0");
+    db.close();
+  });
+
   test("other kinds and malformed payloads need no repair", () => {
     for (const kind of ["pending-mirror", "whitelist-sync", "delete-file"]) {
       expect(
@@ -376,8 +446,13 @@ describe("actions.ts wiring (source pins)", () => {
     );
     expect(block).toContain("mergeFlushingFailureSiblingPayload({");
     expect(block).toContain(
-      "payloadHash: await sha256Hex(merged.payloadJson)",
+      "const repairedHash = await sha256Hex(merged.payloadJson)",
     );
+    expect(block).toContain("payloadHash: repairedHash");
+    // Repair/cancel race: ownership re-read + sibling guard in
+    // the cancellation statement itself.
+    expect(block).toContain("queuedSiblingGuardSql(guardSibling)");
+    expect(block).toContain('eq(schema.writeQueue.status, "flushing")');
     expect(block).toContain("flushingFailureCaseSql({");
     expect(block).toContain("sql.raw(caseSql.statusSql)");
     expect(block).toContain("sql.raw(caseSql.errorSql)");

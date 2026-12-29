@@ -42,6 +42,7 @@ version 必须是整数 1（布尔 true 不是 1，严格拒绝）。旧格式�
 inconclusive=true 的 JSON 且 update_available=false。
 """
 import json
+from datetime import datetime
 import os
 import pathlib
 import re
@@ -61,19 +62,83 @@ GITHUB_API_MAIN = (
 # under ~/workspace. Read at import time; an explicit argv path in
 # main() still wins over both. A missing clone is the normal-user
 # default, not an error: check() then runs in archive mode.
-DEFAULT_CLONE = pathlib.Path(
+def _canonical_expand(value):
+    """Canonical repo/stamp path expansion (audit/collector/TS
+    parity): only "~" and "~/" expand, against the process home;
+    "~user/..." is a plain relative path under home, never
+    another user's home (expanduser would expand it), and other
+    relative paths resolve under home, never the CWD."""
+    home = pathlib.Path.home()
+    if value == "~":
+        return home
+    if value.startswith("~/"):
+        return home / value[2:]
+    path = pathlib.Path(value)
+    return path if path.is_absolute() else home / path
+
+
+DEFAULT_CLONE = _canonical_expand(
     os.environ.get("MEMORY_REPO_DIR")
-    or pathlib.Path.home() / "workspace/muse-layered-memory"
-).expanduser()
+    or "workspace/muse-layered-memory")
 # Deploy stamp written next to the deployed tools. Env override exists
 # for tests and non-standard layouts; read at import time like
 # DEFAULT_CLONE, and check(stamp_path=...) wins over both.
-DEFAULT_STAMP = pathlib.Path(
+DEFAULT_STAMP = _canonical_expand(
     os.environ.get("MEMORY_SCHEME_VERSION_FILE")
-    or pathlib.Path.home() / "workspace/memory-tools/scheme-version.json"
-).expanduser()
+    or "workspace/memory-tools/scheme-version.json")
 
 GIT_MISSING = "git executable not found"
+
+MAX_JSON_DEPTH = 100
+_JSON_STRING_RE = re.compile(r'"(?:\\.|[^"\\])*"', re.S)
+
+
+def loads_json_safe(raw):
+    """json.loads with nesting-depth cap (ValueError on excess;
+    deep JSON must not RecursionError-crash the tool)."""
+    text = raw.decode("utf8") if isinstance(raw, (bytes, bytearray)) \
+        else raw
+    stripped = _JSON_STRING_RE.sub('""', text)
+    depth = 0
+    for match in re.finditer(r"[\[\]{}]", stripped):
+        if match.group() in "[{":
+            depth += 1
+            if depth > MAX_JSON_DEPTH:
+                raise ValueError("JSON nesting too deep")
+        else:
+            depth -= 1
+    try:
+        return json.loads(text)
+    except RecursionError:
+        raise ValueError("JSON nesting too deep") from None
+
+
+def _read_fd_bounded(path, max_bytes):
+    """Bytes of a regular single-link file via O_NOFOLLOW fd
+    (check binds to inode read; hardlink/symlink/FIFO refused),
+    size cap enforced before reading. Raises OSError/ValueError."""
+    fd = os.open(path, os.O_RDONLY
+                 | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_NONBLOCK", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            raise ValueError("not a regular single-link file")
+        if st.st_size > max_bytes:
+            raise ValueError("file over size cap")
+        chunks, total = [], 0
+        while total <= max_bytes:
+            chunk = os.read(fd, min(262144, max_bytes + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > max_bytes:
+            raise ValueError("file over size cap")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
 
@@ -124,7 +189,10 @@ def ls_remote_main():
                            cwd="/", timeout=60)
     if rc != 0 or not out:
         return None, err or "ls-remote returned no refs/heads/main"
-    return out.split()[0], ""
+    sha = out.split()[0]
+    if not _SHA_RE.match(sha):
+        return None, "ls-remote returned no valid main SHA"
+    return sha, ""
 
 
 def github_api_main(timeout=30):
@@ -141,7 +209,7 @@ def github_api_main(timeout=30):
             raw = resp.read(1024 * 1024 + 1)
             if len(raw) > 1024 * 1024:
                 return None, "GitHub API response over size cap"
-            data = json.loads(raw.decode("utf-8", "replace"))
+            data = loads_json_safe(raw)
     except Exception as exc:  # noqa: BLE001 - any failure is inconclusive
         return None, f"GitHub API query failed: {exc}"
     sha = ""
@@ -220,36 +288,44 @@ def normalize_stamp(stamp):
     deployed_at = stamp.get("deployedAt")
     if not isinstance(deployed_at, str) or not deployed_at.strip():
         return None, "deploy stamp deployedAt is missing"
-    return {"version": 1, "commit": commit,
-            "deployedAt": deployed_at, "source": source}, ""
+    try:
+        parsed_at = datetime.fromisoformat(
+            deployed_at.replace("Z", "+00:00"))
+        if parsed_at.tzinfo is None:
+            raise ValueError("no timezone")
+    except ValueError:
+        return None, ("deploy stamp deployedAt is not "
+                      "timezone-bearing ISO8601")
+    repo_dir = stamp.get("repoDir")
+    if repo_dir is not None and not (
+            isinstance(repo_dir, str) and repo_dir.strip()
+            and len(repo_dir) <= 500
+            and not any(ord(c) < 32 or ord(c) == 127
+                        for c in repo_dir)):
+        return None, "deploy stamp repoDir is not a usable path"
+    # Archive stamps should carry repoDir (audit flags its
+    # absence as degraded); accepting here keeps update checks
+    # working on legacy archive deployments until rewritten.
+    normalized = {"version": 1, "commit": commit,
+                  "deployedAt": deployed_at, "source": source}
+    if repo_dir:
+        normalized["repoDir"] = repo_dir
+    return normalized, ""
 
 
 def read_stamp(stamp_path):
-    """Normalized deploy stamp dict, or (None, error) when missing
-    or not in a known format. Extra fields are tolerated.
-    Stamp acceptance unified everywhere: regular file only, no
-    symlink, <=64 KiB — symlink/FIFO/directory/oversize is never
-    opened or followed (a FIFO open would block the update
-    check; a symlink could pull in an arbitrary large file)."""
+    """Normalized deploy stamp dict, or (None, error). Fd-pinned
+    regular single-link <=64KiB read (symlink/hardlink/FIFO/
+    oversize/deep-JSON never followed or crashed on)."""
     try:
-        lst = stamp_path.lstat()
+        raw = _read_fd_bounded(stamp_path, 64 * 1024)
     except FileNotFoundError:
         return None, f"deploy stamp missing: {stamp_path}"
-    except OSError as exc:
-        return None, f"deploy stamp unreadable: {exc}"
-    if not stat.S_ISREG(lst.st_mode) or lst.st_size > 64 * 1024:
-        return None, ("deploy stamp is not a regular file "
-                      f"<=64KiB: {stamp_path}")
+    except (OSError, ValueError) as exc:
+        return None, (f"deploy stamp is not a regular single-link "
+                      f"file <=64KiB: {stamp_path} ({exc})")
     try:
-        text = stamp_path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return None, f"deploy stamp missing: {stamp_path}"
-    except OSError as exc:
-        return None, f"deploy stamp unreadable: {exc}"
-    except UnicodeDecodeError:
-        return None, f"deploy stamp is not valid UTF-8: {stamp_path}"
-    try:
-        stamp = json.loads(text)
+        stamp = loads_json_safe(raw)
     except ValueError:
         return None, f"deploy stamp is not valid JSON: {stamp_path}"
     return normalize_stamp(stamp)
@@ -364,8 +440,9 @@ def _git_dir_ok(clone):
     if not stat.S_ISREG(lst.st_mode) or lst.st_size > 4096:
         return False
     try:
-        text = git_path.read_text(encoding="utf8").strip()
-    except (OSError, UnicodeDecodeError):
+        text = _read_fd_bounded(git_path, 4096).decode(
+            "utf8").strip()
+    except (OSError, ValueError, UnicodeDecodeError):
         return False
     if not text.startswith("gitdir:"):
         return False
@@ -415,7 +492,7 @@ def main(argv=None):
     if argv and argv[0] in ("-h", "--help"):
         print(__doc__)
         return 0
-    clone = pathlib.Path(argv[0]).expanduser() if argv else DEFAULT_CLONE
+    clone = _canonical_expand(argv[0]) if argv else DEFAULT_CLONE
     try:
         result = check(clone)
     except Exception as exc:  # noqa: BLE001 - hook must always get JSON

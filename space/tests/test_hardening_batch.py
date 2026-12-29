@@ -250,7 +250,9 @@ class CollectorCapsTest(HomeCase):
         # degraded reason naming MEMORY_REPO_DIR, never ok.
         tools = self.home / "workspace/memory-tools"
         (tools / "memory_audit.py").write_text(
-            "print('\\nOK: fine')\n")
+            "import hashlib, os\n"
+            "print('\\nOK: fine')\n"
+            "print('AUDIT-INTEGRITY: ' + hashlib.sha256(os.environ.get('MEMORY_AUDIT_INTEGRITY_TOKEN','').encode()).hexdigest())\n")
         (tools / "scheme-version.json").write_text(json.dumps(
             {"version": 1, "source": "archive",
              "repoDir": "~/../../etc"}))
@@ -320,7 +322,9 @@ class ApplyFencingTest(HomeCase):
     def test_run_audit_stamp_escape_warns_once_degraded(self):
         tools = self.home / "workspace/memory-tools"
         (tools / "memory_audit.py").write_text(
-            "print('\\nOK: fine')\n")
+            "import hashlib, os\n"
+            "print('\\nOK: fine')\n"
+            "print('AUDIT-INTEGRITY: ' + hashlib.sha256(os.environ.get('MEMORY_AUDIT_INTEGRITY_TOKEN','').encode()).hexdigest())\n")
         (tools / "scheme-version.json").write_text(json.dumps(
             {"version": 1, "source": "archive",
              "repoDir": "/etc"}))
@@ -565,8 +569,8 @@ class AuditBlindSpotsTest(HomeCase):
         joined = "\n".join(warnings)
         self.assertIn("id mismatch", joined)
         self.assertIn("does not reference its own script", joined)
-        self.assertIn("poll_interval_secs invalid", joined)
-        self.assertIn("dangerous key", joined)
+        self.assertIn("poll_interval_secs mismatch", joined)
+        self.assertIn("unknown keys", joined)
 
     def test_referenced_missing_minus2_and_unknown_script(self):
         hook_id = "memory-pending-push-watch"

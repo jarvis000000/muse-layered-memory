@@ -15,6 +15,10 @@ pushed as if it were real data.
 import argparse
 import codecs
 import hashlib
+import heapq
+import secrets
+import select
+import time
 import json
 import os
 import re
@@ -55,12 +59,129 @@ SCOPE_FILE_MAX_BYTES = 1024 * 1024
 # be truncated to a server cap; main() folds it into the snapshot
 # "truncated" flag (collect_backups keeps returning just the list).
 LAST_BACKUPS_TRUNCATED = False
+# Deep-JSON guard: a poisoned state/hook/scope file nesting arrays
+# or objects thousands deep must degrade to a ValueError the
+# callers already handle, never a RecursionError crashing the
+# collect (json's C scanner recurses per level). Depth is
+# pre-scanned string-aware; legitimate scheme JSON nests <10.
+MAX_JSON_DEPTH = 100
+_JSON_STRING_RE = re.compile(r'"(?:\\.|[^"\\])*"', re.S)
+
+
+def loads_json_safe(raw):
+    """json.loads with a nesting-depth cap (ValueError on excess)."""
+    text = raw.decode("utf8") if isinstance(raw, (bytes, bytearray)) \
+        else raw
+    if not isinstance(text, str):
+        raise ValueError("JSON input is not text")
+    stripped = _JSON_STRING_RE.sub('""', text)
+    depth = 0
+    for match in re.finditer(r"[\[\]{}]", stripped):
+        if match.group() in "[{":
+            depth += 1
+            if depth > MAX_JSON_DEPTH:
+                raise ValueError(
+                    f"JSON nesting deeper than {MAX_JSON_DEPTH}")
+        else:
+            depth -= 1
+    try:
+        return json.loads(text)
+    except RecursionError:
+        raise ValueError(
+            f"JSON nesting deeper than {MAX_JSON_DEPTH}") from None
+
+
+def _open_dir_fd(rel_dir=""):
+    """Pinned fd for HOME/rel_dir, walking each component with
+    O_NOFOLLOW so a symlinked directory component (or a swap
+    mid-walk) can never redirect the collect outside the lexical
+    home tree. HOME itself may be a symlink (temp dirs); only
+    components below it are judged."""
+    fd = os.open(HOME, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        for part in rel_dir.split("/") if rel_dir else []:
+            if part in ("", ".", ".."):
+                raise OSError(f"unsafe directory component: {part!r}")
+            nxt = os.open(part, os.O_RDONLY
+                          | getattr(os, "O_DIRECTORY", 0)
+                          | getattr(os, "O_NOFOLLOW", 0)
+                          | getattr(os, "O_NONBLOCK", 0), dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _open_rel_fd(rel, allow_hardlink=False):
+    """(fd, fstat) for HOME/rel as a regular file, or raise OSError.
+
+    Component-wise O_NOFOLLOW walk + fstat on the opened inode:
+    the check binds to the inode actually read, closing the
+    realpath/lstat-then-open TOCTOU window where a swap to a
+    symlink (e.g. at ~/.ssh/id_rsa) would be followed. A file
+    with st_nlink > 1 is refused by default: its other name(s)
+    are unknowable from here and may be a secret path, so a
+    hardlink must never smuggle secret content past the
+    name-based secret filter."""
+    parent, _, name = rel.rpartition("/")
+    dir_fd = _open_dir_fd(parent)
+    try:
+        fd = os.open(name, os.O_RDONLY
+                     | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0), dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"not a regular file: ~/{rel}")
+        if st.st_nlink > 1 and not allow_hardlink:
+            raise OSError(
+                f"hardlinked file refused (other name unknown): ~/{rel}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, st
+
+
+def _read_fd_upto(fd, max_bytes):
+    chunks, total = [], 0
+    while total <= max_bytes:
+        chunk = os.read(fd, min(262144, max_bytes + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
 
 # All hook formal windows and displayed times are Asia/Shanghai
 # (UTC+8, no DST), matching privileged.ts. Stored capturedAt stays
 # UTC ISO8601 with Z (the snapshot storage contract); fmt() below is
 # display formatting only, in Shanghai wall time.
 SHANGHAI = timezone(timedelta(hours=8))
+
+def resolve_space_slug():
+    """Actual space slug: $MEMORY_SPACE_SLUG > canonical
+    memory-manager (when present) > single ts-spaces candidate
+    carrying tools/collect_memory_snapshot.py > canonical. An
+    existing deployment keeps its slug (e.g. ji-yi-guan-li)."""
+    slug = os.environ.get("MEMORY_SPACE_SLUG") or ""
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", slug):
+        return slug
+    base = os.path.join(HOME, "workspace/ts-spaces")
+    if os.path.isdir(os.path.join(base, "memory-manager/tools")):
+        return "memory-manager"
+    try:
+        cands = [n for n in sorted(os.listdir(base))
+                 if re.fullmatch(r"[\w-]+", n) and os.path.isfile(
+                     os.path.join(base, n, "tools",
+                                  "collect_memory_snapshot.py"))]
+    except OSError:
+        cands = []
+    return cands[0] if len(cands) == 1 else "memory-manager"
+
 
 HOOKS = [
     {
@@ -307,6 +428,9 @@ POLICY_EXTRA_PATTERNS = [
     re.compile(p, re.ASCII) for p in (
         r"^workspace/cron\.d/minutely/heartbeat[\w@.:-]*\.md$",
         r"^workspace/cron\.d/minutely/memory-pending-push-check[\w@.:-]*\.md$",
+        r"^workspace/ts-spaces/[\w-]+/tools/"
+        r"(collect_memory_snapshot|backup_retention|"
+        r"apply_write_queue)\.py$",
         r"^workspace/cron\.d/daily/memory-manager-[\w@.:-]*\.md$",
     )
 ]
@@ -511,6 +635,11 @@ def validate_scope_entry(raw, _for_removed=False):
                 or forbidden.startswith(rel + "/"):
             raise ValueError(
                 f"脚本/守卫只读区不可增删盘点范围：~/{rel}")
+    # Any actual slug's ts-spaces tools copy (and ancestors).
+    if re.fullmatch(r"workspace/ts-spaces(/[\w-]+(/tools(/.*)?)?)?",
+                    rel):
+        raise ValueError(
+            f"脚本/守卫只读区不可增删盘点范围：~/{rel}")
     for script in POLICY_SCRIPT_EXTRA:
         if rel == script or script.startswith(rel + "/"):
             raise ValueError(
@@ -734,9 +863,12 @@ def load_inventory_scope():
     is_inventoried then admits only MEMORY.md, never the static
     default the owner may have narrowed; error says why),
     "added": [...], "removed": [...], "error": str}."""
-    path = os.path.join(HOME, SCOPE_REL)
     try:
-        lst = os.lstat(path)
+        # fd-pinned component walk: regular file only, no symlink
+        # component, no hardlink, size-capped before reading. A
+        # symlinked memory-tools dir or a swap to symlink/hardlink
+        # between check and open can never redirect the scope read.
+        fd, lst = _open_rel_fd(SCOPE_REL)
     except FileNotFoundError:
         return {"source": "default", "added": [], "removed": [],
                 "error": ""}
@@ -744,22 +876,11 @@ def load_inventory_scope():
         return {"source": "fallback-invalid", "added": [],
                 "removed": [], "error": str(e)}
     try:
-        # Regular file only, no symlink, size-capped, and the
-        # parent chain must resolve to its lexical home location
-        # (a symlinked memory-tools dir must not redirect the
-        # scope read elsewhere). FIFO/dir/oversize never opened.
-        if not stat.S_ISREG(lst.st_mode) \
-                or lst.st_size > SCOPE_FILE_MAX_BYTES:
+        if lst.st_size > SCOPE_FILE_MAX_BYTES:
             raise ValueError(
-                "inventory-scope.json 不是普通文件或超过大小上限"
-                f"（{SCOPE_FILE_MAX_BYTES} 字节，符号链接/FIFO/目录拒绝）")
-        if os.path.realpath(os.path.dirname(path)) != os.path.join(
-                os.path.realpath(HOME),
-                os.path.dirname(SCOPE_REL)):
-            raise ValueError(
-                "inventory-scope.json 父目录经符号链接指向别处，拒绝")
-        with open(path, encoding="utf8") as f:
-            raw = json.load(f)
+                "inventory-scope.json 超过大小上限"
+                f"（{SCOPE_FILE_MAX_BYTES} 字节）")
+        raw = loads_json_safe(_read_fd_upto(fd, SCOPE_FILE_MAX_BYTES))
         if not isinstance(raw, dict) or raw.get("version") != 1 \
                 or isinstance(raw.get("version"), bool):
             raise ValueError("inventory-scope.json version 须为 1")
@@ -769,6 +890,8 @@ def load_inventory_scope():
     except (OSError, ValueError) as e:
         return {"source": "fallback-invalid", "added": [],
                 "removed": [], "error": str(e)}
+    finally:
+        os.close(fd)
     error = ("dropped secret scope entries (never inventoried): "
              + ", ".join(dropped)) if dropped else ""
     return {"source": "inventory-scope.json", "added": added,
@@ -824,9 +947,11 @@ EXTRA_CATEGORIES = [
      [".MEMORY.md.new"]),
     ("记忆方案与采集工具", "记忆方案文档与快照采集脚本（修改前自动备份）",
      ["workspace/your_files/memory-system-reuse-guide.md",
-      "workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py",
-      "workspace/ts-spaces/memory-manager/tools/backup_retention.py",
-      "workspace/ts-spaces/memory-manager/tools/apply_write_queue.py"]),
+      # Actual slug (e.g. ji-yi-guan-li), not just canonical
+      # memory-manager: glob the ts-spaces copy tools.
+      "workspace/ts-spaces/*/tools/collect_memory_snapshot.py",
+      "workspace/ts-spaces/*/tools/backup_retention.py",
+      "workspace/ts-spaces/*/tools/apply_write_queue.py"]),
 ]
 
 # A file larger than this is listed with truncated content and cannot be
@@ -943,41 +1068,47 @@ def contained_abs(rel):
     return real
 
 
+# Hard ceiling for any single collected file read/hash: beyond
+# this the collector reads only a bounded prefix (plus tail for
+# .jsonl) and hashes prefix+size, so one planted multi-GB file
+# cannot make every hourly collect stream it whole (caps are
+# enforced BEFORE the read, not after).
+FILE_HASH_CAP_BYTES = 8_000_000
+
+
 def read_text(rel, max_bytes=None):
     rel = safe_rel(rel)
     if rel is None:
-        raise OSError(f"unsafe path: {rel!r}")
-    abs_path = contained_abs(rel)
-    if abs_path is None:
-        raise OSError(f"path escapes home: ~/{rel}")
-    lst = os.lstat(abs_path)
-    if not stat.S_ISREG(lst.st_mode):
-        raise OSError(f"not a regular file: ~/{rel}")
-    if max_bytes is not None and lst.st_size > max_bytes:
-        raise OSError(f"file too large ({lst.st_size} > {max_bytes}): "
-                      f"~/{rel}")
-    with open(abs_path, encoding="utf8") as f:
-        return f.read() if max_bytes is None else f.read(max_bytes + 1)
+        raise OSError("unsafe path")
+    cap = FILE_HASH_CAP_BYTES if max_bytes is None else max_bytes
+    fd, lst = _open_rel_fd(rel)
+    try:
+        if lst.st_size > cap:
+            raise OSError(f"file too large ({lst.st_size} > {cap}): "
+                          f"~/{rel}")
+        data = _read_fd_upto(fd, cap)
+        if len(data) > cap:
+            raise OSError(f"file too large (> {cap}): ~/{rel}")
+        return data.decode("utf8")
+    finally:
+        os.close(fd)
 
 
 def read_tail_text(rel, max_bytes=2_000_000):
     """Last max_bytes of a regular file as text (hook logs): a
     poisoned/huge log must not be read whole into memory. The
     first partial line is dropped by the caller via line parsing
-    tolerance (json.loads fails on it and it is skipped)."""
+    tolerance (json parsing fails on it and it is skipped)."""
     rel = safe_rel(rel)
     if rel is None:
-        raise OSError(f"unsafe path: {rel!r}")
-    abs_path = contained_abs(rel)
-    if abs_path is None:
-        raise OSError(f"path escapes home: ~/{rel}")
-    lst = os.lstat(abs_path)
-    if not stat.S_ISREG(lst.st_mode):
-        raise OSError(f"not a regular file: ~/{rel}")
-    with open(abs_path, "rb") as f:
+        raise OSError("unsafe path")
+    fd, lst = _open_rel_fd(rel)
+    try:
         if lst.st_size > max_bytes:
-            f.seek(lst.st_size - max_bytes)
-        data = f.read(max_bytes)
+            os.lseek(fd, lst.st_size - max_bytes, os.SEEK_SET)
+        data = _read_fd_upto(fd, max_bytes)
+    finally:
+        os.close(fd)
     return data.decode("utf8", errors="replace")
 
 
@@ -992,35 +1123,77 @@ def _daily_is_old(rel):
     return (datetime.now(SHANGHAI).date() - d).days > DAILY_FULL_DAYS
 
 
-def file_info(rel, group, scene, readonly=False, with_content=True):
+def file_info(rel, group, scene, readonly=False, with_content=True,
+              content_budget=None):
     rel = safe_rel(rel)
     if rel is None or len("~/"+rel) > MAX_FILE_PATH_CHARS:
         return None
-    abs_path = contained_abs(rel)
-    if abs_path is None:
-        return None
     metadata_only = (not with_content) or _daily_is_old(rel) \
         or is_metadata_only_rel(rel)
+    # Content budget is applied up front: once the snapshot total
+    # is spent, later files are metadata-only instead of being
+    # read into memory and dropped afterwards.
+    if content_budget is not None and content_budget <= 0:
+        metadata_only = True
     try:
-        lst = os.lstat(abs_path)
-        if not stat.S_ISREG(lst.st_mode):
-            return None
-        # Stream the file: contentHash covers the full BYTES (not a
-        # lossy errors="replace" decode, whose collisions would
-        # hide real changes), chars counts decoded chars, and only
-        # the head (or, for .jsonl, tail) up to CONTENT_CAP is kept
-        # — a multi-GB planted file is never read whole.
+        fd, lst = _open_rel_fd(rel, allow_hardlink=True)
+    except OSError:
+        return None
+    try:
+        if lst.st_nlink > 1:
+            # Hardlink: the other name may be a secret path the
+            # name filter never saw. List existence only — no
+            # content, no content hash (hash would be a secret
+            # oracle), read-only and truncated so it cannot be
+            # edited from the space.
+            return {
+                "path": "~/" + rel,
+                "group": str(group)[:200],
+                "scene": str(scene)[:500],
+                "sizeBytes": lst.st_size,
+                "chars": 0,
+                "modifiedAt": fmt(lst.st_mtime * 1000),
+                "readonly": True,
+                "truncated": True,
+                "contentHash": "",
+                "content": "",
+            }
+        keep = 0 if metadata_only else CONTENT_CAP * 4 + 1024
+        if content_budget is not None and keep:
+            keep = min(keep, max(0, content_budget) * 4 + 1024)
         digest = hashlib.sha256()
         decoder = codecs.getincrementaldecoder("utf8")("replace")
         chars = 0
         head = bytearray()
         tail = bytearray()
-        keep = 0 if metadata_only else CONTENT_CAP * 4 + 1024
-        with open(abs_path, "rb") as f:
-            while True:
-                chunk = f.read(262144)
+        if lst.st_size > FILE_HASH_CAP_BYTES:
+            # Oversize: bounded prefix hash + size marker (same
+            # scheme as backup hashing), head/tail slices only.
+            # chars is the byte size (an upper bound; the file is
+            # truncated/not editable either way).
+            prefix = _read_fd_upto(fd, FILE_HASH_CAP_BYTES)
+            digest.update(prefix)
+            digest.update(f"\0oversize\0{lst.st_size}".encode())
+            chars = lst.st_size
+            if keep:
+                head = bytearray(prefix[:keep])
+                if rel.endswith(".jsonl"):
+                    os.lseek(fd, max(0, lst.st_size - keep),
+                             os.SEEK_SET)
+                    tail = bytearray(_read_fd_upto(fd, keep))
+        else:
+            # Stream the file: contentHash covers the full BYTES
+            # (not a lossy errors="replace" decode, whose
+            # collisions would hide real changes), chars counts
+            # decoded chars, and only the head (or, for .jsonl,
+            # tail) up to CONTENT_CAP is kept.
+            total = 0
+            while total <= FILE_HASH_CAP_BYTES:
+                chunk = os.read(
+                    fd, min(262144, FILE_HASH_CAP_BYTES + 1 - total))
                 if not chunk:
                     break
+                total += len(chunk)
                 digest.update(chunk)
                 chars += len(decoder.decode(chunk))
                 if keep and len(head) < keep:
@@ -1030,6 +1203,8 @@ def file_info(rel, group, scene, readonly=False, with_content=True):
             chars += len(decoder.decode(b"", final=True))
     except OSError:
         return None
+    finally:
+        os.close(fd)
     truncated = metadata_only or chars > CONTENT_CAP
     if metadata_only:
         content = ""
@@ -1044,6 +1219,10 @@ def file_info(rel, group, scene, readonly=False, with_content=True):
         content = content[:MAX_FILE_CONTENT_CHARS]
     else:
         content = bytes(head).decode("utf8", errors="replace")
+    if content_budget is not None \
+            and len(content.encode("utf8")) > content_budget:
+        content = ""
+        truncated = True
     return {
         "path": "~/" + rel,
         "group": str(group)[:200],
@@ -1053,9 +1232,9 @@ def file_info(rel, group, scene, readonly=False, with_content=True):
         "modifiedAt": fmt(lst.st_mtime * 1000),
         "readonly": readonly or is_script_rel(rel),
         "truncated": truncated,
-        # sha256 of the full raw bytes: incremental import only
-        # transfers files whose hash changed; the restriction scan
-        # caches per hash.
+        # sha256 of the full raw bytes (bounded prefix+size for
+        # oversize): incremental import only transfers files
+        # whose hash changed; the restriction scan caches per hash.
         "contentHash": digest.hexdigest(),
         "content": content,
     }
@@ -1065,12 +1244,17 @@ def parse_routing(memory_text, scope=None):
     routes = {}
     group_order = []
     group = ""
-    for raw in memory_text.split("\n"):
-        line = raw.strip()
+    # Caps up front: a poisoned multi-MB index must not mint
+    # unbounded routes/groups that collection then stats/reads.
+    for raw in memory_text.split("\n", 20000)[:20000]:
+        if len(routes) >= MAX_FILES:
+            break
+        line = raw.strip()[:4000]
         heading = re.match(r"^##\s+(.+)$", line)
         if heading:
             group = heading.group(1).strip()[:200]
-            if group not in group_order:
+            if group not in group_order \
+                    and len(group_order) < MAX_GROUP_ORDER:
                 group_order.append(group)
             continue
         row = re.match(r"^\|\s*([^|]+?)\s*\|\s*(.+?)\s*\|$", line)
@@ -1095,11 +1279,17 @@ def list_dir(rel, pattern=None, cap=10000):
     # the cap are dropped (snapshot caps at MAX_FILES anyway).
     names = []
     try:
-        with os.scandir(os.path.join(HOME, rel)) as it:
-            for entry in it:
-                names.append(entry.name)
-                if len(names) >= cap:
-                    break
+        # Pinned dir fd (no symlinked component) + scan cap
+        # enforced while iterating, before any sort/stat.
+        dir_fd = _open_dir_fd(rel)
+        try:
+            with os.scandir(dir_fd) as it:
+                for entry in it:
+                    names.append(entry.name)
+                    if len(names) >= cap:
+                        break
+        finally:
+            os.close(dir_fd)
     except OSError:
         return []
     names.sort()
@@ -1115,8 +1305,11 @@ def collect_files(memory_text):
     routes, group_order = parse_routing(memory_text, scope)
     files = []
     seen = set()
+    cap_hit = False
+    budget_left = TOTAL_CONTENT_CAP
 
     def add(rel, group, scene):
+        nonlocal cap_hit, budget_left
         rel = safe_rel(rel)
         # Out-of-inventory paths are skipped, never emitted:
         # the server rejects the whole snapshot over one such path.
@@ -1125,8 +1318,16 @@ def collect_files(memory_text):
         if rel is None or rel in seen or not is_inventoried(rel, scope):
             return
         seen.add(rel)
-        info = file_info(rel, group, scene, readonly=is_script_rel(rel))
+        # File-count and content caps BEFORE reading the file:
+        # overflow files are never opened/hashed at all.
+        if len(files) >= MAX_FILES:
+            cap_hit = True
+            return
+        info = file_info(rel, group, scene,
+                         readonly=is_script_rel(rel),
+                         content_budget=budget_left)
         if info:
+            budget_left -= len(info["content"].encode("utf8"))
             files.append(info)
 
     add("MEMORY.md", "路由索引", "纯路由索引：什么场景打开哪个记忆文件（不放正文）")
@@ -1186,13 +1387,20 @@ def collect_files(memory_text):
     import glob as glob_mod
     for group, scene, patterns in EXTRA_CATEGORIES:
         rels = []
+        scanned = 0
         for pattern in patterns:
             for abs_path in glob_mod.iglob(
                     os.path.join(HOME, pattern), recursive=True):
-                if len(rels) >= 5000:
+                scanned += 1
+                if scanned > 20000 or len(rels) >= MAX_FILES:
                     break
-                if os.path.isfile(abs_path) \
-                        and not os.path.islink(abs_path):
+                # lstat, never isfile-through-symlink; file_info's
+                # fd walk is the real containment check.
+                try:
+                    _lst = os.lstat(abs_path)
+                except OSError:
+                    continue
+                if stat.S_ISREG(_lst.st_mode):
                     rels.append(os.path.relpath(abs_path, HOME))
         for rel in sorted(set(rels)):
             add(rel, group, scene)
@@ -1221,7 +1429,12 @@ def collect_files(memory_text):
                 and not os.path.islink(os.path.join(dirpath, d))
                 and not is_secret_rel(os.path.relpath(
                     os.path.join(dirpath, d), HOME)))
+            if len(files) >= MAX_FILES:
+                dirnames[:] = []
+                break
             for name in sorted(filenames):
+                if len(files) >= MAX_FILES:
+                    break
                 if name.startswith(".") \
                         or not name.lower().endswith(".md"):
                     continue
@@ -1258,7 +1471,7 @@ def collect_files(memory_text):
     # Snapshot caps: at most MAX_FILES files and ~TOTAL_CONTENT_CAP
     # bytes of content in total; overflow content is omitted and the
     # file (and snapshot) marked truncated.
-    truncated = False
+    truncated = cap_hit
     if len(files) > MAX_FILES:
         files = files[:MAX_FILES]
         truncated = True
@@ -1344,26 +1557,34 @@ def _backup_content_allowed(guessed, scope):
     return is_inventoried(guessed, scope)
 
 
-def _hash_file_bounded(abs_path, cap=8_000_000):
-    """sha256 of file bytes, reading at most cap bytes; oversize
+def _hash_fd_bounded(fd, size, cap=8_000_000):
+    """sha256 of fd bytes, reading at most cap bytes; oversize
     files hash (prefix + size) so the fingerprint still moves
-    when the prefix or size changes without reading unbounded."""
+    when the prefix or size changes without reading unbounded.
+    The fd is already pinned/verified by the caller."""
     digest = hashlib.sha256()
     total = 0
     try:
-        with open(abs_path, "rb") as f:
-            while total < cap:
-                chunk = f.read(min(262144, cap - total))
-                if not chunk:
-                    break
-                digest.update(chunk)
-                total += len(chunk)
-            size = os.fstat(f.fileno()).st_size
+        os.lseek(fd, 0, os.SEEK_SET)
+        while total < cap:
+            chunk = os.read(fd, min(262144, cap - total))
+            if not chunk:
+                break
+            digest.update(chunk)
+            total += len(chunk)
     except OSError:
         return ""
     if size > cap:
         digest.update(f"\0oversize\0{size}".encode())
     return digest.hexdigest()
+
+
+class _RevStr(str):
+    """String with reversed ordering (heap tie-break: among equal
+    mtimes the alphabetically-first names are the ones kept, so
+    the eviction candidate is the alphabetically-last)."""
+    def __lt__(self, other):
+        return str(self) > str(other)
 
 
 def collect_backups(managed_paths, content_budget=None, scope=None):
@@ -1378,130 +1599,147 @@ def collect_backups(managed_paths, content_budget=None, scope=None):
     itself never deletes backups. At most MAX_BACKUPS (server cap)
     newest backups are emitted; overflow sets
     LAST_BACKUPS_TRUNCATED instead of rejecting the snapshot.
-    """
+    The newest-MAX_BACKUPS selection is a bounded heap applied
+    while scanning (scan itself capped), and every emitted file
+    is re-opened through the pinned backup dir fd with
+    O_NOFOLLOW + inode/nlink verification before any byte is
+    hashed or read."""
     global LAST_BACKUPS_TRUNCATED
     LAST_BACKUPS_TRUNCATED = False
     if scope is None:
         scope = load_inventory_scope()
     if scope.get("source") == "fallback-invalid":
-        # Fail closed with the rest of collection (see
-        # is_inventoried): no backup names/contents either.
         return []
-    backup_dir = os.path.join(HOME, BACKUP_DIR_REL)
-    # Backup dir itself must be the lexical directory, not a
-    # symlink elsewhere.
-    if os.path.islink(backup_dir) or os.path.realpath(backup_dir) != \
-            os.path.join(os.path.realpath(HOME), BACKUP_DIR_REL):
-        return []
-    names = []
     try:
-        with os.scandir(backup_dir) as it:
-            for entry in it:
-                names.append(entry.name)
-                if len(names) >= 50000:
-                    LAST_BACKUPS_TRUNCATED = True
-                    break
+        dir_fd = _open_dir_fd(BACKUP_DIR_REL)
     except OSError:
         return []
-    by_basename = {}
-    by_rel = {}
-    for p in managed_paths:
-        if not isinstance(p, str):
-            continue
-        by_basename.setdefault(os.path.basename(p), []).append(p)
-        by_rel[p.removeprefix("~/")] = p
-    entries = []
-    for name in names:
-        # Unicode letters/digits allowed; ".." and separators rejected.
-        if len(name) > 255 or not re.match(r"^\.?[\w][\w.-]*$", name) \
-                or ".." in name or "/" in name or "\\" in name:
-            continue
-        if is_secret_rel(name):
-            # Backup of a secret-named file (token/password/secret/
-            # credential in the encoded source name): not listed at
-            # all, so neither name nor content reaches the snapshot.
-            continue
-        abs_path = os.path.join(backup_dir, name)
+    try:
+        by_basename = {}
+        by_rel = {}
+        for pth in list(managed_paths)[:MAX_FILES]:
+            if not isinstance(pth, str):
+                continue
+            by_basename.setdefault(os.path.basename(pth), []).append(pth)
+            by_rel[pth.removeprefix("~/")] = pth
+        # Min-heap of (mtime, name, entry): keeps only the newest
+        # MAX_BACKUPS candidates in memory while scanning.
+        heap = []
+        scanned = 0
         try:
-            st = os.lstat(abs_path)
+            with os.scandir(dir_fd) as it:
+                for entry in it:
+                    scanned += 1
+                    if scanned > 50000:
+                        LAST_BACKUPS_TRUNCATED = True
+                        break
+                    name = entry.name
+                    if len(name) > 255 or not re.match(
+                            r"^\.?[\w][\w.-]*$", name) \
+                            or ".." in name or "/" in name \
+                            or "\\" in name:
+                        continue
+                    if is_secret_rel(name):
+                        continue
+                    try:
+                        st = os.stat(name, dir_fd=dir_fd,
+                                     follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    guessed = guess_source_name(name)
+                    matches = ([by_rel[guessed]] if guessed in by_rel
+                               else by_basename.get(guessed, []))
+                    matches = [
+                        m for m in matches
+                        if len(m) <= MAX_FILE_PATH_CHARS
+                        and is_inventoried(
+                            m.removeprefix("~/"), scope)]
+                    item = {
+                        "name": name,
+                        "sizeBytes": st.st_size,
+                        "modifiedAt": fmt(st.st_mtime * 1000),
+                        "sourcePath": matches[0]
+                        if len(matches) == 1 else "",
+                        "_mtime": st.st_mtime,
+                        "_ino": st.st_ino,
+                        "_nlink": st.st_nlink,
+                        "_guessed": guessed,
+                    }
+                    key = (st.st_mtime, _RevStr(name))
+                    if len(heap) < MAX_BACKUPS:
+                        heapq.heappush(heap, (key, item))
+                    elif key > heap[0][0]:
+                        heapq.heapreplace(heap, (key, item))
+                        LAST_BACKUPS_TRUNCATED = True
+                    else:
+                        LAST_BACKUPS_TRUNCATED = True
         except OSError:
-            continue
-        if not stat.S_ISREG(st.st_mode):
-            continue  # symlink/FIFO/dir: never followed or listed
-        guessed = guess_source_name(name)
-        matches = ([by_rel[guessed]] if guessed in by_rel
-                   else by_basename.get(guessed, []))
-        # A sourcePath outside the server inventory rejects the whole
-        # snapshot; unknown origin ("") is the honest fallback. The
-        # scope-adjusted inventory applies here too: a backup of a
-        # scope-removed file loses its sourcePath, one of a
-        # scope-added file keeps it.
-        matches = [m for m in matches
-                   if len(m) <= MAX_FILE_PATH_CHARS
-                   and is_inventoried(m.removeprefix("~/"), scope)]
-        entries.append({
-            "name": name,
-            "sizeBytes": st.st_size,
-            "modifiedAt": fmt(st.st_mtime * 1000),
-            "sourcePath": matches[0] if len(matches) == 1 else "",
-            "_mtime": st.st_mtime,
-            "_abs": abs_path,
-            "_guessed": guessed,
-        })
-    entries.sort(key=lambda e: (-e["_mtime"], e["name"]))
-    if len(entries) > MAX_BACKUPS:
-        entries = entries[:MAX_BACKUPS]
-        LAST_BACKUPS_TRUNCATED = True
-    budget = BACKUP_CONTENT_TOTAL if content_budget is None \
-        else min(BACKUP_CONTENT_TOTAL, max(0, content_budget))
-    backups = []
-    for e in entries:
-        content = ""
-        truncated = False
-        # Content hash for the fingerprint: same-size content
-        # changes must move it (name+size alone did not).
-        content_hash = _hash_file_bounded(e["_abs"])
-        if not _backup_content_allowed(e["_guessed"], scope):
+            return []
+        entries = [item for _key, item in heap]
+        entries.sort(key=lambda e: (-e["_mtime"], e["name"]))
+        budget = BACKUP_CONTENT_TOTAL if content_budget is None \
+            else min(BACKUP_CONTENT_TOTAL, max(0, content_budget))
+        backups = []
+        for e in entries:
+            content = ""
+            truncated = False
+            content_hash = ""
+            # Re-open through the pinned dir fd and verify the
+            # inode is the one scanned; a swapped symlink/hardlink
+            # is metadata-only, never hashed or read.
+            fd = None
+            try:
+                fd = os.open(e["name"], os.O_RDONLY
+                             | getattr(os, "O_NOFOLLOW", 0)
+                             | getattr(os, "O_NONBLOCK", 0),
+                             dir_fd=dir_fd)
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode) \
+                        or fst.st_ino != e["_ino"] \
+                        or fst.st_nlink > 1:
+                    raise OSError("backup swapped or hardlinked")
+                e["sizeBytes"] = fst.st_size
+                content_hash = _hash_fd_bounded(fd, fst.st_size)
+                if _backup_content_allowed(e["_guessed"], scope) \
+                        and e["sizeBytes"] <= BACKUP_CONTENT_PER_FILE \
+                        and e["sizeBytes"] <= budget:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    raw = _read_fd_upto(fd, BACKUP_CONTENT_PER_FILE)
+                    if len(raw) <= BACKUP_CONTENT_PER_FILE:
+                        text = raw.decode("utf8", errors="replace")
+                        if len(text) <= budget and len(text) <= \
+                                MAX_BACKUP_CONTENT_CHARS:
+                            content = text
+                            budget -= len(text)
+                        else:
+                            truncated = True
+                    else:
+                        truncated = True
+                elif _backup_content_allowed(e["_guessed"], scope):
+                    truncated = True
+                else:
+                    truncated = True
+            except OSError:
+                truncated = True
+                content = ""
+                content_hash = ""
+            finally:
+                if fd is not None:
+                    os.close(fd)
             backups.append({
                 "name": e["name"],
                 "sizeBytes": e["sizeBytes"],
                 "modifiedAt": e["modifiedAt"],
                 "sourcePath": e["sourcePath"],
-                "content": "",
+                "content": content,
                 "contentHash": content_hash,
-                "truncated": True,
+                "truncated": truncated,
             })
-            continue
-        # Bounded read: only read when the file can actually fit
-        # the per-file and total budgets (chars <= bytes, so a
-        # byte size over the cap can never fit).
-        if e["sizeBytes"] <= BACKUP_CONTENT_PER_FILE \
-                and e["sizeBytes"] <= budget:
-            try:
-                with open(e["_abs"], "rb") as f:
-                    raw = f.read(BACKUP_CONTENT_PER_FILE + 1)
-                text = raw.decode("utf8", errors="replace")
-            except OSError:
-                text = ""
-            if len(text) <= BACKUP_CONTENT_PER_FILE \
-                    and len(text) <= budget \
-                    and len(text) <= MAX_BACKUP_CONTENT_CHARS:
-                content = text
-                budget -= len(text)
-            else:
-                truncated = True
-        else:
-            truncated = True
-        backups.append({
-            "name": e["name"],
-            "sizeBytes": e["sizeBytes"],
-            "modifiedAt": e["modifiedAt"],
-            "sourcePath": e["sourcePath"],
-            "content": content,
-            "contentHash": content_hash,
-            "truncated": truncated,
-        })
-    return backups
+        return backups
+    finally:
+        os.close(dir_fd)
 
 
 def _cap_str_list(items, max_items, max_chars):
@@ -1572,6 +1810,67 @@ def resolve_stamp_repo_dir(home, repo_dir_value, default,
 
 
 
+def _run_bounded(argv, env, timeout=30, max_output=1_000_000,
+                 pass_fds=()):
+    """Run a child capturing at most max_output bytes combined.
+
+    capture_output would buffer unbounded output from a poisoned
+    audit script into collector memory; here the pipe is drained
+    with a hard cap and deadline, and the child is killed past
+    either. Returns (returncode, output_text, overflowed)."""
+    proc = subprocess.Popen(
+        argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        env=env, pass_fds=pass_fds)
+    chunks, total, overflow = [], 0, False
+    deadline = time.monotonic() + timeout
+    try:
+        fd = proc.stdout.fileno()
+        os.set_blocking(fd, False)
+        while True:
+            if proc.poll() is not None:
+                # Drain whatever remains, still capped.
+                while True:
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except BlockingIOError:
+                        break
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_output:
+                        overflow = True
+                        break
+                    chunks.append(chunk)
+                break
+            if time.monotonic() >= deadline:
+                proc.kill()
+                raise subprocess.TimeoutExpired(argv, timeout)
+            ready, _, _ = select.select([fd], [], [], 0.2)
+            if not ready:
+                continue
+            try:
+                chunk = os.read(fd, 65536)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > max_output:
+                overflow = True
+                proc.kill()
+                break
+            chunks.append(chunk)
+        proc.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        if proc.stdout is not None:
+            proc.stdout.close()
+    return proc.returncode, b"".join(chunks).decode(
+        "utf8", errors="replace"), overflow
+
+
 def _run_audit_uncapped():
     # Resolve the stamp repoDir first so an escaping repoDir's
     # one warning rides every audit result below (including
@@ -1580,26 +1879,54 @@ def _run_audit_uncapped():
     # subprocess itself never sees the stamp and cannot warn.
     repo_dir = os.path.join(HOME, "workspace/muse-layered-memory")
     stamp_warnings = []
-    try:
-        # Stamp acceptance + repoDir resolution are unified with
-        # the TS privileged channel (serverLogic.resolveRepoDir):
-        # regular file only, no symlink, <= 64 KiB, JSON object;
-        # only "~"/"~/" expand, against this collector's HOME
-        # (--home / $MEMORY_TOOLS_HOME) — "~user/..." is a plain
-        # relative path under HOME, never another user's home.
-        _stamp_path = os.path.join(
-            HOME, "workspace/memory-tools/scheme-version.json")
-        _lst = os.lstat(_stamp_path)
-        # S_ISREG on the lstat (symlink/FIFO/dir never open()ed:
-        # a FIFO open would block the collect forever).
-        if stat.S_ISREG(_lst.st_mode) and _lst.st_size <= 64 * 1024:
-            with open(_stamp_path, encoding="utf8") as f:
-                _stamp = json.load(f)
-            _rd = _stamp.get("repoDir") if isinstance(_stamp, dict) else None
-            repo_dir = resolve_stamp_repo_dir(
-                HOME, _rd, repo_dir, stamp_warnings)
-    except Exception:
-        pass
+    # Operator declaration wins over the stamp (documented order
+    # $MEMORY_REPO_DIR > stamp repoDir > default): the stamp-
+    # escape warning tells the operator to declare an outside-
+    # home repo exactly this way, so this path must actually
+    # read it — otherwise following the warning's own advice
+    # could never clear the degraded verdict. Canonical
+    # expansion only ("~"/"~/" against HOME, ~user literal,
+    # relative under HOME); no containment, it is the operator's
+    # explicit choice, same as the self-heal hook. When set, the
+    # stamp is not consulted for repoDir at all (no escape
+    # warning for a repoDir that no longer decides anything).
+    _env_repo = os.environ.get("MEMORY_REPO_DIR")
+    _env_repo_dir = None
+    if isinstance(_env_repo, str) and _env_repo \
+            and len(_env_repo) <= 500 \
+            and not any(ord(c) < 32 for c in _env_repo):
+        if _env_repo == "~":
+            _env_repo_dir = HOME
+        elif _env_repo.startswith("~/"):
+            _env_repo_dir = os.path.join(HOME, _env_repo[2:])
+        elif os.path.isabs(_env_repo):
+            _env_repo_dir = _env_repo
+        else:
+            _env_repo_dir = os.path.join(HOME, _env_repo)
+    if _env_repo_dir is not None:
+        repo_dir = _env_repo_dir
+    else:
+        try:
+            # Stamp acceptance + repoDir resolution are unified with
+            # the TS privileged channel (serverLogic.resolveRepoDir):
+            # regular file only, no symlink, <= 64 KiB, JSON object;
+            # only "~"/"~/" expand, against this collector's HOME
+            # (--home / $MEMORY_TOOLS_HOME) — "~user/..." is a plain
+            # relative path under HOME, never another user's home.
+            _sfd, _lst = _open_rel_fd(
+                "workspace/memory-tools/scheme-version.json")
+            try:
+                if _lst.st_size <= 64 * 1024:
+                    _stamp = loads_json_safe(
+                        _read_fd_upto(_sfd, 64 * 1024))
+                    _rd = _stamp.get("repoDir") \
+                        if isinstance(_stamp, dict) else None
+                    repo_dir = resolve_stamp_repo_dir(
+                        HOME, _rd, repo_dir, stamp_warnings)
+            finally:
+                os.close(_sfd)
+        except Exception:
+            pass
 
     def finish(ok, output, warnings, degraded):
         if stamp_warnings:
@@ -1615,41 +1942,92 @@ def _run_audit_uncapped():
                 ok = False
         return ok, output, warnings, degraded
 
-    script = os.path.join(HOME, "workspace/memory-tools/memory_audit.py")
+    # Execution integrity, three layers:
+    # 1. The deployed script is opened through the pinned
+    #    component walk (no symlink/hardlink) and executed from
+    #    that very fd (/dev/fd/N), so the bytes verified are the
+    #    bytes run — no check-then-exec path swap.
+    # 2. When the repo canonical exists, deployed bytes must
+    #    hash-match it before execution; a drifted/tampered
+    #    audit is never run and never reports OK.
+    # 3. A per-run nonce token: the audit must echo
+    #    AUDIT-INTEGRITY: sha256(token) for THIS invocation, so
+    #    a static "print OK" script, a wrong file, or stale
+    #    output cannot pass as a clean audit.
     try:
-        _slst = os.lstat(script)
-        if not stat.S_ISREG(_slst.st_mode) or _slst.st_size > 4_000_000:
-            return finish(None, "审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）", [], [])
+        script_fd, _slst = _open_rel_fd(
+            "workspace/memory-tools/memory_audit.py")
     except OSError:
         return finish(None, "审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）", [], [])
     try:
-        with open(script, encoding="utf8", errors="replace") as f:
-            script_text = f.read(4_000_001)
-    except OSError as e:
-        return finish(None, f"审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）：{e}", [], [])
-    if not script_text.strip():
-        # An empty/whitespace-only audit script exits 0 silently;
-        # that must never read as auditOk=true.
-        msg = "错误：审计脚本为空（~/workspace/memory-tools/memory_audit.py），未运行审计"
+        if _slst.st_size > 4_000_000:
+            return finish(None, "审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）", [], [])
+        script_bytes = _read_fd_upto(script_fd, 4_000_000)
+        if len(script_bytes) > 4_000_000:
+            return finish(None, "审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）", [], [])
+        if not script_bytes.strip():
+            msg = "错误：审计脚本为空（~/workspace/memory-tools/memory_audit.py），未运行审计"
+            return finish(False, msg, [msg], [])
+        canonical = os.path.join(repo_dir, "tools/memory_audit.py")
+        try:
+            cfd = os.open(canonical, os.O_RDONLY
+                          | getattr(os, "O_NOFOLLOW", 0)
+                          | getattr(os, "O_NONBLOCK", 0))
+        except FileNotFoundError:
+            cfd = None
+        except OSError as e:
+            msg = f"错误：审计 canonical 不可信（{e}），未运行审计"
+            return finish(False, msg, [msg], [])
+        if cfd is not None:
+            try:
+                cst = os.fstat(cfd)
+                canon_real = os.path.realpath(canonical)
+                repo_real = os.path.realpath(repo_dir)
+                if not stat.S_ISREG(cst.st_mode) \
+                        or cst.st_size > 4_000_000 \
+                        or os.path.commonpath(
+                            [repo_real, canon_real]) != repo_real:
+                    msg = "错误：审计 canonical 不可信（非普通文件/越界），未运行审计"
+                    return finish(False, msg, [msg], [])
+                canon_bytes = _read_fd_upto(cfd, 4_000_000)
+            finally:
+                os.close(cfd)
+            if hashlib.sha256(canon_bytes).digest() != \
+                    hashlib.sha256(script_bytes).digest():
+                msg = ("错误：部署审计脚本与仓库 canonical 不一致"
+                       "（完整性校验失败），未运行审计、未报通过；"
+                       "请按 repo->deployed 方向同步")
+                return finish(False, msg, [msg], [])
+        token = secrets.token_hex(16)
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("PYTHON", "GIT_", "LD_",
+                                    "DYLD_"))}
+        env.update(HOME=HOME, MEMORY_TOOLS_HOME=HOME,
+                   MEMORY_REPO_DIR=repo_dir,
+                   MEMORY_AUDIT_INTEGRITY_TOKEN=token)
+        os.lseek(script_fd, 0, os.SEEK_SET)
+        try:
+            returncode, raw_output, overflow = _run_bounded(
+                [sys.executable, f"/dev/fd/{script_fd}",
+                 "--home", HOME, "--repo", repo_dir],
+                env=env, timeout=30, pass_fds=(script_fd,))
+        except Exception as e:  # noqa: BLE001
+            return finish(None, f"审计脚本运行失败：{e}", [], [])
+    finally:
+        os.close(script_fd)
+    expected = "AUDIT-INTEGRITY: " + hashlib.sha256(
+        token.encode()).hexdigest()
+    lines = raw_output.strip().split("\n") if raw_output.strip() else []
+    if overflow:
+        msg = "错误：审计输出超过上限，未报通过"
         return finish(False, msg, [msg], [])
-    # Lock the audit to this collector's HOME: pass --home/--repo
-    # explicitly and pin HOME/MEMORY_TOOLS_HOME/MEMORY_REPO_DIR in
-    # the child env, so residual env vars from the caller's shell
-    # cannot redirect the audit at another home or clone.
-    # Archive deployments record their extract dir as repoDir in
-    # the deploy stamp (env is deliberately not consulted here:
-    # residual MEMORY_REPO_DIR must not redirect the audit).
-    env = dict(os.environ, HOME=HOME, MEMORY_TOOLS_HOME=HOME,
-               MEMORY_REPO_DIR=repo_dir)
-    try:
-        proc = subprocess.run(
-            [sys.executable, script, "--home", HOME,
-             "--repo", repo_dir],
-            capture_output=True, text=True, timeout=30, env=env,
-        )
-    except Exception as e:  # noqa: BLE001
-        return finish(None, f"审计脚本运行失败：{e}", [], [])
-    output = (proc.stdout + proc.stderr).strip()
+    if expected not in [l.strip() for l in lines]:
+        msg = ("错误：审计完整性 token 校验失败"
+               "（脚本未按协议回显本次 token），未报通过")
+        return finish(False, msg, [msg], [])
+    output = "\n".join(
+        l for l in lines if l.strip() != expected).strip()
+    proc_returncode = returncode
     warnings = [l.strip()[2:] for l in output.split("\n") if l.strip().startswith("- ")]
     # Degraded (exit 2, or a legacy audit that still exits 0 with a
     # WARNING downgrade): verification was incomplete — e.g. no repo
@@ -1661,27 +2039,27 @@ def _run_audit_uncapped():
     # dates/counts), so they can also feed the fingerprint.
     degraded = [l.strip() for l in output.split("\n")
                 if l.strip().startswith(("WARNING:", "DEGRADED:"))]
-    if proc.returncode == 0 and warnings:
+    if proc_returncode == 0 and warnings:
         return finish(False, output, warnings + [
             "错误：审计 exit 0 但输出含告警行，结论不一致，未报通过"], degraded)
-    if proc.returncode == 2 and degraded and not warnings:
+    if proc_returncode == 2 and degraded and not warnings:
         return finish(False, output, [], degraded)
-    if proc.returncode == 0 and degraded:
+    if proc_returncode == 0 and degraded:
         # Legacy deployed audit (pre-degraded exit code): same
         # verdict, never auditOk=true on a skipped hash check.
         return finish(False, output, [], degraded)
-    if proc.returncode == 0 and "\nOK:" not in "\n" + output:
+    if proc_returncode == 0 and "\nOK:" not in "\n" + output:
         # Exit 0 with no recognizable audit conclusion (empty or
         # truncated script, wrong file deployed): not a pass.
         tail = output.split("\n")[-1][:300] if output else "无输出"
         return finish(False, output, warnings + [
             f"错误：审计 exit 0 但无 OK 结论（{tail}），未报通过"], degraded)
-    if proc.returncode not in (0, 1) or (proc.returncode == 1 and not warnings):
-        tail = output.split("\n")[-1][:300] if output else f"exit {proc.returncode}"
-        return finish(False, output, warnings + [f"错误：审计执行失败（exit {proc.returncode}）：{tail}"], degraded)
+    if proc_returncode not in (0, 1) or (proc_returncode == 1 and not warnings):
+        tail = output.split("\n")[-1][:300] if output else f"exit {proc_returncode}"
+        return finish(False, output, warnings + [f"错误：审计执行失败（exit {proc_returncode}）：{tail}"], degraded)
     # Exit 1 with warnings (degraded notes appended when the hash
     # check was also skipped), or exit 0 verified clean.
-    return finish(proc.returncode == 0, output, warnings, degraded)
+    return finish(proc_returncode == 0, output, warnings, degraded)
 
 
 def run_audit():
@@ -1907,7 +2285,7 @@ def collect_hook(defn):
     enabled = None
     poll = 3600
     try:
-        raw = json.loads(read_text(
+        raw = loads_json_safe(read_text(
             f"hooks/definitions/{defn['id']}.json", max_bytes=262144))
         if isinstance(raw, dict):
             if isinstance(raw.get("enabled"), bool):
@@ -1923,13 +2301,15 @@ def collect_hook(defn):
     try:
         # Bounded tail read + per-line cap: poisoned/huge log
         # lines are skipped, never crash or bloat the collect.
-        lines = read_tail_text(
-            f"hooks/logs/{defn['id']}.jsonl").split("\n")
-        for line in lines[-300:]:
+        from collections import deque
+        lines = deque(
+            read_tail_text(f"hooks/logs/{defn['id']}.jsonl")
+            .split("\n"), maxlen=300)
+        for line in lines:
             if not line.strip() or len(line) > 65536:
                 continue
             try:
-                row = json.loads(line)
+                row = loads_json_safe(line)
             except ValueError:
                 continue
             if isinstance(row, dict):
@@ -1954,7 +2334,10 @@ def collect_hook(defn):
         "pollIntervalSecs": poll,
         "triggerDesc": defn["triggerDesc"],
         "scriptPath": defn["scriptPath"],
-        "extraPaths": defn["extraPaths"],
+        "extraPaths": [
+            p.replace("ts-spaces/memory-manager/",
+                      f"ts-spaces/{resolve_space_slug()}/")
+            for p in defn["extraPaths"]],
         "lastPollAt": fmt(last_poll["row"].get("started_at_ms")) if last_poll else "",
         "lastFormalAt": fmt(last_formal["row"].get("started_at_ms")) if last_formal else "",
         "lastFormalResult": last_formal["result"] if last_formal else "",
@@ -2011,15 +2394,23 @@ def snapshot_fingerprint(files, backups, audit_ok=None,
         rel = f.get("path", "").removeprefix("~/")
         if rel.startswith("hooks/logs/"):
             continue
-        h.update("{}\0{}\0{}\n".format(
+        # No content hash (hardlink metadata-only): size alone
+        # would miss a same-size rewrite, so the mtime rides
+        # along for exactly those files.
+        h.update("{}\0{}\0{}\0{}\n".format(
             f.get("path", ""), f.get("contentHash", ""),
-            f.get("sizeBytes", 0)).encode())
+            f.get("sizeBytes", 0),
+            "" if f.get("contentHash") else f.get("modifiedAt", "")
+        ).encode())
     for b in sorted(backups, key=lambda b: b.get("name", "")):
-        b_hash = b.get("contentHash") or hashlib.sha256(
-            str(b.get("content", "")).encode()).hexdigest()
-        h.update("backup\0{}\0{}\0{}\n".format(
+        b_hash = b.get("contentHash") or (
+            hashlib.sha256(
+                str(b.get("content", "")).encode()).hexdigest()
+            if b.get("content") else "")
+        h.update("backup\0{}\0{}\0{}\0{}\n".format(
             b.get("name", ""), b_hash,
-            b.get("sizeBytes", 0)).encode())
+            b.get("sizeBytes", 0),
+            "" if b_hash else b.get("modifiedAt", "")).encode())
     status = {True: "ok", False: "not-ok"}.get(audit_ok, "unknown")
     h.update(f"audit\0{status}\n".encode())
     for warning in sorted(audit_warnings or []):

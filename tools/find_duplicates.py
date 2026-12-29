@@ -18,11 +18,15 @@ MAX_FILES = 5000
 MAX_FILE_BYTES = 2_000_000
 MAX_LINE_CHARS = 10000
 MAX_ROWS = 200000
+MAX_TOTAL_GRAMS = 2_000_000
 
 
 def norm(s):
-    s = re.sub(r"[`*_>#\-\|\[\]()（）:：,，.。;；/\\]", "", s)
+    # Dates first: stripping punctuation first would destroy the
+    # YYYY-MM-DD shape and leave bare digit runs that never
+    # match the date pattern (and group as false duplicates).
     s = re.sub(r"\d{4}-\d{2}-\d{2}", "", s)
+    s = re.sub(r"[`*_>#\-\|\[\]()（）:：,，.。;；/\\]", "", s)
     return re.sub(r"\s+", "", s.lower())
 
 
@@ -57,23 +61,54 @@ def collect_rows(home, files):
     rows = []
     for p in files:
         try:
-            lst = p.lstat()
-            if not stat.S_ISREG(lst.st_mode) \
-                    or lst.st_size > MAX_FILE_BYTES:
-                continue
-            with open(p, "rb") as fh:
-                text = fh.read(MAX_FILE_BYTES + 1).decode(
+            # Fd-pinned read: O_NOFOLLOW + regular + single-link
+            # on the inode actually read (hardlink to a secret
+            # must not leak its lines as duplicate candidates).
+            fd = os.open(p, os.O_RDONLY
+                         | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_NONBLOCK", 0))
+            try:
+                lst = os.fstat(fd)
+                if not stat.S_ISREG(lst.st_mode) \
+                        or lst.st_nlink > 1 \
+                        or lst.st_size > MAX_FILE_BYTES:
+                    continue
+                chunks, total = [], 0
+                while total <= MAX_FILE_BYTES:
+                    chunk = os.read(
+                        fd, min(262144, MAX_FILE_BYTES + 1 - total))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                if total > MAX_FILE_BYTES:
+                    continue
+                text = b"".join(chunks).decode(
                     "utf8", errors="ignore")
+            finally:
+                os.close(fd)
         except OSError:
             continue
-        display = str(p).replace(str(home), "~")
+        # Prefix-bound display: a bare str.replace would also
+        # rewrite a sibling path sharing the home string prefix
+        # (/home/user2/... with home=/home/user -> ~2/...).
+        try:
+            display = "~/" + p.relative_to(home).as_posix()
+        except ValueError:
+            display = str(p)
         for i, line in enumerate(text.splitlines(), 1):
             if len(line) > MAX_LINE_CHARS:
                 continue
             t = line.strip(" -|")
             if len(t) < 12:
                 continue
-            rows.append((display, i, t, norm(t)))
+            n = norm(t)
+            # Punctuation/date-only lines normalize to (near-)
+            # empty and would all group as exact duplicates of
+            # each other across files — false candidates.
+            if len(n) < 8:
+                continue
+            rows.append((display, i, t, n))
             if len(rows) >= MAX_ROWS:
                 return rows
     return rows
@@ -104,12 +139,29 @@ def main(argv=None):
     print("## 高相似候选 (Jaccard>=0.75, 跨文件)")
     # 快速版(2026-12-26): gram 集合预计算 + 高频 gram 截断(df>20 不建索引)
     # + 长度比预过滤, 避免旧版逐对重算 grams 的 O(n^2) 卡顿
-    gsets = [grams(r[3]) for r in rows]
+    # Bounded gram index: cap total gram entries up front (rows
+    # past the budget still get exact-duplicate detection above,
+    # just no similarity candidates), and count document
+    # frequency before building posting lists so high-frequency
+    # grams never materialize huge lists.
+    gsets = []
+    gram_budget = MAX_TOTAL_GRAMS
+    for r in rows:
+        gs = grams(r[3])
+        if len(gs) > gram_budget:
+            gsets.append(set())
+            continue
+        gram_budget -= len(gs)
+        gsets.append(gs)
+    df = defaultdict(int)
+    for gs in gsets:
+        for g in gs:
+            df[g] += 1
     idx = defaultdict(list)
     for j, gs in enumerate(gsets):
         for g in gs:
-            idx[g].append(j)
-    idx = {g: v for g, v in idx.items() if len(v) <= 20}
+            if df[g] <= 20:
+                idx[g].append(j)
     cand = []
     for j, r in enumerate(rows):
         gs = gsets[j]

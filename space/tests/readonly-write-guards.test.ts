@@ -173,7 +173,8 @@ describe("actions.ts wiring (source pins)", () => {
     expect(block).toContain("cancelReadonlyWriteOps(ctx, beforeCancel)");
     // Targets are chosen from a re-select AFTER the cancels, so a
     // row replaced mid-cancel is judged by its new payload.
-    expect(block).toContain("const rows = await loadAllRows();");
+    // Active rows only (no all-statuses 500 window hiding pending).
+    expect(block).toContain("const rows = await loadActiveRows();");
     expect(block.indexOf("cancelReadonlyWriteOps")).toBeLessThan(
       block.indexOf("const flushing ="),
     );
@@ -268,8 +269,11 @@ describe("actions.ts wiring (source pins)", () => {
       "async function applyPendingWriteOpsToSnapshot(",
     );
     const block = ACTIONS.slice(start, start + 6000);
-    // save (pre-existing) + delete-file + delete-lines stage + cancelled.
-    expect(block).toContain('row.status === "done" || row.status === "cancelled"');
+    // save (pre-existing) + delete-file + delete-lines stage;
+    // done/cancelled excluded by the active-only query itself.
+    expect(block).toContain(
+      'inArray(schema.writeQueue.status, ["pending", "flushing", "failed"])',
+    );
     expect(
       block.split("if (isReadonlyScriptPath(").length - 1,
     ).toBeGreaterThanOrEqual(3);

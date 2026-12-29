@@ -178,6 +178,7 @@ import json
 import os
 import re
 import secrets
+import select
 import stat
 import subprocess
 import sys
@@ -187,6 +188,110 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 BACKUP_DIR_REL = "workspace/memory-tools/backups"
+# Bounds enforced BEFORE reading/writing, never after: a planted
+# multi-GB target/state/backup file must refuse the op, not be
+# read whole into memory (and copied into a backup) first.
+MAX_TARGET_BYTES = 8 * 1024 * 1024
+MAX_STATE_BYTES = 2 * 1024 * 1024
+MAX_WRITE_BYTES = 8 * 1024 * 1024
+# Deep-JSON guard: ops/payload/state JSON nesting thousands deep
+# must be a clean ValueError/OpError, not a RecursionError.
+MAX_JSON_DEPTH = 100
+_JSON_STRING_RE = re.compile(r'"(?:\\.|[^"\\])*"', re.S)
+
+
+def loads_json_safe(raw):
+    """json.loads with a nesting-depth cap (ValueError on excess)."""
+    text = raw.decode("utf8") if isinstance(raw, (bytes, bytearray)) \
+        else raw
+    if not isinstance(text, str):
+        raise ValueError("JSON input is not text")
+    stripped = _JSON_STRING_RE.sub('""', text)
+    depth = 0
+    for match in re.finditer(r"[\[\]{}]", stripped):
+        if match.group() in "[{":
+            depth += 1
+            if depth > MAX_JSON_DEPTH:
+                raise ValueError(
+                    f"JSON nesting deeper than {MAX_JSON_DEPTH}")
+        else:
+            depth -= 1
+    try:
+        return json.loads(text)
+    except RecursionError:
+        raise ValueError(
+            f"JSON nesting deeper than {MAX_JSON_DEPTH}") from None
+
+
+def open_home_dir_fd(home: Path, rel_dir: str, create=False):
+    """Pinned fd for home/rel_dir walking each component with
+    O_NOFOLLOW (creating missing components owner-only when
+    create=True). A symlinked component or a mid-walk swap can
+    never redirect reads/writes outside the lexical home tree.
+    Home itself may be a symlink; components below it may not."""
+    fd = os.open(home, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        for part in rel_dir.split("/") if rel_dir else []:
+            if part in ("", ".", ".."):
+                raise OSError(f"unsafe directory component: {part!r}")
+            try:
+                nxt = os.open(part, os.O_RDONLY
+                              | getattr(os, "O_DIRECTORY", 0)
+                              | getattr(os, "O_NOFOLLOW", 0)
+                              | getattr(os, "O_NONBLOCK", 0),
+                              dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                os.mkdir(part, 0o700, dir_fd=fd)
+                nxt = os.open(part, os.O_RDONLY
+                              | getattr(os, "O_DIRECTORY", 0)
+                              | getattr(os, "O_NOFOLLOW", 0),
+                              dir_fd=fd)
+                os.fchmod(nxt, 0o700)
+            os.close(fd)
+            fd = nxt
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def read_home_file(home: Path, rel: str, max_bytes: int):
+    """Bytes of home/rel: fd-pinned, regular, single-link,
+    size-capped before reading. Raises OSError/ValueError.
+    Hardlinks refuse: the other name may be a secret path, and
+    backing up / echoing its content would leak it."""
+    parent, _, name = rel.rpartition("/")
+    dir_fd = open_home_dir_fd(home, parent)
+    try:
+        fd = os.open(name, os.O_RDONLY
+                     | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0), dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"not a regular file: ~/{rel}")
+        if st.st_nlink > 1:
+            raise ValueError(
+                f"hardlinked file refused (other name unknown): ~/{rel}")
+        if st.st_size > max_bytes:
+            raise ValueError(
+                f"file too large ({st.st_size} > {max_bytes}): ~/{rel}")
+        chunks, total = [], 0
+        while total <= max_bytes:
+            chunk = os.read(fd, min(262144, max_bytes + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(f"file too large (> {max_bytes}): ~/{rel}")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
 HOOK_IDS = [
     "memory-architecture-audit",
     "memory-pending-push-watch",
@@ -255,6 +360,10 @@ EXTRA_PATTERNS = [
     re.compile(rf"^workspace/custom-skills/{_SEG}/(SKILL\.md|skill\.yaml)$"),
     re.compile(rf"^workspace/goals/{_SEG}/GOAL\.md$"),
     re.compile(r"^workspace/cron\.d/minutely/(heartbeat|memory-pending-push-check)[\w@.:-]*\.md$"),
+    # Actual space slug (e.g. ji-yi-guan-li), not only canonical.
+    re.compile(r"^workspace/ts-spaces/[\w-]+/tools/"
+               r"(collect_memory_snapshot|backup_retention|"
+               r"apply_write_queue)\.py$"),
     re.compile(r"^workspace/cron\.d/daily/memory-manager-[\w@.:-]*\.md$"),
     re.compile(rf"^\.hermes/pending/memory/{_SEG}\.json$"),
 ]
@@ -679,6 +788,11 @@ def validate_scope_entry(raw, _for_removed=False):
                 or forbidden.startswith(rel + "/"):
             raise OpError(
                 f"脚本/守卫只读区不可增删盘点范围：~/{rel}")
+    # Any actual slug's ts-spaces tools copy (and ancestors).
+    if re.fullmatch(r"workspace/ts-spaces(/[\w-]+(/tools(/.*)?)?)?",
+                    rel):
+        raise OpError(
+            f"脚本/守卫只读区不可增删盘点范围：~/{rel}")
     for script in SCRIPT_EXTRA:
         if rel == script or script.startswith(rel + "/"):
             raise OpError(
@@ -1007,6 +1121,9 @@ def _drop_secret_scope_entries(added_raw, removed_raw):
             dropped)
 
 
+_SCOPE_CACHE = {}
+
+
 def load_inventory_scope(home: Path):
     """Read the scope file; missing -> static default, corrupt/
     invalid/symlink/oversize -> FAIL CLOSED (fallback-invalid:
@@ -1017,27 +1134,31 @@ def load_inventory_scope(home: Path):
     Returns {"source": "default"|"inventory-scope.json"|
     "fallback-invalid", "added": [...], "removed": [...],
     "error": str} — same shape the collector stamps into
-    snapshot metadata."""
-    path = home / SCOPE_REL
+    snapshot metadata. Cached by file identity: is_writable_rel
+    runs per op/stage and must not re-read/re-parse the scope
+    file hundreds of times per batch."""
+    # Identity probe through the pinned parent dir.
     try:
-        lst = path.lstat()
+        dir_fd = open_home_dir_fd(
+            home, str(Path(SCOPE_REL).parent))
+        try:
+            lst = os.stat(Path(SCOPE_REL).name, dir_fd=dir_fd,
+                          follow_symlinks=False)
+        finally:
+            os.close(dir_fd)
     except FileNotFoundError:
         return {"source": "default", "added": [], "removed": [],
                 "error": ""}
     except OSError as e:
         return {"source": "fallback-invalid", "added": [],
                 "removed": [], "error": str(e)}
+    cache_key = (str(home), lst.st_ino, lst.st_mtime_ns, lst.st_size)
+    cached = _SCOPE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     try:
-        if not stat.S_ISREG(lst.st_mode) \
-                or lst.st_size > SCOPE_FILE_MAX_BYTES:
-            raise OpError(
-                "inventory-scope.json 不是普通文件或超过大小上限"
-                f"（{SCOPE_FILE_MAX_BYTES} 字节，符号链接/FIFO/目录拒绝）")
-        if Path(os.path.realpath(path.parent)) != \
-                Path(os.path.realpath(home)) / Path(SCOPE_REL).parent:
-            raise OpError(
-                "inventory-scope.json 父目录经符号链接指向别处，拒绝")
-        raw = json.loads(path.read_text(encoding="utf8"))
+        raw = loads_json_safe(
+            read_home_file(home, SCOPE_REL, SCOPE_FILE_MAX_BYTES))
         if not isinstance(raw, dict) or raw.get("version") != 1 \
                 or isinstance(raw.get("version"), bool):
             raise OpError("inventory-scope.json version 须为 1")
@@ -1045,12 +1166,20 @@ def load_inventory_scope(home: Path):
             *_scope_file_lists(raw))
         added, removed = validate_scope_entries(added_raw, removed_raw)
     except (OSError, ValueError, OpError) as e:
-        return {"source": "fallback-invalid", "added": [],
-                "removed": [], "error": str(e)}
+        result = {"source": "fallback-invalid", "added": [],
+                  "removed": [], "error": str(e)}
+        if len(_SCOPE_CACHE) > 8:
+            _SCOPE_CACHE.clear()
+        _SCOPE_CACHE[cache_key] = result
+        return result
     error = ("dropped secret scope entries (never inventoried): "
              + ", ".join(dropped)) if dropped else ""
-    return {"source": "inventory-scope.json", "added": added,
-            "removed": removed, "error": error}
+    result = {"source": "inventory-scope.json", "added": added,
+              "removed": removed, "error": error}
+    if len(_SCOPE_CACHE) > 8:
+        _SCOPE_CACHE.clear()
+    _SCOPE_CACHE[cache_key] = result
+    return result
 
 
 def is_writable_rel(rel: str, home: Path) -> bool:
@@ -1163,16 +1292,13 @@ def effective_set_at(set_at_dt, now=None):
     return min(set_at_dt, cap)
 
 
-def read_state_json(path: Path, max_bytes=1024 * 1024):
+def read_state_json(home: Path, rel: str, max_bytes=1024 * 1024):
     """Existing state-file JSON dict, or None when absent/
-    unreadable/non-object/oversize/symlink. Used for fencing
-    comparisons only — a corrupt existing file never blocks a
-    fresh setting write (the write repairs it)."""
+    unreadable/non-object/oversize/symlink/hardlink. Used for
+    fencing comparisons only — a corrupt existing file never
+    blocks a fresh setting write (the write repairs it)."""
     try:
-        lst = path.lstat()
-        if not stat.S_ISREG(lst.st_mode) or lst.st_size > max_bytes:
-            return None
-        data = json.loads(path.read_text(encoding="utf8"))
+        data = loads_json_safe(read_home_file(home, rel, max_bytes))
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
@@ -1193,6 +1319,62 @@ def stored_set_at(state):
     if parsed > datetime.now(timezone.utc) + timedelta(days=1):
         return None
     return parsed
+
+
+def _run_bounded(argv, env, timeout=60, max_output=1_000_000,
+                 pass_fds=()):
+    """Run a child capturing at most max_output bytes combined;
+    kill past cap/deadline. Returns (rc, text, overflowed)."""
+    proc = subprocess.Popen(
+        argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        env=env, pass_fds=pass_fds)
+    chunks, total, overflow = [], 0, False
+    deadline = time.monotonic() + timeout
+    try:
+        fd = proc.stdout.fileno()
+        os.set_blocking(fd, False)
+        while True:
+            if proc.poll() is not None:
+                while True:
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except BlockingIOError:
+                        break
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_output:
+                        overflow = True
+                        break
+                    chunks.append(chunk)
+                break
+            if time.monotonic() >= deadline:
+                proc.kill()
+                raise subprocess.TimeoutExpired(argv, timeout)
+            ready, _, _ = select.select([fd], [], [], 0.2)
+            if not ready:
+                continue
+            try:
+                chunk = os.read(fd, 65536)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > max_output:
+                overflow = True
+                proc.kill()
+                break
+            chunks.append(chunk)
+        proc.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        if proc.stdout is not None:
+            proc.stdout.close()
+    return proc.returncode, b"".join(chunks).decode(
+        "utf8", errors="replace"), overflow
 
 
 class Applier:
@@ -1224,78 +1406,173 @@ class Applier:
             raise OpError(f"路径越出 home，拒绝：~/{rel}")
         return rel, abs_path
 
+    def _rel_of(self, abs_path: Path) -> str:
+        return str(Path(abs_path).relative_to(self.home))
+
+    def read_target(self, abs_path: Path, max_bytes=None,
+                    allow_missing=False):
+        """Bounded fd-pinned read of an existing target (regular,
+        single-link, size cap before reading). Missing returns
+        None only when allow_missing; symlink/hardlink/oversize
+        is an OpError, never a silent None that a later create
+        would race."""
+        rel = self._rel_of(abs_path)
+        if max_bytes is None:
+            max_bytes = MAX_TARGET_BYTES
+        try:
+            return read_home_file(self.home, rel, max_bytes)
+        except FileNotFoundError:
+            if allow_missing:
+                return None
+            raise OpError(f"目标文件不存在：~/{rel}", code="conflict")
+        except (OSError, ValueError) as e:
+            raise OpError(f"目标文件不可读/不合法：~/{rel}（{e}）")
+
     def atomic_write(self, abs_path: Path, data: bytes,
                      expected_hash=None, create_only=False):
-        """Tmp-in-same-dir -> fsync -> rename/link -> dir fsync.
+        """Tmp-in-same-dir -> fsync -> rename/link -> dir fsync,
+        all through a pinned parent dir fd (component-wise
+        O_NOFOLLOW): a symlinked parent component, or a swap
+        after resolve(), cannot redirect the write. The target
+        itself must be absent or a regular single-link file —
+        rename over a symlink/hardlink is refused, not done.
 
-        Permission bits: the original mode is preserved EXCEPT
-        setuid/setgid/sticky and group/other write are never
-        carried over (a 777/setuid memory file must not stay
-        777/setuid after a queue edit; 777 -> 755, 666 -> 644);
-        new files are 600.
-
-        expected_hash / create_only narrow the baseHash race as
-        far as POSIX allows under the global apply lock: the
-        target is re-hashed immediately before the rename and a
-        mismatch aborts as conflict instead of clobbering a
-        concurrent (non-lock-holding) edit; create_only uses
-        link(2), which atomically fails if the target appeared.
-        A true compare-and-swap rename does not exist in POSIX,
-        so a writer racing inside the final check->rename window
-        can still be overwritten — the global lock makes every
-        queue writer serialize, which is the channel this guards.
-        """
-        ensure_private_dir(abs_path.parent)
-        # Re-check parent containment after mkdir (symlink swap guard).
-        if Path(os.path.realpath(abs_path.parent)) != self.home_real / abs_path.parent.relative_to(self.home) \
-                and abs_path.parent != self.home:
-            raise OpError("目标目录经符号链接指向别处，拒绝写入")
-        if abs_path.is_symlink():
-            raise OpError("目标是符号链接，拒绝写入")
-        tmp = abs_path.parent / f".{abs_path.name}.tmp-{os.getpid()}-{secrets.token_hex(6)}"
+        Permission bits: original mode preserved EXCEPT
+        setuid/setgid/sticky and group/other write; new = 600.
+        expected_hash re-verifies via the pinned dir immediately
+        before rename; create_only uses linkat (atomic fail if
+        the target appeared)."""
+        if len(data) > MAX_WRITE_BYTES:
+            raise OpError(
+                f"写入内容超过上限（{len(data)} > {MAX_WRITE_BYTES} 字节）")
+        rel = self._rel_of(abs_path)
+        parent_rel, _, name = rel.rpartition("/")
         try:
-            mode = abs_path.lstat().st_mode & 0o755
-        except OSError:
-            mode = 0o600
+            dir_fd = open_home_dir_fd(self.home, parent_rel,
+                                      create=True)
+        except OSError as e:
+            raise OpError(f"目标目录不合法：~/{parent_rel}（{e}）")
+        tmp_name = f".{name}.tmp-{os.getpid()}-{secrets.token_hex(6)}"
         try:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "wb") as f:
-                f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
-            os.chmod(tmp, mode)
-            if expected_hash is not None:
-                try:
-                    current_hash = sha256_hex(abs_path.read_bytes())
-                except OSError:
-                    current_hash = ""
-                if current_hash != expected_hash:
-                    raise OpError(
-                        "冲突：写入前复核发现文件已被其他修改"
-                        "（当前 hash 与 baseHash 不符），未覆盖",
-                        code="conflict")
-            if create_only:
-                try:
-                    os.link(tmp, abs_path)
-                except FileExistsError:
-                    raise OpError(
-                        "冲突：目标文件已存在（新建竞态），未覆盖",
-                        code="conflict")
-                tmp.unlink()
-            else:
-                os.rename(tmp, abs_path)
-            dir_fd = os.open(abs_path.parent, os.O_RDONLY)
             try:
+                lst = os.stat(name, dir_fd=dir_fd,
+                              follow_symlinks=False)
+                if not stat.S_ISREG(lst.st_mode) or lst.st_nlink > 1:
+                    raise OpError(
+                        "目标是符号链接/硬链接/非普通文件，拒绝写入")
+                mode = lst.st_mode & 0o755
+            except FileNotFoundError:
+                mode = 0o600
+            fd = os.open(tmp_name,
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                         0o600, dir_fd=dir_fd)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.chmod(tmp_name, mode, dir_fd=dir_fd)
+                if expected_hash is not None:
+                    try:
+                        current = self.read_target(abs_path)
+                        current_hash = sha256_hex(current)
+                    except OpError:
+                        current_hash = ""
+                    if current_hash != expected_hash:
+                        raise OpError(
+                            "冲突：写入前复核发现文件已被其他修改"
+                            "（当前 hash 与 baseHash 不符），未覆盖",
+                            code="conflict")
+                if create_only:
+                    try:
+                        os.link(tmp_name, name, src_dir_fd=dir_fd,
+                                dst_dir_fd=dir_fd)
+                    except FileExistsError:
+                        raise OpError(
+                            "冲突：目标文件已存在（新建竞态），未覆盖",
+                            code="conflict")
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                else:
+                    # Re-check target type in the pinned dir right
+                    # before rename: a swap to symlink/hardlink
+                    # after the first check must not be renamed
+                    # over (rename would replace the link itself,
+                    # but the version check would be meaningless).
+                    try:
+                        lst = os.stat(name, dir_fd=dir_fd,
+                                      follow_symlinks=False)
+                        if not stat.S_ISREG(lst.st_mode) \
+                                or lst.st_nlink > 1:
+                            raise OpError(
+                                "冲突：目标已被替换为链接/非普通文件，"
+                                "未覆盖", code="conflict")
+                    except FileNotFoundError:
+                        pass
+                    os.rename(tmp_name, name, src_dir_fd=dir_fd,
+                              dst_dir_fd=dir_fd)
                 os.fsync(dir_fd)
+            except PermissionError as e:
+                raise permission_op_error(f"写入 ~/{rel}", e)
             finally:
-                os.close(dir_fd)
-        except PermissionError as e:
-            raise permission_op_error(f"写入 ~/{abs_path.relative_to(self.home)}", e)
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
         finally:
+            os.close(dir_fd)
+
+    def quarantine_delete(self, abs_path: Path, expected_inode=None,
+                          expected_hash=None):
+        """Delete exactly the verified inode, race-free.
+
+        Rename the name to a random quarantine name inside the
+        pinned parent dir (atomic), verify inode/hash on the
+        quarantined file, then unlink it. A file swapped in
+        after preflight lands in quarantine, fails verification,
+        and is restored by linkat (create-only) — it is never
+        unlinked. If restore is impossible because a new file
+        took the name, the quarantined copy is kept and named
+        in the error instead of being destroyed."""
+        rel = self._rel_of(abs_path)
+        parent_rel, _, name = rel.rpartition("/")
+        dir_fd = open_home_dir_fd(self.home, parent_rel)
+        qname = f".{name}.del-{os.getpid()}-{secrets.token_hex(6)}"
+        try:
+            os.rename(name, qname, src_dir_fd=dir_fd,
+                      dst_dir_fd=dir_fd)
             try:
-                tmp.unlink()
-            except OSError:
-                pass
+                lst = os.stat(qname, dir_fd=dir_fd,
+                              follow_symlinks=False)
+                ok = stat.S_ISREG(lst.st_mode) and lst.st_nlink == 1
+                if expected_inode is not None \
+                        and lst.st_ino != expected_inode:
+                    ok = False
+                if ok and expected_hash is not None:
+                    data = read_home_file(
+                        self.home,
+                        f"{parent_rel}/{qname}" if parent_rel
+                        else qname,
+                        MAX_TARGET_BYTES)
+                    ok = sha256_hex(data) == expected_hash
+            except (OSError, ValueError):
+                ok = False
+            if not ok:
+                try:
+                    os.link(qname, name, src_dir_fd=dir_fd,
+                            dst_dir_fd=dir_fd)
+                    os.unlink(qname, dir_fd=dir_fd)
+                    restored = True
+                except OSError:
+                    restored = False
+                raise OpError(
+                    f"冲突：删除前复核发现 ~/{rel} 已被替换，未删除"
+                    + ("" if restored else
+                       f"（原文件保存在同目录 {qname}，请人工处理）"),
+                    code="conflict")
+            os.unlink(qname, dir_fd=dir_fd)
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
 
     def backup(self, rel: str, original: bytes, kind: str) -> str:
         """Write a backup; raise OpError on any failure (abort the op).
@@ -1316,14 +1593,11 @@ class Applier:
             if not is_backup_name(name):
                 raise OpError(f"生成的备份名不合法：{name}")
             try:
-                ensure_private_dir(backup_dir)
-                if backup_dir.is_symlink() or Path(
-                        os.path.realpath(backup_dir)) != \
-                        self.home_real / BACKUP_DIR_REL:
-                    raise OpError("备份目录经符号链接指向别处，中止")
                 self.atomic_write(backup_dir / name, original,
                                   create_only=True)
-                back = (backup_dir / name).read_bytes()
+                back = self.read_target(
+                    backup_dir / name,
+                    max_bytes=max(1, len(original)))
             except OpError as e:
                 if e.code == "conflict":
                     last_error = e
@@ -1342,14 +1616,17 @@ class Applier:
         entries_in = p.get("entries")
         if entries_in is None and isinstance(p.get("hashes"), list):
             entries_in = [{"hash": h} for h in p["hashes"]]
-        if not isinstance(entries_in, list) or len(entries_in) > 2000:
-            raise OpError("whitelist-sync 需要 entries 数组（上限 2000）")
+        # Cap matches the hook-side reader (10000): a DB past the
+        # old 2000 cap could never sync its whitelist again.
+        if not isinstance(entries_in, list) or len(entries_in) > 10000:
+            raise OpError("whitelist-sync 需要 entries 数组（上限 10000）")
         # Payload count/hashes, when present, must agree with
         # entries (a mismatched payload is corrupt, not a sync).
         if "count" in p and p.get("count") != len(entries_in):
             raise OpError("whitelist-sync count 与 entries 条数不一致")
         entries = []
         seen_hashes = set()
+        snippet_total = 0
         for e in entries_in:
             if not isinstance(e, dict) \
                     or not isinstance(e.get("hash"), str) \
@@ -1367,6 +1644,10 @@ class Applier:
                     or not isinstance(snippet, str) \
                     or len(snippet) > 100_000:
                 raise OpError("whitelist 条目 path/line/snippet 不合法")
+            snippet_total += len(snippet)
+            if snippet_total > 2_000_000:
+                raise OpError(
+                    "whitelist snippet 总长超过上限（2000000 字符）")
             entries.append({"hash": e["hash"], "path": path,
                             "line": line, "snippet": snippet})
         if "hashes" in p and p.get("hashes") != \
@@ -1393,12 +1674,12 @@ class Applier:
         # the old file stays untouched so the owner can recover instead
         # of silently losing the whitelist. Only the JSON boolean true
         # counts — a truthy string/number is not the marker.
-        old_bytes = target.read_bytes() \
-            if target.is_file() and not target.is_symlink() else None
+        old_bytes = self.read_target(
+            target, max_bytes=MAX_TARGET_BYTES, allow_missing=True)
         old_count = 0
         if old_bytes:
             try:
-                old = json.loads(old_bytes.decode("utf8"))
+                old = loads_json_safe(old_bytes)
                 if isinstance(old, dict):
                     if isinstance(old.get("entries"), list):
                         old_count = len(old["entries"])
@@ -1433,7 +1714,8 @@ class Applier:
             expected_hash=sha256_hex(old_bytes)
             if old_bytes is not None else None,
             create_only=old_bytes is None)
-        back = json.loads(target.read_text(encoding="utf8"))
+        back = loads_json_safe(self.read_target(
+            target, max_bytes=MAX_WRITE_BYTES))
         if back.get("count") != len(entries) or back.get("hashes") != payload["hashes"] \
                 or len(back.get("entries", [])) != len(entries):
             raise OpError("白名单文件回读验证不一致")
@@ -1499,15 +1781,15 @@ class Applier:
             return (f"待推送镜像已过期跳过 pending-push.json "
                     f"count={count} ids={len(ids)}"
                     "（已有更新镜像，不回滚，no-op）")
-        old_bytes = target.read_bytes() \
-            if target.is_file() and not target.is_symlink() else None
+        old_bytes = self.read_target(
+            target, max_bytes=MAX_STATE_BYTES, allow_missing=True)
         if set_at_dt is None and old_bytes:
             # Legacy payload (no setAt): keep the stored fencing
             # stamp so older setAt batches stay fenced out after
             # this overwrite. stored_set_at ignores unparseable
             # or far-future poison stamps (those are dropped).
             try:
-                _existing = json.loads(old_bytes.decode("utf8"))
+                _existing = loads_json_safe(old_bytes)
             except (ValueError, UnicodeDecodeError):
                 _existing = None
             if isinstance(_existing, dict):
@@ -1527,7 +1809,8 @@ class Applier:
             expected_hash=sha256_hex(old_bytes)
             if old_bytes is not None else None,
             create_only=old_bytes is None)
-        back = json.loads(target.read_text(encoding="utf8"))
+        back = loads_json_safe(self.read_target(
+            target, max_bytes=MAX_STATE_BYTES))
         if back.get("count") != count or back.get("ids") != ids \
                 or back.get("setAt") != payload.get("setAt"):
             raise OpError("待推送镜像回读验证不一致")
@@ -1561,9 +1844,9 @@ class Applier:
     def write_setting_file(self, rel, payload, old_bytes="unset"):
         target = self.home / rel
         if old_bytes == "unset":
-            old_bytes = target.read_bytes() \
-                if target.is_file() and not target.is_symlink() \
-                else None
+            old_bytes = self.read_target(
+                target, max_bytes=MAX_STATE_BYTES,
+                allow_missing=True)
         self.atomic_write(
             target,
             (json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
@@ -1571,7 +1854,8 @@ class Applier:
             expected_hash=sha256_hex(old_bytes)
             if old_bytes is not None else None,
             create_only=old_bytes is None)
-        return json.loads(target.read_text(encoding="utf8"))
+        return loads_json_safe(self.read_target(
+            target, max_bytes=MAX_WRITE_BYTES))
 
     def setting_is_stale(self, rel, set_at_dt):
         """True when the existing state file carries a NEWER
@@ -1579,7 +1863,7 @@ class Applier:
         must not roll the setting back. Equal stamps apply
         (same-millisecond toggles / retries are indistinguishable
         and last-arrival-wins is the only option)."""
-        existing = read_state_json(self.home / rel)
+        existing = read_state_json(self.home, rel)
         stored = stored_set_at(existing)
         return stored is not None and stored > set_at_dt
 
@@ -1732,7 +2016,25 @@ class Applier:
         base_hash = p.get("baseHash")
         if not isinstance(base_hash, str):
             base_hash = ""
-        current = abs_path.read_bytes() if abs_path.is_file() else None
+        # Chained-sibling repair (server mergeFlushingFailure-
+        # SiblingPayload): when the flushing save this op chained
+        # on failed, its receipt does not prove it never landed,
+        # so the disk may hold the flushing base (baseHash) or
+        # its result (altBaseHashes). Accept exactly those proven
+        # states; any third state still conflicts. Only well-
+        # formed sha256 alternates count, capped — a malformed
+        # list never widens the accepted set.
+        alt_hashes = []
+        raw_alt = p.get("altBaseHashes")
+        if isinstance(raw_alt, list):
+            for h in raw_alt[:4]:
+                if isinstance(h, str) and SHA256_HEX_RE.match(h) \
+                        and h not in alt_hashes:
+                    alt_hashes.append(h)
+        accepted_hashes = ([base_hash] if SHA256_HEX_RE.match(base_hash)
+                           else []) + alt_hashes
+        current = self.read_target(abs_path, allow_missing=True)
+        current_hash = sha256_hex(current) if current is not None else ""
         if current is not None and sha256_hex(current) == new_hash:
             return f"~/{rel} 已是目标内容，无需保存（no-op）"
         if current is not None:
@@ -1740,13 +2042,13 @@ class Applier:
             # version is a blind overwrite: refuse. The empty base
             # only ever means "base = file does not exist" (recreate
             # after delete), never "overwrite whatever is there".
-            if not SHA256_HEX_RE.match(base_hash):
+            if not accepted_hashes:
                 raise OpError(
                     "冲突：save-file 缺少合法 baseHash 而目标文件已存在，"
                     "拒绝无版本核对覆盖（请重新同步快照后重试）",
                     code="conflict")
-            if sha256_hex(current) != base_hash:
-                raise OpError("冲突：文件已被其他修改（当前 hash 既非 baseHash 也非 newHash），未覆盖", code="conflict")
+            if current_hash not in accepted_hashes:
+                raise OpError("冲突：文件已被其他修改（当前 hash 既非 baseHash/altBaseHashes 也非 newHash），未覆盖", code="conflict")
         # Restore-after-delete: the file is gone on disk but the payload
         # says recreating it is intended — explicit createIfMissing, an
         # absent/empty base, or a base that was the empty recreated
@@ -1778,9 +2080,9 @@ class Applier:
         # being clobbered.
         self.atomic_write(
             abs_path, new_bytes,
-            expected_hash=base_hash if current is not None else None,
+            expected_hash=current_hash if current is not None else None,
             create_only=current is None)
-        if sha256_hex(abs_path.read_bytes()) != new_hash:
+        if sha256_hex(self.read_target(abs_path)) != new_hash:
             raise OpError("保存后回读 hash 不一致")
         self.memory_changed = True
         if backup_name:
@@ -1793,11 +2095,9 @@ class Applier:
 
     def op_delete_file(self, p):
         rel, abs_path = self.resolve(p.get("path", ""))
-        if not abs_path.exists() and not abs_path.is_symlink():
+        original = self.read_target(abs_path, allow_missing=True)
+        if original is None:
             return f"~/{rel} 文件已不存在，无需删除（no-op）"
-        if not abs_path.is_file():
-            raise OpError("目标不是文件，未删除")
-        original = abs_path.read_bytes()
         # Version check: only delete the exact version the owner saw
         # in the space. A missing/malformed baseHash, or a file that
         # changed after enqueue, conflicts and the file is kept
@@ -1815,22 +2115,13 @@ class Applier:
         if self.dry_run:
             return f"dry-run：将删除 ~/{rel}（no-op，未写入）"
         name = self.backup(rel, original, "pre-delete")
-        # Re-verify immediately before unlink: only the exact
-        # baseHash version may be deleted.
+        # Quarantine-rename + hash verify + unlink: only the
+        # exact baseHash version is deleted, even if the name
+        # was swapped after the backup.
         try:
-            if sha256_hex(abs_path.read_bytes()) != base_hash:
-                raise OpError(
-                    "冲突：删除前复核发现文件已被其他修改，未删除",
-                    code="conflict")
-        except OSError:
-            raise OpError(
-                "冲突：删除前复核读不到文件，未删除", code="conflict")
-        try:
-            abs_path.unlink()
+            self.quarantine_delete(abs_path, expected_hash=base_hash)
         except PermissionError as e:
             raise permission_op_error(f"删除 ~/{rel}", e)
-        if abs_path.exists():
-            raise OpError("删除后回读发现文件仍在")
         self.memory_changed = True
         return f"已删除 ~/{rel}（备份 ~/{BACKUP_DIR_REL}/{name}）"
 
@@ -1870,8 +2161,12 @@ class Applier:
                 "afterHash": p.get("afterHash"),
                 "items": p["items"],
             }]
+        # Stages cap matches the total-items cap below: merged
+        # pending delete-lines ops (one stage per file per chunk)
+        # legitimately exceed the old 500-stage ceiling and the
+        # merged op could never land.
         if not isinstance(raw_stages, list) or not raw_stages \
-                or len(raw_stages) > 500:
+                or len(raw_stages) > 5000:
             raise OpError(
                 "delete-lines 缺少 baseHash/上下文哈希（stages），"
                 "拒绝按文本盲删，请重新扫描后重试", code="conflict")
@@ -1929,6 +2224,16 @@ class Applier:
                 })
             stages.append({"path": path, "baseHash": base_hash,
                            "afterHash": after_hash, "items": norm_items})
+        # Total caps across stages (per-stage caps alone allowed
+        # many stages x 5000 items of quadratic planning).
+        total_items = sum(len(st["items"]) for st in stages)
+        total_text = sum(len(it["text"]) for st in stages
+                         for it in st["items"])
+        if total_items > 5000 or total_text > 2_000_000:
+            raise OpError(
+                "delete-lines 条目总量超过上限"
+                "（5000 条 / 2000000 字符），拒绝删行",
+                code="conflict")
         flat = p.get("items")
         if isinstance(flat, list) and flat:
             staged = sum(len(s["items"]) for s in stages)
@@ -1981,12 +2286,23 @@ class Applier:
         # alone, so duplicate identical lines delete the intended
         # occurrence only.
         remove = set()
+        # Index stripped line text -> indices once, instead of
+        # scanning every line per item (O(items x lines)).
+        by_text = {}
+        for i, line in enumerate(lines):
+            by_text.setdefault(line.strip(), []).append(i)
         for it in items:
             target = it["text"]
+            pool = by_text.get(target, [])
+            if len(target) >= 2000 and not pool:
+                # Long-target prefix match (see
+                # _delete_line_matches): fall back to a scan,
+                # bounded by the total-text cap.
+                pool = [i for i, line in enumerate(lines)
+                        if _delete_line_matches(line, target)]
             candidates = [
-                i for i, line in enumerate(lines)
+                i for i in pool
                 if i not in remove
-                and _delete_line_matches(line, target)
                 and _context_hash_at(lines, i, target)
                 == it["contextHash"]]
             if not candidates:
@@ -2023,12 +2339,12 @@ class Applier:
             rel, abs_path = self.resolve(stage["path"])
             if rel in plans:
                 continue
-            if not abs_path.is_file():
+            original = self.read_target(abs_path, allow_missing=True)
+            if original is None:
                 raise OpError(
                     f"冲突：~/{rel} 文件已不存在，无法核对 "
                     "baseHash/上下文哈希，未删行，"
                     "请重新扫描后重试", code="conflict")
-            original = abs_path.read_bytes()
             plan = {
                 "rel": rel,
                 "abs_path": abs_path,
@@ -2092,7 +2408,8 @@ class Applier:
             # Re-verify every file still matches its planned
             # original before writing any of them.
             for plan in writes:
-                if sha256_hex(plan["abs_path"].read_bytes()) != \
+                if sha256_hex(self.read_target(
+                        plan["abs_path"])) != \
                         sha256_hex(plan["original"]):
                     raise OpError(
                         f"冲突：~/{plan['rel']} 写入前复核发现已被"
@@ -2103,7 +2420,9 @@ class Applier:
                 self.atomic_write(
                     plan["abs_path"], data,
                     expected_hash=sha256_hex(plan["original"]))
-                if plan["abs_path"].read_bytes() != data:
+                if self.read_target(
+                        plan["abs_path"],
+                        max_bytes=max(1, len(data))) != data:
                     raise OpError(
                         f"~/{plan['rel']} 删行回读不一致"
                         f"（备份 ~/{BACKUP_DIR_REL}/"
@@ -2158,13 +2477,12 @@ class Applier:
                 p, "hook-toggle")
         rel = f"hooks/definitions/{hook_id}.json"
         _, abs_path = self.resolve(rel)
-        if abs_path.is_symlink() or not abs_path.is_file():
-            raise OpError(f"钩子定义不存在或为符号链接：~/{rel}")
-        old_bytes = abs_path.read_bytes()
-        if len(old_bytes) > 262144:
-            raise OpError("钩子定义超过大小上限，未改动")
         try:
-            raw = json.loads(old_bytes.decode("utf8"))
+            old_bytes = self.read_target(abs_path, max_bytes=262144)
+        except OpError as e:
+            raise OpError(f"钩子定义不存在/不合法/超限：~/{rel}（{e}）")
+        try:
+            raw = loads_json_safe(old_bytes)
         except ValueError as e:
             raise OpError(f"钩子定义不是合法 JSON，未改动：{e}")
         if not isinstance(raw, dict) or (raw.get("id") not in (None, hook_id)):
@@ -2194,7 +2512,8 @@ class Applier:
             (json.dumps(raw, ensure_ascii=False, indent=2) + "\n")
             .encode(),
             expected_hash=sha256_hex(old_bytes))
-        back = json.loads(abs_path.read_text(encoding="utf8"))
+        back = loads_json_safe(self.read_target(
+            abs_path, max_bytes=MAX_STATE_BYTES))
         if back.get("enabled") != enabled or back.get("updated_at_ms") != raw["updated_at_ms"]:
             raise OpError("钩子定义回读验证不一致")
         return (f"{hook_id} 已{'启用' if enabled else '停用'} "
@@ -2208,7 +2527,10 @@ class Applier:
         # is never re-listed here, so backups created after enqueue
         # (by this batch or anyone else) are not swept.
         names = p.get("names")
-        if not isinstance(names, list) or len(names) > 500:
+        # Cap above the snapshot backups list (1000) plus merged
+        # pending names: all=true expands to the full list and
+        # merges grow past the old 500 ceiling, wedging the op.
+        if not isinstance(names, list) or len(names) > 10000:
             raise OpError(
                 "delete-backups 需要 names 数组（all=true 时也只删 "
                 "names 展开清单，不扫描备份目录）")
@@ -2230,36 +2552,49 @@ class Applier:
         # 已不存在 and the remaining names still delete instead of
         # the op wedging in preflight on every retry.
         problems = []
-        if backup_dir.is_symlink() or (
-                backup_dir.exists()
-                and Path(os.path.realpath(backup_dir))
-                != self.home_real / BACKUP_DIR_REL):
-            problems.append("备份目录经符号链接指向别处")
         targets, skipped_new, missing = [], [], []
-        for name in unique_names:
-            if not is_backup_name(name):
-                problems.append(f"备份名不合法：{name!r}")
-                continue
-            target = backup_dir / name
-            if target.is_symlink():
-                problems.append(f"备份目标是符号链接：{name}")
-            elif not target.exists():
-                missing.append(name)
-            elif target.is_dir():
-                problems.append(f"备份目标是子目录：{name}")
-            elif not target.is_file():
-                problems.append(f"备份目标不是普通文件：{name}")
-            elif Path(os.path.realpath(target)).parent \
-                    != self.home_real / BACKUP_DIR_REL:
-                problems.append(f"备份目标指向备份目录外：{name}")
-            elif name in self.batch_backups:
-                # Created by this very batch: always kept.
-                skipped_new.append(name)
-            else:
-                try:
-                    targets.append((name, target.lstat().st_ino))
-                except OSError:
-                    missing.append(name)
+        try:
+            dir_fd = open_home_dir_fd(self.home, BACKUP_DIR_REL)
+        except FileNotFoundError:
+            dir_fd = None
+            missing = [n for n in unique_names if is_backup_name(n)]
+            problems = [f"备份名不合法：{n!r}"
+                        for n in unique_names
+                        if not is_backup_name(n)]
+        except OSError:
+            dir_fd = None
+            problems.append("备份目录经符号链接指向别处或不合法")
+        if dir_fd is not None:
+            try:
+                for name in unique_names:
+                    if not is_backup_name(name):
+                        problems.append(f"备份名不合法：{name!r}")
+                        continue
+                    try:
+                        lst = os.stat(name, dir_fd=dir_fd,
+                                      follow_symlinks=False)
+                    except FileNotFoundError:
+                        missing.append(name)
+                        continue
+                    except OSError:
+                        missing.append(name)
+                        continue
+                    if stat.S_ISLNK(lst.st_mode):
+                        problems.append(f"备份目标是符号链接：{name}")
+                    elif stat.S_ISDIR(lst.st_mode):
+                        problems.append(f"备份目标是子目录：{name}")
+                    elif not stat.S_ISREG(lst.st_mode):
+                        problems.append(
+                            f"备份目标不是普通文件：{name}")
+                    elif lst.st_nlink > 1:
+                        problems.append(
+                            f"备份目标是硬链接（另一名字未知）：{name}")
+                    elif name in self.batch_backups:
+                        skipped_new.append(name)
+                    else:
+                        targets.append((name, lst.st_ino))
+            finally:
+                os.close(dir_fd)
         if problems:
             raise OpError(segmented_note(
                 "delete-backups 预检未通过，未删除任何备份：",
@@ -2267,24 +2602,11 @@ class Applier:
         deleted = []
         for name, inode in targets:
             if not self.dry_run:
-                target = backup_dir / name
-                # Re-verify identity immediately before unlink:
-                # a file swapped in after preflight is not the
-                # backup the owner listed.
                 try:
-                    lst = target.lstat()
-                except OSError:
-                    raise OpError(f"删除备份前复核读不到：{name}")
-                if lst.st_ino != inode or not stat.S_ISREG(lst.st_mode):
-                    raise OpError(
-                        f"冲突：备份删除前复核发现已被替换：{name}，"
-                        "未删除")
-                try:
-                    target.unlink()
+                    self.quarantine_delete(
+                        backup_dir / name, expected_inode=inode)
                 except PermissionError as e:
                     raise permission_op_error(f"删除备份 {name}", e)
-                if target.exists():
-                    raise OpError(f"删除备份后回读仍在：{name}")
             deleted.append(name)
         # Receipt accounting for delete-backups (no new backup is
         # created): 已删 + 已不存在 + 保留本批新备份 must sum to the
@@ -2317,79 +2639,114 @@ class Applier:
         if not self.memory_changed or self.dry_run:
             return {"ran": False, "ok": None, "degraded": False,
                     "warnings": []}
-        script = self.home / "workspace/memory-tools/memory_audit.py"
+        # Execution integrity (mirror collector): fd-pinned
+        # script bytes are the bytes executed (/dev/fd/N), a
+        # present repo canonical must hash-match before running,
+        # and the audit must echo sha256(per-run token).
         try:
-            _sl = script.lstat()
-            _script_ok = stat.S_ISREG(_sl.st_mode) \
-                and _sl.st_size <= 4_000_000
+            dir_fd = open_home_dir_fd(
+                self.home, "workspace/memory-tools")
+            try:
+                script_fd = os.open(
+                    "memory_audit.py", os.O_RDONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0), dir_fd=dir_fd)
+            finally:
+                os.close(dir_fd)
+            _sl = os.fstat(script_fd)
+            if not stat.S_ISREG(_sl.st_mode) or _sl.st_nlink > 1 \
+                    or _sl.st_size > 4_000_000:
+                os.close(script_fd)
+                raise OSError("audit script not regular/single-link")
+            script_bytes = b""
+            while len(script_bytes) <= 4_000_000:
+                chunk = os.read(script_fd, 262144)
+                if not chunk:
+                    break
+                script_bytes += chunk
         except OSError:
-            _script_ok = False
-        if not _script_ok:
             return {"ran": False, "ok": None, "degraded": False,
                     "warnings": ["审计脚本不存在（~/workspace/memory-tools/memory_audit.py），未运行审计"]}
-        try:
-            with open(script, "rb") as fh:
-                script_text = fh.read(4_000_001).decode(
-                    "utf8", errors="replace")
-        except OSError:
-            script_text = ""
-        if not script_text.strip():
-            # Empty audit script exits 0 silently; never ok=true.
+        if not script_bytes.strip():
+            os.close(script_fd)
             return {"ran": False, "ok": False, "degraded": False,
                     "warnings": ["错误：审计脚本为空（~/workspace/memory-tools/memory_audit.py），未运行审计"]}
         # Lock the audit to this home (explicit --home/--repo plus
-        # pinned env) so residual MEMORY_TOOLS_HOME/MEMORY_REPO_DIR
-        # in the caller's environment cannot redirect it.
+        # pinned env) so residual MEMORY_TOOLS_HOME in the
+        # caller's environment cannot redirect its home.
         # Archive deployments record repoDir in the deploy stamp.
         repo_dir = self.home / "workspace/muse-layered-memory"
         stamp_warning = ""
-        try:
-            # Stamp acceptance + repoDir resolution unified with
-            # the TS privileged channel (serverLogic.resolveRepoDir):
-            # regular file only, no symlink, <= 64 KiB, JSON object;
-            # only "~"/"~/" expand, against this applier's home —
-            # "~user/..." is relative under home, never expanded.
-            _stamp_path = (self.home / "workspace/memory-tools"
-                           / "scheme-version.json")
-            _lst = _stamp_path.lstat()
-            # S_ISREG on the lstat (symlink/FIFO/dir never
-            # open()ed: a FIFO open would block the flush).
-            if stat.S_ISREG(_lst.st_mode) and _lst.st_size <= 64 * 1024:
-                _stamp = json.loads(_stamp_path.read_text(encoding="utf8"))
-                _rd = _stamp.get("repoDir") if isinstance(_stamp, dict) else None
-                if isinstance(_rd, str) and _rd and len(_rd) <= 500 \
-                        and not any(ord(c) < 32 for c in _rd):
-                    if _rd == "~":
-                        _candidate = self.home
-                    elif _rd.startswith("~/"):
-                        _candidate = self.home / _rd[2:]
-                    elif Path(_rd).is_absolute():
-                        _candidate = Path(_rd)
-                    else:
-                        _candidate = self.home / _rd
-                    # Containment: a stamp repoDir escaping home
-                    # (~/.., /etc, symlink out) is ignored — the
-                    # audit must never hash-compare deployed
-                    # files against an attacker-chosen "repo".
-                    _real = Path(os.path.realpath(_candidate))
-                    if _real == self.home_real \
-                            or self.home_real in _real.parents:
-                        repo_dir = _candidate
-                    else:
-                        # Fallback must not be silent: this
-                        # applier passes --repo explicitly, so
-                        # the audit subprocess never sees the
-                        # stamp. One warning per audit run,
-                        # receipt/UI-visible via finish() below.
-                        stamp_warning = (
-                            "WARNING: stamp repoDir escapes home "
-                            f"({_rd!r}); ignored, using default "
-                            "repo path (degraded); a repo outside "
-                            "home must be declared explicitly via "
-                            "MEMORY_REPO_DIR (operator setting), "
-                            "not via stamp repoDir")
-        except (ValueError, OSError):
-            pass
+        # Operator declaration wins over the stamp (documented
+        # order $MEMORY_REPO_DIR > stamp repoDir > default; the
+        # stamp-escape warning below names exactly this setting,
+        # so this path must read it or the advice could never
+        # clear the degraded verdict). Canonical expansion only,
+        # no containment (explicit operator choice, hook parity);
+        # when set the stamp repoDir is not consulted and cannot
+        # warn. Residual MEMORY_TOOLS_HOME still cannot redirect
+        # the audit home (explicit --home below).
+        _env_repo = os.environ.get("MEMORY_REPO_DIR")
+        _env_repo_dir = None
+        if isinstance(_env_repo, str) and _env_repo \
+                and len(_env_repo) <= 500 \
+                and not any(ord(c) < 32 for c in _env_repo):
+            if _env_repo == "~":
+                _env_repo_dir = self.home
+            elif _env_repo.startswith("~/"):
+                _env_repo_dir = self.home / _env_repo[2:]
+            elif Path(_env_repo).is_absolute():
+                _env_repo_dir = Path(_env_repo)
+            else:
+                _env_repo_dir = self.home / _env_repo
+        if _env_repo_dir is not None:
+            repo_dir = _env_repo_dir
+        else:
+            try:
+                # Stamp acceptance + repoDir resolution unified with
+                # the TS privileged channel (serverLogic.resolveRepoDir):
+                # regular file only, no symlink, <= 64 KiB, JSON object;
+                # only "~"/"~/" expand, against this applier's home —
+                # "~user/..." is relative under home, never expanded.
+                _stamp = loads_json_safe(read_home_file(
+                    self.home,
+                    "workspace/memory-tools/scheme-version.json",
+                    64 * 1024))
+                if True:
+                    _rd = _stamp.get("repoDir") if isinstance(_stamp, dict) else None
+                    if isinstance(_rd, str) and _rd and len(_rd) <= 500 \
+                            and not any(ord(c) < 32 for c in _rd):
+                        if _rd == "~":
+                            _candidate = self.home
+                        elif _rd.startswith("~/"):
+                            _candidate = self.home / _rd[2:]
+                        elif Path(_rd).is_absolute():
+                            _candidate = Path(_rd)
+                        else:
+                            _candidate = self.home / _rd
+                        # Containment: a stamp repoDir escaping home
+                        # (~/.., /etc, symlink out) is ignored — the
+                        # audit must never hash-compare deployed
+                        # files against an attacker-chosen "repo".
+                        _real = Path(os.path.realpath(_candidate))
+                        if _real == self.home_real \
+                                or self.home_real in _real.parents:
+                            repo_dir = _candidate
+                        else:
+                            # Fallback must not be silent: this
+                            # applier passes --repo explicitly, so
+                            # the audit subprocess never sees the
+                            # stamp. One warning per audit run,
+                            # receipt/UI-visible via finish() below.
+                            stamp_warning = (
+                                "WARNING: stamp repoDir escapes home "
+                                f"({_rd!r}); ignored, using default "
+                                "repo path (degraded); a repo outside "
+                                "home must be declared explicitly via "
+                                "MEMORY_REPO_DIR (operator setting), "
+                                "not via stamp repoDir")
+            except (ValueError, OSError):
+                pass
 
         def finish(result):
             if stamp_warning:
@@ -2400,22 +2757,78 @@ class Applier:
                 if result["ok"]:
                     result["ok"] = False
             return result
+        # Canonical hash gate (when a repo canonical exists).
+        canonical = Path(repo_dir) / "tools/memory_audit.py"
+        try:
+            cfd = os.open(canonical, os.O_RDONLY
+                          | getattr(os, "O_NOFOLLOW", 0)
+                          | getattr(os, "O_NONBLOCK", 0))
+        except FileNotFoundError:
+            cfd = None
+        except OSError as e:
+            os.close(script_fd)
+            return finish({"ran": False, "ok": False,
+                           "degraded": False,
+                           "warnings": [f"错误：审计 canonical 不可信（{e}），未运行审计"]})
+        if cfd is not None:
+            try:
+                cst = os.fstat(cfd)
+                canon_real = Path(os.path.realpath(canonical))
+                repo_real = Path(os.path.realpath(repo_dir))
+                if not stat.S_ISREG(cst.st_mode) \
+                        or cst.st_size > 4_000_000 \
+                        or (repo_real != canon_real
+                            and repo_real not in canon_real.parents):
+                    os.close(script_fd)
+                    return finish({"ran": False, "ok": False,
+                                   "degraded": False,
+                                   "warnings": ["错误：审计 canonical 不可信（非普通文件/越界），未运行审计"]})
+                canon_bytes = b""
+                while len(canon_bytes) <= 4_000_000:
+                    chunk = os.read(cfd, 262144)
+                    if not chunk:
+                        break
+                    canon_bytes += chunk
+            finally:
+                os.close(cfd)
+            if hashlib.sha256(canon_bytes).digest() != \
+                    hashlib.sha256(script_bytes).digest():
+                os.close(script_fd)
+                return finish({"ran": False, "ok": False,
+                               "degraded": False,
+                               "warnings": ["错误：部署审计脚本与仓库 canonical 不一致（完整性校验失败），未运行审计、未报通过；请按 repo->deployed 方向同步"]})
+        token = secrets.token_hex(16)
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("PYTHON", "GIT_", "LD_",
                                     "DYLD_"))}
         env.update(HOME=str(self.home),
                    MEMORY_TOOLS_HOME=str(self.home),
-                   MEMORY_REPO_DIR=str(repo_dir))
+                   MEMORY_REPO_DIR=str(repo_dir),
+                   MEMORY_AUDIT_INTEGRITY_TOKEN=token)
+        os.lseek(script_fd, 0, os.SEEK_SET)
         try:
-            proc = subprocess.run(
-                [sys.executable, str(script), "--home", str(self.home),
+            returncode, raw_output, overflow = _run_bounded(
+                [sys.executable, f"/dev/fd/{script_fd}",
+                 "--home", str(self.home),
                  "--repo", str(repo_dir)],
-                capture_output=True, text=True, timeout=60, env=env)
+                env=env, timeout=60, pass_fds=(script_fd,))
         except Exception as e:  # noqa: BLE001
             return finish({"ran": True, "ok": False,
                            "degraded": False,
                            "warnings": [f"错误：审计运行失败：{e}"]})
-        output = (proc.stdout + proc.stderr).strip()[:200_000]
+        finally:
+            os.close(script_fd)
+        expected = "AUDIT-INTEGRITY: " + hashlib.sha256(
+            token.encode()).hexdigest()
+        _lines = raw_output.strip().split("\n") \
+            if raw_output.strip() else []
+        if overflow or expected not in [l.strip() for l in _lines]:
+            return finish({"ran": True, "ok": False,
+                           "degraded": False,
+                           "warnings": ["错误：审计完整性 token 校验失败或输出超限，未报通过"]})
+        output = "\n".join(
+            l for l in _lines if l.strip() != expected).strip()[:200_000]
+        proc_returncode = returncode
         warnings = [l.strip()[2:][:500]
                     for l in output.split("\n")
                     if l.strip().startswith("- ")][:100]
@@ -2426,37 +2839,37 @@ class Applier:
         degraded = [l.strip()[:500] for l in output.split("\n")
                     if l.strip().startswith(
                         ("WARNING:", "DEGRADED:"))][:20]
-        if proc.returncode == 0 and not warnings and not degraded \
+        if proc_returncode == 0 and not warnings and not degraded \
                 and "\nOK:" in "\n" + output:
             return finish({"ran": True, "ok": True,
                            "degraded": False,
                            "warnings": warnings})
-        if (proc.returncode == 2 and degraded and not warnings) \
-                or (proc.returncode == 0 and degraded
+        if (proc_returncode == 2 and degraded and not warnings) \
+                or (proc_returncode == 0 and degraded
                     and not warnings):
             return finish({"ran": True, "ok": False,
                            "degraded": True,
                            "warnings": degraded})
-        if proc.returncode == 0:
+        if proc_returncode == 0:
             tail = output.split("\n")[-1][:300] if output else "无输出"
             return finish({"ran": True, "ok": False,
                            "degraded": bool(degraded),
                            "warnings": warnings + degraded + [
                                f"错误：审计 exit 0 但无 OK 结论（{tail}），未报通过"]})
-        if proc.returncode == 1 and warnings:
+        if proc_returncode == 1 and warnings:
             return finish({"ran": True, "ok": False,
                            "degraded": bool(degraded),
                            "warnings": warnings + degraded})
-        tail = output.split("\n")[-1][:300] if output else f"exit {proc.returncode}"
+        tail = output.split("\n")[-1][:300] if output else f"exit {proc_returncode}"
         return finish({"ran": True, "ok": False,
                        "degraded": bool(degraded),
-                       "warnings": warnings + degraded + [f"错误：审计执行失败（exit {proc.returncode}）：{tail}"]})
+                       "warnings": warnings + degraded + [f"错误：审计执行失败（exit {proc_returncode}）：{tail}"]})
 
     def apply(self, op):
         kind = op.get("kind", "")
         payload = op.get("payloadJson", op.get("payload", {}))
         if isinstance(payload, str):
-            payload = json.loads(payload) if payload.strip() else {}
+            payload = loads_json_safe(payload) if payload.strip() else {}
         if not isinstance(payload, dict):
             raise OpError("payloadJson 不是 JSON 对象")
         handlers = {
@@ -2500,25 +2913,30 @@ def acquire_global_lock(home: Path, dry_run: bool, timeout=60.0):
     lockless dry-run. Raises OpError on timeout (bounded wait:
     a wedged holder must fail the flush, not hang it forever).
     """
-    lock_path = home / LOCK_REL
-    if dry_run and not lock_path.exists():
-        return None
-    if not dry_run:
-        ensure_private_dir(lock_path.parent)
-        if lock_path.parent.is_symlink() or Path(
-                os.path.realpath(lock_path.parent)) != Path(
-                os.path.realpath(home)) / "workspace/memory-tools":
-            raise OpError("锁目录经符号链接指向别处，拒绝执行批次")
-    flags = os.O_RDWR | os.O_CREAT
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    if dry_run:
-        flags = os.O_RDONLY
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
+    parent_rel, _, lock_name = LOCK_REL.rpartition("/")
     try:
-        fd = os.open(lock_path, flags, 0o600)
+        dir_fd = open_home_dir_fd(home, parent_rel,
+                                  create=not dry_run)
     except OSError as e:
+        if dry_run:
+            return None
+        raise OpError(f"锁目录经符号链接指向别处或不合法：{e}")
+    flags = (os.O_RDONLY if dry_run else os.O_RDWR | os.O_CREAT) \
+        | getattr(os, "O_NOFOLLOW", 0) \
+        | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(lock_name, flags, 0o600, dir_fd=dir_fd)
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_nlink > 1:
+            os.close(fd)
+            raise OpError("批次锁文件不合法（链接/非普通文件）")
+    except FileNotFoundError:
+        os.close(dir_fd)
+        if dry_run:
+            return None
+        raise OpError("无法打开批次锁文件：不存在")
+    except OSError as e:
+        os.close(dir_fd)
         if dry_run:
             return None
         raise OpError(f"无法打开批次锁文件：{e}")
@@ -2539,12 +2957,16 @@ def acquire_global_lock(home: Path, dry_run: bool, timeout=60.0):
     # locked (nobody unlinks our lock, but a swapped file would
     # split the lock silently).
     try:
-        if os.fstat(fd).st_ino != lock_path.lstat().st_ino:
+        if os.fstat(fd).st_ino != os.stat(
+                lock_name, dir_fd=dir_fd,
+                follow_symlinks=False).st_ino:
             os.close(fd)
             raise OpError("批次锁文件被替换，拒绝执行批次")
     except OSError as e:
         os.close(fd)
         raise OpError(f"批次锁校验失败：{e}")
+    finally:
+        os.close(dir_fd)
     return fd
 
 
@@ -2583,21 +3005,41 @@ def main(argv=None):
         return 2
     try:
         if args.ops:
-            with open(args.ops, "rb") as fh:
-                raw = fh.read(64 * 1024 * 1024 + 1).decode("utf8")
-            if len(raw.encode("utf8", errors="ignore")) \
-                    > 64 * 1024 * 1024:
-                raise ValueError("ops JSON 超过大小上限")
+            # O_NOFOLLOW + regular/single-link + cap before read:
+            # a symlinked/FIFO ops path must not redirect or hang.
+            _ofd = os.open(args.ops, os.O_RDONLY
+                           | getattr(os, "O_NOFOLLOW", 0)
+                           | getattr(os, "O_NONBLOCK", 0))
+            try:
+                _ost = os.fstat(_ofd)
+                if not stat.S_ISREG(_ost.st_mode) \
+                        or _ost.st_nlink > 1 \
+                        or _ost.st_size > 64 * 1024 * 1024:
+                    raise ValueError(
+                        "ops 文件不合法或超过大小上限")
+                _chunks, _total = [], 0
+                while _total <= 64 * 1024 * 1024:
+                    _chunk = os.read(_ofd, 262144)
+                    if not _chunk:
+                        break
+                    _chunks.append(_chunk)
+                    _total += len(_chunk)
+                if _total > 64 * 1024 * 1024:
+                    raise ValueError("ops JSON 超过大小上限")
+                raw = b"".join(_chunks).decode("utf8")
+            finally:
+                os.close(_ofd)
         else:
-            raw = sys.stdin.read(64 * 1024 * 1024 + 1)
-            if len(raw) > 64 * 1024 * 1024:
+            raw_bytes = sys.stdin.buffer.read(64 * 1024 * 1024 + 1)
+            if len(raw_bytes) > 64 * 1024 * 1024:
                 raise ValueError("ops JSON 超过大小上限")
+            raw = raw_bytes.decode("utf8")
         if not raw.strip():
             source = f"--ops 文件 {args.ops}" if args.ops else "stdin"
             raise ValueError(
                 f"{source} 为空，未收到 ops JSON；请通过 stdin 传入 ops "
                 f"数组（或 {{\"ops\": [...]}}），或用 --ops 指定 ops 文件")
-        data = json.loads(raw)
+        data = loads_json_safe(raw)
         ops = data.get("ops") if isinstance(data, dict) else data
         if not isinstance(ops, list) or len(ops) > 500:
             raise ValueError("ops 不是数组或超过 500 条上限")

@@ -60,6 +60,7 @@ $MEMORY_TOOLS_HOME; a nonexistent home is an error (exit 1),
 never a successful empty result or a silently created tree.
 """
 import argparse
+import bisect
 import fcntl
 import json
 import os
@@ -114,6 +115,16 @@ _SENTENCE_END = re.compile(r"[。！？.!?\n]")
 ORPHAN_GRACE_SECONDS = 86400
 # Hard cap on files deleted by one cleanup run (oldest first).
 MAX_CLEANUP_DELETIONS = 50
+# Complexity bounds enforced before work: evidence lines, keep
+# list, directory scans and lock waits are all capped so a
+# poisoned invocation/directory cannot hang or quadratically
+# blow up the daily cleanup / append path.
+MAX_EVIDENCE_LINES = 1000
+MAX_EVIDENCE_LINE_CHARS = 10000
+MAX_EVIDENCE_TOTAL_CHARS = 100000
+MAX_KEEP_IDS = 10000
+MAX_SCAN_ENTRIES = 10000
+LOCK_TIMEOUT_SECONDS = 30.0
 
 
 def home_dir(args_home=None):
@@ -163,7 +174,7 @@ def section_title(request, now=None):
 
 def header_for(chat_title=None, existing=""):
     """Top heading: chat title wins, else keep existing, else default."""
-    title = re.sub(r"\s+", " ", str(chat_title or "")).strip().lstrip("#").strip()
+    title = re.sub(r"\s+", " ", str(chat_title or "")[:500]).strip().lstrip("#").strip()[:200]
     if title:
         return f"# 记忆证据 · {title}\n\n"
     m = _HEADER_RE.match(existing or "")
@@ -178,17 +189,25 @@ def _sections(body):
 
 
 def _render(sections, header=HEADER):
+    # Linear: encode each section once, drop oldest (tail) by
+    # cumulative size instead of re-encoding the whole file per
+    # dropped section (quadratic on many-section files).
+    header_bytes = len(header.encode("utf8"))
+    sizes = [len(sec.encode("utf8")) + 2 for sec in sections]
+    total = header_bytes + sum(sizes)
+    keep = len(sections)
+    while total > MAX_BYTES and keep > 1:
+        keep -= 1
+        total -= sizes[keep]
+    sections = sections[:keep]
     text = header + "\n\n".join(sections) + "\n"
-    # Over the cap: drop oldest sections (tail) until it fits; a
-    # single oversized section is truncated line-wise from the end.
-    while len(text.encode("utf8")) > MAX_BYTES and len(sections) > 1:
-        sections = sections[:-1]
-        text = header + "\n\n".join(sections) + "\n"
     if len(text.encode("utf8")) > MAX_BYTES:
-        lines = text.splitlines()
-        while lines and len(("\n".join(lines) + "\n").encode("utf8")) > MAX_BYTES:
-            lines.pop()
-        text = "\n".join(lines) + "\n"
+        # Single oversized section: byte-truncate at a line
+        # boundary in one pass.
+        raw = text.encode("utf8")[:MAX_BYTES]
+        cut = raw.rfind(b"\n")
+        text = raw[:cut + 1].decode("utf8", errors="ignore") \
+            if cut > 0 else ""
     return text
 
 
@@ -208,11 +227,11 @@ def _ensure_private_dir(path):
             directory.mkdir(mode=0o700)
         except FileExistsError:
             continue
-        try:
-            if stat.S_ISDIR(directory.lstat().st_mode):
-                os.chmod(directory, 0o700)
-        except OSError:
-            pass
+        lst = directory.lstat()
+        if not stat.S_ISDIR(lst.st_mode):
+            raise ValueError(
+                f"目录组件是符号链接/非目录，拒绝：{directory}")
+        os.chmod(directory, 0o700)
 
 
 def _mem_dir(home, create=False):
@@ -247,8 +266,11 @@ def _acquire_lock(lock_path, timeout=None, create=True):
     Returns an open fd, or None when create=False and the lock
     file does not exist / the wait timed out.
     """
-    deadline = None if timeout is None \
-        else time.monotonic() + timeout
+    # Never wait unbounded: a stuck holder must fail the append
+    # (caller retries) instead of wedging it forever.
+    if timeout is None:
+        timeout = LOCK_TIMEOUT_SECONDS
+    deadline = time.monotonic() + timeout
     while True:
         flags = os.O_RDWR | (os.O_CREAT if create else 0)
         if hasattr(os, "O_NOFOLLOW"):
@@ -265,22 +287,26 @@ def _acquire_lock(lock_path, timeout=None, create=True):
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
                 except BlockingIOError:
-                    if deadline is not None \
-                            and time.monotonic() >= deadline:
+                    if time.monotonic() >= deadline:
                         os.close(fd)
                         return None
                     time.sleep(0.02)
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode) or fst.st_nlink > 1:
+                os.close(fd)
+                raise ValueError(
+                    f"锁文件不合法（硬链接/非普通文件）：{lock_path}")
             try:
                 path_ino = lock_path.lstat().st_ino
             except OSError:
                 path_ino = None
-            if path_ino == os.fstat(fd).st_ino:
+            if path_ino == fst.st_ino:
                 return fd
             # Lock file was unlinked/replaced while we waited:
             # our lock is on a dead generation. Retry.
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
-            if deadline is not None and time.monotonic() >= deadline:
+            if time.monotonic() >= deadline:
                 return None
         except BaseException:
             try:
@@ -291,69 +317,130 @@ def _acquire_lock(lock_path, timeout=None, create=True):
 
 
 def _atomic_write(path, text):
+    """Tmp+rename through a pinned parent dir fd: parent must be
+    a real directory (no symlink component at the final level),
+    target absent or regular single-link. A swap to symlink/
+    hardlink after the check is re-verified in the pinned dir
+    immediately before rename."""
     _ensure_private_dir(path.parent)
-    if path.is_symlink():
-        raise ValueError(f"目标是符号链接，拒绝写入：{path}")
-    tmp = path.parent / f".{path.name}.tmp-{os.getpid()}-{secrets.token_hex(6)}"
-    # Preserve permission bits except setuid/setgid/sticky and
-    # group/other write (777 -> 755, 600 stays 600); new = 600.
+    dir_fd = os.open(path.parent, os.O_RDONLY
+                     | getattr(os, "O_DIRECTORY", 0)
+                     | getattr(os, "O_NOFOLLOW", 0))
+    tmp_name = f".{path.name}.tmp-{os.getpid()}-{secrets.token_hex(6)}"
     try:
-        mode = path.lstat().st_mode & 0o755
-    except OSError:
-        mode = 0o600
-    try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w", encoding="utf8") as f:
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(tmp, mode)
-        os.rename(tmp, path)
-        dir_fd = os.open(path.parent, os.O_RDONLY)
         try:
+            lst = os.stat(path.name, dir_fd=dir_fd,
+                          follow_symlinks=False)
+            if not stat.S_ISREG(lst.st_mode) or lst.st_nlink > 1:
+                raise ValueError(
+                    f"目标是符号链接/硬链接/非普通文件，拒绝写入：{path}")
+            mode = lst.st_mode & 0o755
+        except FileNotFoundError:
+            mode = 0o600
+        fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                     0o600, dir_fd=dir_fd)
+        try:
+            with os.fdopen(fd, "w", encoding="utf8") as f:
+                f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp_name, mode, dir_fd=dir_fd)
+            try:
+                lst = os.stat(path.name, dir_fd=dir_fd,
+                              follow_symlinks=False)
+                if not stat.S_ISREG(lst.st_mode) or lst.st_nlink > 1:
+                    raise ValueError(
+                        f"目标已被替换为链接/非普通文件，拒绝写入：{path}")
+            except FileNotFoundError:
+                pass
+            os.rename(tmp_name, path.name, src_dir_fd=dir_fd,
+                      dst_dir_fd=dir_fd)
             os.fsync(dir_fd)
         finally:
-            os.close(dir_fd)
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
     finally:
-        if tmp.exists():
-            tmp.unlink()
+        os.close(dir_fd)
 
 
 def append_evidence(home, chat_id, request, evidence, now=None,
                     chat_title=None):
     home = require_home(home)
     prefix = chat_prefix(chat_id)
+    items = list(evidence or [])
+    if len(items) > MAX_EVIDENCE_LINES:
+        raise ValueError(
+            f"--evidence 条数超过上限（{MAX_EVIDENCE_LINES}）")
     lines = []
-    for item in evidence or []:
-        line = re.sub(r"\s*\n\s*", " ", str(item)).strip()
+    total_chars = 0
+    for item in items:
+        line = re.sub(r"\s*\n\s*", " ",
+                      str(item)[:MAX_EVIDENCE_LINE_CHARS + 1]).strip()
+        if len(line) > MAX_EVIDENCE_LINE_CHARS:
+            raise ValueError(
+                f"单条 --evidence 超过上限"
+                f"（{MAX_EVIDENCE_LINE_CHARS} 字符）")
         if not line:
             continue
+        total_chars += len(line)
+        if total_chars > MAX_EVIDENCE_TOTAL_CHARS:
+            raise ValueError(
+                f"--evidence 总长超过上限"
+                f"（{MAX_EVIDENCE_TOTAL_CHARS} 字符）")
         lines.append(line if line.startswith("- ") else f"- {line}")
     if not lines:
         raise ValueError("至少需要一条 --evidence")
-    title = section_title(request, now)
+    title = section_title(str(request or "")[:1000], now)
     section = f"## {title}\n" + "\n".join(lines)
     mem_dir = _mem_dir(home, create=True)
     path = mem_dir / f"evidence-{prefix}.md"
     lock_path = mem_dir / f".evidence-{prefix}.lock"
     fd = _acquire_lock(lock_path)
+    if fd is None:
+        raise ValueError("证据锁等待超时，请稍后重试")
     try:
         existing = ""
+        # Fd-pinned bounded read: O_NOFOLLOW + regular +
+        # single-link on the inode actually read (a hardlinked
+        # evidence file could otherwise copy secret content
+        # into the new evidence file).
+        dir_fd = os.open(mem_dir, os.O_RDONLY
+                         | getattr(os, "O_DIRECTORY", 0)
+                         | getattr(os, "O_NOFOLLOW", 0))
         try:
-            lst = path.lstat()
-        except FileNotFoundError:
-            lst = None
-        if lst is not None:
-            if not stat.S_ISREG(lst.st_mode):
-                raise ValueError(
-                    f"证据文件不是普通文件（符号链接/FIFO/目录），"
-                    f"拒绝追加：{path}")
-            # Bounded read: sections are newest-first, so the
-            # head holds header + newest sections; a poisoned
-            # multi-MB file is truncated by _render anyway.
-            with open(path, "rb") as fh:
-                existing = fh.read(MAX_BYTES * 2).decode(
-                    "utf8", errors="replace")
+            try:
+                efd = os.open(path.name, os.O_RDONLY
+                              | getattr(os, "O_NOFOLLOW", 0)
+                              | getattr(os, "O_NONBLOCK", 0),
+                              dir_fd=dir_fd)
+            except FileNotFoundError:
+                efd = None
+            if efd is not None:
+                try:
+                    lst = os.fstat(efd)
+                    if not stat.S_ISREG(lst.st_mode) \
+                            or lst.st_nlink > 1:
+                        raise ValueError(
+                            "证据文件不是普通单链接文件"
+                            "（符号链接/硬链接/FIFO/目录），"
+                            f"拒绝追加：{path}")
+                    chunks, total = [], 0
+                    while total <= MAX_BYTES * 2:
+                        chunk = os.read(
+                            efd, min(262144,
+                                     MAX_BYTES * 2 + 1 - total))
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        total += len(chunk)
+                    existing = b"".join(chunks).decode(
+                        "utf8", errors="replace")
+                finally:
+                    os.close(efd)
+        finally:
+            os.close(dir_fd)
         _atomic_write(path, _render(
             [section] + _sections(existing),
             header_for(chat_title, existing)))
@@ -364,18 +451,48 @@ def append_evidence(home, chat_id, request, evidence, now=None,
             "title": title, "count": len(lines)}
 
 
+def _scan_mem_names(mem_dir, want):
+    """Sorted names in mem_dir matching want(name), scanning at
+    most MAX_SCAN_ENTRIES entries through a pinned dir fd
+    (glob+sort would materialize a planted huge directory)."""
+    names = []
+    try:
+        dir_fd = os.open(mem_dir, os.O_RDONLY
+                         | getattr(os, "O_DIRECTORY", 0)
+                         | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return []
+    try:
+        scanned = 0
+        with os.scandir(dir_fd) as it:
+            for entry in it:
+                scanned += 1
+                if scanned > MAX_SCAN_ENTRIES:
+                    break
+                if want(entry.name):
+                    names.append(entry.name)
+    except OSError:
+        return []
+    finally:
+        os.close(dir_fd)
+    return sorted(names)
+
+
 def list_evidence(home):
     home = require_home(home)
     mem_dir = _mem_dir(home)
     files = []
     if mem_dir.is_dir():
-        for path in sorted(mem_dir.glob("evidence-*.md"))[:10000]:
-            prefix = evidence_prefix(path.name)
+        for name in _scan_mem_names(
+                mem_dir, lambda n: evidence_prefix(n) is not None):
+            path = mem_dir / name
+            prefix = evidence_prefix(name)
             try:
                 st = path.lstat()
             except OSError:
                 continue
-            if prefix is None or not stat.S_ISREG(st.st_mode):
+            if prefix is None or not stat.S_ISREG(st.st_mode) \
+                    or st.st_nlink > 1:
                 continue
             files.append({
                 "file": f"~/memory/{path.name}",
@@ -401,6 +518,10 @@ def _normalize_keep(keep_chat_ids):
     if isinstance(keep_chat_ids, str):
         keep_chat_ids = [keep_chat_ids]
     entries = list(keep_chat_ids)
+    if len(entries) > MAX_KEEP_IDS:
+        raise ValueError(
+            f"--keep-chat-ids 条数超过上限（{MAX_KEEP_IDS}），"
+            "拒绝执行 cleanup")
     if not entries:
         raise ValueError(
             "--keep-chat-ids 为空，拒绝执行 cleanup"
@@ -409,6 +530,9 @@ def _normalize_keep(keep_chat_ids):
     keep = []
     for raw in entries:
         text = str(raw).strip()
+        if len(text) > 200:
+            raise ValueError(
+                "--keep-chat-ids 含过长的 chat-id，拒绝执行 cleanup")
         cleaned = clean_chat_id(text)
         if not text or not cleaned:
             raise ValueError(
@@ -429,6 +553,17 @@ def cleanup_evidence(home, days=7, keep_chat_ids=None, dry_run=False,
     home = require_home(home)
     keep = _normalize_keep(keep_chat_ids)
     keep_prefixes = {prefix for _, _, prefix in keep} if keep else set()
+    # Collision lookup structures (bisect, not O(files x keep)):
+    _cleaned_sorted = sorted(c for _, c, _ in keep) if keep else []
+    _canon_sorted = sorted(keep_prefixes)
+    _cleaned_set = set(_cleaned_sorted)
+    _by_cleaned = {}
+    _by_canon = {}
+    for _raw, _cleaned, _canon in keep or []:
+        _by_cleaned.setdefault(_cleaned, []).append(
+            (_raw, _cleaned, _canon))
+        _by_canon.setdefault(_canon, []).append(
+            (_raw, _cleaned, _canon))
     now = now_ts if now_ts is not None else time.time()
     cutoff = now - days * 86400
     grace_cutoff = now - ORPHAN_GRACE_SECONDS
@@ -437,15 +572,18 @@ def cleanup_evidence(home, days=7, keep_chat_ids=None, dry_run=False,
     grace_kept, collision_kept, collisions = [], [], []
     total = 0
     if mem_dir.is_dir():
-        for path in sorted(mem_dir.glob("evidence-*.md"))[:10000]:
-            prefix = evidence_prefix(path.name)
+        for name in _scan_mem_names(
+                mem_dir, lambda n: evidence_prefix(n) is not None):
+            path = mem_dir / name
+            prefix = evidence_prefix(name)
             try:
                 lst = path.lstat()
             except OSError:
                 continue
-            # Symlink/non-regular evidence is never followed or
-            # deleted here (its target is not ours to remove).
-            if prefix is None or not stat.S_ISREG(lst.st_mode):
+            # Symlink/non-regular/hardlink evidence is never
+            # followed or deleted here.
+            if prefix is None or not stat.S_ISREG(lst.st_mode) \
+                    or lst.st_nlink > 1:
                 continue
             total += 1
             mtime = lst.st_mtime
@@ -462,11 +600,32 @@ def cleanup_evidence(home, days=7, keep_chat_ids=None, dry_run=False,
             # prefix starting with a keep prefix). Ownership is
             # ambiguous, so keep the file and report it instead of
             # orphan-deleting a possibly-live chat's evidence.
-            colliding = [
-                (raw, cleaned, canon) for raw, cleaned, canon in keep
-                if prefix.startswith(canon) or canon.startswith(prefix)
-                or cleaned.startswith(prefix) or prefix.startswith(cleaned)
-            ]
+            colliding = []
+            # prefix starts with a canonical prefix (over-long):
+            if prefix[:8] in keep_prefixes and len(prefix) != 8:
+                colliding += _by_canon.get(prefix[:8], [])
+            # a cleaned/canon id starts with prefix (short/legacy):
+            for _sorted, _is_canon in (
+                    (_cleaned_sorted, False), (_canon_sorted, True)):
+                _i = bisect.bisect_left(_sorted, prefix)
+                while _i < len(_sorted) and \
+                        _sorted[_i].startswith(prefix):
+                    if _is_canon:
+                        colliding += _by_canon.get(_sorted[_i], [])
+                    else:
+                        colliding += _by_cleaned.get(
+                            _sorted[_i], [])
+                    _i += 1
+                    if len(colliding) > 20:
+                        break
+            # prefix starts with a full cleaned id:
+            for _cut in range(1, len(prefix)):
+                if prefix[:_cut] in _cleaned_set:
+                    colliding += _by_cleaned.get(prefix[:_cut], [])
+            # Dedupe, cap report size.
+            _seen = set()
+            colliding = [e for e in colliding
+                         if not (e in _seen or _seen.add(e))][:20]
             if colliding:
                 collision_kept.append(f"~/memory/{path.name}")
                 collisions.append({
@@ -516,12 +675,38 @@ def cleanup_evidence(home, days=7, keep_chat_ids=None, dry_run=False,
                 and lst.st_mtime <= grace_cutoff)
             if lst.st_ino != inode \
                     or not stat.S_ISREG(lst.st_mode) \
+                    or lst.st_nlink > 1 \
                     or not still_eligible:
-                # Replaced, or refreshed by an append that landed
-                # before we took the lock: keep for the next run.
                 lock_deferred.append(name)
                 continue
-            path.unlink()
+            # Quarantine-rename in the pinned dir, verify inode,
+            # then unlink: a swapped-in file is restored, never
+            # deleted (check-then-unlink TOCTOU).
+            dir_fd = os.open(mem_dir, os.O_RDONLY
+                             | getattr(os, "O_DIRECTORY", 0)
+                             | getattr(os, "O_NOFOLLOW", 0))
+            qname = (f".{name}.del-{os.getpid()}-"
+                     f"{secrets.token_hex(6)}")
+            try:
+                os.rename(name, qname, src_dir_fd=dir_fd,
+                          dst_dir_fd=dir_fd)
+                qst = os.stat(qname, dir_fd=dir_fd,
+                              follow_symlinks=False)
+                if qst.st_ino != inode \
+                        or not stat.S_ISREG(qst.st_mode) \
+                        or qst.st_nlink > 1:
+                    try:
+                        os.link(qname, name, src_dir_fd=dir_fd,
+                                dst_dir_fd=dir_fd)
+                        os.unlink(qname, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+                    lock_deferred.append(name)
+                    continue
+                os.unlink(qname, dir_fd=dir_fd)
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
             deleted.append(f"~/memory/{name}")
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
@@ -535,17 +720,21 @@ def cleanup_evidence(home, days=7, keep_chat_ids=None, dry_run=False,
     locks_deleted = []
     if mem_dir.is_dir():
         deleted_names = {Path(d).name for d in deleted}
-        for lock in sorted(mem_dir.glob(".evidence-*.lock")):
-            prefix = lock_prefix(lock.name)
-            if prefix is None or not lock.is_file() or lock.is_symlink():
+        for lock_name in _scan_mem_names(
+                mem_dir, lambda n: lock_prefix(n) is not None):
+            lock = mem_dir / lock_name
+            prefix = lock_prefix(lock_name)
+            try:
+                _llst = lock.lstat()
+            except OSError:
+                continue
+            if prefix is None or not stat.S_ISREG(_llst.st_mode) \
+                    or _llst.st_nlink > 1:
                 continue
             evidence_name = f"evidence-{prefix}.md"
             evidence_gone = evidence_name in deleted_names or not (
                 mem_dir / evidence_name).is_file()
-            try:
-                lock_old = lock.stat().st_mtime < cutoff
-            except OSError:
-                continue
+            lock_old = _llst.st_mtime < cutoff
             if not (evidence_gone or lock_old):
                 continue
             if dry_run:

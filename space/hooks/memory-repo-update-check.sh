@@ -19,10 +19,35 @@ done
 run_limited() {
   local secs="$1"; shift
   if command -v timeout >/dev/null 2>&1; then
-    timeout -k 5 "$secs" "$@"
-  else
-    "$@"
+    timeout -k 2 "$secs" "$@"
+    return $?
   fi
+  # No timeout(1): never run unbounded (a hung step would be
+  # platform-killed silently at script_timeout_secs). python3 is
+  # a checked hook dependency; the wrapper inherits stdin/stdout
+  # so heredoc-fed inline scripts keep working, and kills the
+  # whole process group on expiry (124, like timeout(1)).
+  python3 -c '
+import os, signal, subprocess, sys
+secs = float(sys.argv[1]); cmd = sys.argv[2:]
+p = subprocess.Popen(cmd, start_new_session=True)
+try:
+    sys.exit(p.wait(timeout=secs))
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(p.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        p.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        p.wait()
+    sys.exit(124)
+' "$secs" "$@"
 }
 
 # Daily check whether the muse-layered-memory scheme has a new
@@ -44,14 +69,14 @@ run_limited() {
 # is not retried every hour — one formal check per day. A missing
 # check_update.py wakes once ever (until it reappears), not once per
 # day. State writes are atomic (tmp+rename), and notified markers
-# are recorded only AFTER a successful wake, so a failed wake is
-# retried on the next poll instead of swallowing the reminder.
+# are recorded via an EXIT trap armed before wake (wake exits
+# on success), disarmed on wake failure so it retries next poll.
 
 STATE_DIR="${HATCH_HOOK_STATE_DIR:-$HOME/hooks/state/memory-repo-update-check}"
-mkdir -p -m 700 "$STATE_DIR"
 STATE="$STATE_DIR/state.json"
 TODAY="$(TZ=Asia/Shanghai date +%F)"
 DRY="${HATCH_HOOK_DRY_RUN:-0}"
+[ "$DRY" = "1" ] || mkdir -p -m 700 "$STATE_DIR"
 LAST_DATE=""
 NOTIFIED=""
 MISSING_SCRIPT_NOTIFIED=0
@@ -70,9 +95,36 @@ case "$STAMP_NOTIFIED" in ''|*[!0-9]*) STAMP_NOTIFIED=0 ;; esac
 
 # write_state <date> <notified_remote> <missing_script_notified 0/1>
 #             <stamp_missing_notified 0/1> <last_result>
+
+# wake()/silent() EXIT the script on success (platform runtime:
+# _hatch_hook_emit prints the result and exits 0) — code after a
+# successful wake never runs. Recording wake-suppression state
+# "after wake returns" therefore never happened and every poll
+# re-woke (update check hourly for the same SHA). Instead the
+# record step is armed before wake and run from an EXIT trap:
+# it fires exactly when wake emitted and exited, and is disarmed
+# if wake returns failure, so a failed wake still retries.
+WAKE_RECORD_FN=""
+WAKE_RECORD_ARGS=()
+_hook_exit_trap() {
+  if [ -n "$WAKE_RECORD_FN" ]; then
+    "$WAKE_RECORD_FN" "${WAKE_RECORD_ARGS[@]}" || true
+  fi
+}
+trap _hook_exit_trap EXIT
+
+record_update_state() {
+  write_state "$@" || log "repo update state write failed (reminder may repeat)" "$PAYLOAD" || true
+}
 write_state() {
   [ "$DRY" = "1" ] && return 0
-  local tmp="$STATE.tmp.$$"
+  # mktemp in the state dir, never a predictable tmp name: a
+  # planted symlink at $STATE.tmp.$$ would be followed and its
+  # target truncated by the jq redirect. Symlinked state dir
+  # is refused outright.
+  [ -L "$STATE_DIR" ] && return 1
+  local tmp
+  tmp="$(mktemp "$STATE_DIR/.state-XXXXXX")" || return 1
   if jq -n --arg date "$1" --arg notified "$2" \
        --argjson missing "$3" --argjson stamp_notified "$4" \
        --arg result "$5" \
@@ -105,11 +157,9 @@ if [ ! -f "$CHECK" ]; then
     exit 0
   fi
   echo "fail: check_update.py missing: $CHECK" >&2
-  if wake "memory repo update check failed" "$PAYLOAD"; then
-    write_state "$TODAY" "$NOTIFIED" 1 "$STAMP_NOTIFIED" "check_update.py missing" || log "repo update state write failed (reminder may repeat)" "$PAYLOAD" || true
-  else
-    log "repo update wake failed" "$PAYLOAD" || true
-  fi
+  WAKE_RECORD_FN=record_update_state
+  WAKE_RECORD_ARGS=("$TODAY" "$NOTIFIED" 1 "$STAMP_NOTIFIED" "check_update.py missing")
+  wake "memory repo update check failed" "$PAYLOAD" || { WAKE_RECORD_FN=""; log "repo update wake failed" "$PAYLOAD" || true; }
   exit 0
 fi
 
@@ -155,11 +205,9 @@ if [ "$NEEDS_STAMP" = "true" ]; then
     silent "memory scheme deploy stamp missing (already notified)" "$PAYLOAD"
     exit 0
   fi
-  if wake "memory scheme deploy stamp missing" "$PAYLOAD"; then
-    write_state "$TODAY" "$NOTIFIED" 0 1 "deploy stamp missing" || log "repo update state write failed (reminder may repeat)" "$PAYLOAD" || true
-  else
-    log "repo update wake failed" "$PAYLOAD" || true
-  fi
+  WAKE_RECORD_FN=record_update_state
+  WAKE_RECORD_ARGS=("$TODAY" "$NOTIFIED" 0 1 "deploy stamp missing")
+  wake "memory scheme deploy stamp missing" "$PAYLOAD" || { WAKE_RECORD_FN=""; log "repo update wake failed" "$PAYLOAD" || true; }
   exit 0
 fi
 
@@ -179,12 +227,10 @@ if [ "$AVAIL" = "true" ]; then
   fi
   WAKE_REASON="memory repo update available"
   [ "$DIVERGED" = "true" ] && WAKE_REASON="memory repo diverged from remote"
-  # Wake first; only a successful wake records the notified SHA.
-  if wake "$WAKE_REASON" "$PAYLOAD"; then
-    write_state "$TODAY" "$REMOTE" 0 0 "$WAKE_REASON" || log "repo update state write failed (reminder may repeat)" "$PAYLOAD" || true
-  else
-    log "repo update wake failed" "$PAYLOAD" || true
-  fi
+  # Arm the notified-SHA record, then wake (trap records it).
+  WAKE_RECORD_FN=record_update_state
+  WAKE_RECORD_ARGS=("$TODAY" "$REMOTE" 0 0 "$WAKE_REASON")
+  wake "$WAKE_REASON" "$PAYLOAD" || { WAKE_RECORD_FN=""; log "repo update wake failed" "$PAYLOAD" || true; }
   exit 0
 fi
 

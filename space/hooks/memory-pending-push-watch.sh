@@ -14,16 +14,58 @@ for tool in date jq python3 flock; do
   fi
 done
 # Internal budgets under the registered script_timeout_secs (120):
-# self-heal 30 + fingerprint 20 + collect 40, so a hung step ends
+# self-heal 25 + fingerprint 15 + collect 35 (+2s kill grace each
+# + mirror parse), so a hung step ends
 # as a logged/reported failure, never a silent platform kill.
 run_limited() {
   local secs="$1"; shift
   if command -v timeout >/dev/null 2>&1; then
-    timeout -k 5 "$secs" "$@"
-  else
-    "$@"
+    timeout -k 2 "$secs" "$@"
+    return $?
   fi
+  # No timeout(1): never run unbounded (a hung step would be
+  # platform-killed silently at script_timeout_secs). python3 is
+  # a checked hook dependency; the wrapper inherits stdin/stdout
+  # so heredoc-fed inline scripts keep working, and kills the
+  # whole process group on expiry (124, like timeout(1)).
+  python3 -c '
+import os, signal, subprocess, sys
+secs = float(sys.argv[1]); cmd = sys.argv[2:]
+p = subprocess.Popen(cmd, start_new_session=True)
+try:
+    sys.exit(p.wait(timeout=secs))
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(p.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        p.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        p.wait()
+    sys.exit(124)
+' "$secs" "$@"
 }
+
+# Safe state-file write: tmp in same dir + rename. A symlinked
+# state file is replaced itself, never followed/truncated; a
+# symlinked state dir is refused.
+write_state_file() {
+  local file="$1" content="$2" dir tmp
+  dir="$(dirname "$file")"
+  [ -L "$dir" ] && return 1
+  tmp="$(mktemp "$dir/.state-XXXXXX")" || return 1
+  if ! printf '%s' "$content" > "$tmp"; then
+    rm -f "$tmp"; return 1
+  fi
+  chmod 600 "$tmp" 2>/dev/null || true
+  mv "$tmp" "$file"
+}
+
 # Space slug: fresh installs are memory-manager (repo space.json);
 # an existing deployment may carry a different slug (e.g.
 # ji-yi-guan-li) — never rename/recreate it to match. Resolution:
@@ -89,11 +131,43 @@ export SPACE_SLUG
 # repaired repo->deployed pure-script, no AI wake (see
 # self_heal_scripts below).
 
+
+# wake()/silent() EXIT the script on success (platform runtime:
+# _hatch_hook_emit prints the result and exits 0) — code after a
+# successful wake never runs. Recording wake-suppression state
+# "after wake returns" therefore never happened and every poll
+# re-woke (update check hourly for the same SHA). Instead the
+# record step is armed before wake and run from an EXIT trap:
+# it fires exactly when wake emitted and exited, and is disarmed
+# if wake returns failure, so a failed wake still retries.
+WAKE_RECORD_FN=""
+WAKE_RECORD_ARGS=()
+_hook_exit_trap() {
+  if [ -n "$WAKE_RECORD_FN" ]; then
+    "$WAKE_RECORD_FN" "${WAKE_RECORD_ARGS[@]}" || true
+  fi
+}
+trap _hook_exit_trap EXIT
+
+record_selfheal_wake() {
+  if [ "$DRY" != "1" ]; then
+    write_state_file "$LAST_SELFHEAL_FILE" "$NOW_EPOCH" || true
+  fi
+}
+record_collect_wake() {
+  write_state_file "$LAST_COLLECT_WAKE_FILE" "$1" || true
+}
+record_pending_wake() {
+  if [ "$DRY" != "1" ]; then
+    write_state_file "$LAST_WAKE_FILE" "$(printf '{"ids":%s,"at":%s}' "$1" "$2")" || true
+  fi
+}
 MIRROR="$HOME/workspace/memory-tools/pending-push.json"
 STATE_DIR="${HATCH_HOOK_STATE_DIR:-$HOME/hooks/state/memory-pending-push-watch}"
-mkdir -p -m 700 "$STATE_DIR"
+[ "${HATCH_HOOK_DRY_RUN:-0}" = "1" ] || mkdir -p -m 700 "$STATE_DIR"
 LAST_WAKE_FILE="$STATE_DIR/last-wake.json"
 LAST_SELFHEAL_FILE="$STATE_DIR/last-selfheal-wake"
+LAST_SELFHEAL_SKIP_FILE="$STATE_DIR/last-selfheal-skip"
 FINGERPRINT_FILE="$STATE_DIR/memory-fingerprint"
 LAST_COLLECT_WAKE_FILE="$STATE_DIR/last-collect-wake"
 DRY="${HATCH_HOOK_DRY_RUN:-0}"
@@ -116,22 +190,16 @@ self_heal() {
     fi
   fi
   log "pending-push mirror self-heal" "$payload"
-  # Wake first; record only after a successful wake so a failed
-  # wake is retried next minute instead of swallowing the
-  # reminder for 24h.
-  if wake "pending-push mirror self-heal" "$payload"; then
-    if [ "$DRY" != "1" ]; then
-      printf '%s' "$NOW_EPOCH" > "$LAST_SELFHEAL_FILE" \
-        || log "pending-push self-heal state write failed" "$payload" || true
-    fi
-  else
-    log "pending-push mirror self-heal wake failed (will retry)" "$payload" || true
-  fi
+  # Arm the 24h suppression record before wake (EXIT trap); a
+  # failed wake disarms and retries next minute.
+  WAKE_RECORD_FN=record_selfheal_wake
+  WAKE_RECORD_ARGS=()
+  wake "pending-push mirror self-heal" "$payload" || { WAKE_RECORD_FN=""; log "pending-push mirror self-heal wake failed (will retry)" "$payload" || true; }
   exit 0
 }
 
 memory_fingerprint() {
-  run_limited 20 python3 - "$HOME" "$SPACE_SLUG" <<'PYEOF'
+  run_limited 15 python3 - "$HOME" "$SPACE_SLUG" <<'PYEOF'
 import contextlib, hashlib, importlib.util, io, os, re, sys
 home = sys.argv[1]
 space_slug = sys.argv[2] if len(sys.argv) > 2 else "memory-manager"
@@ -270,7 +338,7 @@ $(memory_fingerprint)
 EOF
   [ -n "$fp" ] || return 0
   if [ ! -f "$FINGERPRINT_FILE" ]; then
-    [ "$DRY" != "1" ] && printf '%s' "$fp" > "$FINGERPRINT_FILE"
+    [ "$DRY" != "1" ] && write_state_file "$FINGERPRINT_FILE" "$fp"
     return 0
   fi
   prev="$(cat "$FINGERPRINT_FILE" 2>/dev/null || echo "")"
@@ -286,7 +354,18 @@ EOF
   # fingerprint is NOT advanced, so any change it missed is
   # re-collected next minute.
   if [ "$DRY" != "1" ]; then
-    exec 9>"$HOME/workspace/memory-tools/.collect.lock"
+    # Append-open, never truncate a planted lock symlink target.
+    if [ -L "$HOME/workspace/memory-tools" ] || [ -L "$HOME/workspace/memory-tools/.collect.lock" ]; then
+      log "memory change collect skipped (collect lock symlink)" \
+        "$(jq -cn --argjson files "${count:-0}" \
+          '{memoryChanged:true,files:$files,collected:false,lockSymlink:true}')"
+      return 0
+    fi
+    exec 9>>"$HOME/workspace/memory-tools/.collect.lock"
+    if [ -L "$HOME/workspace/memory-tools/.collect.lock" ]; then
+      exec 9>&-
+      return 0
+    fi
     if ! flock -n 9; then
       exec 9>&-
       log "memory change collect skipped (collect lock held)" \
@@ -299,7 +378,7 @@ EOF
   tmp_snap="$(mktemp "$HOME/workspace/memory-tools/.memory-snapshot.json.tmp-XXXXXX")"
   tmp_err="$(mktemp "$HOME/workspace/memory-tools/.collector-err-XXXXXX")"
   set +e
-  run_limited 40 python3 "$collector" > "$tmp_snap" 2> "$tmp_err"
+  run_limited 35 python3 "$collector" > "$tmp_snap" 2> "$tmp_err"
   status=$?
   err="$(cat "$tmp_err")"
   set -e
@@ -314,16 +393,15 @@ EOF
       '{memoryChanged:true,files:$files,collectFailed:true,date:$date,error:$error}')"
     log "memory change collect failed" "$payload"
     # Fingerprint NOT updated: retry next minute. Wake at most
-    # once per day (record only after a successful wake).
+    # once per day (record armed before wake, EXIT trap).
     if [ "$DRY" = "1" ]; then
       wake "memory change collect failed" "$payload" || true
     elif [ -f "$LAST_COLLECT_WAKE_FILE" ] && [ "$(cat "$LAST_COLLECT_WAKE_FILE")" = "$today" ]; then
       log "memory change collect failed (already woken today, retrying)" "$payload"
-    elif wake "memory change collect failed" "$payload"; then
-      printf '%s' "$today" > "$LAST_COLLECT_WAKE_FILE" \
-        || log "memory change collect last-wake write failed" "$payload" || true
     else
-      log "memory change collect wake failed (will retry)" "$payload" || true
+      WAKE_RECORD_FN=record_collect_wake
+      WAKE_RECORD_ARGS=("$today")
+      wake "memory change collect failed" "$payload" || { WAKE_RECORD_FN=""; log "memory change collect wake failed (will retry)" "$payload" || true; }
     fi
     [ "$DRY" != "1" ] && exec 9>&-
     return 0
@@ -332,8 +410,7 @@ EOF
   if [ "$DRY" != "1" ]; then
     chmod 600 "$tmp_snap"
     mv "$tmp_snap" "$snapshot"
-    chmod 600 "$snapshot"
-    printf '%s' "$fp" > "$FINGERPRINT_FILE"
+    write_state_file "$FINGERPRINT_FILE" "$fp"
   else
     rm -f "$tmp_snap"
   fi
@@ -379,14 +456,38 @@ EOF
 # running bash (it keeps reading the old inode).
 self_heal_scripts() {
   local result healed
-  result="$(run_limited 30 python3 - "$HOME" <<'PYEOF' 2>/dev/null || echo '{"healed":[],"errors":["self-heal crashed"],"skipped":[]}'
+  result="$(run_limited 25 python3 - "$HOME" <<'PYEOF' 2>/dev/null || echo '{"healed":[],"errors":["self-heal crashed"],"skipped":[]}'
 import hashlib, json, os, re, stat, subprocess, sys, tempfile, time
 # Global deadline for the whole self-heal pass: the shell wraps
-# this in run_limited 30, so every git subprocess below shares
-# one 25s budget (timeout=min(cap, remaining)) instead of each
+# this in run_limited 25, so every git subprocess below shares
+# one 20s budget (timeout=min(cap, remaining)) instead of each
 # call getting a fresh cap — a hung git must not stack
 # 10+10+5*N seconds and get the poll platform-killed mid-heal.
-_deadline = time.monotonic() + 25
+_deadline = time.monotonic() + 20
+def _read_bounded(path, cap):
+    """Regular-file bytes up to cap, fd-bound (O_NOFOLLOW|
+    O_NONBLOCK + fstat): a FIFO/symlink swapped in after an lstat
+    check is never opened-and-blocked or followed. Raises
+    OSError/ValueError on non-regular/oversize."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_NONBLOCK", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("not a regular file")
+        if st.st_size > cap:
+            raise ValueError("oversize")
+        chunks, total = [], 0
+        while total <= cap:
+            chunk = os.read(fd, min(262144, cap + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk); total += len(chunk)
+        if total > cap:
+            raise ValueError("oversize")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
 def _git_timeout(cap):
     remaining = _deadline - time.monotonic()
     if remaining <= 0:
@@ -424,11 +525,40 @@ def _stamp():
     try:
         # S_ISREG on the lstat: symlink/FIFO/directory/socket
         # stamps are corrupt and must never be open()ed (a FIFO
-        # open would block the minute poll forever).
-        if not stat.S_ISREG(lst.st_mode) or lst.st_size > 64 * 1024:
+        # open would block the minute poll forever). Hardlinks
+        # refuse too (other name unknowable, Python parity).
+        if not stat.S_ISREG(lst.st_mode) or lst.st_nlink > 1 \
+                or lst.st_size > 64 * 1024:
             raise ValueError("stamp non-regular/oversize")
-        with open(path, encoding="utf8") as f:
-            data = json.load(f)
+        # Parent containment for the default stamp location:
+        # O_NOFOLLOW covers only the final component, so a
+        # symlinked workspace/memory-tools parent would let an
+        # outside stamp decide the heal source. An explicit
+        # MEMORY_SCHEME_VERSION_FILE is the operator's path and
+        # is exempt from containment (not from the recheck).
+        _default_stamp = not os.environ.get(
+            "MEMORY_SCHEME_VERSION_FILE")
+        def _parent_ok():
+            if not _default_stamp:
+                return True
+            _tools_real = os.path.realpath(os.path.join(
+                home, "workspace/memory-tools"))
+            return os.path.realpath(path) == os.path.join(
+                _tools_real, "scheme-version.json")
+        if not _parent_ok():
+            raise ValueError("stamp parent escapes memory-tools")
+        raw = _read_bounded(path, 64 * 1024)
+        # Bind the check to the inode read: a swap between the
+        # lstat and the open (or during it) changes dev/ino/
+        # size/mtime and discards the stamp as corrupt instead
+        # of trusting bytes that arrived through a swapped path.
+        after = os.lstat(path)
+        if (after.st_dev, after.st_ino, after.st_size,
+                after.st_mtime_ns) != (lst.st_dev, lst.st_ino,
+                                       lst.st_size, lst.st_mtime_ns) \
+                or not _parent_ok():
+            raise ValueError("stamp changed during read")
+        data = json.loads(raw.decode("utf8"))
         if not isinstance(data, dict):
             raise ValueError("stamp not a JSON object")
         return data
@@ -447,8 +577,9 @@ _stamp_data = _stamp()
 # outside home (absolute, "~/..", "../..", or a symlink out)
 # would heal deployed scripts from an attacker-chosen "repo",
 # so it is ignored, the default clone is used instead, and the
-# escape is recorded in errors (audit main() parity).
-_repo_errors = []
+# escape is recorded in warnings (degraded, not a heal
+# failure: the fallback repo still heals).
+_repo_warnings = []
 def _resolve_repo(value):
     if value == "~":
         return home
@@ -470,7 +601,7 @@ elif isinstance(_stamp_repo, str) and _stamp_repo:
         repo = _candidate
     else:
         repo = _default_repo
-        _repo_errors.append(
+        _repo_warnings.append(
             f"stamp repoDir escapes home ({_stamp_repo!r}); "
             "ignored, using default repo path; a repo outside "
             "home must be declared explicitly via "
@@ -502,21 +633,79 @@ pairs = [
       f"space/tools/{n}.py", False, True)
      for n in ("collect_memory_snapshot", "backup_retention",
                "apply_write_queue")]
-healed, errors, skipped = [], list(_repo_errors), []
+# errors = this poll truly failed to heal something it should
+# have; warnings = degraded/operator states (stamp escape,
+# version guard, dirty tree, symlinked parent, FIFO/oversize
+# deployed path, missing source) where skipping is the correct
+# outcome. Conflating them logged "self-heal failed" every
+# minute for states that are not failures.
+healed, errors, skipped = [], [], []
+warnings = list(_repo_warnings)
 
 def digest_bytes(data):
     return hashlib.sha256(data).hexdigest()
 
+def _git_dir_ok():
+    """True when repo/.git is a real directory or a gitdir pointer
+    resolving inside the repo (check_update parity). A symlinked
+    .git or escaping pointer is never handed to git."""
+    git_path = os.path.join(repo, ".git")
+    try:
+        lst = os.lstat(git_path)
+    except OSError:
+        return False
+    if stat.S_ISDIR(lst.st_mode):
+        return True
+    if not stat.S_ISREG(lst.st_mode) or lst.st_size > 4096:
+        return False
+    try:
+        text = _read_bounded(git_path, 4096).decode("utf8").strip()
+    except Exception:
+        return False
+    if not text.startswith("gitdir:"):
+        return False
+    target = text[len("gitdir:"):].strip()
+    if not os.path.isabs(target):
+        target = os.path.join(repo, target)
+    repo_real = os.path.realpath(repo)
+    target_real = os.path.realpath(target)
+    return target_real == repo_real or \
+        target_real.startswith(repo_real + os.sep)
+def _git(args, cap, text=True):
+    """git with a sanitized environment and repo-config execution
+    vectors pinned off (fsmonitor/hooks/pager/ssh/askpass from a
+    poisoned .git/config or inherited GIT_* must not run during
+    the minute poll). Local read-only plumbing only."""
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("GIT_", "LD_", "DYLD_"))}
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1",
+               GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_CONFIG_SYSTEM=os.devnull,
+               GIT_PROTOCOL_FROM_USER="0")
+    try:
+        return subprocess.run(
+        ["git", "--no-optional-locks", "-C", repo,
+         "-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null",
+         "-c", "core.pager=cat", "-c", "core.sshCommand=",
+         "-c", "protocol.allow=never", *args],
+        capture_output=True, text=text, timeout=_git_timeout(cap),
+        env=env)
+    except subprocess.TimeoutExpired:
+        # A hung git is a true transient failure, unlike the
+        # degraded guard/dirty skips it causes downstream.
+        globals()["_git_timed_out"] = True
+        raise
 def repo_commit():
     # Archive extract dir carries the SHA12 suffix; a clone's HEAD
     # is read via git (read-only). Unknown -> None.
     m = re.search(r"muse-layered-memory-([0-9a-f]{7,40})$",
                   os.path.basename(repo.rstrip("/")))
-    if m and not os.path.isdir(os.path.join(repo, ".git")):
+    if m and not os.path.lexists(os.path.join(repo, ".git")):
         return m.group(1)
+    if not _git_dir_ok():
+        return None
     try:
-        r = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"],
-                           capture_output=True, text=True, timeout=_git_timeout(10))
+        r = _git(["rev-parse", "HEAD"], 10)
         sha = r.stdout.strip()
         if r.returncode == 0 and re.fullmatch(r"[0-9a-f]{7,64}", sha):
             return sha
@@ -561,9 +750,7 @@ def version_guard_allows():
     if sc.startswith(rc) or rc.startswith(sc):
         return True, ""
     try:
-        r = subprocess.run(
-            ["git", "-C", repo, "merge-base", "--is-ancestor", sc, rc],
-            capture_output=True, text=True, timeout=_git_timeout(10))
+        r = _git(["merge-base", "--is-ancestor", sc, rc], 10)
         if r.returncode == 0:
             return True, ""
     except Exception:
@@ -607,13 +794,24 @@ def head_blob(repo_rel):
         return _head_blob_cache[repo_rel]
     result = None
     if os.path.lexists(os.path.join(repo, ".git")):
-        try:
-            r = subprocess.run(
-                ["git", "-C", repo, "show", f"HEAD:{repo_rel}"],
-                capture_output=True, timeout=_git_timeout(5))
-            result = r.stdout if r.returncode == 0 else False
-        except Exception:
+        if not _git_dir_ok():
             result = False
+        else:
+            try:
+                # Size first: capture_output of an unbounded blob
+                # (poisoned repo) must not blow the minute poll.
+                rs = _git(["cat-file", "-s", f"HEAD:{repo_rel}"], 5)
+                size = int(rs.stdout.strip()) \
+                    if rs.returncode == 0 else -1
+                if size < 0 or size > 8 * 1024 * 1024:
+                    result = False
+                else:
+                    r = _git(["show", f"HEAD:{repo_rel}"], 5,
+                             text=False)
+                    result = r.stdout if r.returncode == 0 \
+                        and len(r.stdout) == size else False
+            except Exception:
+                result = False
     _head_blob_cache[repo_rel] = result
     return result
 
@@ -643,11 +841,17 @@ def backup_existing(rel, deployed):
     safe = re.sub(r"[^A-Za-z0-9._-]+", "__", rel)
     name = f"self-heal-{safe}.{time.strftime('%Y%m%d-%H%M%S')}.bak"
     path = os.path.join(bdir, name)
-    if os.path.islink(deployed):
+    lst = os.lstat(deployed)
+    if stat.S_ISLNK(lst.st_mode):
         data = f"symlink -> {os.readlink(deployed)}\n".encode()
+    elif stat.S_ISREG(lst.st_mode):
+        # Bounded fd read: FIFO/dir/device never opened (a FIFO
+        # backup open blocked the poll until the limiter killed
+        # it, every minute).
+        data = _read_bounded(deployed, 8 * 1024 * 1024)
     else:
-        with open(deployed, "rb") as f:
-            data = f.read()
+        raise OSError("deployed is not a regular file/symlink; "
+                      "refusing to back up FIFO/dir/device")
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as f:
         f.write(data)
@@ -661,14 +865,34 @@ for rel, repo_rel, required, readonly in pairs:
         # Never write/chmod through a symlinked parent: the bytes
         # would land outside the lexical home path.
         skipped.append(rel)
-        errors.append(f"{rel}: parent directory symlinked or not "
+        warnings.append(f"{rel}: parent directory symlinked or not "
                       "contained under home; skipped")
         continue
+    if time.monotonic() > _deadline:
+        errors.append("self-heal deadline exceeded; remaining "
+                      "files retry next minute")
+        break
+    if exists:
+        try:
+            _lst = os.lstat(deployed)
+        except OSError as e:
+            skipped.append(rel); errors.append(f"{rel}: {e}")
+            continue
+        if not (stat.S_ISREG(_lst.st_mode)
+                or stat.S_ISLNK(_lst.st_mode)):
+            # FIFO/socket/device/directory at a deployed path:
+            # never open (blocks), never replace blindly; report
+            # and skip so the rest still heal.
+            skipped.append(rel)
+            warnings.append(f"{rel}: deployed path is not a regular "
+                          "file/symlink (FIFO/dir/device); skipped")
+            continue
     if not exists and not required:
         continue
     if not os.path.isfile(canonical) or not canonical_contained(canonical):
         if required and not exists:
-            errors.append(f"{rel}: deployed missing and repo source absent")
+            skipped.append(rel)
+            warnings.append(f"{rel}: deployed missing and repo source absent")
         elif readonly and exists and not os.path.islink(deployed) \
                 and os.path.isfile(deployed):
             # No clone: content unverifiable, mode still healed.
@@ -683,10 +907,12 @@ for rel, repo_rel, required, readonly in pairs:
                 errors.append(f"{rel}: {e}")
         continue
     try:
-        with open(canonical, "rb") as f:
-            canon = f.read(8 * 1024 * 1024 + 1)
-        if len(canon) > 8 * 1024 * 1024:
-            errors.append(f"{rel}: repo source oversize; skipped")
+        try:
+            canon = _read_bounded(canonical, 8 * 1024 * 1024)
+        except Exception:
+            skipped.append(rel)
+            warnings.append(f"{rel}: repo source non-regular/"
+                            "oversize; skipped")
             continue
         blob = head_blob(repo_rel)
         if blob is False or (blob is not None and blob != canon):
@@ -694,7 +920,7 @@ for rel, repo_rel, required, readonly in pairs:
             # never overwrite the deployment. Mode-only repair
             # still applies to a regular deployed file.
             skipped.append(rel)
-            errors.append(f"{rel}: repo working tree dirty or HEAD "
+            warnings.append(f"{rel}: repo working tree dirty or HEAD "
                           "blob unproven; content self-heal skipped")
             if readonly and exists and not os.path.islink(deployed) \
                     and os.path.isfile(deployed) \
@@ -709,10 +935,13 @@ for rel, repo_rel, required, readonly in pairs:
         mode = None
         if exists and not os.path.islink(deployed) and os.path.isfile(deployed):
             mode = os.stat(deployed).st_mode & 0o777
-            with open(deployed, "rb") as f:
-                current = f.read(8 * 1024 * 1024 + 1)
+            try:
+                current = _read_bounded(deployed, 8 * 1024 * 1024)
+            except Exception:
+                current = b"x" * (8 * 1024 * 1024 + 1)
             if len(current) > 8 * 1024 * 1024:
-                errors.append(f"{rel}: deployed file oversize; skipped")
+                skipped.append(rel)
+                warnings.append(f"{rel}: deployed file oversize; skipped")
                 continue
             if is_skill:
                 slug = skill_slug_match(
@@ -750,12 +979,13 @@ for rel, repo_rel, required, readonly in pairs:
             chosen = space_slug
             if exists and not os.path.islink(deployed):
                 try:
-                    cur = open(deployed, encoding="utf8",
-                               errors="replace").read()
+                    cur = _read_bounded(
+                        deployed, 8 * 1024 * 1024).decode(
+                            "utf8", "replace")
                     cand = re.findall(r"ts-spaces/([\w-]+)/", cur)
                     if cand and len(set(cand)) == 1:
                         chosen = cand[0]
-                except OSError:
+                except Exception:
                     pass
             data = canon.replace(b"<your-space-slug>",
                                  chosen.encode())
@@ -789,17 +1019,39 @@ for rel, repo_rel, required, readonly in pairs:
         # Per-file isolation: one bad file never blocks the rest.
         errors.append(f"{rel}: {e}")
 if skipped and guard_reason:
-    errors.append(guard_reason)
+    warnings.append(guard_reason)
+if globals().get("_git_timed_out"):
+    errors.append("git timed out during self-heal version "
+                  "checks; retry next minute")
 print(json.dumps({"healed": healed, "errors": errors,
-                  "skipped": skipped}))
+                  "warnings": warnings, "skipped": skipped}))
 PYEOF
 )"
   healed="$(printf '%s' "$result" | jq -r '.healed | length' 2>/dev/null || echo 0)"
   case "$healed" in ''|*[!0-9]*) healed=0 ;; esac
   if [ "$healed" -gt 0 ]; then
     log "deployed scripts self-healed repo->deployed" "$result" || true
-  elif printf '%s' "$result" | jq -e '(.errors | length > 0) or (.skipped | length > 0)' >/dev/null 2>&1; then
+  elif printf '%s' "$result" | jq -e '(.errors | length) > 0' >/dev/null 2>&1; then
     log "deployed script self-heal failed (retry next minute)" "$result" || true
+  elif printf '%s' "$result" | jq -e '((.warnings // []) | length) > 0 or (.skipped | length) > 0' >/dev/null 2>&1; then
+    # Degraded/operator state (stamp repoDir escape, version
+    # guard, dirty tree, symlinked parent): skipping is the
+    # correct outcome, not a heal failure. Log it as skipped,
+    # and only when the warning set changes or once a day —
+    # the same permanent state must not log every minute.
+    local skip_key prev_key prev_at
+    skip_key="$(printf '%s' "$result" | jq -c '{warnings:(.warnings // []),skipped}' 2>/dev/null | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())' 2>/dev/null)"
+    prev_key=""; prev_at=0
+    if [ -f "$LAST_SELFHEAL_SKIP_FILE" ]; then
+      read -r prev_key prev_at < "$LAST_SELFHEAL_SKIP_FILE" 2>/dev/null || true
+      case "$prev_at" in ''|*[!0-9]*) prev_at=0 ;; esac
+    fi
+    if [ "$DRY" = "1" ] || [ "$skip_key" != "$prev_key" ] || [ $((NOW_EPOCH - prev_at)) -ge 86400 ]; then
+      log "deployed script self-heal skipped (degraded state, retry next minute)" "$result" || true
+      if [ "$DRY" != "1" ] && [ -n "$skip_key" ]; then
+        write_state_file "$LAST_SELFHEAL_SKIP_FILE" "$skip_key $NOW_EPOCH" || true
+      fi
+    fi
   fi
   return 0
 }
@@ -871,17 +1123,11 @@ fi
 
 if [ "$SHOULD_WAKE" = "1" ]; then
   log "pending pushes waiting" "$PARSED"
-  # Wake first; record the 10-minute throttle only after a
-  # successful wake, so a failed wake retries next minute
-  # instead of swallowing the pending pushes.
-  if wake "memory pending pushes waiting" "$PARSED"; then
-    if [ "$DRY" != "1" ]; then
-      printf '{"ids":%s,"at":%s}' "$IDS_JSON" "$NOW" > "$LAST_WAKE_FILE" \
-        || log "pending pushes last-wake write failed" "$PARSED" || true
-    fi
-  else
-    log "pending pushes wake failed (will retry next minute)" "$PARSED" || true
-  fi
+  # Arm the 10-minute throttle record before wake (EXIT trap);
+  # a failed wake disarms and retries next minute.
+  WAKE_RECORD_FN=record_pending_wake
+  WAKE_RECORD_ARGS=("$IDS_JSON" "$NOW")
+  wake "memory pending pushes waiting" "$PARSED" || { WAKE_RECORD_FN=""; log "pending pushes wake failed (will retry next minute)" "$PARSED" || true; }
 else
   silent "pending pushes already woken within 10 minutes" "$PARSED"
 fi

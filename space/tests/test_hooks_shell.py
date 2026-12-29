@@ -27,12 +27,17 @@ from unittest import mock
 REPO = Path(__file__).resolve().parents[2]
 HOOKS = REPO / "space" / "hooks"
 
+# Mirrors the platform runtime: wake()/silent() print and EXIT 0
+# on success (code after a successful wake never runs — the
+# repeated-wake root cause); only an injected wake failure
+# returns nonzero without exiting.
 RUNTIME = """\
 log() { printf 'log\\t%s\\t%s\\n' "$1" "$2" >> "$HOOK_EVENTS"; }
-silent() { printf 'silent\\t%s\\t%s\\n' "$1" "$2" >> "$HOOK_EVENTS"; }
+silent() { printf 'silent\\t%s\\t%s\\n' "$1" "$2" >> "$HOOK_EVENTS"; exit 0; }
 wake() {
   printf 'wake\\t%s\\t%s\\n' "$1" "$2" >> "$HOOK_EVENTS"
-  [ "${WAKE_FAIL:-0}" != "1" ]
+  [ "${WAKE_FAIL:-0}" = "1" ] && return 1
+  exit 0
 }
 """
 
@@ -618,7 +623,7 @@ class PendingPushChangeTest(HookShellTest):
         self.assertIn("hooks/scripts/memory-snapshot-daily.sh",
                       payload["skipped"])
         self.assertTrue(any("fail-closed" in e
-                            for e in payload["errors"]), payload)
+                            for e in payload["warnings"]), payload)
         self.assertEqual(self.events("wake"), [])
 
     def test_self_heal_one_bad_file_does_not_block_others(self):
@@ -708,7 +713,7 @@ class PendingPushChangeTest(HookShellTest):
             self.assertEqual(deployed.stat().st_mode & 0o777, 0o444)
             payload = self.last_payload("log", "self-heal")
             self.assertTrue(any("corrupt" in e
-                                for e in payload["errors"]), payload)
+                                for e in payload["warnings"]), payload)
         # Symlink stamp: not followed, treated corrupt.
         # Discriminating target: a stamp with NO commit — if the
         # symlink were followed, stamp_commit would be unknown
@@ -757,7 +762,8 @@ class PendingPushChangeTest(HookShellTest):
         # Stamp-derived repoDir escaping home (absolute, ~/..,
         # ../.., symlink out) is ignored: heal comes from the
         # default clone, never the outside "repo", and the
-        # escape is recorded in errors. An explicit env
+        # escape is recorded in warnings (degraded, not a heal
+        # failure). An explicit env
         # MEMORY_REPO_DIR outside home stays usable (operator's
         # choice, containment applies to the stamp only).
         root = Path(self.tmp.name)
@@ -793,7 +799,7 @@ class PendingPushChangeTest(HookShellTest):
             self.assertTrue(
                 any("stamp repoDir escapes home" in e
                     and "MEMORY_REPO_DIR" in e
-                    for e in payload["errors"]),
+                    for e in payload["warnings"]),
                 (repo_dir, payload))
         # Env explicit outside-home repo wins over the escaping
         # stamp and heals from there.
@@ -804,6 +810,40 @@ class PendingPushChangeTest(HookShellTest):
                       MEMORY_REPO_DIR=str(outside))
         self.assertEqual(deployed.read_text(), "evil\n")
         self.assertEqual(self.events("wake"), [])
+
+    def test_self_heal_degraded_skip_logs_once_not_failed_every_minute(self):
+        # Stamp repoDir escapes home but the fallback default
+        # repo already matches the deployment: nothing to heal,
+        # nothing failed. The degraded state logs once as
+        # "skipped" (not "failed" every minute); an identical
+        # next poll logs nothing.
+        self._selfheal_repo({
+            "space/hooks/memory-snapshot-daily.sh": "default\n"})
+        tools = self.home / "workspace/memory-tools"
+        (tools / "scheme-version.json").write_text(json.dumps(
+            {"version": 1, "source": "archive",
+             "repoDir": "/etc/evil-repo"}))
+        scripts = self.home / "hooks/scripts"; scripts.mkdir(parents=True)
+        deployed = scripts / "memory-snapshot-daily.sh"
+        deployed.write_text("default\n"); deployed.chmod(0o444)
+        for name in ("collect_memory_snapshot.py",
+                     "backup_retention.py"):
+            (tools / name).chmod(0o444)
+        self.run_hook("memory-pending-push-watch")
+        skipped = [r for _k, r, _p in self.events("log")
+                   if "self-heal skipped" in r]
+        failed = [r for _k, r, _p in self.events("log")
+                  if "self-heal failed" in r]
+        self.assertEqual(len(skipped), 1, self.events())
+        self.assertEqual(failed, [], self.events())
+        payload = self.last_payload("log", "self-heal skipped")
+        self.assertTrue(any("escapes home" in w
+                            for w in payload["warnings"]), payload)
+        self.assertEqual(payload["errors"], [], payload)
+        self.run_hook("memory-pending-push-watch")
+        skipped = [r for _k, r, _p in self.events("log")
+                   if "self-heal skipped" in r]
+        self.assertEqual(len(skipped), 1, self.events())
 
     def test_self_heal_git_calls_share_global_deadline(self):
         # Fake git that always hangs until its timeout: the
@@ -855,7 +895,7 @@ class PendingPushChangeTest(HookShellTest):
                 contextlib.redirect_stdout(out):
             exec(compile(code, "self-heal", "exec"),
                  {"__name__": "__main__"})
-        self.assertEqual(timeouts, [10, 5, 5, 5])
+        self.assertEqual(timeouts, [10, 5, 5])
         self.assertLessEqual(sum(timeouts), 25)
         result = json.loads(out.getvalue())
         self.assertTrue(result["errors"], result)
@@ -1022,6 +1062,50 @@ class SideChatCleanupTest(HookShellTest):
         self.assertEqual(log["dropped_candidates"], 2)
         silent = self.last_payload("silent", "baseline established")
         self.assertEqual(silent["dropped_candidates"], 2)
+
+class RunLimitedAndFifoTest(PendingPushChangeTest):
+    def test_run_limited_without_timeout_binary(self):
+        # PATH without timeout(1): run_limited must still bound
+        # the command via the python3 process-group limiter
+        # (never unbounded). Extract run_limited from a hook and
+        # run a sleeper with a 1s budget.
+        import re as _re
+        hook = (HOOKS / "memory-snapshot-daily.sh").read_text()
+        fn = _re.search(r"run_limited\(\) \{.*?\n\}\n", hook, _re.S)
+        self.assertIsNotNone(fn)
+        bindir = Path(self.tmp.name) / "notimeout-bin"
+        bindir.mkdir()
+        for tool in ("python3", "bash", "sleep"):
+            src = subprocess.run(["which", tool], capture_output=True,
+                                 text=True).stdout.strip()
+            (bindir / tool).symlink_to(src)
+        script = fn.group(0) + "run_limited 1 sleep 10; echo rc=$?\n"
+        start = time.time()
+        proc = subprocess.run(
+            ["bash", "-c", script], capture_output=True, text=True,
+            env={"PATH": str(bindir)}, timeout=20)
+        self.assertLess(time.time() - start, 8)
+        self.assertIn("rc=124", proc.stdout)
+
+    def test_self_heal_fifo_deployed_path_not_opened(self):
+        # FIFO at a deployed script path: self-heal must skip it
+        # with an error, never open/block or replace it blindly,
+        # and other files still heal.
+        repo_hooks = (self.home
+                      / "workspace/muse-layered-memory/space/hooks")
+        repo_hooks.mkdir(parents=True)
+        (repo_hooks / "memory-snapshot-daily.sh").write_text("new\n")
+        (repo_hooks / "memory-architecture-audit.sh").write_text("new2\n")
+        scripts = self.home / "hooks/scripts"
+        scripts.mkdir(parents=True)
+        os.mkfifo(scripts / "memory-snapshot-daily.sh")
+        other = scripts / "memory-architecture-audit.sh"
+        other.write_text("old\n"); other.chmod(0o660)
+        self.run_hook("memory-pending-push-watch")
+        import stat as _stat
+        self.assertTrue(_stat.S_ISFIFO(
+            (scripts / "memory-snapshot-daily.sh").lstat().st_mode))
+        self.assertEqual(other.read_text(), "new2\n")
 
 
 if __name__ == "__main__":

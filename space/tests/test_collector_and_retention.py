@@ -312,6 +312,8 @@ class CollectorTest(unittest.TestCase):
         tools.mkdir(parents=True, exist_ok=True)
         (tools / "memory_audit.py").write_text(
             "import sys\n"
+            "import hashlib as _h, os as _o\n"
+            "print('AUDIT-INTEGRITY: ' + _h.sha256(_o.environ.get('MEMORY_AUDIT_INTEGRITY_TOKEN','').encode()).hexdigest())\n"
             "print('WARNING: no clone')\n"
             "print('DEGRADED: hashes skipped')\n"
             "sys.exit(2)\n")
@@ -323,17 +325,21 @@ class CollectorTest(unittest.TestCase):
     def test_run_audit_locks_home_against_residual_env(self):
         tools = self.home / "workspace/memory-tools"
         tools.mkdir(parents=True, exist_ok=True)
-        # The fake audit passes only when invoked for exactly this
-        # collector's HOME, via both argv and environment.
+        # Residual HOME/MEMORY_TOOLS_HOME cannot redirect the
+        # audit home; MEMORY_REPO_DIR is the operator's explicit
+        # repo declaration (the stamp-escape warning names it)
+        # and IS honored, winning over stamp/default.
         (tools / "memory_audit.py").write_text(
             "import os, sys\n"
+            "import hashlib as _h, os as _o\n"
+            "print('AUDIT-INTEGRITY: ' + _h.sha256(_o.environ.get('MEMORY_AUDIT_INTEGRITY_TOKEN','').encode()).hexdigest())\n"
             f"home = {str(self.home)!r}\n"
             "ok = (sys.argv[1:] == ['--home', home, '--repo',\n"
-            "       home + '/workspace/muse-layered-memory']\n"
+            "       '/operator/declared-repo']\n"
             "      and os.environ.get('HOME') == home\n"
             "      and os.environ.get('MEMORY_TOOLS_HOME') == home\n"
             "      and os.environ.get('MEMORY_REPO_DIR')\n"
-            "          == home + '/workspace/muse-layered-memory')\n"
+            "          == '/operator/declared-repo')\n"
             "print('OK: locked' if ok else 'wrong home')\n"
             "sys.exit(0 if ok else 3)\n")
         saved = {k: os.environ.get(k) for k in
@@ -341,7 +347,7 @@ class CollectorTest(unittest.TestCase):
         os.environ.update({
             "HOME": "/nonexistent/residual",
             "MEMORY_TOOLS_HOME": "/nonexistent/residual",
-            "MEMORY_REPO_DIR": "/nonexistent/residual-repo",
+            "MEMORY_REPO_DIR": "/operator/declared-repo",
         })
         try:
             ok, output, _warnings, _degraded = collector.run_audit()
@@ -365,6 +371,8 @@ class CollectorTest(unittest.TestCase):
             "repoDir": "~/workspace/muse-layered-memory-aaaaaaaaaaaa"}))
         (tools / "memory_audit.py").write_text(
             "import os, sys\n"
+            "import hashlib as _h, os as _o\n"
+            "print('AUDIT-INTEGRITY: ' + _h.sha256(_o.environ.get('MEMORY_AUDIT_INTEGRITY_TOKEN','').encode()).hexdigest())\n"
             f"home = {str(self.home)!r}\n"
             "repo = home + '/workspace/muse-layered-memory-aaaaaaaaaaaa'\n"
             "ok = (sys.argv[1:] == ['--home', home, '--repo', repo]\n"
@@ -389,6 +397,8 @@ class CollectorTest(unittest.TestCase):
         (tools / "scheme-version.json").symlink_to(real)
         (tools / "memory_audit.py").write_text(
             "import os, sys\n"
+            "import hashlib as _h, os as _o\n"
+            "print('AUDIT-INTEGRITY: ' + _h.sha256(_o.environ.get('MEMORY_AUDIT_INTEGRITY_TOKEN','').encode()).hexdigest())\n"
             f"home = {str(self.home)!r}\n"
             "ok = (sys.argv[1:] == ['--home', home, '--repo',\n"
             "       home + '/workspace/muse-layered-memory'])\n"
@@ -409,6 +419,8 @@ class CollectorTest(unittest.TestCase):
             "repoDir": "~root/workspace/archive-repo"}))
         (tools / "memory_audit.py").write_text(
             "import os, sys\n"
+            "import hashlib as _h, os as _o\n"
+            "print('AUDIT-INTEGRITY: ' + _h.sha256(_o.environ.get('MEMORY_AUDIT_INTEGRITY_TOKEN','').encode()).hexdigest())\n"
             f"home = {str(self.home)!r}\n"
             "repo = home + '/~root/workspace/archive-repo'\n"
             "ok = (sys.argv[1:] == ['--home', home, '--repo', repo]\n"
@@ -427,6 +439,8 @@ class CollectorTest(unittest.TestCase):
         tools.mkdir(parents=True, exist_ok=True)
         (tools / "memory_audit.py").write_text(
             "import os, sys\n"
+            "import hashlib as _h, os as _o\n"
+            "print('AUDIT-INTEGRITY: ' + _h.sha256(_o.environ.get('MEMORY_AUDIT_INTEGRITY_TOKEN','').encode()).hexdigest())\n"
             f"home = {str(self.home)!r}\n"
             "ok = (sys.argv[1:] == ['--home', home, '--repo',\n"
             "       home + '/workspace/muse-layered-memory'])\n"

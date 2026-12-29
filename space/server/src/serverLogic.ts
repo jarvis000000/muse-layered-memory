@@ -5,6 +5,42 @@
  * actions.ts owns the effects, this module owns the verdicts.
  */
 
+/* ---------------- keyed async serializer ------------------------ */
+
+/**
+ * In-process per-key mutex chain. Setting handlers persist a
+ * desired state and then enqueue its sync op as two separate
+ * effects; two concurrent toggles interleaving persist/enqueue
+ * (persist A, persist B, enqueue B, enqueue A) would leave the
+ * desired state and the queued op pointing at different
+ * settingIds. Serializing get-migrate/set per setting key (and
+ * hook toggles per hook) makes each handler's effect sequence
+ * atomic with respect to the others in this process. A rejected
+ * run never poisons the chain for the next caller.
+ */
+export function createKeyedSerializer(): {
+  run<T>(key: string, fn: () => Promise<T>): Promise<T>;
+} {
+  const tails = new Map<string, Promise<unknown>>();
+  return {
+    run<T>(key: string, fn: () => Promise<T>): Promise<T> {
+      const prev = tails.get(key) ?? Promise.resolve();
+      const next = prev.then(fn, fn);
+      // Store a settled-swallowing tail so one failure does not
+      // reject every queued caller; clean up when we are last.
+      const tail = next.then(
+        () => undefined,
+        () => undefined,
+      );
+      tails.set(key, tail);
+      void tail.then(() => {
+        if (tails.get(key) === tail) tails.delete(key);
+      });
+      return next;
+    },
+  };
+}
+
 /* ---------------- refreshMemory / fingerprint verdict ---------------- */
 
 export interface CollectedImportVerdict {
@@ -146,7 +182,11 @@ export function pickWriteQueueLastError(
     // praiseMemorySetting.PRAISE_SUPERSEDED_ERROR). Same for a
     // flushing op cancelled because a newer payload is already
     // queued behind it (WRITE_OP_SUPERSEDED_BY_QUEUED_ERROR).
-    if (r.error === "superseded by newer praise setting") continue;
+    if (
+      r.error === "superseded by newer praise setting" ||
+      r.error === SETTING_SUPERSEDED_ERROR
+    )
+      continue;
     if (r.error.startsWith(WRITE_OP_SUPERSEDED_BY_QUEUED_ERROR)) continue;
     if (r.status === "failed" && (!failed || r.id > failed.id)) {
       failed = { id: r.id, error: r.error };
@@ -542,11 +582,14 @@ export function planAuditMirrorRefresh<
  * as no stamp (fallback), never followed.
  */
 export function resolveRepoDir(home: string, repoDir: unknown): string {
-  const fallback = `${home}/workspace/muse-layered-memory`;
+  const base = home.length > 1 ? home.replace(/\/+$/, "") : home;
+  const join = (rest: string) =>
+    base === "/" ? `/${rest}` : `${base}/${rest}`;
+  const fallback = join("workspace/muse-layered-memory");
   if (typeof repoDir !== "string" || !repoDir) return fallback;
-  if (repoDir === "~") return home;
-  if (repoDir.startsWith("~/")) return `${home}/${repoDir.slice(2)}`;
-  return repoDir.startsWith("/") ? repoDir : `${home}/${repoDir}`;
+  if (repoDir === "~") return base;
+  if (repoDir.startsWith("~/")) return join(repoDir.slice(2));
+  return repoDir.startsWith("/") ? repoDir : join(repoDir);
 }
 
 /**
@@ -572,6 +615,7 @@ export function repoDirWithinHome(home: string, candidate: string): boolean {
   };
   const homeNorm = normalize(home);
   const candNorm = normalize(candidate);
+  if (homeNorm === "/") return candNorm.startsWith("/");
   return candNorm === homeNorm || candNorm.startsWith(`${homeNorm}/`);
 }
 
@@ -846,6 +890,33 @@ function settingRowPayload(
   return null;
 }
 
+/** Error recorded on setting rows cancelled because a newer
+ * desired settingId superseded them (evidence-card / inventory;
+ * praise keeps its historical literal). NOT a failure. */
+export const SETTING_SUPERSEDED_ERROR = "superseded by newer setting";
+
+/**
+ * Ids of pending/failed setting rows superseded by the persisted
+ * desired settingId: any such row carrying a different (or
+ * unparseable) settingId must be cancelled before a flush can
+ * retry it and write the OLD value back over the newer desired
+ * state — the same side effect praise reconciliation has always
+ * had, now shared by every setting kind. Flushing rows are
+ * excluded (already claimed; the newer op queued behind them
+ * lands after, and apply-side setAt fencing covers a late old
+ * batch). No desired settingId = nothing proven newer.
+ */
+export function supersededSettingRowIds(
+  desiredSettingId: string | null,
+  rows: ReadonlyArray<SettingQueueRow & { id: number }>,
+): number[] {
+  if (!desiredSettingId) return [];
+  return rows
+    .filter((r) => r.status === "pending" || r.status === "failed")
+    .filter((r) => settingRowPayload(r)?.settingId !== desiredSettingId)
+    .map((r) => r.id);
+}
+
 /**
  * Desired-state vs write-queue reconciliation shared by the
  * evidence-card and inventory-scope settings (praise has its own
@@ -1005,6 +1076,38 @@ export const QUEUED_SIBLING_EXISTS_SQL =
   "and sibling.id <> write_queue.id " +
   "and sibling.status in ('pending', 'failed'))";
 
+/**
+ * Guard fragment for the flushing-failure UPDATE of a chained
+ * kind: the sibling state the repair decision was made against
+ * must still be the queued state when this op is cancelled as
+ * superseded-by-queued. Repair and cancellation are two
+ * statements, so without this guard a sibling replaced (newer
+ * save chained on the repaired payload) or newly queued between
+ * them would be cancelled-over without ever being repaired, and
+ * would wedge on a base the disk never reached. A guard miss
+ * makes the UPDATE match no row; the caller re-reads, re-repairs
+ * the current sibling and retries. `null` = no sibling was seen,
+ * so the guard requires that none has appeared since.
+ */
+export function queuedSiblingGuardSql(
+  sibling: { id: number; payloadHash: string } | null,
+): string {
+  const base =
+    "exists (select 1 from write_queue as sibling " +
+    "where sibling.dedupe_key = write_queue.dedupe_key " +
+    "and sibling.id <> write_queue.id " +
+    "and sibling.status in ('pending', 'failed')";
+  if (sibling === null) return `not ${base})`;
+  if (
+    !Number.isInteger(sibling.id) ||
+    sibling.id <= 0 ||
+    !/^[0-9a-f]{64}$/.test(sibling.payloadHash)
+  ) {
+    return "1 = 0";
+  }
+  return `${base} and sibling.id = ${sibling.id} and sibling.payload_hash = '${sibling.payloadHash}')`;
+}
+
 export interface FlushingFailureTransition {
   status: "failed" | "cancelled";
   /** Cancelled because a newer payload is queued behind it. */
@@ -1095,13 +1198,21 @@ export function flushingFailureCaseSql(input: {
  * kinds:
  * - save-file: the sibling was saved against the snapshot AFTER
  *   the flushing save, so its baseHash is the flushing op's
- *   RESULT hash. If the flushing op failed without landing, the
- *   disk still holds the flushing op's base and the sibling
- *   would conflict forever. Rewrite the sibling's baseHash back
- *   to the flushing op's baseHash (the true on-disk base; the
- *   caller recomputes payloadHash). An empty flushing base
- *   (recreate-after-delete) also re-arms the sibling's
- *   baseMissing/createIfMissing markers.
+ *   RESULT hash. The failure verdict does not prove the flushing
+ *   op never landed (receipt lost after the write, stale-expire
+ *   racing a slow apply): the disk may hold EITHER the flushing
+ *   base (not landed) or its result (landed). Rewrite the
+ *   sibling's baseHash back to the flushing op's baseHash AND
+ *   carry the result hash in altBaseHashes, so the apply script
+ *   accepts exactly those two on-disk states and still conflicts
+ *   on any third state. Rewriting the base alone wedged the
+ *   already-landed case as a permanent conflict. An empty
+ *   flushing base (recreate-after-delete) also re-arms the
+ *   sibling's baseMissing/createIfMissing markers. A sibling
+ *   whose base is neither the flushing base nor its declared
+ *   result was not chained on this op (snapshot refreshed from
+ *   an external edit): no repair, so its content is never
+ *   blindly re-based onto a version it was not written against.
  * - delete-lines: the sibling's stages chain onto the flushing
  *   op's stages (selected against the optimistic content after
  *   them). Dropping the flushing stages would both lose those
@@ -1137,10 +1248,49 @@ export function mergeFlushingFailureSiblingPayload(input: {
   if (input.kind === "save-file") {
     if (typeof flushing.baseHash !== "string") return null;
     if (typeof sibling.content !== "string") return null;
-    if (sibling.baseHash === flushing.baseHash) return null;
+    const siblingBase =
+      typeof sibling.baseHash === "string" ? sibling.baseHash : "";
+    const sha256Re = /^[0-9a-f]{64}$/;
+    // Already repaired (base rewritten, result hash carried as an
+    // accepted alternate): never repair twice. A sibling already
+    // on the flushing base with no alternate needs none either —
+    // it lands on the not-landed state, and if the flushing op
+    // did land its content is the newer save the sibling was
+    // written against only when base == result, handled below.
+    const existingAlt = Array.isArray(sibling.altBaseHashes)
+      ? sibling.altBaseHashes.filter(
+          (h): h is string => typeof h === "string" && sha256Re.test(h),
+        )
+      : [];
+    if (
+      siblingBase === flushing.baseHash &&
+      (siblingBase !== "" ||
+        (sibling.baseMissing === true && sibling.createIfMissing === true))
+    ) {
+      return null;
+    }
+    const flushingResult =
+      typeof flushing.newHash === "string" && sha256Re.test(flushing.newHash)
+        ? flushing.newHash
+        : null;
+    if (
+      flushingResult !== null &&
+      siblingBase !== flushingResult &&
+      !existingAlt.includes(siblingBase)
+    ) {
+      return null;
+    }
+    const altBaseHashes = [
+      ...new Set(
+        [...existingAlt, siblingBase].filter(
+          (h) => sha256Re.test(h) && h !== flushing.baseHash,
+        ),
+      ),
+    ].slice(0, 4);
     const repaired: Record<string, unknown> = {
       ...sibling,
       baseHash: flushing.baseHash,
+      ...(altBaseHashes.length > 0 ? { altBaseHashes } : {}),
     };
     if (flushing.baseHash === "") {
       repaired.baseMissing = true;
@@ -1444,7 +1594,11 @@ export function writeOpCancelledKind(row: {
   error: string;
 }): WriteOpCancelledKind {
   if (row.status !== "cancelled") return "";
-  if (row.error === "superseded by newer praise setting") return "superseded";
+  if (
+    row.error === "superseded by newer praise setting" ||
+    row.error === SETTING_SUPERSEDED_ERROR
+  )
+    return "superseded";
   if (row.error.startsWith(WRITE_OP_SUPERSEDED_BY_QUEUED_ERROR)) {
     return "superseded-by-queued";
   }
@@ -1492,7 +1646,9 @@ export function buildWriteQueuePreviewItem(
     // readonly refusals — label them honestly.
     statusLabel:
       cancelledKind === "superseded"
-        ? "已取消（被更新的夸奖开关取代）"
+        ? row.kind === "praise-memory-setting"
+          ? "已取消（被更新的夸奖开关取代）"
+          : "已取消（被更新设置取代）"
         : cancelledKind === "superseded-by-queued"
           ? "已取消（已有更新排队，旧载荷不再重试）"
           : (WRITE_OP_STATUS_LABELS[row.status] ?? row.status),
@@ -1503,7 +1659,9 @@ export function buildWriteQueuePreviewItem(
     attempts: row.attempts,
     error:
       cancelledKind === "superseded"
-        ? "已被更新的夸奖记忆开关设置取代，不会落盘"
+        ? row.kind === "praise-memory-setting"
+          ? "已被更新的夸奖记忆开关设置取代，不会落盘"
+          : "已被更新的设置取代，不会落盘"
         : row.error.slice(0, 500),
   };
 }

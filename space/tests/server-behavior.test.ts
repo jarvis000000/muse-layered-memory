@@ -581,6 +581,17 @@ describe("resolveRepoDir: canonical TS/Python parity", () => {
     expect(warning).toContain("stamp repoDir escapes home");
     expect(warning).toContain("MEMORY_REPO_DIR");
   });
+  test("root home and trailing slash do not break containment/join", () => {
+    expect(repoDirWithinHome("/", "/workspace/repo")).toBe(true);
+    expect(repoDirWithinHome("/", "/")).toBe(true);
+    expect(resolveRepoDir("/", "~/workspace/repo")).toBe("/workspace/repo");
+    expect(resolveRepoDir("/home/owner/", "~/workspace/repo")).toBe(
+      "/home/owner/workspace/repo",
+    );
+    expect(resolveRepoDir("/home/owner/", "")).toBe(
+      "/home/owner/workspace/muse-layered-memory",
+    );
+  });
   test("absolute passes, relative under home, empty falls back", () => {
     expect(resolveRepoDir(home, "/srv/repo")).toBe("/srv/repo");
     expect(resolveRepoDir(home, "workspace/repo")).toBe(

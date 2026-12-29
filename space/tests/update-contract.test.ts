@@ -104,7 +104,8 @@ describe("simplified update model (source pins)", () => {
     expect(client).not.toContain("requestMainChatUpdate");
     // Legacy queued update-main-chat rows are never claimable and
     // never re-queued by the sweep / pending-push enqueue.
-    expect(actions).toContain('r.kind !== "update-main-chat"');
+    // Excluded in SQL now (no all-statuses 500 window).
+    expect(actions).toContain('ne(schema.pendingPushes.kind, "update-main-chat")');
     expect(actions).toContain('if (run.kind === "update-main-chat") return null;');
   });
 
@@ -191,7 +192,8 @@ describe("simplified update model (source pins)", () => {
     expect(actions).toContain("old && !f.truncated && f.contentHash");
     // Incremental import: truncated file/backup content stays empty.
     expect(actions).toContain('f.changed ? f.content : f.truncated ? ""');
-    expect(actions).toContain('b.changed ? b.content : b.truncated ? ""');
+    // Backup backfill only when contentHash proves same bytes.
+    expect(actions).toContain("oldBackups.get(b.name)?.contentHash === b.contentHash");
   });
 
   test("broken .git successful fallback is not classified as failure", () => {

@@ -112,6 +112,10 @@ HOOK_VARIANT_PAIRS = [
 READONLY_MODE = 0o444
 READONLY_DEPLOYED = [rel for rel, _ in DEPLOYED_PAIRS
                      if rel.endswith((".py", ".sh"))]
+# Canonical-slug pairs (kept for contract tests); audit() resolves
+# the deployment's ACTUAL slug (e.g. ji-yi-guan-li) via
+# ts_space_pairs(home) — hard-coding memory-manager audited
+# nothing on existing deployments with a different slug.
 TS_SPACE_PAIRS = [
     ("workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py",
      "space/tools/collect_memory_snapshot.py"),
@@ -120,6 +124,74 @@ TS_SPACE_PAIRS = [
     ("workspace/ts-spaces/memory-manager/tools/apply_write_queue.py",
      "space/tools/apply_write_queue.py"),
 ]
+TS_SPACE_TOOLS = ("collect_memory_snapshot", "backup_retention",
+                  "apply_write_queue")
+
+
+def ts_space_pairs(home):
+    """(deployed, repo) pairs for the actual space slug:
+    $MEMORY_SPACE_SLUG > canonical memory-manager (present) >
+    every ts-spaces candidate carrying the collector (usually
+    one; several are all checked, drift in any warns) >
+    canonical (absent = note only)."""
+    slug = os.environ.get("MEMORY_SPACE_SLUG") or ""
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", slug):
+        slugs = [slug]
+    else:
+        base = home / "workspace/ts-spaces"
+        if (base / "memory-manager/tools").is_dir():
+            slugs = ["memory-manager"]
+        else:
+            try:
+                slugs = sorted(
+                    e.name for e in base.iterdir()
+                    if re.fullmatch(r"[\w-]+", e.name)
+                    and (e / "tools/collect_memory_snapshot.py")
+                    .is_file())
+            except OSError:
+                slugs = []
+            if not slugs:
+                slugs = ["memory-manager"]
+    return [(f"workspace/ts-spaces/{slug}/tools/{name}.py",
+             f"space/tools/{name}.py")
+            for slug in slugs for name in TS_SPACE_TOOLS]
+
+
+# Exact hook registration contract (GUIDE registry): poll/timeout
+# per hook and canonical prompt sha256 (zh + en guide prompts).
+# A definition with a plausible-but-wrong interval/timeout, a
+# missing id/script_path, an extra command/env key, a delivery
+# elsewhere, or a drifted prompt runs something other than the
+# scheme while looking healthy — all warn.
+HOOK_EXPECTED = {
+    "side-chat-memory-daily-cleanup": (3600, 300),
+    "memory-architecture-audit": (3600, 300),
+    "memory-pending-push-watch": (60, 120),
+    "memory-snapshot-daily": (3600, 600),
+    "memory-repo-update-check": (3600, 600),
+}
+HOOK_PROMPT_SHA256 = {
+    "side-chat-memory-daily-cleanup": {
+        "824cd4a79f45738fa3832f968ed759218936b9a1b242a911f93a1296b15a162f",
+        "0b7e06ba3daf6e22deb3a3c870ac297685c06d15c674f31f45e5871adc757ec2"},
+    "memory-architecture-audit": {
+        "51f77edd7a8ea5f82d6e23a2065e5e97a43e9e5012e6fe5eb4fb13027d65826e",
+        "b0eebde392fce4fcefc83c8d1ca3b238f08bfb52ab4d21972ea197d732d8efd8"},
+    "memory-pending-push-watch": {
+        "91a8924ce1536baec04c71536877a003f818f6c5e4d5a35783120c7377fcaeec",
+        "27d64933b01191a91d117eb04dc8e1b43dd3583faa92dc6073e276ca45e43c5f"},
+    "memory-snapshot-daily": {
+        "d2f3a717c9ca997ecc16949e6cb22c7e1e8390fc4aabcd89f0f42ddc56dd4766",
+        "a2c153bd0c990e1cc7c1011665382086bb7dd69434019d17789a4141abc9fa74"},
+    "memory-repo-update-check": {
+        "df5f13b29f65e284a538445b13ccfcfb58c1b4c7cd3b27b7c013eaebacf0164d",
+        "8a53732f7d3bf528ea55eba113b85fdc280fa01492eb2fcfd6a97ae61054fa8d"},
+}
+HOOK_DEFINITION_KEYS = {
+    "version", "id", "enabled", "script_path", "prompt",
+    "poll_interval_secs", "script_timeout_secs", "delivery",
+    "presentation_locale", "created_at_ms", "updated_at_ms",
+}
 SNAPSHOT_MAX_AGE_HOURS = 26
 # Directories holding full memory contents / guard state: owner-only
 # (700), matching the snapshot file's 600. Checked when present;
@@ -132,6 +204,50 @@ PRIVATE_DIRS = [
 
 
 SHA256_MAX_BYTES = 8 * 1024 * 1024
+# Deep-JSON guard (see collector): poisoned state/snapshot/log
+# JSON nesting thousands deep must warn, not RecursionError.
+MAX_JSON_DEPTH = 100
+_JSON_STRING_RE = re.compile(r'"(?:\\.|[^"\\])*"', re.S)
+
+
+def loads_json_safe(raw, **kwargs):
+    """json.loads with a nesting-depth cap (ValueError on excess)."""
+    text = raw.decode("utf8") if isinstance(raw, (bytes, bytearray)) \
+        else raw
+    if not isinstance(text, str):
+        raise ValueError("JSON input is not text")
+    stripped = _JSON_STRING_RE.sub('""', text)
+    depth = 0
+    for match in re.finditer(r"[\[\]{}]", stripped):
+        if match.group() in "[{":
+            depth += 1
+            if depth > MAX_JSON_DEPTH:
+                raise ValueError(
+                    f"JSON nesting deeper than {MAX_JSON_DEPTH}")
+        else:
+            depth -= 1
+    try:
+        return json.loads(text, **kwargs)
+    except RecursionError:
+        raise ValueError(
+            f"JSON nesting deeper than {MAX_JSON_DEPTH}") from None
+
+
+def _list_names_capped(directory, suffix, cap):
+    """Sorted entry names with suffix, scanning at most cap+1
+    matching entries (glob+sort of a planted huge directory
+    would materialize/sort unbounded names before slicing)."""
+    names = []
+    try:
+        with os.scandir(directory) as it:
+            for entry in it:
+                if entry.name.endswith(suffix):
+                    names.append(entry.name)
+                    if len(names) > cap:
+                        break
+    except OSError:
+        return []
+    return sorted(names)[:cap]
 
 
 def sha256_file(path):
@@ -206,6 +322,8 @@ def read_bounded(path, max_bytes):
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError("not a regular file (symlink/FIFO/dir)")
+        if st.st_nlink > 1:
+            raise ValueError("hardlinked file (other name unknown)")
         if st.st_size > max_bytes:
             raise ValueError(
                 f"over size cap ({st.st_size} > {max_bytes})")
@@ -226,7 +344,69 @@ def read_bounded(path, max_bytes):
 
 
 def read_json_bounded(path, max_bytes):
-    return json.loads(read_bounded(path, max_bytes).decode("utf8"))
+    def no_dupes(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                # Duplicate keys: parsers disagree on first-vs-last,
+                # so a definition/state file could show the audit
+                # one value and the platform another.
+                raise ValueError(f"duplicate JSON key {key!r}")
+            obj[key] = value
+        return obj
+    return loads_json_safe(read_bounded(path, max_bytes),
+                           object_pairs_hook=no_dupes)
+
+
+def read_stamp_bounded(home):
+    """Deploy stamp dict via a parent-pinned, inode-rechecked read.
+
+    read_bounded's O_NOFOLLOW covers only the final component: a
+    symlinked ~/workspace/memory-tools parent (or a parent swap
+    between check and open) would let an outside stamp decide
+    the audit repo/version. Refuse a symlinked parent outright
+    and re-lstat after the read, requiring the same dev/ino/
+    size/mtime as the fd actually read. Raises like
+    read_json_bounded (FileNotFoundError when absent)."""
+    rel = "workspace/memory-tools/scheme-version.json"
+    if _parent_symlink_rel(home, rel) is not None:
+        raise ValueError("stamp parent directory is a symlink")
+    path = home / rel
+    fd = os.open(path, os.O_RDONLY
+                 | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_NONBLOCK", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            raise ValueError("not a regular single-link file")
+        if st.st_size > 64 * 1024:
+            raise ValueError("over size cap")
+        chunks, total = [], 0
+        while total <= 64 * 1024:
+            chunk = os.read(fd, min(262144, 64 * 1024 + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > 64 * 1024:
+            raise ValueError("over size cap")
+        raw = b"".join(chunks)
+    finally:
+        os.close(fd)
+    after = path.lstat()
+    if (after.st_dev, after.st_ino, after.st_size,
+            after.st_mtime_ns) != (st.st_dev, st.st_ino,
+                                   st.st_size, st.st_mtime_ns) \
+            or _parent_symlink_rel(home, rel) is not None:
+        raise ValueError("stamp changed during read")
+    def no_dupes(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate JSON key {key!r}")
+            obj[key] = value
+        return obj
+    return loads_json_safe(raw, object_pairs_hook=no_dupes)
 
 
 def _parent_symlink_rel(home, deployed_rel):
@@ -415,8 +595,7 @@ def audit(home, repo_dir, now=None):
         if not (topics_dir / name).exists():
             warnings.append(f"broken reference: ~/memory/topics/{name} "
                             "does not exist")
-    topic_files = sorted(
-        p.name for p in list(topics_dir.glob("*.md"))[:10000]) \
+    topic_files = _list_names_capped(topics_dir, ".md", 10000) \
         if topics_dir.is_dir() and not topics_dir.is_symlink() else []
     for name in topic_files:
         count = mem.count(name)
@@ -455,6 +634,62 @@ def audit(home, repo_dir, now=None):
                 f"{count}x (keep one route; detail entries belong "
                 "in their index file, not MEMORY.md)")
 
+    # --- deploy stamp (degraded, not warning) ---
+    # A missing/corrupt/non-canonical stamp means the deployed
+    # version is unprovable: verification is incomplete (exit 2
+    # degraded), never clean. It is not a warnings-list item —
+    # the update-check hook already wakes once for a missing
+    # stamp, and an audit warning would double-wake daily.
+    try:
+        stamp = read_stamp_bounded(home)
+        if not isinstance(stamp, dict):
+            raise ValueError("stamp is not a JSON object")
+        problems = []
+        if type(stamp.get("version")) is not int \
+                or stamp.get("version") != 1:
+            problems.append("version is not int 1 (legacy stamps "
+                            "must be rewritten canonical)")
+        commit = stamp.get("commit")
+        if not isinstance(commit, str) \
+                or not re.fullmatch(r"[0-9a-fA-F]{7,64}", commit):
+            problems.append("commit is not a valid SHA")
+        deployed_at = stamp.get("deployedAt")
+        try:
+            parsed_at = datetime.fromisoformat(
+                str(deployed_at).replace("Z", "+00:00"))
+            if parsed_at.tzinfo is None:
+                raise ValueError("no timezone")
+        except (ValueError, TypeError):
+            problems.append("deployedAt is not timezone-bearing "
+                            "ISO8601")
+        source = stamp.get("source")
+        if source not in ("archive", "clone"):
+            problems.append('source is not "archive"/"clone"')
+        repo_dir_value = stamp.get("repoDir")
+        if source == "archive" and not (
+                isinstance(repo_dir_value, str)
+                and repo_dir_value.strip()):
+            problems.append("archive stamp missing repoDir")
+        if repo_dir_value is not None and not (
+                isinstance(repo_dir_value, str)
+                and repo_dir_value.strip()
+                and len(repo_dir_value) <= 500):
+            problems.append("repoDir is not a usable path string")
+        if problems:
+            notes.append(
+                "WARNING: deploy stamp invalid ("
+                + "; ".join(problems)
+                + "); deployed version unprovable (degraded)")
+    except FileNotFoundError:
+        notes.append("WARNING: deploy stamp missing "
+                     "(~/workspace/memory-tools/"
+                     "scheme-version.json); deployed version "
+                     "unprovable (degraded)")
+    except (ValueError, OSError) as e:
+        notes.append(f"WARNING: deploy stamp unreadable/invalid "
+                     f"({e}); deployed version unprovable "
+                     "(degraded)")
+
     # --- deployment health ---
     # Hook definitions must exist and parse as a JSON object with a
     # boolean enabled. enabled=false is a legitimate owner disable
@@ -488,83 +723,94 @@ def audit(home, repo_dir, now=None):
             warnings.append(f"hook definition not enabled: "
                             f"~/hooks/definitions/{hook_id}.json "
                             f"(enabled={parsed.get('enabled')!r})")
-        # Definition integrity beyond enabled: a definition whose
-        # id/command was repointed runs something else on the
-        # hook's schedule while looking healthy.
-        if "id" in parsed and parsed.get("id") != hook_id:
+        # Definition integrity beyond enabled: exact registration
+        # contract. Missing id/script_path/poll/timeout/prompt,
+        # wrong values, unknown keys (command/env/args...), a
+        # non-main delivery, or a prompt whose sha256 matches
+        # neither guide prompt all warn — each was a bypass that
+        # left a repointed/drifted hook looking healthy.
+        if _parent_symlink_rel(
+                home, f"hooks/definitions/{hook_id}.json") is not None:
+            warnings.append(
+                f"hook definition under symlinked parent: "
+                f"~/hooks/definitions/{hook_id}.json (unaudited)")
+        unknown = sorted(set(parsed) - HOOK_DEFINITION_KEYS)
+        if unknown:
+            warnings.append(
+                f"hook definition has unknown keys {unknown}: "
+                f"~/hooks/definitions/{hook_id}.json "
+                "(command/env/args-style keys can repoint the hook)")
+        if parsed.get("id") != hook_id:
             warnings.append(
                 f"hook definition id mismatch: "
                 f"~/hooks/definitions/{hook_id}.json "
                 f"(id={parsed.get('id')!r})")
-        for key, lo, hi in (("poll_interval_secs", 60, 86400),
-                            ("script_timeout_secs", 1, 3600)):
-            if key in parsed:
-                value = parsed.get(key)
-                if isinstance(value, bool) \
-                        or not isinstance(value, int) \
-                        or not lo <= value <= hi:
-                    warnings.append(
-                        f"hook definition {key} invalid: "
-                        f"~/hooks/definitions/{hook_id}.json "
-                        f"({key}={value!r}, want int {lo}-{hi})")
-        own_scripts = {f"hooks/scripts/{hook_id}.sh",
-                       f"hooks/scripts/{hook_id}-2.sh"}
-        for key in ("command", "script", "script_path",
-                    "scriptPath", "path", "executable", "cmd",
-                    "argv", "args"):
-            if key not in parsed:
-                continue
-            value = parsed[key]
-            texts = value if isinstance(value, list) else [value]
-            joined = " ".join(t for t in texts
-                              if isinstance(t, str))
-            if not any(own in joined for own in own_scripts):
+        want_poll, want_timeout = HOOK_EXPECTED[hook_id]
+        for key, want in (("poll_interval_secs", want_poll),
+                          ("script_timeout_secs", want_timeout)):
+            value = parsed.get(key)
+            if isinstance(value, bool) or value != want:
                 warnings.append(
-                    f"hook definition {key} does not reference its "
-                    f"own script: ~/hooks/definitions/{hook_id}.json "
-                    f"({key}={value!r:.200})")
-            elif f"hooks/scripts/{hook_id}-2.sh" in joined:
-                # Referenced "-2" copy must actually exist: the
-                # platform runs it, absence = dead hook.
-                variant = (home / "hooks" / "scripts"
-                           / f"{hook_id}-2.sh")
-                if not variant.is_file() or variant.is_symlink():
-                    warnings.append(
-                        f"hook definition references missing -2 "
-                        f"script: ~/hooks/scripts/{hook_id}-2.sh "
-                        f"(referenced by {hook_id}.json {key})")
+                    f"hook definition {key} mismatch: "
+                    f"~/hooks/definitions/{hook_id}.json "
+                    f"({key}={value!r}, want {want})")
+        own_scripts = {f"~/hooks/scripts/{hook_id}.sh",
+                       f"~/hooks/scripts/{hook_id}-2.sh"}
+        if parsed.get("script_path") not in own_scripts:
+            warnings.append(
+                f"hook definition script_path does not reference "
+                f"its own script exactly: "
+                f"~/hooks/definitions/{hook_id}.json "
+                f"(script_path={parsed.get('script_path')!r:.200})")
+        elif parsed["script_path"].endswith("-2.sh"):
+            variant = (home / "hooks" / "scripts"
+                       / f"{hook_id}-2.sh")
+            if not variant.is_file() or variant.is_symlink():
+                warnings.append(
+                    f"hook definition references missing -2 "
+                    f"script: ~/hooks/scripts/{hook_id}-2.sh")
+        delivery = parsed.get("delivery")
+        if delivery is not None and delivery != [{"surface": "main"}] \
+                and delivery != {"surface": "main"}:
+            warnings.append(
+                f"hook definition delivery is not main chat: "
+                f"~/hooks/definitions/{hook_id}.json "
+                f"(delivery={delivery!r:.120})")
+        prompt = parsed.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            warnings.append(
+                f"hook definition prompt missing: "
+                f"~/hooks/definitions/{hook_id}.json")
+        elif hashlib.sha256(prompt.encode("utf8")).hexdigest() \
+                not in HOOK_PROMPT_SHA256[hook_id]:
+            warnings.append(
+                f"hook definition prompt drift: "
+                f"~/hooks/definitions/{hook_id}.json "
+                "(prompt sha256 matches neither GUIDE prompt; "
+                "re-register script+prompt together from the "
+                "GUIDE registry)")
         # Any other hooks/scripts/<x>.sh reference outside the
-        # prompt (command/env/args...) pointing at a different
-        # script is a repointing smell.
-        def _scan_strings(obj, depth=0):
-            if depth > 6:
-                return
+        # prompt pointing at a different script is a repointing
+        # smell. Iterative scan: depth/list caps were bypasses.
+        stack = [(k, v) for k, v in parsed.items() if k != "prompt"]
+        seen_refs = set()
+        while stack:
+            _key, obj = stack.pop()
             if isinstance(obj, str):
                 for ref in re.findall(
                         r"hooks/scripts/([\w-]+)\.sh", obj):
-                    if ref not in (hook_id, f"{hook_id}-2"):
+                    if ref not in (hook_id, f"{hook_id}-2") \
+                            and ref not in seen_refs:
+                        seen_refs.add(ref)
                         warnings.append(
                             f"hook definition references another "
                             f"script: ~/hooks/definitions/"
                             f"{hook_id}.json -> "
                             f"hooks/scripts/{ref}.sh")
             elif isinstance(obj, dict):
-                for k, v in obj.items():
-                    if k != "prompt":
-                        _scan_strings(v, depth + 1)
+                stack.extend(obj.items())
             elif isinstance(obj, list):
-                for v in obj[:50]:
-                    _scan_strings(v, depth + 1)
-        _scan_strings(parsed)
-        env = parsed.get("env")
-        if isinstance(env, dict):
-            for key in env:
-                if isinstance(key, str) and key.startswith(
-                        ("LD_", "DYLD_", "PYTHON", "GIT_")) \
-                        or key == "HATCH_HOOK_RUNTIME":
-                    warnings.append(
-                        f"hook definition env has dangerous key "
-                        f"{key!r}: ~/hooks/definitions/{hook_id}.json")
+                stack.extend((None, v) for v in obj)
     # Unknown scheme-shaped hook scripts: other products' hooks
     # legitimately share ~/hooks/scripts, but a memory-*/side-
     # chat-memory* script outside the known five (+ -2 copies)
@@ -573,13 +819,13 @@ def audit(home, repo_dir, now=None):
     if scripts_dir.is_dir() and not scripts_dir.is_symlink():
         known = {f"{h}.sh" for h in HOOK_IDS} \
             | {f"{h}-2.sh" for h in HOOK_IDS}
-        for entry in sorted(scripts_dir.glob("*.sh"))[:1000]:
-            if entry.name in known:
+        for name in _list_names_capped(scripts_dir, ".sh", 1000):
+            if name in known:
                 continue
-            if entry.name.startswith(("memory-", "side-chat-memory")):
+            if name.startswith(("memory-", "side-chat-memory")):
                 warnings.append(
                     f"unknown scheme hook script: "
-                    f"~/hooks/scripts/{entry.name} "
+                    f"~/hooks/scripts/{name} "
                     "(not one of the five registered hooks or "
                     "their -2 copies; unaudited code)")
     # Existence of every deployed file (7 tools + skill + 5 hook
@@ -678,7 +924,8 @@ def audit(home, repo_dir, now=None):
     # deployed script is how stale snapshot contents get bulk
     # written back over the deployment. Checked in every mode.
     for deployed_rel in READONLY_DEPLOYED + \
-            [rel for rel, _ in HOOK_VARIANT_PAIRS]:
+            [rel for rel, _ in HOOK_VARIANT_PAIRS] + \
+            [rel for rel, _ in ts_space_pairs(home)]:
         deployed = home / deployed_rel
         parent_link = _parent_symlink_rel(home, deployed_rel)
         if parent_link is not None and os.path.lexists(deployed):
@@ -699,6 +946,11 @@ def audit(home, repo_dir, now=None):
                 "444 file)")
             continue
         if not deployed.is_file():
+            continue
+        if deployed.lstat().st_nlink > 1:
+            warnings.append(
+                f"deployed script is hardlinked: ~/{deployed_rel} "
+                "(other name unknown; deploy a real 444 file)")
             continue
         mode = deployed.lstat().st_mode & 0o7777
         if mode & 0o7000:
@@ -757,7 +1009,7 @@ def audit(home, repo_dir, now=None):
     # ts-spaces fallback copies: checked whenever present, against
     # the repo canonical when available, else against the primary
     # memory-tools deployment of the same tool.
-    for deployed_rel, repo_rel in TS_SPACE_PAIRS:
+    for deployed_rel, repo_rel in ts_space_pairs(home):
         deployed = home / deployed_rel
         parent_link = _parent_symlink_rel(home, deployed_rel)
         if parent_link is not None and os.path.lexists(deployed):
@@ -981,13 +1233,13 @@ def audit(home, repo_dir, now=None):
                     for line in _log_text.splitlines()[-200:]:
                         if '"excluded_whitelist"' in line:
                             try:
-                                rec = json.loads(line)
+                                rec = loads_json_safe(line)
                             except ValueError:
                                 continue
                             payload = rec.get("payload") or rec
                             if isinstance(payload, str):
                                 try:
-                                    payload = json.loads(payload)
+                                    payload = loads_json_safe(payload)
                                 except ValueError:
                                     payload = {}
                             n = payload.get("excluded_whitelist") \
@@ -1006,8 +1258,11 @@ def audit(home, repo_dir, now=None):
                         f"({e}); whitelist wipe check incomplete")
                 backup_dir = tools_dir / "backups"
                 try:
-                    for bak in sorted(backup_dir.glob(
-                            "*restriction-whitelist*.bak"))[:200]:
+                    for bak_name in [
+                            n for n in _list_names_capped(
+                                backup_dir, ".bak", 1000)
+                            if "restriction-whitelist" in n][:200]:
+                        bak = backup_dir / bak_name
                         try:
                             old = read_json_bounded(
                                 bak, 8 * 1024 * 1024)
@@ -1193,13 +1448,10 @@ def main(argv=None):
             # Stamp acceptance unified with TS: regular file only,
             # no symlink, <= 64 KiB, JSON object; anything else is
             # no stamp (default clone path), never followed.
-            stamp_path = (home / "workspace/memory-tools"
-                          / "scheme-version.json")
-            # fd-based bounded read (symlink/FIFO/dir/oversize
-            # raise, never followed, never block on a FIFO);
-            # an lstat-then-read_text sequence would race a
-            # swap to symlink between check and open.
-            stamp = read_json_bounded(stamp_path, 64 * 1024)
+            # Parent-pinned, inode-rechecked stamp read
+            # (symlink/FIFO/dir/oversize/symlinked-parent raise,
+            # never followed, never block on a FIFO).
+            stamp = read_stamp_bounded(home)
             repo_dir = stamp.get("repoDir") \
                 if isinstance(stamp, dict) else None
             if isinstance(repo_dir, str) and repo_dir:
@@ -1229,10 +1481,21 @@ def main(argv=None):
         notes.insert(0, stamp_warning)
     for note in notes:
         print(note)
+    # Execution-integrity handshake: when the collector/applier
+    # passes a per-run nonce, echo its sha256 so the caller can
+    # prove this protocol-speaking audit ran for this invocation
+    # (a static "print OK" script cannot pass). The token itself
+    # is never printed. Absent token (hook/direct runs): no line.
+    _token = os.environ.get("MEMORY_AUDIT_INTEGRITY_TOKEN", "")
+    def _emit_token():
+        if re.fullmatch(r"[0-9a-f]{32}", _token or ""):
+            print("AUDIT-INTEGRITY: " + hashlib.sha256(
+                _token.encode()).hexdigest())
     if warnings:
         print("\nWARNINGS:")
         for w in warnings:
             print(" -", w)
+        _emit_token()
         return 1
     if any(note.startswith("WARNING:") for note in notes):
         # Degraded conclusion: some verification was skipped
@@ -1246,9 +1509,11 @@ def main(argv=None):
               "incomplete (see WARNING notes above); deployment "
               "health is NOT fully verified (degraded, "
               "not a health pass)")
+        _emit_token()
         return 2
     print("\nOK: memory structure conforms to architecture v3 "
           "(index-only MEMORY.md) and deployment health checks pass")
+    _emit_token()
     return 0
 
 

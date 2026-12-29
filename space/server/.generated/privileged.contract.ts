@@ -70,6 +70,7 @@ export const Contracts = definePrivilegedContracts({
         sizeBytes: z.number(),
         modifiedAt: z.string(),
         sourcePath: z.string(),
+        contentHash: z.string(),
       })),
       backupDir: z.string(),
       readAt: z.string(),
@@ -181,7 +182,14 @@ export const Contracts = definePrivilegedContracts({
         path: z.string().max(300),
         hash: z.string().max(80),
       })).max(2000),
-      knownBackups: z.array(z.string().max(255)).max(1000),
+      // {name,hash,hasContent}: same-name backup rewrites and
+      // budget-truncated-then-available backups must re-transfer;
+      // name-only known set kept stale/empty content forever.
+      knownBackups: z.array(z.object({
+        name: z.string().max(255),
+        hash: z.string().max(80),
+        hasContent: z.boolean(),
+      })).max(1000),
     }),
     response: z.object({
       ok: z.boolean(),
@@ -225,6 +233,7 @@ export const Contracts = definePrivilegedContracts({
       backups: z.array(z.object({
         name: z.string(), sizeBytes: z.number(), modifiedAt: z.string(),
         sourcePath: z.string(), truncated: z.boolean(),
+        contentHash: z.string(),
         content: z.string(), changed: z.boolean(),
       })),
       backupDir: z.string(),
@@ -248,6 +257,7 @@ export const Contracts = definePrivilegedContracts({
       commit: z.string(),
       deployedAt: z.string(),
       source: z.string(),
+      repoDir: z.string(),
       error: z.string(),
     }),
   },

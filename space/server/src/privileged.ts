@@ -5,7 +5,8 @@ import {
 } from "@hatch/space-sdk";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { access, lstat, open, readFile, readdir, realpath, stat } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, lstat, open, readdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, sep } from "node:path";
 import {
@@ -116,6 +117,7 @@ export const Contracts = definePrivilegedContracts({
         sizeBytes: z.number(),
         modifiedAt: z.string(),
         sourcePath: z.string(),
+        contentHash: z.string(),
       })),
       backupDir: z.string(),
       readAt: z.string(),
@@ -227,7 +229,14 @@ export const Contracts = definePrivilegedContracts({
         path: z.string().max(300),
         hash: z.string().max(80),
       })).max(2000),
-      knownBackups: z.array(z.string().max(255)).max(1000),
+      // {name,hash,hasContent}: same-name backup rewrites and
+      // budget-truncated-then-available backups must re-transfer;
+      // name-only known set kept stale/empty content forever.
+      knownBackups: z.array(z.object({
+        name: z.string().max(255),
+        hash: z.string().max(80),
+        hasContent: z.boolean(),
+      })).max(1000),
     }),
     response: z.object({
       ok: z.boolean(),
@@ -271,6 +280,7 @@ export const Contracts = definePrivilegedContracts({
       backups: z.array(z.object({
         name: z.string(), sizeBytes: z.number(), modifiedAt: z.string(),
         sourcePath: z.string(), truncated: z.boolean(),
+        contentHash: z.string(),
         content: z.string(), changed: z.boolean(),
       })),
       backupDir: z.string(),
@@ -294,6 +304,7 @@ export const Contracts = definePrivilegedContracts({
       commit: z.string(),
       deployedAt: z.string(),
       source: z.string(),
+      repoDir: z.string(),
       error: z.string(),
     }),
   },
@@ -395,7 +406,32 @@ export const BACKUP_DIR_DISPLAY = `~/${BACKUP_DIR_REL}/`;
 
 type BackupOut = {
   name: string; sizeBytes: number; modifiedAt: string; sourcePath: string;
+  contentHash: string;
 };
+
+/** Streaming sha256 of a regular file (bounded chunks, FIFO-safe). */
+async function streamHash(abs: string): Promise<string> {
+  let handle;
+  try {
+    handle = await open(abs, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    const st = await handle.stat();
+    if (!st.isFile() || st.nlink > 1) return "";
+    const hash = createHash("sha256");
+    const buf = Buffer.alloc(262144);
+    let pos = 0;
+    for (;;) {
+      const { bytesRead } = await handle.read(buf, 0, buf.length, pos);
+      if (!bytesRead) break;
+      pos += bytesRead;
+      hash.update(buf.subarray(0, bytesRead));
+    }
+    return hash.digest("hex");
+  } catch {
+    return "";
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
 
 /** Managed path for a guessed source name, only when the basename is unique. */
 function matchSourcePath(sourceName: string, managedPaths: string[]): string {
@@ -420,13 +456,14 @@ async function listBackups(home: string, managedPaths: string[]): Promise<Backup
       const abs = join(home, BACKUP_DIR_REL, name);
       const s = await lstat(abs);
       // A symlinked backup could point anywhere; never list/follow it.
-      if (!s.isFile() || s.isSymbolicLink()) continue;
+      if (!s.isFile() || s.isSymbolicLink() || s.nlink > 1) continue;
       if (!(await realpathWithin(home, abs, BACKUP_DIR_REL))) continue;
       entries.push({
         name,
         sizeBytes: s.size,
         modifiedAt: fmtShanghai(s.mtimeMs),
         sourcePath: matchSourcePath(guessSourceName(name), managedPaths),
+        contentHash: await streamHash(abs),
         mtimeMs: s.mtimeMs,
       });
     } catch {
@@ -492,6 +529,185 @@ async function realpathWithin(
   }
 }
 
+/**
+ * Bounded regular-file read: O_NONBLOCK (a FIFO open never blocks
+ * the privileged channel) + fstat S_ISREG on the opened handle
+ * (check binds to the inode read, no lstat/open race) + at most
+ * maxBytes+1 bytes read. Whole-file readFile on inventoried
+ * paths let one huge/poisoned file (log, backup, snapshot)
+ * blow the channel memory; every privileged read is bounded or
+ * streaming now. Returns null on non-regular/oversize/error
+ * when `rejectOversize`, else the bounded prefix/tail.
+ */
+async function readBoundedBytes(
+  abs: string,
+  maxBytes: number,
+  opts: { nofollow?: boolean; tail?: boolean; singleLink?: boolean } = {},
+): Promise<{ bytes: Buffer; size: number; mtimeMs: number } | null> {
+  let handle;
+  try {
+    handle = await open(
+      abs,
+      constants.O_RDONLY |
+        constants.O_NONBLOCK |
+        (opts.nofollow ? constants.O_NOFOLLOW : 0),
+    );
+    const st = await handle.stat();
+    if (!st.isFile() || (opts.singleLink && st.nlink > 1)) return null;
+    const start = opts.tail ? Math.max(0, st.size - maxBytes) : 0;
+    const want = Math.min(maxBytes + (opts.tail ? 0 : 1), st.size - start);
+    const buf = Buffer.alloc(Math.max(0, want));
+    let off = 0;
+    while (off < want) {
+      const { bytesRead } = await handle.read(buf, off, want - off, start + off);
+      if (!bytesRead) break;
+      off += bytesRead;
+    }
+    return { bytes: buf.subarray(0, off), size: st.size, mtimeMs: st.mtimeMs };
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+async function readBoundedText(
+  abs: string,
+  maxBytes: number,
+  opts: { nofollow?: boolean; tail?: boolean; singleLink?: boolean } = {},
+): Promise<string | null> {
+  const r = await readBoundedBytes(abs, maxBytes, opts);
+  return r ? r.bytes.toString("utf8") : null;
+}
+
+/** Streaming inventoried-file metadata: sha256 over the raw
+    bytes (collector parity, incl. the 8MB hash cap: oversize
+    files hash prefix + "\0oversize\0<size>" and report chars as
+    the byte size) + decoded char count, in 256KiB chunks —
+    never the whole file in memory, never an unbounded read.
+    O_NOFOLLOW binds the open to the checked path's final
+    component (a swap to a symlink after realpathWithin is
+    refused, not followed); a hardlink lists metadata only —
+    no content hash (secret oracle), collector parity. */
+const FILE_HASH_CAP_BYTES = 8_000_000;
+async function inventoriedMeta(
+  home: string,
+  rel: string,
+  scopeEntries?: readonly EffectiveScopeEntry[],
+): Promise<{ size: number; mtimeMs: number; chars: number; contentHash: string; hardlink: boolean } | null> {
+  const abs = join(home, rel);
+  const realRel = await realpathWithin(home, abs);
+  if (!realRel || (realRel !== rel && !isInventoried(realRel, scopeEntries)))
+    return null;
+  let handle;
+  try {
+    handle = await open(
+      abs,
+      constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW,
+    );
+    const st = await handle.stat();
+    if (!st.isFile()) return null;
+    if (st.nlink > 1) {
+      return { size: st.size, mtimeMs: st.mtimeMs, chars: 0, contentHash: "", hardlink: true };
+    }
+    const hash = createHash("sha256");
+    const decoder = new TextDecoder("utf-8", { fatal: false });
+    let chars = 0;
+    let pos = 0;
+    const buf = Buffer.alloc(262144);
+    const cap = Math.min(st.size, FILE_HASH_CAP_BYTES);
+    while (pos < cap) {
+      const { bytesRead } = await handle.read(
+        buf, 0, Math.min(buf.length, cap - pos), pos,
+      );
+      if (!bytesRead) break;
+      pos += bytesRead;
+      const chunk = buf.subarray(0, bytesRead);
+      hash.update(chunk);
+      chars += decoder.decode(chunk, { stream: true }).length;
+    }
+    if (st.size > FILE_HASH_CAP_BYTES) {
+      hash.update(`\0oversize\0${st.size}`);
+      chars = st.size;
+    } else {
+      chars += decoder.decode().length;
+    }
+    return { size: st.size, mtimeMs: st.mtimeMs, chars, contentHash: hash.digest("hex"), hardlink: false };
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+/** Streaming line search over an inventoried file (bounded
+    chunks, capped line carry): returns matching line numbers +
+    snippets and the total match count without loading the file. */
+async function searchInventoried(
+  home: string,
+  rel: string,
+  needle: string,
+  scopeEntries: readonly EffectiveScopeEntry[],
+  maxHits: number,
+): Promise<{ hits: Array<{ line: number; snippet: string }>; total: number }> {
+  const abs = join(home, rel);
+  const realRel = await realpathWithin(home, abs);
+  if (!realRel || (realRel !== rel && !isInventoried(realRel, scopeEntries)))
+    return { hits: [], total: 0 };
+  let handle;
+  const hits: Array<{ line: number; snippet: string }> = [];
+  let total = 0;
+  try {
+    handle = await open(
+      abs,
+      constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW,
+    );
+    const st = await handle.stat();
+    // Hardlink: never search (the other name may be a secret
+    // path). Scan is byte-capped like the hash cap.
+    if (!st.isFile() || st.nlink > 1) return { hits, total };
+    const decoder = new TextDecoder("utf-8", { fatal: false });
+    const buf = Buffer.alloc(262144);
+    let carry = "";
+    let lineNo = 0;
+    let pos = 0;
+    const scanLine = (line: string) => {
+      lineNo += 1;
+      if (line.toLowerCase().includes(needle)) {
+        total += 1;
+        if (hits.length < maxHits)
+          hits.push({ line: lineNo, snippet: line.trim().slice(0, 180) });
+      }
+    };
+    while (pos < FILE_HASH_CAP_BYTES) {
+      const { bytesRead } = await handle.read(
+        buf, 0, Math.min(buf.length, FILE_HASH_CAP_BYTES - pos), pos,
+      );
+      if (!bytesRead) break;
+      pos += bytesRead;
+      carry += decoder.decode(buf.subarray(0, bytesRead), { stream: true });
+      let idx: number;
+      while ((idx = carry.indexOf("\n")) >= 0) {
+        scanLine(carry.slice(0, idx));
+        carry = carry.slice(idx + 1);
+      }
+      // A single line longer than 1M chars: scan what we have as
+      // one line rather than growing carry without bound.
+      if (carry.length > 1_000_000) {
+        scanLine(carry);
+        carry = "";
+      }
+    }
+    carry += decoder.decode();
+    if (carry) scanLine(carry);
+    return { hits, total };
+  } catch {
+    return { hits, total };
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
 /** Read an inventoried file only if its real path is still inside the
     home and still inventoried (or exactly the named path, for listed
     files whose names fall outside the pattern inventory). */
@@ -504,11 +720,12 @@ async function readInventoriedText(
   const realRel = await realpathWithin(home, abs);
   if (!realRel || (realRel !== rel && !isInventoried(realRel, scopeEntries)))
     return null;
-  try {
-    return await readFile(abs, "utf8");
-  } catch {
-    return null;
-  }
+  // Bounded head read (4 bytes/char worst case + slack): callers
+  // slice to CONTENT_CAP chars; a huge file never loads whole.
+  return readBoundedText(abs, CONTENT_CAP * 4 + 1024, {
+    nofollow: true,
+    singleLink: true,
+  });
 }
 
 async function fileInfo(
@@ -519,27 +736,20 @@ async function fileInfo(
   readonly?: boolean,
   scopeEntries?: readonly EffectiveScopeEntry[],
 ): Promise<FileOut | null> {
-  try {
-    const abs = join(home, rel);
-    const s = await stat(abs);
-    if (!s.isFile()) return null;
-    const raw = await readInventoriedText(home, rel, scopeEntries);
-    if (raw === null) return null;
-    return {
-      path: `~/${rel}`,
-      group,
-      scene,
-      sizeBytes: s.size,
-      chars: raw.length,
-      modifiedAt: fmtShanghai(s.mtimeMs),
-      // Execution-class scripts are readonly in the inventory (1.3 A).
-      readonly: readonly ?? isReadonlyScriptPath(rel),
-      truncated: raw.length > CONTENT_CAP,
-      contentHash: createHash("sha256").update(raw, "utf8").digest("hex"),
-    };
-  } catch {
-    return null;
-  }
+  const meta = await inventoriedMeta(home, rel, scopeEntries);
+  if (!meta) return null;
+  return {
+    path: `~/${rel}`,
+    group,
+    scene,
+    sizeBytes: meta.size,
+    chars: meta.chars,
+    modifiedAt: fmtShanghai(meta.mtimeMs),
+    // Execution-class scripts are readonly in the inventory (1.3 A).
+    readonly: meta.hardlink || (readonly ?? isReadonlyScriptPath(rel)),
+    truncated: meta.hardlink || meta.chars > CONTENT_CAP,
+    contentHash: meta.contentHash,
+  };
 }
 
 /** Parse MEMORY.md routing tables: ## group headings + | scene | `~/path` | rows. */
@@ -567,8 +777,61 @@ function parseRouting(memoryText: string) {
 }
 
 /**
- * Audit repo resolution, collector/apply parity: the deploy stamp's
- * repoDir (archive extract dir) wins, else the default clone path.
+ * Deploy-stamp text with the check bound to the inode read.
+ * Node has no openat, so a parent-directory swap between the
+ * lstat/realpath check and the open cannot be prevented by
+ * O_NOFOLLOW alone (it only covers the final component): the
+ * stamp is therefore re-verified AFTER the read — same
+ * dev/ino/size/mtime and the real path still inside
+ * ~/workspace/memory-tools — and any change discards the text
+ * instead of trusting a stamp that arrived through a swapped
+ * parent. Hardlinked stamps are refused too (Python parity:
+ * the other name is unknowable). Returns null for
+ * missing/non-regular/symlink/hardlink/oversize/escaped/changed.
+ */
+async function readStampText(home: string): Promise<string | null> {
+  const abs = join(home, "workspace/memory-tools/scheme-version.json");
+  try {
+    const lst = await lstat(abs);
+    if (
+      !lst.isFile() ||
+      lst.isSymbolicLink() ||
+      lst.nlink > 1 ||
+      lst.size > 64 * 1024
+    ) {
+      return null;
+    }
+    if (!(await realpathWithin(home, abs, "workspace/memory-tools"))) {
+      return null;
+    }
+    const text = await readBoundedText(abs, 64 * 1024, { nofollow: true });
+    if (text === null || text.length > 64 * 1024) return null;
+    const after = await lstat(abs);
+    if (
+      after.dev !== lst.dev ||
+      after.ino !== lst.ino ||
+      after.size !== lst.size ||
+      after.mtimeMs !== lst.mtimeMs ||
+      after.nlink > 1 ||
+      !(await realpathWithin(home, abs, "workspace/memory-tools"))
+    ) {
+      return null;
+    }
+    return text;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Audit repo resolution, collector/apply parity: the operator's
+ * $MEMORY_REPO_DIR wins, else the deploy stamp's repoDir (archive
+ * extract dir), else the default clone path. The escape warning
+ * below names MEMORY_REPO_DIR as the way to declare an outside-
+ * home repo, so this channel must read it (documented order
+ * $MEMORY_REPO_DIR > stamp repoDir > default) or following the
+ * warning could never clear the degraded verdict; when set, the
+ * stamp repoDir is not consulted and cannot warn.
  * "~" expands against the resolved owner home, never the privileged
  * runtime's own $HOME. A missing/unreadable/symlink stamp falls back
  * to the clone path (the audit then reports degraded if absent).
@@ -583,13 +846,19 @@ async function resolveAuditRepoDir(
   home: string,
 ): Promise<{ repoDir: string; warning: string | null }> {
   const fallback = join(home, "workspace/muse-layered-memory");
+  const envRepo = process.env.MEMORY_REPO_DIR;
+  if (
+    typeof envRepo === "string" &&
+    envRepo &&
+    envRepo.length <= 500 &&
+    !/[\u0000-\u001f]/.test(envRepo)
+  ) {
+    return { repoDir: resolveRepoDir(home, envRepo), warning: null };
+  }
   try {
-    const abs = join(home, "workspace/memory-tools/scheme-version.json");
-    const lst = await lstat(abs);
-    if (!lst.isFile() || lst.isSymbolicLink() || lst.size > 64 * 1024) {
-      return { repoDir: fallback, warning: null };
-    }
-    const parsed: unknown = JSON.parse(await readFile(abs, "utf8"));
+    const stampText = await readStampText(home);
+    if (stampText === null) return { repoDir: fallback, warning: null };
+    const parsed: unknown = JSON.parse(stampText);
     const repoDir =
       parsed && typeof parsed === "object"
         ? (parsed as Record<string, unknown>).repoDir
@@ -670,7 +939,8 @@ async function runAudit(home: string): Promise<{ ok: boolean | null; output: str
   }
   // Collector parity: empty script is a failure, never ok=true.
   try {
-    const text = await readFile(join(home, scriptRel), "utf8");
+    const text = await readBoundedText(join(home, scriptRel), 8192);
+    if (text === null) throw new Error("unreadable");
     if (!text.trim()) {
       const msg = "错误：审计脚本为空（~/workspace/memory-tools/memory_audit.py），未运行审计";
       return finish({ ok: false, output: msg, warnings: [msg], degradedReasons: [] });
@@ -679,10 +949,10 @@ async function runAudit(home: string): Promise<{ ok: boolean | null; output: str
     return finish({ ok: null, output: "审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）", warnings: [], degradedReasons: [] });
   }
   // Explicit --home/--repo plus pinned env, collector parity:
-  // residual MEMORY_TOOLS_HOME/MEMORY_REPO_DIR in the privileged
-  // runtime's environment must not redirect the audit at another
-  // home or clone; archive deployments resolve via stamp repoDir
-  // (resolved above, containment-checked with its one warning).
+  // residual MEMORY_TOOLS_HOME must not redirect the audit home;
+  // the repo is the resolved one above ($MEMORY_REPO_DIR operator
+  // declaration, else containment-checked stamp repoDir with its
+  // one warning, else the default clone).
   return new Promise((resolve) => {
     execFile(
       "python3",
@@ -1036,6 +1306,35 @@ function nextFormalAt(
   return fmtShanghai(candidate);
 }
 
+/** Actual space slug: $MEMORY_SPACE_SLUG > canonical
+    memory-manager (when present) > single ts-spaces candidate
+    carrying tools/collect_memory_snapshot.py > canonical. An
+    existing deployment keeps its slug (e.g. ji-yi-guan-li). */
+async function resolveSpaceSlug(home: string): Promise<string> {
+  const env = process.env.MEMORY_SPACE_SLUG ?? "";
+  if (/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(env)) return env;
+  try {
+    const names = (await readdir(join(home, "workspace/ts-spaces"), {
+      withFileTypes: true,
+    }))
+      .filter((e) => e.isDirectory() && /^[\w-]+$/.test(e.name))
+      .map((e) => e.name)
+      .sort();
+    if (names.includes("memory-manager")) return "memory-manager";
+    const cands: string[] = [];
+    for (const name of names) {
+      try {
+        await access(
+          join(home, "workspace/ts-spaces", name, "tools/collect_memory_snapshot.py"),
+        );
+        cands.push(name);
+      } catch { /* not the memory space */ }
+    }
+    if (cands.length === 1) return cands[0] ?? "memory-manager";
+  } catch { /* no ts-spaces */ }
+  return "memory-manager";
+}
+
 async function readHook(home: string, def: (typeof HOOKS)[number]): Promise<HookOut> {
   let enabled: boolean | null = null;
   let pollIntervalSecs = 3600;
@@ -1044,9 +1343,9 @@ async function readHook(home: string, def: (typeof HOOKS)[number]): Promise<Hook
     if (!(await realpathWithin(home, join(home, defRel), "hooks/definitions"))) {
       throw new Error("hook definition realpath outside hooks/definitions");
     }
-    const raw = JSON.parse(
-      await readFile(join(home, defRel), "utf8"),
-    ) as Record<string, unknown>;
+    const defText = await readBoundedText(join(home, defRel), 262144, { nofollow: true });
+    if (defText === null) throw new Error("hook definition unreadable/oversize");
+    const raw = JSON.parse(defText) as Record<string, unknown>;
     if (typeof raw.enabled === "boolean") enabled = raw.enabled;
     if (typeof raw.poll_interval_secs === "number") pollIntervalSecs = raw.poll_interval_secs;
   } catch {
@@ -1059,7 +1358,13 @@ async function readHook(home: string, def: (typeof HOOKS)[number]): Promise<Hook
     if (!(await realpathWithin(home, join(home, logRel), "hooks/logs"))) {
       throw new Error("hook log realpath outside hooks/logs");
     }
-    const text = await readFile(join(home, logRel), "utf8");
+    // Tail only: hook logs grow unbounded; last 300 rows live in
+    // the final chunk.
+    const text = await readBoundedText(join(home, logRel), 2 * 1024 * 1024, {
+      nofollow: true,
+      tail: true,
+    });
+    if (text === null) throw new Error("hook log unreadable");
     rows = text
       .split("\n")
       .filter(Boolean)
@@ -1081,6 +1386,7 @@ async function readHook(home: string, def: (typeof HOOKS)[number]): Promise<Hook
   const formalRows = autoRows.filter((c) => c.formal);
   const lastFormal = formalRows[formalRows.length - 1];
 
+  const spaceSlug = await resolveSpaceSlug(home);
   return {
     id: def.id,
     kind: def.kind,
@@ -1089,7 +1395,9 @@ async function readHook(home: string, def: (typeof HOOKS)[number]): Promise<Hook
     pollIntervalSecs,
     triggerDesc: def.triggerDesc,
     scriptPath: def.scriptPath,
-    extraPaths: [...def.extraPaths],
+    extraPaths: def.extraPaths.map((p) =>
+      p.replace("ts-spaces/memory-manager/", `ts-spaces/${spaceSlug}/`),
+    ),
     lastPollAt: lastPoll?.row.started_at_ms ? fmtShanghai(lastPoll.row.started_at_ms) : "",
     lastFormalAt: lastFormal?.row.started_at_ms ? fmtShanghai(lastFormal.row.started_at_ms) : "",
     lastFormalResult: lastFormal?.result ?? "",
@@ -1389,9 +1697,11 @@ async function listManagedFiles(
       scene: "记忆方案文档与快照采集脚本（脚本只读不可编辑）",
       rels: [
         "workspace/your_files/memory-system-reuse-guide.md",
-        "workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py",
-        "workspace/ts-spaces/memory-manager/tools/backup_retention.py",
-        "workspace/ts-spaces/memory-manager/tools/apply_write_queue.py",
+        ...(await subFiles("workspace/ts-spaces", [
+          "tools/collect_memory_snapshot.py",
+          "tools/backup_retention.py",
+          "tools/apply_write_queue.py",
+        ])),
       ],
     },
     {
@@ -1528,15 +1838,25 @@ export const handlers = definePrivilegedHandlers(Contracts, {
     const rel = canonical.slice(2);
     try {
       const abs = join(home, rel);
-      const [raw, s] = await Promise.all([
-        readInventoriedText(home, rel, scopeEntries),
-        stat(abs),
-      ]);
-      if (raw === null) {
+      const meta = await inventoriedMeta(home, rel, scopeEntries);
+      if (!meta) {
         return { path, content: "", sizeBytes: 0, modifiedAt: "", readonly: true, error: "这个路径不在记忆管理范围内，不能打开。" };
       }
-      const truncated = raw.length > CONTENT_CAP;
-      const marker = `\n\n[空间快照截断：全文 ${raw.length} 字，只带入部分内容，此文件不能在空间里编辑，以免保存时丢失其余部分。]\n`;
+      if (meta.hardlink) {
+        return { path, content: "", sizeBytes: meta.size, modifiedAt: fmtShanghai(meta.mtimeMs), readonly: true, error: "这个文件是硬链接（另一名字未知），已拒绝打开内容。" };
+      }
+      // Bounded head (tail for .jsonl logs): never the whole file.
+      const bounded = await readBoundedBytes(abs, CONTENT_CAP * 4 + 1024, {
+        tail: rel.endsWith(".jsonl"),
+        nofollow: true,
+        singleLink: true,
+      });
+      if (!bounded) {
+        return { path, content: "", sizeBytes: 0, modifiedAt: "", readonly: true, error: "这个路径不在记忆管理范围内，不能打开。" };
+      }
+      const raw = bounded.bytes.toString("utf8");
+      const truncated = meta.chars > CONTENT_CAP;
+      const marker = `\n\n[空间快照截断：全文 ${meta.chars} 字，只带入部分内容，此文件不能在空间里编辑，以免保存时丢失其余部分。]\n`;
       return {
         path: `~/${rel}`,
         content: truncated
@@ -1544,8 +1864,8 @@ export const handlers = definePrivilegedHandlers(Contracts, {
             ? marker + raw.slice(-CONTENT_CAP)
             : raw.slice(0, CONTENT_CAP) + marker
           : raw,
-        sizeBytes: s.size,
-        modifiedAt: fmtShanghai(s.mtimeMs),
+        sizeBytes: meta.size,
+        modifiedAt: fmtShanghai(meta.mtimeMs),
         readonly: isReadonlyScriptPath(rel),
         error: "",
       };
@@ -1593,13 +1913,29 @@ export const handlers = definePrivilegedHandlers(Contracts, {
         ) {
           continue;
         }
-        handle = await open(join(home, rel), "r");
+        handle = await open(
+          join(home, rel),
+          constants.O_RDONLY | constants.O_NONBLOCK,
+        );
         const s = await handle.stat();
         if (!s.isFile()) continue;
         if (s.size > 10 * 1024 * 1024) {
           return fail(`图片太大（${(s.size / 1024 / 1024).toFixed(1)} MB），空间内预览上限 10 MB。`);
         }
-        const bytes = await handle.readFile();
+        // Bounded read: size check binds to bytes actually read
+        // (a growing file cannot race past the 10MB cap).
+        const cap = 10 * 1024 * 1024;
+        const buf = Buffer.alloc(Math.min(cap + 1, s.size + 1));
+        let off = 0;
+        while (off < buf.length) {
+          const { bytesRead } = await handle.read(buf, off, buf.length - off, off);
+          if (!bytesRead) break;
+          off += bytesRead;
+        }
+        if (off > cap) {
+          return fail(`图片太大（超过 ${(cap / 1024 / 1024).toFixed(0)} MB），空间内预览上限 10 MB。`);
+        }
+        const bytes = buf.subarray(0, off);
         return {
           path: displayPath,
           mimeType,
@@ -1631,10 +1967,12 @@ export const handlers = definePrivilegedHandlers(Contracts, {
       if (!(await realpathWithin(home, abs, BACKUP_DIR_REL))) {
         return fail("备份真实路径不在备份目录内，已拒绝打开。");
       }
-      const [content, listed] = await Promise.all([
-        readFile(abs, "utf8"),
+      const [bounded, listed] = await Promise.all([
+        readBoundedBytes(abs, 4_000_000 + 1024, { nofollow: true }),
         listManagedFiles(home, scopeEntries),
       ]);
+      if (!bounded) return fail("备份不是普通文件（或为符号链接），已拒绝打开。");
+      const content = bounded.bytes.toString("utf8");
       return {
         name,
         content: content.slice(0, 1_000_000),
@@ -1646,7 +1984,7 @@ export const handlers = definePrivilegedHandlers(Contracts, {
         ),
         // Consistent with the 1,000,000-char slice above: a larger
         // backup is truncated and must never be restored from here.
-        truncated: s.size > 1_000_000,
+        truncated: s.size > 1_000_000 || content.length > 1_000_000,
         error: "",
       };
     } catch (e) {
@@ -1674,7 +2012,8 @@ export const handlers = definePrivilegedHandlers(Contracts, {
       }>,
       backups: [] as Array<{
         name: string; sizeBytes: number; modifiedAt: string;
-        sourcePath: string; truncated: boolean; content: string; changed: boolean;
+        sourcePath: string; truncated: boolean; contentHash: string;
+        content: string; changed: boolean;
       }>,
       backupDir: BACKUP_DIR_DISPLAY, droppedEntries: 0, error: "",
     };
@@ -1706,13 +2045,21 @@ export const handlers = definePrivilegedHandlers(Contracts, {
       if (!(await realpathWithin(home, snapshotAbs, "workspace/memory-tools"))) {
         return { ...empty, error: "脚本采集的快照文件真实路径不在 ~/workspace/memory-tools/ 内，已拒绝导入。" };
       }
-      const s = await stat(snapshotAbs);
       // Collector caps its output at 8 MB; anything far beyond that is
-      // not a snapshot we should pull across the channel.
-      if (s.size > 16 * 1024 * 1024) {
-        return { ...empty, error: `脚本采集的快照文件过大（${(s.size / 1024 / 1024).toFixed(1)} MB），已拒绝导入。` };
+      // not a snapshot we should pull across the channel. Bounded
+      // fd read: the cap binds to bytes read, not a racy stat.
+      const bounded = await readBoundedBytes(
+        snapshotAbs,
+        16 * 1024 * 1024,
+        { nofollow: true },
+      );
+      if (!bounded) {
+        return { ...empty, error: "脚本采集的快照不是普通文件（或为符号链接），已拒绝导入。" };
       }
-      raw = await readFile(snapshotAbs, "utf8");
+      if (bounded.size > 16 * 1024 * 1024 || bounded.bytes.length > 16 * 1024 * 1024) {
+        return { ...empty, error: `脚本采集的快照文件过大（${(bounded.size / 1024 / 1024).toFixed(1)} MB），已拒绝导入。` };
+      }
+      raw = bounded.bytes.toString("utf8");
     } catch (e) {
       return { ...empty, error: `读不到脚本采集的快照文件：${e instanceof Error ? e.message : String(e)}` };
     }
@@ -1770,7 +2117,7 @@ export const handlers = definePrivilegedHandlers(Contracts, {
       };
     }
     const known = new Map(knownHashes.map((k) => [k.path, k.hash]));
-    const knownBackupSet = new Set(knownBackups);
+    const knownBackupMap = new Map(knownBackups.map((k) => [k.name, k]));
     const str = (v: unknown) => (typeof v === "string" ? v : "");
     const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
     const files: typeof empty.files = [];
@@ -1822,12 +2169,23 @@ export const handlers = definePrivilegedHandlers(Contracts, {
         droppedEntries += 1;
         continue;
       }
-      const changed = !knownBackupSet.has(name);
+      const contentHash = str(r.contentHash);
+      const knownBackup = knownBackupMap.get(name);
+      const truncated = r.truncated === true;
+      // Changed when: unknown name, hash differs/missing on either
+      // side (legacy), or content is now available untruncated
+      // but the stored copy has none (budget-omitted earlier).
+      const changed =
+        !knownBackup ||
+        !contentHash ||
+        !knownBackup.hash ||
+        knownBackup.hash !== contentHash ||
+        (!truncated && str(r.content) !== "" && !knownBackup.hasContent);
       const content = changed ? str(r.content) : "";
       responseChars += content.length;
       backups.push({
         name, sizeBytes: num(r.sizeBytes), modifiedAt: str(r.modifiedAt),
-        sourcePath, truncated: r.truncated === true,
+        sourcePath, truncated, contentHash,
         content,
         changed,
       });
@@ -1856,7 +2214,7 @@ export const handlers = definePrivilegedHandlers(Contracts, {
 
   readSchemeVersion: async () => {
     const fail = (error: string) => ({
-      ok: false, version: 0, commit: "", deployedAt: "", source: "", error,
+      ok: false, version: 0, commit: "", deployedAt: "", source: "", repoDir: "", error,
     });
     // Prefer a home candidate that actually contains the stamp (same
     // sandbox-copy caveat as readCollectedSnapshot).
@@ -1874,14 +2232,19 @@ export const handlers = definePrivilegedHandlers(Contracts, {
     try {
       const lst = await lstat(abs).catch(() => null);
       if (!lst) return fail("版本戳不存在（~/workspace/memory-tools/scheme-version.json）。");
-      if (!lst.isFile() || lst.isSymbolicLink()) {
-        return fail("版本戳不是普通文件（或为符号链接），已拒绝读取。");
+      if (!lst.isFile() || lst.isSymbolicLink() || lst.nlink > 1) {
+        return fail("版本戳不是普通文件（或为符号链接/硬链接），已拒绝读取。");
       }
       if (!(await realpathWithin(home, abs, "workspace/memory-tools"))) {
         return fail("版本戳真实路径不在 ~/workspace/memory-tools/ 内，已拒绝读取。");
       }
-      if (lst.size > 64 * 1024) return fail("版本戳文件过大，已拒绝读取。");
-      const parsed: unknown = JSON.parse(await readFile(abs, "utf8"));
+      // readStampText re-verifies dev/ino/size/mtime + realpath
+      // after the read, so a parent swap between the checks
+      // above and the open cannot smuggle an outside stamp in.
+      const stampText = await readStampText(home);
+      if (stampText === null)
+        return fail("版本戳文件过大、不可读或读取期间被替换，已拒绝读取。");
+      const parsed: unknown = JSON.parse(stampText);
       if (!parsed || typeof parsed !== "object") return fail("版本戳不是 JSON 对象。");
       const stamp = parsed as Record<string, unknown>;
       // Normalize legacy shapes exactly like check_update.py: canonical
@@ -1914,7 +2277,17 @@ export const handlers = definePrivilegedHandlers(Contracts, {
       }
       const deployedAt = typeof stamp.deployedAt === "string" ? stamp.deployedAt : "";
       if (!deployedAt.trim()) return fail("版本戳缺 deployedAt。");
-      return { ok: true, version: 1, commit, deployedAt, source, error: "" };
+      const parsedAt = new Date(deployedAt);
+      if (
+        Number.isNaN(parsedAt.getTime()) ||
+        !/(Z|[+-]\d{2}:?\d{2})$/.test(deployedAt.trim())
+      ) {
+        return fail("版本戳 deployedAt 不是带时区的 ISO8601。");
+      }
+      const repoDir = typeof stamp.repoDir === "string" ? stamp.repoDir : "";
+      if (repoDir && (repoDir.length > 500 || !repoDir.trim()))
+        return fail("版本戳 repoDir 不可用。");
+      return { ok: true, version: 1, commit, deployedAt, source, repoDir, error: "" };
     } catch (e) {
       return fail(`读不到版本戳：${e instanceof Error ? e.message : String(e)}`);
     }
@@ -1929,18 +2302,12 @@ export const handlers = definePrivilegedHandlers(Contracts, {
       let total = 0;
       for (const f of files) {
         const rel = f.path.replace(/^~\//, "");
-        const text = await readInventoriedText(home, rel, scopeEntries);
-        if (text === null) continue;
-        const lines = text.split("\n");
-        for (let i = 0; i < lines.length; i++) {
-          const line = lines[i] ?? "";
-          if (line.toLowerCase().includes(needle)) {
-            total += 1;
-            if (hits.length < 80) {
-              hits.push({ path: f.path, line: i + 1, snippet: line.trim().slice(0, 180) });
-            }
-          }
-        }
+        const found = await searchInventoried(
+          home, rel, needle, scopeEntries, Math.max(0, 80 - hits.length),
+        );
+        total += found.total;
+        for (const h of found.hits)
+          hits.push({ path: f.path, line: h.line, snippet: h.snippet });
       }
       return { hits, total, error: "" };
     } catch (e) {

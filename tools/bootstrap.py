@@ -26,12 +26,64 @@ card hands over a prefilled prompt), never inside the space.
 """
 import argparse
 import json
+from datetime import datetime
 import os
 import re
 import stat
 from pathlib import Path
 
 STAMP_REL = Path("workspace/memory-tools/scheme-version.json")
+
+MAX_JSON_DEPTH = 100
+_JSON_STRING_RE = re.compile(r'"(?:\\.|[^"\\])*"', re.S)
+
+
+def loads_json_safe(raw):
+    """json.loads with nesting-depth cap (ValueError on excess;
+    deep JSON must not RecursionError-crash the tool)."""
+    text = raw.decode("utf8") if isinstance(raw, (bytes, bytearray)) \
+        else raw
+    stripped = _JSON_STRING_RE.sub('""', text)
+    depth = 0
+    for match in re.finditer(r"[\[\]{}]", stripped):
+        if match.group() in "[{":
+            depth += 1
+            if depth > MAX_JSON_DEPTH:
+                raise ValueError("JSON nesting too deep")
+        else:
+            depth -= 1
+    try:
+        return json.loads(text)
+    except RecursionError:
+        raise ValueError("JSON nesting too deep") from None
+
+
+def _read_fd_bounded(path, max_bytes):
+    """Bytes of a regular single-link file via O_NOFOLLOW fd
+    (check binds to inode read; hardlink/symlink/FIFO refused),
+    size cap enforced before reading. Raises OSError/ValueError."""
+    fd = os.open(path, os.O_RDONLY
+                 | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_NONBLOCK", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            raise ValueError("not a regular single-link file")
+        if st.st_size > max_bytes:
+            raise ValueError("file over size cap")
+        chunks, total = [], 0
+        while total <= max_bytes:
+            chunk = os.read(fd, min(262144, max_bytes + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > max_bytes:
+            raise ValueError("file over size cap")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
 
 
 def read_bounded_text(path, max_bytes):
@@ -40,14 +92,8 @@ def read_bounded_text(path, max_bytes):
     symlink/FIFO/oversize AGENTS/skill/tool/definition must be
     a to-do, never an unbounded or redirected read."""
     try:
-        lst = path.lstat()
-        if not stat.S_ISREG(lst.st_mode) or lst.st_size > max_bytes:
-            return None
-        with open(path, "rb") as fh:
-            data = fh.read(max_bytes + 1)
-    except OSError:
-        return None
-    if len(data) > max_bytes:
+        data = _read_fd_bounded(path, max_bytes)
+    except (OSError, ValueError):
         return None
     return data.decode("utf8", errors="replace")
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
@@ -91,8 +137,29 @@ def normalize_stamp(stamp):
     deployed_at = stamp.get("deployedAt")
     if not isinstance(deployed_at, str) or not deployed_at.strip():
         return None, "deployedAt is missing"
-    return {"version": 1, "commit": commit,
-            "deployedAt": deployed_at, "source": source}, ""
+    try:
+        parsed_at = datetime.fromisoformat(
+            deployed_at.replace("Z", "+00:00"))
+        if parsed_at.tzinfo is None:
+            raise ValueError("no timezone")
+    except ValueError:
+        return None, ("deploy stamp deployedAt is not "
+                      "timezone-bearing ISO8601")
+    repo_dir = stamp.get("repoDir")
+    if repo_dir is not None and not (
+            isinstance(repo_dir, str) and repo_dir.strip()
+            and len(repo_dir) <= 500
+            and not any(ord(c) < 32 or ord(c) == 127
+                        for c in repo_dir)):
+        return None, "deploy stamp repoDir is not a usable path"
+    # Archive stamps should carry repoDir (audit flags its
+    # absence as degraded); accepting here keeps update checks
+    # working on legacy archive deployments until rewritten.
+    normalized = {"version": 1, "commit": commit,
+                  "deployedAt": deployed_at, "source": source}
+    if repo_dir:
+        normalized["repoDir"] = repo_dir
+    return normalized, ""
 
 
 def read_stamp(home):
@@ -102,24 +169,22 @@ def read_stamp(home):
     symlink, <=64 KiB — symlink/FIFO/directory/oversize is never
     opened or followed (a FIFO open would block bootstrap)."""
     path = home / STAMP_REL
+    # Parent containment: O_NOFOLLOW covers only the final
+    # component; a symlinked workspace/memory-tools parent
+    # would let an outside stamp pass inventory as deployed.
+    _cur = home
+    for _part in STAMP_REL.parts[:-1]:
+        _cur = _cur / _part
+        if _cur.is_symlink():
+            return None, "stamp parent directory is a symlink"
     try:
-        lst = path.lstat()
+        raw = _read_fd_bounded(path, 64 * 1024)
     except FileNotFoundError:
         return None, "missing"
-    except OSError as exc:
-        return None, f"unreadable: {exc}"
-    if not stat.S_ISREG(lst.st_mode) or lst.st_size > 64 * 1024:
-        return None, "not a regular file <=64KiB (symlink/FIFO/oversize)"
+    except (OSError, ValueError) as exc:
+        return None, f"not a regular single-link file <=64KiB ({exc})"
     try:
-        text = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return None, "missing"
-    except OSError as exc:
-        return None, f"unreadable: {exc}"
-    except UnicodeDecodeError:
-        return None, "not valid UTF-8"
-    try:
-        stamp = json.loads(text)
+        stamp = loads_json_safe(raw)
     except ValueError:
         return None, "not valid JSON"
     return normalize_stamp(stamp)
@@ -244,7 +309,7 @@ def inventory(home, repo):
         else:
             raw_def = read_bounded_text(definition, 262144)
             try:
-                parsed = json.loads(raw_def) \
+                parsed = loads_json_safe(raw_def) \
                     if raw_def is not None else None
                 if raw_def is None:
                     problem = "定义读不到或超过大小上限"
@@ -257,39 +322,50 @@ def inventory(home, repo):
                 problem = "定义不是 JSON 对象"
             elif not problem:
                 enabled = parsed.get("enabled") is True
+                # Exact registration contract, mirroring
+                # memory_audit: id/script_path/poll/timeout must
+                # match the GUIDE registry exactly and no unknown
+                # keys (command/env/args...) may repoint the hook.
+                expected = {
+                    "side-chat-memory-daily-cleanup": (3600, 300),
+                    "memory-architecture-audit": (3600, 300),
+                    "memory-pending-push-watch": (60, 120),
+                    "memory-snapshot-daily": (3600, 600),
+                    "memory-repo-update-check": (3600, 600),
+                }[hook_id]
+                allowed_keys = {
+                    "version", "id", "enabled", "script_path",
+                    "prompt", "poll_interval_secs",
+                    "script_timeout_secs", "delivery",
+                    "presentation_locale", "created_at_ms",
+                    "updated_at_ms"}
                 if not enabled:
                     problem = f"未启用（enabled={parsed.get('enabled')!r}）"
-                elif "id" in parsed and parsed.get("id") != hook_id:
+                elif parsed.get("id") != hook_id:
                     enabled = False
                     problem = f"定义 id 不匹配（{parsed.get('id')!r}）"
-                else:
-                    # command/script must reference this hook's
-                    # own script (or its -2 copy); poll must be
-                    # a sane int. Mirrors memory_audit.
-                    for key in ("command", "script", "script_path",
-                                "scriptPath", "path", "executable",
-                                "cmd", "argv", "args"):
-                        if key in parsed:
-                            value = parsed[key]
-                            texts = value if isinstance(value, list) \
-                                else [value]
-                            joined = " ".join(
-                                t for t in texts
-                                if isinstance(t, str))
-                            if f"hooks/scripts/{hook_id}.sh" not in joined \
-                                    and f"hooks/scripts/{hook_id}-2.sh" \
-                                    not in joined:
-                                enabled = False
-                                problem = (f"定义 {key} 未指向自身脚本"
-                                           f"（{value!r:.120}）")
-                                break
-                    poll = parsed.get("poll_interval_secs")
-                    if enabled and poll is not None and (
-                            isinstance(poll, bool)
-                            or not isinstance(poll, int)
-                            or not 60 <= poll <= 86400):
-                        enabled = False
-                        problem = f"定义 poll_interval_secs 不合法（{poll!r}）"
+                elif set(parsed) - allowed_keys:
+                    enabled = False
+                    problem = ("定义含未知键 "
+                               f"{sorted(set(parsed) - allowed_keys)}"
+                               "（command/env 等可改道钩子）")
+                elif parsed.get("script_path") not in (
+                        f"~/hooks/scripts/{hook_id}.sh",
+                        f"~/hooks/scripts/{hook_id}-2.sh"):
+                    enabled = False
+                    problem = ("定义 script_path 未精确指向自身脚本"
+                               f"（{parsed.get('script_path')!r:.120}）")
+                elif (parsed.get("poll_interval_secs"),
+                      parsed.get("script_timeout_secs")) != expected:
+                    enabled = False
+                    problem = ("定义 poll/timeout 与注册表不符"
+                               f"（poll={parsed.get('poll_interval_secs')!r}, "
+                               f"timeout={parsed.get('script_timeout_secs')!r}, "
+                               f"应为 {expected}）")
+                elif not isinstance(parsed.get("prompt"), str) \
+                        or not parsed["prompt"].strip():
+                    enabled = False
+                    problem = "定义 prompt 缺失（须与 GUIDE 注册表一致）"
         script = home / "hooks" / "scripts" / f"{hook_id}.sh"
         if enabled and (script.is_symlink() or not script.is_file()):
             enabled = False
@@ -338,8 +414,19 @@ def main(argv=None):
     ap.add_argument("--repo", default=os.environ.get("MEMORY_REPO_DIR", ""))
     args = ap.parse_args(argv)
     home = Path(args.home).expanduser() if args.home else Path.home()
-    repo = Path(args.repo).expanduser() if args.repo \
-        else home / "workspace" / "muse-layered-memory"
+    # Canonical repo expansion (audit parity): only "~"/"~/"
+    # expand, against --home; "~user/..." is relative under
+    # home, never another user's home; relative under home.
+    if not args.repo:
+        repo = home / "workspace" / "muse-layered-memory"
+    elif args.repo == "~":
+        repo = home
+    elif args.repo.startswith("~/"):
+        repo = home / args.repo[2:]
+    elif Path(args.repo).is_absolute():
+        repo = Path(args.repo)
+    else:
+        repo = home / args.repo
     done, todo = inventory(home, repo)
     print("已就位：")
     for item in done:

@@ -19,10 +19,35 @@ done
 run_limited() {
   local secs="$1"; shift
   if command -v timeout >/dev/null 2>&1; then
-    timeout -k 5 "$secs" "$@"
-  else
-    "$@"
+    timeout -k 2 "$secs" "$@"
+    return $?
   fi
+  # No timeout(1): never run unbounded (a hung step would be
+  # platform-killed silently at script_timeout_secs). python3 is
+  # a checked hook dependency; the wrapper inherits stdin/stdout
+  # so heredoc-fed inline scripts keep working, and kills the
+  # whole process group on expiry (124, like timeout(1)).
+  python3 -c '
+import os, signal, subprocess, sys
+secs = float(sys.argv[1]); cmd = sys.argv[2:]
+p = subprocess.Popen(cmd, start_new_session=True)
+try:
+    sys.exit(p.wait(timeout=secs))
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(p.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        p.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        p.wait()
+    sys.exit(124)
+' "$secs" "$@"
 }
 
 # Side-chat no-memory daily cleanup backstop (side-chat-no-memory:v1).
@@ -64,6 +89,50 @@ run_limited() {
 # owner over his own evidence trail. They are also excluded from the
 # baseline, so no stale hashes linger.
 
+
+# wake()/silent() EXIT the script on success (platform runtime:
+# _hatch_hook_emit prints the result and exits 0) — code after a
+# successful wake never runs. Recording wake-suppression state
+# "after wake returns" therefore never happened and every poll
+# re-woke (update check hourly for the same SHA). Instead the
+# record step is armed before wake and run from an EXIT trap:
+# it fires exactly when wake emitted and exited, and is disarmed
+# if wake returns failure, so a failed wake still retries.
+WAKE_RECORD_FN=""
+WAKE_RECORD_ARGS=()
+_hook_exit_trap() {
+  if [ -n "$WAKE_RECORD_FN" ]; then
+    "$WAKE_RECORD_FN" "${WAKE_RECORD_ARGS[@]}" || true
+  fi
+}
+trap _hook_exit_trap EXIT
+
+# Safe state-file write: tmp in same dir + rename. A symlinked
+# state file is replaced itself, never followed/truncated; a
+# symlinked state dir is refused. (Direct `> file` followed a
+# planted symlink and truncated its target.)
+write_state_file() {
+  local file="$1" content="$2" dir tmp
+  dir="$(dirname "$file")"
+  [ -L "$dir" ] && return 1
+  tmp="$(mktemp "$dir/.state-XXXXXX")" || return 1
+  if ! printf '%s' "$content" > "$tmp"; then
+    rm -f "$tmp"; return 1
+  fi
+  chmod 600 "$tmp" 2>/dev/null || true
+  mv "$tmp" "$file"
+}
+
+record_cleanup_fail_wake() {
+  if [ "$DRY" != "1" ]; then
+    write_state_file "$LAST_FAIL_WAKE_FILE" "$TODAY" || true
+  fi
+}
+record_cleanup_scan_wake() {
+  if [ "$DRY" != "1" ]; then
+    write_state_file "$LAST_SCAN_FILE" "$TODAY" || true
+  fi
+}
 TODAY="$(TZ=Asia/Shanghai date +%F)"
 NOW_HM="$(TZ=Asia/Shanghai date +%H%M)"
 STATE_DIR="${HATCH_HOOK_STATE_DIR:-$HOME/hooks/state/side-chat-memory-daily-cleanup}"
@@ -451,22 +520,19 @@ PYEOF
 SCAN_STATUS=$?
 set -e
 if [ "$SCAN_STATUS" -ne 0 ] || ! printf '%s' "$CANDIDATES_JSON" | jq -e '.candidates' >/dev/null 2>&1; then
-  # Whole-scan failure (timeout/crash): wake at most once per day,
-  # record only after a successful wake, never mark today scanned
-  # so the hourly poll retries. Dry-run reports without writing.
+  # Whole-scan failure (timeout/crash): wake at most once per day
+  # (record armed before wake, EXIT trap), never mark today
+  # scanned so the hourly poll retries. Dry-run writes nothing.
   PAYLOAD="$(jq -cn --arg date "$TODAY" --argjson status "$SCAN_STATUS" \
     '{date:$date,status:$status,error:"side-chat cleanup scan failed",execution_failed:true}')"
   log "side-chat cleanup scan failed" "$PAYLOAD"
   if [ "$DRY" != "1" ] && [ -f "$LAST_FAIL_WAKE_FILE" ] \
       && [ "$(cat "$LAST_FAIL_WAKE_FILE")" = "$TODAY" ]; then
     silent "side-chat cleanup scan failed (already woken today, retrying hourly)" "$PAYLOAD"
-  elif wake "side-chat memory cleanup scan failed" "$PAYLOAD"; then
-    if [ "$DRY" != "1" ]; then
-      printf '%s' "$TODAY" > "$LAST_FAIL_WAKE_FILE" \
-        || log "side-chat cleanup failure-wake write failed" "$PAYLOAD" || true
-    fi
   else
-    log "side-chat cleanup failure wake failed (will retry)" "$PAYLOAD" || true
+    WAKE_RECORD_FN=record_cleanup_fail_wake
+    WAKE_RECORD_ARGS=()
+    wake "side-chat memory cleanup scan failed" "$PAYLOAD" || { WAKE_RECORD_FN=""; log "side-chat cleanup failure wake failed (will retry)" "$PAYLOAD" || true; }
   fi
   exit 0
 fi
@@ -504,8 +570,18 @@ case "$DROPPED" in ''|*[!0-9]*) DROPPED=0 ;; esac
 if [ "$BASELINE_EXISTS" = "0" ]; then
   # First scan: pre-existing entries are baselined, never retroactively deleted.
   if [ "$DRY" != "1" ]; then
-    printf '%s' "$CANDIDATES_JSON" | jq -r '.all_hashes[]' > "$BASELINE_FILE"
-    printf '%s' "$TODAY" > "$LAST_SCAN_FILE"
+    # Baseline via tmp+rename in the state dir (a symlinked
+    # baseline file is replaced, never followed/truncated).
+    if [ ! -L "$STATE_DIR" ]; then
+      _baseline_tmp="$(mktemp "$STATE_DIR/.baseline-XXXXXX" 2>/dev/null || echo "")"
+      if [ -n "$_baseline_tmp" ] && printf '%s' "$CANDIDATES_JSON" | jq -r '.all_hashes[]' > "$_baseline_tmp"; then
+        chmod 600 "$_baseline_tmp" 2>/dev/null || true
+        mv "$_baseline_tmp" "$BASELINE_FILE"
+      else
+        [ -n "$_baseline_tmp" ] && rm -f "$_baseline_tmp"
+      fi
+    fi
+    write_state_file "$LAST_SCAN_FILE" "$TODAY" || true
   fi
   log "baseline established" "{\"date\":\"$TODAY\",\"baselined\":$COUNT,\"rule_ok\":$RULE_OK,\"excluded_whitelist\":$EXCLUDED,\"truncated\":$TRUNCATED,\"dropped_candidates\":$DROPPED}"
   silent "baseline established; pre-existing entries not retroactively cleaned" "{\"date\":\"$TODAY\",\"baselined_candidates\":$COUNT,\"rule_ok\":$RULE_OK,\"excluded_whitelist\":$EXCLUDED,\"truncated\":$TRUNCATED,\"dropped_candidates\":$DROPPED}"
@@ -521,20 +597,14 @@ if [ "$COUNT" -gt 0 ]; then
   # section was lost.
   PAYLOAD="$(printf '%s' "$CANDIDATES_JSON" | jq -c --arg date "$TODAY" --argjson excluded_whitelist "$EXCLUDED" --argjson rule_ok "$RULE_OK" \
     '{date:$date,candidates:.candidates,rule_ok:$rule_ok,excluded_whitelist:$excluded_whitelist,truncated:(.truncated // false),dropped_candidates:(.dropped_candidates // 0)}')"
-  # Wake first; mark today scanned only after a successful wake
-  # so a failed wake retries next hour instead of swallowing the
-  # candidates until tomorrow.
-  if wake "side-chat memory cleanup candidates found" "$PAYLOAD"; then
-    if [ "$DRY" != "1" ]; then
-      printf '%s' "$TODAY" > "$LAST_SCAN_FILE" \
-        || log "side-chat cleanup scan-date write failed" "$PAYLOAD" || true
-    fi
-  else
-    log "side-chat cleanup wake failed (will retry next poll)" "$PAYLOAD" || true
-  fi
+  # Arm scanned record before wake (EXIT trap); a failed wake
+  # disarms and retries next hour instead of swallowing them.
+  WAKE_RECORD_FN=record_cleanup_scan_wake
+  WAKE_RECORD_ARGS=()
+  wake "side-chat memory cleanup candidates found" "$PAYLOAD" || { WAKE_RECORD_FN=""; log "side-chat cleanup wake failed (will retry next poll)" "$PAYLOAD" || true; }
 else
   if [ "$DRY" != "1" ]; then
-    printf '%s' "$TODAY" > "$LAST_SCAN_FILE"
+    write_state_file "$LAST_SCAN_FILE" "$TODAY" || true
   fi
   silent "no unauthorized side-chat memory candidates" "{\"date\":\"$TODAY\",\"candidates\":0,\"rule_ok\":$RULE_OK,\"excluded_whitelist\":$EXCLUDED,\"truncated\":$TRUNCATED,\"dropped_candidates\":$DROPPED}"
 fi

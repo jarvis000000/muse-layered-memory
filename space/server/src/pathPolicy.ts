@@ -160,6 +160,10 @@ export const EXTRA_PATTERNS: RegExp[] = [
   new RegExp(`^workspace/goals/${SEG}+/GOAL\\.md$`, "u"),
   /^workspace\/cron\.d\/minutely\/heartbeat[\w@.:-]*\.md$/,
   /^workspace\/cron\.d\/minutely\/memory-pending-push-check[\w@.:-]*\.md$/,
+  // Actual space slug (e.g. ji-yi-guan-li), not only canonical
+  // memory-manager: the ts-spaces copy tools are inventoried
+  // readonly under whatever slug the deployment carries.
+  /^workspace\/ts-spaces\/[\w-]+\/tools\/(collect_memory_snapshot|backup_retention|apply_write_queue)\.py$/,
   /^workspace\/cron\.d\/daily\/memory-manager-[\w@.:-]*\.md$/,
   new RegExp(`^\\.hermes/pending/memory/${SEG}+\\.json$`, "u"),
 ];
@@ -720,6 +724,9 @@ export function validateCustomScopeEntry(
     if (isUnderOrEqual(rel, dir) || isUnderOrEqual(dir, rel))
       return fail("脚本/守卫只读区不能加入自定义范围（已在默认范围只读展示）。");
   }
+  // Any actual slug's ts-spaces tools copy (and its ancestors):
+  if (/^workspace\/ts-spaces(\/[\w-]+(\/tools(\/.*)?)?)?$/.test(rel))
+    return fail("脚本/守卫只读区不能加入自定义范围（已在默认范围只读展示）。");
   if (kind === "file" && isInventoried(rel))
     return fail("该文件已在默认盘点范围内，无需重复添加。");
   if (

@@ -315,9 +315,23 @@ class BootstrapStampTest(unittest.TestCase):
         (tools / "memory-snapshot.json").write_text("{}", encoding="utf-8")
         definitions = home / "hooks" / "definitions"
         definitions.mkdir(parents=True)
+        expected = {
+            "side-chat-memory-daily-cleanup": (3600, 300),
+            "memory-architecture-audit": (3600, 300),
+            "memory-pending-push-watch": (60, 120),
+            "memory-snapshot-daily": (3600, 600),
+            "memory-repo-update-check": (3600, 600)}
         for hook_id in bootstrap.HOOK_IDS:
+            poll, timeout = expected[hook_id]
             (definitions / f"{hook_id}.json").write_text(
-                json.dumps({"enabled": True}), encoding="utf-8")
+                json.dumps({
+                    "id": hook_id, "enabled": True,
+                    "script_path": f"~/hooks/scripts/{hook_id}.sh",
+                    "prompt": "canonical prompt",
+                    "poll_interval_secs": poll,
+                    "script_timeout_secs": timeout,
+                    "delivery": [{"surface": "main"}]}),
+                encoding="utf-8")
         scripts = home / "hooks" / "scripts"
         scripts.mkdir(parents=True)
         for hook_id in bootstrap.HOOK_IDS:
@@ -365,8 +379,12 @@ class BootstrapStampTest(unittest.TestCase):
         _done, todo = bootstrap.inventory(self.home, self.absent_repo)
         self.assertTrue(any("memory-snapshot-daily" in item
                             and "未启用" in item for item in todo), todo)
-        definition.write_text(json.dumps({"enabled": True}),
-                              encoding="utf-8")
+        definition.write_text(json.dumps({
+            "id": "memory-snapshot-daily", "enabled": True,
+            "script_path": "~/hooks/scripts/memory-snapshot-daily.sh",
+            "prompt": "canonical prompt",
+            "poll_interval_secs": 3600, "script_timeout_secs": 600,
+            "delivery": [{"surface": "main"}]}), encoding="utf-8")
         (self.home / "hooks/scripts/memory-snapshot-daily.sh").unlink()
         _done, todo = bootstrap.inventory(self.home, self.absent_repo)
         self.assertTrue(any("memory-snapshot-daily" in item
@@ -449,8 +467,8 @@ class StampAcceptanceTest(unittest.TestCase):
         (cu, cu_err), (bs, bs_err) = self.read_both()
         self.assertIsNone(cu, cu_err)
         self.assertIsNone(bs, bs_err)
-        self.assertIn("regular file", cu_err)
-        self.assertIn("regular file", bs_err)
+        self.assertIn("regular single-link file", cu_err)
+        self.assertIn("regular single-link file", bs_err)
 
     def test_fifo_stamp_rejected_without_blocking(self):
         # Subprocess with timeout: a regression that open()s the
@@ -479,8 +497,8 @@ class StampAcceptanceTest(unittest.TestCase):
         (cu, cu_err), (bs, bs_err) = self.read_both()
         self.assertIsNone(cu)
         self.assertIsNone(bs)
-        self.assertIn("UTF-8", cu_err)
-        self.assertIn("UTF-8", bs_err)
+        self.assertIn("not valid JSON", cu_err)
+        self.assertIn("not valid JSON", bs_err)
         # check_update must surface needs_deploy_stamp, not silent
         # inconclusive; bootstrap inventory must not traceback.
         with mock.patch.object(check_update, "remote_main",

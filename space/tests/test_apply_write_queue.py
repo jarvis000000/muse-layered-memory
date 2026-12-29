@@ -71,15 +71,18 @@ class ApplyWriteQueueTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_ops(self, ops, dry_run=False):
+    def run_ops(self, ops, dry_run=False, extra_env=None):
         cmd = [sys.executable, str(SCRIPT), "--batch", "t1",
                "--home", str(self.home)]
         if dry_run:
             cmd.append("--dry-run")
+        env = {k: v for k, v in os.environ.items()
+               if k != "MEMORY_REPO_DIR"}
+        env["MEMORY_WRITE_QUEUE_TOKEN"] = "tok"
+        if extra_env:
+            env.update(extra_env)
         proc = subprocess.run(cmd, input=json.dumps(ops), capture_output=True,
-                              text=True, timeout=30,
-                              env={**os.environ,
-                                   "MEMORY_WRITE_QUEUE_TOKEN": "tok"})
+                              text=True, timeout=30, env=env)
         receipt = json.loads(proc.stdout.strip().splitlines()[-1])
         return proc.returncode, receipt
 
@@ -112,6 +115,79 @@ class ApplyWriteQueueTest(unittest.TestCase):
         self.assertFalse(r["results"][0]["ok"])
         self.assertEqual(target.read_text(), "new\n")
 
+    def test_save_alt_base_hashes_landed_and_not_landed(self):
+        # Chained-sibling repair payload: baseHash = flushing
+        # base, altBaseHashes = [flushing result]. Both on-disk
+        # states land; a third state still conflicts.
+        target = self.home / "memory/topics/a.md"
+        def alt_op():
+            return {"opId": 1, "kind": "save-file", "summary": "s",
+                    "payloadJson": json.dumps({
+                        "path": "~/memory/topics/a.md",
+                        "content": "v2\n",
+                        "baseHash": sha("v0\n"),
+                        "altBaseHashes": [sha("v1\n")],
+                        "newHash": sha("v2\n")})}
+        for disk in ("v0\n", "v1\n"):
+            target.write_text(disk, encoding="utf8")
+            code, r = self.run_ops([alt_op()])
+            self.assertEqual(code, 0, (disk, r))
+            self.assertEqual(target.read_text(), "v2\n")
+        target.write_text("external\n", encoding="utf8")
+        code, r = self.run_ops([alt_op()])
+        self.assertEqual(code, 1, r)
+        self.assertEqual(target.read_text(), "external\n")
+        # Empty base (recreate) + alt: landed flushing save
+        # recreated the file, sibling overwrites it; missing
+        # file recreates.
+        def recreate_op():
+            return {"opId": 1, "kind": "save-file", "summary": "s",
+                    "payloadJson": json.dumps({
+                        "path": "~/memory/topics/a.md",
+                        "content": "v2\n", "baseHash": "",
+                        "baseMissing": True, "createIfMissing": True,
+                        "altBaseHashes": [sha("v1\n")],
+                        "newHash": sha("v2\n")})}
+        target.write_text("v1\n", encoding="utf8")
+        code, r = self.run_ops([recreate_op()])
+        self.assertEqual(code, 0, r)
+        self.assertEqual(target.read_text(), "v2\n")
+        target.unlink()
+        code, r = self.run_ops([recreate_op()])
+        self.assertEqual(code, 0, r)
+        self.assertEqual(target.read_text(), "v2\n")
+
+    def test_audit_env_repo_dir_wins_over_escaping_stamp(self):
+        # The stamp-escape warning says declare via
+        # MEMORY_REPO_DIR; the applier audit path must read it:
+        # env repo wins, no stamp warning, audit ok.
+        tools = self.home / "workspace/memory-tools"
+        (tools / "scheme-version.json").write_text(json.dumps({
+            "version": 1, "commit": "a" * 40,
+            "deployedAt": "2026-12-28T00:00:00Z", "source": "archive",
+            "repoDir": "/etc/evil-repo"}))
+        outside = Path(self.tmp.name) / "outside-repo"
+        outside.mkdir()
+        (tools / "memory_audit.py").write_text(
+            "import os, sys\n"
+            "import hashlib as _h, os as _o\n"
+            "print('AUDIT-INTEGRITY: ' + _h.sha256(_o.environ.get('MEMORY_AUDIT_INTEGRITY_TOKEN','').encode()).hexdigest())\n"
+            f"repo = {str(outside)!r}\n"
+            "ok = (sys.argv[3:] == ['--repo', repo]\n"
+            "      and os.environ.get('MEMORY_REPO_DIR') == repo)\n"
+            "print('\\nOK: env repo' if ok else 'wrong repo ' + repr(sys.argv))\n"
+            "sys.exit(0 if ok else 3)\n")
+        target = self.home / "memory/topics/a.md"
+        target.write_text("old\n", encoding="utf8")
+        code, r = self.run_ops(
+            [self.save_op("~/memory/topics/a.md", "new\n",
+                          sha("old\n"))],
+            extra_env={"MEMORY_REPO_DIR": str(outside)})
+        self.assertEqual(code, 0, r)
+        self.assertTrue(r["audit"]["ok"], r)
+        self.assertFalse(any("escapes home" in w
+                             for w in r["audit"]["warnings"]), r)
+
     def test_audit_stamp_repo_dir_tilde_follows_home(self):
         # Stamp repoDir "~/..." expands against --home, not the
         # residual process $HOME inherited by the applier.
@@ -123,6 +199,8 @@ class ApplyWriteQueueTest(unittest.TestCase):
             "repoDir": "~/workspace/muse-layered-memory-aaaaaaaaaaaa"}))
         (tools / "memory_audit.py").write_text(
             "import os, sys\n"
+            "import hashlib as _h, os as _o\n"
+            "print('AUDIT-INTEGRITY: ' + _h.sha256(_o.environ.get('MEMORY_AUDIT_INTEGRITY_TOKEN','').encode()).hexdigest())\n"
             f"home = {str(self.home)!r}\n"
             "repo = home + '/workspace/muse-layered-memory-aaaaaaaaaaaa'\n"
             "ok = (sys.argv[1:] == ['--home', home, '--repo', repo]\n"
@@ -175,6 +253,8 @@ class ApplyWriteQueueTest(unittest.TestCase):
         for name, repo, setup, teardown in cases:
             (tools / "memory_audit.py").write_text(
                 "import os, sys\n"
+            "import hashlib as _h, os as _o\n"
+            "print('AUDIT-INTEGRITY: ' + _h.sha256(_o.environ.get('MEMORY_AUDIT_INTEGRITY_TOKEN','').encode()).hexdigest())\n"
                 f"home = {home!r}\n"
                 f"repo = {repo!r}\n"
                 "ok = (sys.argv[1:] == ['--home', home, '--repo', repo]\n"
