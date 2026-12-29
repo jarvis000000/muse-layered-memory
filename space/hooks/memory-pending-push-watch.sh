@@ -80,12 +80,14 @@ except subprocess.TimeoutExpired:
 #     missing (no git) REFUSES execution: the declared source
 #     is inconsistent with the deployment it claims to anchor.
 #     A clone-source stamp (source/mode says clone) whose
-#     commit is absent from the default clone — or whose
-#     default clone / its .git is gone entirely — refuses the
-#     same way: the stamp claims that clone as its source,
-#     and deleting it must not degrade to seal-only. (An
-#     archive stamp without repoDir claims no local source;
-#     its absent source stays seal-only below.)
+#     commit is absent from the clone — or whose clone / its
+#     .git is gone entirely, declared repoDir or not —
+#     refuses the same way: the stamp claims a git anchor,
+#     and deleting .git must not downgrade it to the writable
+#     canonical or to seal-only. (An archive stamp without
+#     repoDir claims no local source; its absent source stays
+#     seal-only below. Archive + repoDir keeps the declared
+#     canonical anchor.)
 #   * Seal-only degradation (regular/no-symlink/no-hardlink/
 #     444/size, no content comparison) applies ONLY where no
 #     anchor was ever declared or the declared source is
@@ -258,12 +260,16 @@ try:
     def stamp_commit():
         if not stamp:
             return None
-        sha = stamp.get("commit") or stamp.get("commitSha") or ""
-        if isinstance(stamp.get("version"), str) and not sha:
-            sha = stamp["version"]
-        if isinstance(sha, str) \
-                and re.fullmatch(r"[0-9a-fA-F]{7,64}", sha):
-            return sha.lower()
+        # Per-field fallback, same order as check_update
+        # normalize_stamp: a non-empty but invalid commit must
+        # not shadow a valid legacy commitSha / SHA-in-version
+        # (the or-short-circuit judged mixed legacy stamps
+        # corrupt here while the update check accepted them).
+        for sha in (stamp.get("commit"), stamp.get("commitSha"),
+                    stamp.get("version")):
+            if isinstance(sha, str) and re.fullmatch(
+                    r"[0-9a-fA-F]{7,64}", sha):
+                return sha.lower()
         return None
     repo, declared = None, False
     env_repo = os.environ.get("MEMORY_REPO_DIR")
@@ -531,7 +537,18 @@ try:
         m = re.search(r"muse-layered-memory-([0-9a-f]{7,40})$",
                       os.path.basename(repo.rstrip("/\\")))
         archive_sha = m.group(1) if m else None
-        if sc and archive_sha and (sc.startswith(archive_sha)
+        if sc and stamp_source == "clone":
+            # Clone-source claim is a git anchor: with .git gone
+            # it refuses, even when repoDir/MEMORY_REPO_DIR
+            # declares the directory — a declared repoDir must
+            # not downgrade the anchor to the writable
+            # canonical. (Archive + repoDir keeps the declared
+            # canonical anchor below; that is its documented
+            # trust level.)
+            fail(f"clone-source deploy stamp {sc[:12]} but no "
+                 f".git at {repo}; claimed clone anchor gone, "
+                 "refusing seal-only execution")
+        elif sc and archive_sha and (sc.startswith(archive_sha)
                                    or archive_sha.startswith(sc)):
             anchor_hash = canonical_hash()
             anchor_desc = (f"archive canonical at deploy-stamp "
@@ -551,10 +568,6 @@ try:
                 fail("declared repo canonical missing: "
                      f"{os.path.join(repo, repo_rel)}; "
                      "refusing seal-only execution")
-        elif sc and stamp_source == "clone":
-            fail(f"clone-source deploy stamp {sc[:12]} but no "
-                 f".git at {repo}; claimed clone anchor gone, "
-                 "refusing seal-only execution")
         elif sc:
             pass  # archive stamp, source undeclared/absent:
             # legitimate no-clone deployment, seal only.
@@ -1236,11 +1249,14 @@ def _stamp():
         # stamp with {} must not turn content self-heal back on
         # as if pre-stamp. Legacy commitSha / SHA-in-version
         # still counts as a commit.
-        _sha = data.get("commit") or data.get("commitSha") or ""
-        if isinstance(data.get("version"), str) and not _sha:
-            _sha = data["version"]
-        if not (isinstance(_sha, str)
-                and re.fullmatch(r"[0-9a-fA-F]{7,64}", _sha)):
+        # Per-field fallback like normalize_stamp: an invalid
+        # non-empty commit must not shadow a valid commitSha /
+        # SHA-in-version.
+        if not any(isinstance(_sha, str) and re.fullmatch(
+                r"[0-9a-fA-F]{7,64}", _sha)
+                for _sha in (data.get("commit"),
+                             data.get("commitSha"),
+                             data.get("version"))):
             raise ValueError("stamp has no valid commit")
         return data
     except Exception:
@@ -1395,12 +1411,15 @@ def repo_commit():
     return None
 
 def stamp_commit():
-    stamp = _stamp_data
-    sha = stamp.get("commit") or stamp.get("commitSha") or ""
-    if isinstance(stamp.get("version"), str) and not sha:
-        sha = stamp["version"]
-    if isinstance(sha, str) and re.fullmatch(r"[0-9a-fA-F]{7,64}", sha):
-        return sha.lower()
+    # Per-field fallback, same order as normalize_stamp (see
+    # the verifier stamp_commit): invalid commit does not
+    # shadow a valid legacy commitSha / SHA-in-version.
+    for sha in (_stamp_data.get("commit"),
+                _stamp_data.get("commitSha"),
+                _stamp_data.get("version")):
+        if isinstance(sha, str) and re.fullmatch(
+                r"[0-9a-fA-F]{7,64}", sha):
+            return sha.lower()
     return None
 
 def version_guard_allows():
@@ -1421,6 +1440,19 @@ def version_guard_allows():
         return False, ("deploy stamp exists but is corrupt/"
                        "unreadable; content self-heal skipped "
                        "(fail-closed version guard)")
+    _src = _stamp_data.get("source")
+    if _src not in ("archive", "clone"):
+        _src = ("clone" if _stamp_data.get("mode") == "maintainer"
+                else "archive")
+    if _src == "clone" and stamp_commit() and not os.path.lexists(
+            os.path.join(repo, ".git")):
+        # Same rule as the execution gate: a clone-source stamp
+        # whose .git is gone must not heal content from the
+        # writable canonical, declared repoDir or not. Archive
+        # stamps keep the canonical trust level.
+        return False, ("clone-source deploy stamp but no .git "
+                       f"at {repo}; content self-heal skipped "
+                       "(fail-closed clone anchor)")
     rc, sc = repo_commit(), stamp_commit()
     if sc and not rc:
         return False, (f"repo commit unknown but deploy stamp "

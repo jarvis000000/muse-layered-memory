@@ -340,12 +340,23 @@ class StampParityAndBootstrapGitdirTest(unittest.TestCase):
                "2026-12-26X00:00:00+08:00",
                "2026-W52-6T00:00:00+08:00",
                "2026-12-26T00:00:00+0800:00",
-               "2026-02-30T00:00:00+08:00"]
+               "2026-02-30T00:00:00+08:00",
+               # Trailing newline ($ + match accepted it),
+               # non-ASCII digits (\d accepted them), year 0.
+               "2026-12-26T00:00:00Z\n",
+               "\u0662\u0660\u0662\u0666-\u0661\u0662-"
+               "\u0662\u0666T\u0660\u0660:\u0660\u0660:"
+               "\u0660\u0660Z",
+               "0000-01-01T00:00:00Z"]
         good = ["2026-12-26T00:00:00+08:00",
                 "2026-12-26 00:00+0800",
                 "2026-12-26T00:00:00.123456789Z",
                 "2026-12-26T00:00:00+23:59",
-                "2026-12-26T00:00:00 +08:00"]
+                "2026-12-26T00:00:00 +08:00",
+                # Years < 100 are literal (TS Date.UTC used to
+                # map them to 19xx and reject).
+                "0099-01-01T00:00:00Z",
+                "0001-01-01T00:00:00Z"]
         for mod in (check_update, bootstrap):
             for deployed_at in bad:
                 normalized, _err = mod.normalize_stamp(
@@ -355,6 +366,20 @@ class StampParityAndBootstrapGitdirTest(unittest.TestCase):
                 normalized, _err = mod.normalize_stamp(
                     self._stamp(deployedAt=deployed_at))
                 self.assertIsNotNone(normalized, (mod, deployed_at))
+
+    def test_commit_trailing_newline_rejected(self):
+        # SHA grammar is fullmatch on both sides: a trailing
+        # newline commit falls back to commitSha/version and,
+        # with neither present, is rejected — never accepted
+        # as the SHA itself.
+        for mod in (check_update, bootstrap):
+            normalized, _err = mod.normalize_stamp(
+                self._stamp(commit=LOCAL_SHA + "\n"))
+            self.assertIsNone(normalized, mod)
+            normalized, _err = mod.normalize_stamp(self._stamp(
+                commit=LOCAL_SHA + "\n", commitSha=LOCAL_SHA))
+            self.assertIsNotNone(normalized, mod)
+            self.assertEqual(normalized["commit"], LOCAL_SHA)
 
     def test_repo_dir_empty_rejected(self):
         for mod in (check_update, bootstrap):

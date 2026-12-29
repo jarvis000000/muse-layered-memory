@@ -275,6 +275,12 @@ describe("deploy stamp legacy parity (check_update.py normalize_stamp)", () => {
       "2026-W52-6T00:00:00+08:00",
       "2026-12-26T00:00:00+0800:00",
       "2026-02-30T00:00:00+08:00",
+      // Trailing newline, non-ASCII digits, year 0: the
+      // Python grammar used to accept the first two.
+      "2026-12-26T00:00:00Z\n",
+      "\u0662\u0660\u0662\u0666-\u0661\u0662-\u0662\u0666" +
+        "T\u0660\u0660:\u0660\u0660:\u0660\u0660Z",
+      "0000-01-01T00:00:00Z",
     ];
     const good = [
       "2026-12-26T00:00:00+08:00",
@@ -282,6 +288,9 @@ describe("deploy stamp legacy parity (check_update.py normalize_stamp)", () => {
       "2026-12-26T00:00:00.123456789Z",
       "2026-12-26T00:00:00+23:59",
       "2026-12-26T00:00:00 +08:00",
+      // Years < 100 literal (Date.UTC mapped them to 19xx).
+      "0099-01-01T00:00:00Z",
+      "0001-01-01T00:00:00Z",
     ];
     for (const deployedAt of bad) {
       expect(
@@ -299,6 +308,20 @@ describe("deploy stamp legacy parity (check_update.py normalize_stamp)", () => {
         deployedAt,
       ).toBe(true);
     }
+    // Commit with trailing newline: rejected as a SHA,
+    // falls back to commitSha like the script.
+    expect(
+      normalizeSchemeStamp({
+        version: 1, commit: SHA + "\n",
+        deployedAt: "2026-12-26T00:00:00Z", source: "archive",
+      }).ok,
+    ).toBe(false);
+    expect(
+      normalizeSchemeStamp({
+        version: 1, commit: SHA + "\n", commitSha: SHA,
+        deployedAt: "2026-12-26T00:00:00Z", source: "archive",
+      }).ok,
+    ).toBe(true);
     // Empty/blank repoDir rejects like the script (null ok).
     for (const repoDir of ["", "   "]) {
       expect(
@@ -387,7 +410,14 @@ describe("inventory scope draft: cleared edit + leave preservation", () => {
     // file editor's own guard must not satisfy this (a bare
     // occurrence count passed even with the scope guard gone).
     const scopeStart = APP.indexOf("function InventoryScopeManager()");
-    const scopeEnd = APP.indexOf("function InventoryPanel()", scopeStart);
+    // Anchors must match the real declarations
+    // (function InventoryPanel({ ...): "InventoryPanel()"
+    // finds nothing, slice(start, -1) then runs to EOF and
+    // the file editor's guard satisfies the assertion even
+    // with the scope guard deleted.
+    const scopeEnd = APP.indexOf("function InventoryPanel(", scopeStart);
+    expect(scopeStart).toBeGreaterThanOrEqual(0);
+    expect(scopeEnd).toBeGreaterThan(scopeStart);
     const scopeBlock = APP.slice(scopeStart, scopeEnd);
     expect(scopeBlock).toContain(
       'window.addEventListener("beforeunload", onBeforeUnload)',
@@ -396,7 +426,9 @@ describe("inventory scope draft: cleared edit + leave preservation", () => {
       'window.removeEventListener("beforeunload", onBeforeUnload)',
     );
     const fileStart = APP.indexOf("function FileDetail(");
-    const fileEnd = APP.indexOf("function AboutPanel()", fileStart);
+    const fileEnd = APP.indexOf("function AboutPanel(", fileStart);
+    expect(fileStart).toBeGreaterThanOrEqual(0);
+    expect(fileEnd).toBeGreaterThan(fileStart);
     expect(APP.slice(fileStart, fileEnd)).toContain(
       'window.addEventListener("beforeunload", onBeforeUnload)',
     );

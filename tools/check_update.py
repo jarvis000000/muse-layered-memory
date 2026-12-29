@@ -231,7 +231,9 @@ def _read_stamp_bounded(stamp_path, max_bytes):
         os.close(file_fd)
 
 
-_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+# fullmatch only: $ + match would accept a trailing
+# newline the TS/hooks grammars reject.
+_SHA_RE = re.compile(r"[0-9a-fA-F]{7,64}")
 
 
 def git_run(args, cwd=None, timeout=60):
@@ -327,7 +329,7 @@ def ls_remote_main():
     if rc != 0 or not out:
         return None, err or "ls-remote returned no refs/heads/main"
     sha = out.split()[0]
-    if not _SHA_RE.match(sha):
+    if not _SHA_RE.fullmatch(sha):
         return None, "ls-remote returned no valid main SHA"
     return sha, ""
 
@@ -354,7 +356,7 @@ def github_api_main(timeout=30):
         obj = data.get("object")
         if isinstance(obj, dict):
             sha = obj.get("sha") or ""
-    if not isinstance(sha, str) or not _SHA_RE.match(sha):
+    if not isinstance(sha, str) or not _SHA_RE.fullmatch(sha):
         return None, "GitHub API returned no valid main SHA"
     return sha, ""
 
@@ -377,10 +379,15 @@ def remote_main():
     return None, err
 
 
+# [0-9] + fullmatch, never \d / $ + match: Python \d accepts
+# non-ASCII digits and $ matches before a trailing newline,
+# both of which the TS grammar rejects.
 _STAMP_TIME_RE = re.compile(
-    r"^(\d{4})-(\d{2})-(\d{2})"
-    r"(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?"
-    r"[ \t]*(Z|[+-]\d{2}(?::\d{2}(?::\d{2})?|\d{2})?)?)?$")
+    r"([0-9]{4})-([0-9]{2})-([0-9]{2})"
+    r"(?:[T ]([0-9]{2}):([0-9]{2})"
+    r"(?::([0-9]{2})(?:\.[0-9]+)?)?"
+    r"[ \t]*(Z|[+-][0-9]{2}"
+    r"(?::[0-9]{2}(?::[0-9]{2})?|[0-9]{2})?)?)?")
 
 
 def _is_iso8601_stamp_time(value, allow_naive):
@@ -393,7 +400,7 @@ def _is_iso8601_stamp_time(value, allow_naive):
     all accepted by datetime.fromisoformat — are rejected, so
     the About page and the update check cannot disagree on a
     malformed stamp. Naive values only for legacy stamps."""
-    m = _STAMP_TIME_RE.match(value)
+    m = _STAMP_TIME_RE.fullmatch(value)
     if not m:
         return False
     year, month, day, hour, minute, second, tz = m.groups()
@@ -451,13 +458,13 @@ def normalize_stamp(stamp):
     # must carry a timezone.
     legacy = False
     commit = stamp.get("commit")
-    if not isinstance(commit, str) or not _SHA_RE.match(commit):
+    if not isinstance(commit, str) or not _SHA_RE.fullmatch(commit):
         legacy = True
         # Legacy: commitSha field, or the SHA carried in version.
         commit = stamp.get("commitSha")
-        if not isinstance(commit, str) or not _SHA_RE.match(commit):
+        if not isinstance(commit, str) or not _SHA_RE.fullmatch(commit):
             commit = version if isinstance(version, str) else None
-        if not isinstance(commit, str) or not _SHA_RE.match(commit):
+        if not isinstance(commit, str) or not _SHA_RE.fullmatch(commit):
             return None, "deploy stamp commit is not a valid SHA"
         # Legacy stamps carry no schema version; canonical ones must
         # be exactly int 1 (checked below when commit came from the
@@ -593,7 +600,7 @@ def _check_clone(clone, stamp_path=None, local=None):
     if local is None:
         rc, local, err = git_run(["rev-parse", "HEAD"], cwd=clone,
                                  timeout=30)
-        if rc != 0 or not _SHA_RE.match(local or ""):
+        if rc != 0 or not _SHA_RE.fullmatch(local or ""):
             result["inconclusive"] = True
             result["status"] = "inconclusive"
             result["error"] = (f"cannot read local HEAD: "
@@ -706,7 +713,7 @@ def check(clone, stamp_path=None):
             return result
         rc, local, err = git_run(["rev-parse", "HEAD"], cwd=clone,
                                  timeout=30)
-        if rc == 0 and _SHA_RE.match(local or ""):
+        if rc == 0 and _SHA_RE.fullmatch(local or ""):
             return _check_clone(clone, stamp_path, local=local)
         # A broken .git (empty/corrupt dir, garbage file, unborn
         # HEAD, git missing) must not hijack the mode: a valid

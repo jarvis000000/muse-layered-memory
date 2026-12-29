@@ -1941,10 +1941,19 @@ function isIso8601StampTime(value: string, allowNaive: boolean): boolean {
       Number(digits.slice(4, 6));
     if (offset >= 24 * 3600) return false;
   }
-  const utc = Date.UTC(+y!, +mo! - 1, +d!, +h, +mi, +s);
-  const dt = new Date(utc);
+  // Explicit year handling: Date.UTC maps years 0-99 to
+  // 1900-1999, so 0099 was rejected here while Python's
+  // datetime(99, ...) accepts it. setUTCFullYear takes the
+  // year literally; year 0 stays rejected (Python datetime
+  // has no year 0). Overflow (Feb 30, hour 99) rolls over
+  // and fails the component comparison below.
+  const year = +y!;
+  if (year < 1) return false;
+  const dt = new Date(0);
+  dt.setUTCFullYear(year, +mo! - 1, +d!);
+  dt.setUTCHours(+h, +mi, +s, 0);
   return (
-    dt.getUTCFullYear() === +y! &&
+    dt.getUTCFullYear() === year &&
     dt.getUTCMonth() === +mo! - 1 &&
     dt.getUTCDate() === +d! &&
     dt.getUTCHours() === +h &&

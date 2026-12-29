@@ -129,10 +129,15 @@ TS_SPACE_TOOLS = ("collect_memory_snapshot", "backup_retention",
                   "apply_write_queue")
 
 
+# [0-9] + fullmatch, never \d / $ + match: Python \d accepts
+# non-ASCII digits and $ matches before a trailing newline,
+# both of which the TS grammar rejects.
 _STAMP_TIME_RE = re.compile(
-    r"^(\d{4})-(\d{2})-(\d{2})"
-    r"(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?"
-    r"[ \t]*(Z|[+-]\d{2}(?::\d{2}(?::\d{2})?|\d{2})?)?)?$")
+    r"([0-9]{4})-([0-9]{2})-([0-9]{2})"
+    r"(?:[T ]([0-9]{2}):([0-9]{2})"
+    r"(?::([0-9]{2})(?:\.[0-9]+)?)?"
+    r"[ \t]*(Z|[+-][0-9]{2}"
+    r"(?::[0-9]{2}(?::[0-9]{2})?|[0-9]{2})?)?)?")
 
 
 def _is_iso8601_stamp_time(value, allow_naive):
@@ -145,7 +150,7 @@ def _is_iso8601_stamp_time(value, allow_naive):
     all accepted by datetime.fromisoformat — are rejected, so
     the About page and the update check cannot disagree on a
     malformed stamp. Naive values only for legacy stamps."""
-    m = _STAMP_TIME_RE.match(value)
+    m = _STAMP_TIME_RE.fullmatch(value)
     if not m:
         return False
     year, month, day, hour, minute, second, tz = m.groups()

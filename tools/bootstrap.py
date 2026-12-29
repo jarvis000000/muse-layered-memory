@@ -185,13 +185,20 @@ def _rel_lstat(base, rel):
         os.close(dir_fd)
 
 
-_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+# fullmatch only: $ + match would accept a trailing
+# newline the TS/hooks grammars reject.
+_SHA_RE = re.compile(r"[0-9a-fA-F]{7,64}")
 
 
+# [0-9] + fullmatch, never \d / $ + match: Python \d accepts
+# non-ASCII digits and $ matches before a trailing newline,
+# both of which the TS grammar rejects.
 _STAMP_TIME_RE = re.compile(
-    r"^(\d{4})-(\d{2})-(\d{2})"
-    r"(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?"
-    r"[ \t]*(Z|[+-]\d{2}(?::\d{2}(?::\d{2})?|\d{2})?)?)?$")
+    r"([0-9]{4})-([0-9]{2})-([0-9]{2})"
+    r"(?:[T ]([0-9]{2}):([0-9]{2})"
+    r"(?::([0-9]{2})(?:\.[0-9]+)?)?"
+    r"[ \t]*(Z|[+-][0-9]{2}"
+    r"(?::[0-9]{2}(?::[0-9]{2})?|[0-9]{2})?)?)?")
 
 
 def _is_iso8601_stamp_time(value, allow_naive):
@@ -204,7 +211,7 @@ def _is_iso8601_stamp_time(value, allow_naive):
     all accepted by datetime.fromisoformat — are rejected, so
     the About page and the update check cannot disagree on a
     malformed stamp. Naive values only for legacy stamps."""
-    m = _STAMP_TIME_RE.match(value)
+    m = _STAMP_TIME_RE.fullmatch(value)
     if not m:
         return False
     year, month, day, hour, minute, second, tz = m.groups()
@@ -255,12 +262,12 @@ def normalize_stamp(stamp):
     # must carry a timezone.
     legacy = False
     commit = stamp.get("commit")
-    if not isinstance(commit, str) or not _SHA_RE.match(commit):
+    if not isinstance(commit, str) or not _SHA_RE.fullmatch(commit):
         legacy = True
         commit = stamp.get("commitSha")
-        if not isinstance(commit, str) or not _SHA_RE.match(commit):
+        if not isinstance(commit, str) or not _SHA_RE.fullmatch(commit):
             commit = version if isinstance(version, str) else None
-        if not isinstance(commit, str) or not _SHA_RE.match(commit):
+        if not isinstance(commit, str) or not _SHA_RE.fullmatch(commit):
             return None, "commit is not a valid SHA"
         version = 1
     if version == 1.0 and not isinstance(version, bool):

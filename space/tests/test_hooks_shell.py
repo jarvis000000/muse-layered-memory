@@ -884,6 +884,75 @@ class PendingPushChangeTest(HookShellTest):
         self.assertEqual(deployed.stat().st_mode & 0o777, 0o444)
         self.assertEqual(self.events("wake"), [])
 
+    def test_self_heal_clone_stamp_no_git_blocks_content(self):
+        # Clone-source stamp, repoDir at an archive-named dir
+        # whose SHA matches the stamp but with no .git: the
+        # writable canonical must not heal content (same rule
+        # as the execution gate); mode-only repair still lands.
+        # The archive-source twin heals (documented trust).
+        repo = (self.home
+                / "workspace/muse-layered-memory-aaaaaaaaaaaa")
+        (repo / "space/hooks").mkdir(parents=True)
+        (repo / "space/hooks/memory-snapshot-daily.sh") \
+            .write_text("canonical\n")
+        (repo / "space/tools").mkdir(parents=True)
+        (repo / "space/tools/collect_memory_snapshot.py") \
+            .write_text(COLLECTOR)
+        tools = self.home / "workspace/memory-tools"
+        scripts = self.home / "hooks/scripts"
+        scripts.mkdir(parents=True)
+        deployed = scripts / "memory-snapshot-daily.sh"
+        for source, healed in (("clone", False),
+                               ("archive", True)):
+            (tools / "scheme-version.json").write_text(json.dumps({
+                "version": 1, "commit": "a" * 40,
+                "deployedAt": "2026-12-28T00:00:00Z",
+                "source": source,
+                "repoDir":
+                    "~/workspace/muse-layered-memory-aaaaaaaaaaaa"}))
+            deployed.write_text("deployed\n")
+            deployed.chmod(0o660)
+            for bak in (tools / "backups").glob("self-heal-*.bak"):
+                bak.unlink()
+            self.run_hook("memory-pending-push-watch")
+            self.assertEqual(
+                deployed.read_text(),
+                "canonical\n" if healed else "deployed\n",
+                source)
+            self.assertEqual(deployed.stat().st_mode & 0o777,
+                             0o444, source)
+            if not healed:
+                payload = self.last_payload("log", "self-heal")
+                self.assertTrue(
+                    any("clone-source" in e
+                        for e in payload["warnings"]), payload)
+
+    def test_self_heal_mixed_legacy_stamp_heals(self):
+        # Invalid commit + valid commitSha: not corrupt, heal
+        # proceeds under the commitSha version guard.
+        repo = (self.home
+                / "workspace/muse-layered-memory-aaaaaaaaaaaa")
+        (repo / "space/hooks").mkdir(parents=True)
+        (repo / "space/hooks/memory-snapshot-daily.sh") \
+            .write_text("canonical\n")
+        (repo / "space/tools").mkdir(parents=True)
+        (repo / "space/tools/collect_memory_snapshot.py") \
+            .write_text(COLLECTOR)
+        tools = self.home / "workspace/memory-tools"
+        (tools / "scheme-version.json").write_text(json.dumps({
+            "commit": "garbage", "commitSha": "a" * 40,
+            "mode": "normal",
+            "deployedAt": "2026-12-28T00:00:00",
+            "repoDir":
+                "~/workspace/muse-layered-memory-aaaaaaaaaaaa"}))
+        scripts = self.home / "hooks/scripts"
+        scripts.mkdir(parents=True)
+        deployed = scripts / "memory-snapshot-daily.sh"
+        deployed.write_text("deployed\n"); deployed.chmod(0o660)
+        self.run_hook("memory-pending-push-watch")
+        self.assertEqual(deployed.read_text(), "canonical\n")
+        self.assertEqual(deployed.stat().st_mode & 0o777, 0o444)
+
     def test_self_heal_stamp_repo_dir_escape_falls_back_default(self):
         # Stamp-derived repoDir escaping home (absolute, ~/..,
         # ../.., symlink out) is ignored: heal comes from the
@@ -1664,6 +1733,72 @@ class VerifierAnchorTest(AuditHookTest):
             {"version": "b" * 40, "mode": "maintainer",
              "deployedAt": "2026-12-26T00:00:00"}))
         self.run_audit()
+        self.assertEqual(len(self.events("wake")), 1)
+
+    def test_clone_stamp_with_repo_dir_no_git_refuses(self):
+        # Clone-source stamp WITH repoDir (GUIDE allows clone
+        # deployments to record it): .git deleted must refuse,
+        # not downgrade to the declared writable canonical —
+        # even when the canonical matches the deployed bytes.
+        # Archive + repoDir keeps the declared-canonical anchor.
+        marker = self.home / "audit-ran"
+        good = (f"open({str(marker)!r}, 'w').write('ran')\n"
+                "print('OK')\n")
+        src = self.home / "workspace/clone-src"
+        (src / "tools").mkdir(parents=True)
+        (src / "tools/memory_audit.py").write_text(good)
+        self.write_audit(good)
+        self.stamp("b" * 40, "~/workspace/clone-src",
+                   source="clone")
+        self.run_audit()
+        self.assertFalse(marker.exists())
+        self.assertEqual(len(self.events("wake")), 1)
+        # Env-declared source, clone stamp: same refusal.
+        self.stamp("b" * 40, source="clone")
+        self.run_audit(MEMORY_REPO_DIR=str(src))
+        self.assertFalse(marker.exists())
+        self.assertEqual(len(self.events("wake")), 1)
+        # Archive + repoDir: declared canonical compared, runs
+        # on match, refuses on mismatch (not seal-only).
+        self.stamp("b" * 40, "~/workspace/clone-src",
+                   source="archive")
+        self.run_audit()
+        self.assertTrue(marker.exists())
+        self.assertEqual(self.events("wake"), [])
+        marker.unlink()
+        (src / "tools/memory_audit.py").write_text(
+            "print('OK')  # canonical differs\n")
+        self.run_audit()
+        self.assertFalse(marker.exists())
+        self.assertEqual(len(self.events("wake")), 1)
+
+    def test_mixed_legacy_stamp_commit_falls_back(self):
+        # Non-empty invalid commit must not shadow a valid
+        # legacy commitSha / SHA-in-version (normalize_stamp
+        # order); all-invalid stays corrupt.
+        marker = self.home / "audit-ran"
+        self.write_audit(
+            f"open({str(marker)!r}, 'w').write('ran')\n"
+            "print('OK')\n")
+        for stamp in (
+                {"commit": "garbage", "commitSha": "b" * 40,
+                 "mode": "normal",
+                 "deployedAt": "2026-12-26T00:00:00"},
+                {"commit": "garbage", "commitSha": "nope",
+                 "version": "b" * 40, "mode": "normal",
+                 "deployedAt": "2026-12-26T00:00:00"}):
+            (self.tools / "scheme-version.json").write_text(
+                json.dumps(stamp))
+            self.run_audit()
+            self.assertTrue(marker.exists(), stamp)
+            self.assertEqual(self.events("wake"), [], stamp)
+            marker.unlink()
+        (self.tools / "scheme-version.json").write_text(json.dumps(
+            {"commit": "garbage", "commitSha": "nope",
+             "version": "nah", "mode": "normal",
+             "deployedAt": "2026-12-26T00:00:00"}))
+        self.run_audit()
+        self.assertFalse(marker.exists())
         self.assertEqual(len(self.events("wake")), 1)
 
     def test_stamp_without_valid_commit_is_corrupt(self):
