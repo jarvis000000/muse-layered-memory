@@ -296,7 +296,7 @@ class BrokenGitFallbackTest(unittest.TestCase):
         self.assertEqual(out["status"], "up_to_date")
 
     def test_version_not_1_rejected_even_legacy_commit_sha(self):
-        for version in (2, 0, True, False, 1.0):
+        for version in (2, 0, True, False, 1.5, 2.0):
             for stamp in (
                     {"version": version, "commit": LOCAL_SHA,
                      "deployedAt": "2026-12-26T00:00:00+08:00",
@@ -307,6 +307,129 @@ class BrokenGitFallbackTest(unittest.TestCase):
                     normalized, _err = mod.normalize_stamp(dict(stamp))
                     self.assertIsNone(normalized, (version, stamp, mod))
 
+
+
+class StampParityAndBootstrapGitdirTest(unittest.TestCase):
+    """Round: TS/Python stamp verdicts must not drift, and
+    bootstrap must inventory worktree/separate-git-dir repos
+    (the _bounded_text tuple crash) without hanging on FIFOs."""
+
+    def _stamp(self, **over):
+        stamp = {"version": 1, "commit": LOCAL_SHA,
+                 "deployedAt": "2026-12-26T00:00:00+08:00",
+                 "source": "archive"}
+        stamp.update(over)
+        return stamp
+
+    def test_version_1_0_is_json_number_1(self):
+        # JS JSON.parse cannot tell 1.0 from 1; Python accepts
+        # exactly 1.0 so About and update check agree.
+        for mod in (check_update, bootstrap):
+            normalized, _err = mod.normalize_stamp(
+                self._stamp(version=1.0))
+            self.assertIsNotNone(normalized, mod)
+            self.assertEqual(normalized["version"], 1)
+
+    def test_deployed_at_strict_grammar_both_modules(self):
+        bad = [" 2026-12-26T00:00:00+08:00",
+               "2026-12-26T00:00:00+08:00 ",
+               "2026-12-26T00:00:00+99:99",
+               "2026-12-26T00:00:00+24:00",
+               "2026-12-26T00:00:00+23:59:60",
+               "20261226T000000+08:00",
+               "2026-12-26X00:00:00+08:00",
+               "2026-W52-6T00:00:00+08:00",
+               "2026-12-26T00:00:00+0800:00",
+               "2026-02-30T00:00:00+08:00"]
+        good = ["2026-12-26T00:00:00+08:00",
+                "2026-12-26 00:00+0800",
+                "2026-12-26T00:00:00.123456789Z",
+                "2026-12-26T00:00:00+23:59",
+                "2026-12-26T00:00:00 +08:00"]
+        for mod in (check_update, bootstrap):
+            for deployed_at in bad:
+                normalized, _err = mod.normalize_stamp(
+                    self._stamp(deployedAt=deployed_at))
+                self.assertIsNone(normalized, (mod, deployed_at))
+            for deployed_at in good:
+                normalized, _err = mod.normalize_stamp(
+                    self._stamp(deployedAt=deployed_at))
+                self.assertIsNotNone(normalized, (mod, deployed_at))
+
+    def test_repo_dir_empty_rejected(self):
+        for mod in (check_update, bootstrap):
+            for repo_dir in ("", "   "):
+                normalized, _err = mod.normalize_stamp(
+                    self._stamp(repoDir=repo_dir))
+                self.assertIsNone(normalized, (mod, repo_dir))
+
+    def _gitdir(self, root, head="ref: refs/heads/main\n",
+                objects=True, refs=True, backlink=None,
+                commondir=None):
+        target = root / "real.git"
+        target.mkdir(parents=True)
+        if head is not None:
+            (target / "HEAD").write_text(head)
+        if objects:
+            (target / "objects").mkdir()
+        if refs:
+            (target / "refs").mkdir()
+        if backlink is not None:
+            (target / "gitdir").write_text(backlink)
+        if commondir is not None:
+            (target / "commondir").write_text(commondir)
+        repo = root / "repo"
+        repo.mkdir()
+        (repo / ".git").write_text(f"gitdir: {target}\n")
+        return repo, target
+
+    def test_bootstrap_worktree_gitdir_ok(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, target = self._gitdir(
+                root, backlink=str(root / "repo/.git") + "\n")
+            self.assertTrue(bootstrap._git_dir_ok(repo))
+            # inventory() must not crash on the .git file either.
+            home = root / "home"
+            home.mkdir()
+            done, todo = bootstrap.inventory(home, repo)
+            self.assertTrue(any("仓库克隆存在" in d for d in done),
+                            (done, todo))
+
+    def test_bootstrap_gitdir_structural_rejects(self):
+        cases = [
+            {"head": None},
+            {"head": "garbage\n"},
+            {"objects": False},
+            {"refs": False},
+            {"backlink": "/somewhere/else/.git\n"},
+            {"commondir": "../missing-common\n"},
+        ]
+        for kwargs in cases:
+            with tempfile.TemporaryDirectory() as td:
+                repo, _target = self._gitdir(Path(td), **kwargs)
+                self.assertFalse(bootstrap._git_dir_ok(repo), kwargs)
+
+    def test_bootstrap_gitdir_fifo_head_no_hang(self):
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("no mkfifo")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, target = self._gitdir(root, head=None)
+            os.mkfifo(target / "HEAD")
+            # O_NONBLOCK: returns False instead of blocking.
+            self.assertFalse(bootstrap._git_dir_ok(repo))
+
+    def test_bootstrap_commondir_layout_ok(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            common = root / "common.git"
+            (common / "objects").mkdir(parents=True)
+            (common / "refs").mkdir()
+            repo, _target = self._gitdir(
+                root, objects=False, refs=False,
+                commondir=str(common) + "\n")
+            self.assertTrue(bootstrap._git_dir_ok(repo))
 
 class BootstrapStampTest(unittest.TestCase):
     def setUp(self):

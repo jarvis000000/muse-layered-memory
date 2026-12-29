@@ -257,7 +257,12 @@ class BaseHashGuardTest(unittest.TestCase):
         # via buildDeleteFileOp (payload shape incl. omitting
         # empty altBaseHashes is behavior-tested in the TS suite,
         # audit-round4-ts); here only the wiring is pinned.
-        self.assertIn("buildDeleteFileOp(", ACTIONS)
+        # Scoped to the deleteFile action body: an import-only
+        # mention must not satisfy the wiring pin.
+        start = ACTIONS.index("deleteFile: defineAction({")
+        end = ACTIONS.index("defineAction({",
+                             start + len("deleteFile: defineAction({"))
+        self.assertIn("buildDeleteFileOp(", ACTIONS[start:end])
         # altBaseHashes are proven states only: a matching alt
         # deletes, a non-matching alt still conflicts and keeps
         # the file (never a third, unproven version).

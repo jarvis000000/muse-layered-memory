@@ -18,7 +18,9 @@ default) deploy-stamp commit vs remote main. The stamp is
 ~/workspace/memory-tools/scheme-version.json, canonical schema
   {"version": 1, "commit": "<remote main SHA deployed from>",
    "deployedAt": "<ISO8601 time>", "source": "archive" | "clone"}
-(version is the int 1; bool true is rejected). Legacy stamps
+(version is the JSON number 1 — 1.0 is the same number to
+JS and accepted, canonical writers emit int 1; bool true
+is rejected). Legacy stamps
 ({"version": "<SHA>", "mode": "maintainer"|"normal", ...} or
 {"commitSha": "<SHA>", ...}) are read compatibly and normalized;
 the next deploy/update rewrites the file canonically — that
@@ -186,6 +188,44 @@ def _rel_lstat(base, rel):
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
 
+_STAMP_TIME_RE = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})"
+    r"(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?"
+    r"[ \t]*(Z|[+-]\d{2}(?::\d{2}(?::\d{2})?|\d{2})?)?)?$")
+
+
+def _is_iso8601_stamp_time(value, allow_naive):
+    """Strict stamp-time grammar, identical in check_update.py,
+    bootstrap.py, memory_audit.py and serverLogic.ts
+    isIso8601StampTime: extended ISO date, optional T/space
+    time, optional Z / ±HH / ±HHMM / ±HH:MM[:SS] offset whose
+    total magnitude is < 24h. Surrounding whitespace, basic
+    format (20260101), week dates and arbitrary separators —
+    all accepted by datetime.fromisoformat — are rejected, so
+    the About page and the update check cannot disagree on a
+    malformed stamp. Naive values only for legacy stamps."""
+    m = _STAMP_TIME_RE.match(value)
+    if not m:
+        return False
+    year, month, day, hour, minute, second, tz = m.groups()
+    if not tz and not allow_naive:
+        return False
+    try:
+        datetime(int(year), int(month), int(day),
+                 int(hour or 0), int(minute or 0),
+                 int(second or 0))
+    except ValueError:
+        return False
+    if tz and tz != "Z":
+        digits = tz[1:].replace(":", "")
+        digits = digits.ljust(6, "0")
+        offset = (int(digits[0:2]) * 3600
+                  + int(digits[2:4]) * 60 + int(digits[4:6]))
+        if offset >= 24 * 3600:
+            return False
+    return True
+
+
 def normalize_stamp(stamp):
     """Canonical {version:1, commit, deployedAt, source} or
     (None, why-not). Mirrors tools/check_update.py normalize_stamp
@@ -198,7 +238,12 @@ def normalize_stamp(stamp):
     # version to 1): {"version": 2, "commitSha": ...} and
     # {"version": true, ...} are not legacy stamps. Legacy string
     # versions ("1" or the SHA itself) still normalize.
-    if isinstance(version, bool) or isinstance(version, float) \
+    # JSON 1.0 parses to float here but to the number 1 in JS,
+    # so the About page cannot reject it; accept exactly 1.0
+    # (canonical writers emit int 1; audit still flags float
+    # as non-canonical). Bool/other numbers still rejected.
+    if isinstance(version, bool) \
+            or (isinstance(version, float) and version != 1.0) \
             or (isinstance(version, int) and version != 1):
         return None, "version is not 1"
     # Legacy shape = any field needed normalizing (commit from
@@ -218,6 +263,8 @@ def normalize_stamp(stamp):
         if not isinstance(commit, str) or not _SHA_RE.match(commit):
             return None, "commit is not a valid SHA"
         version = 1
+    if version == 1.0 and not isinstance(version, bool):
+        version = 1
     if type(version) is not int or version != 1:
         return None, "version is not 1"
     source = stamp.get("source")
@@ -234,12 +281,7 @@ def normalize_stamp(stamp):
     deployed_at = stamp.get("deployedAt")
     if not isinstance(deployed_at, str) or not deployed_at.strip():
         return None, "deployedAt is missing"
-    try:
-        parsed_at = datetime.fromisoformat(
-            deployed_at.replace("Z", "+00:00"))
-        if parsed_at.tzinfo is None and not legacy:
-            raise ValueError("no timezone")
-    except ValueError:
+    if not _is_iso8601_stamp_time(deployed_at, legacy):
         return None, ("deploy stamp deployedAt is not "
                       "timezone-bearing ISO8601")
     repo_dir = stamp.get("repoDir")
@@ -351,21 +393,37 @@ def _hash_drift(repo, repo_rel, deployed_bytes):
         hashlib.sha256(deployed_bytes).digest()
 
 
-def _plain_dir(path):
-    try:
-        return stat.S_ISDIR(os.lstat(path).st_mode)
-    except OSError:
-        return False
+def _open_pinned_dir(path):
+    """Dir fd for path with the final component O_NOFOLLOW
+    (parent chain is the operator/system declaration, as with
+    _open_dir_fd's base). Raises OSError/ValueError."""
+    path = Path(path)
+    if path.name in ("", ".", ".."):
+        raise ValueError("unsafe directory path")
+    return _open_dir_fd(path.parent, path.name)
 
 
-def _bounded_text(path, max_bytes=4096):
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+def _dir_file_text(dir_fd, name, max_bytes=4096):
+    """Text of name inside a pinned dir fd: O_NOFOLLOW +
+    O_NONBLOCK final component (a FIFO HEAD/commondir/gitdir
+    must refuse, never block the inventory on open)."""
+    fd = os.open(name, os.O_RDONLY
+                 | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_NONBLOCK", 0),
+                 dir_fd=dir_fd)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise ValueError("not a regular file")
-        return _read_open_fd_bounded(fd, max_bytes).decode("utf8")
+        data, _st = _read_open_fd_bounded(fd, max_bytes)
     finally:
         os.close(fd)
+    return data.decode("utf8")
+
+
+def _dir_entry_is_dir(dir_fd, name):
+    try:
+        return stat.S_ISDIR(os.stat(
+            name, dir_fd=dir_fd, follow_symlinks=False).st_mode)
+    except OSError:
+        return False
 
 
 def _git_dir_ok(repo):
@@ -375,18 +433,21 @@ def _git_dir_ok(repo):
     the clone) with sane HEAD, commondir holding objects/ +
     refs/, and a backlink pointing at this .git when present.
     Inventory only — misjudging here reports a to-do, it never
-    gates execution."""
-    git_path = Path(repo) / ".git"
-    try:
-        lst = os.lstat(git_path)
-    except OSError:
+    gates execution. Reads are pinned: .git via the repo dir
+    fd, gitdir files via the target dir fd (final component
+    O_NOFOLLOW + O_NONBLOCK), so a FIFO or a swapped symlink
+    cannot hang or redirect the inventory."""
+    git_lst = _rel_lstat(repo, ".git")
+    if git_lst is None:
         return False
-    if stat.S_ISDIR(lst.st_mode):
+    if stat.S_ISDIR(git_lst.st_mode):
         return True
-    if not stat.S_ISREG(lst.st_mode) or lst.st_size > 4096:
+    if not stat.S_ISREG(git_lst.st_mode) or git_lst.st_size > 4096:
         return False
+    target_fd = common_fd = None
     try:
-        lines = _bounded_text(git_path).strip().splitlines()
+        data, _st = _read_rel_bounded(repo, ".git", 4096)
+        lines = data.decode("utf8").strip().splitlines()
         if len(lines) != 1 or not lines[0].startswith("gitdir:"):
             return False
         target_text = lines[0][len("gitdir:"):].strip()
@@ -396,34 +457,48 @@ def _git_dir_ok(repo):
         target = Path(target_text)
         if not target.is_absolute():
             target = Path(os.path.normpath(Path(repo) / target))
-        if not _plain_dir(target):
-            return False
-        head = _bounded_text(target / "HEAD").strip()
+        target_fd = _open_pinned_dir(target)
+        head = _dir_file_text(target_fd, "HEAD").strip()
         if not (re.fullmatch(r"ref: refs/[^\s]+", head)
                 or re.fullmatch(r"[0-9a-fA-F]{7,64}", head)):
             return False
         common = target
-        if os.path.lexists(target / "commondir"):
-            rel = _bounded_text(target / "commondir").strip()
+        try:
+            os.stat("commondir", dir_fd=target_fd,
+                    follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            rel = _dir_file_text(target_fd, "commondir").strip()
             if not rel or any(ord(c) < 32 or ord(c) == 127
                               for c in rel):
                 return False
             common = Path(rel)
             if not common.is_absolute():
                 common = Path(os.path.normpath(target / common))
-        if not (_plain_dir(common)
-                and _plain_dir(common / "objects")
-                and _plain_dir(common / "refs")):
+        common_fd = target_fd if common == target else \
+            _open_pinned_dir(common)
+        if not (_dir_entry_is_dir(common_fd, "objects")
+                and _dir_entry_is_dir(common_fd, "refs")):
             return False
-        if os.path.lexists(target / "gitdir"):
-            back = _bounded_text(target / "gitdir").strip()
+        try:
+            os.stat("gitdir", dir_fd=target_fd,
+                    follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            back = _dir_file_text(target_fd, "gitdir").strip()
             if not back or os.path.realpath(back) != \
-                    os.path.realpath(git_path):
+                    os.path.realpath(Path(repo) / ".git"):
                 return False
     except (OSError, ValueError, UnicodeDecodeError):
         return False
+    finally:
+        if common_fd is not None and common_fd != target_fd:
+            os.close(common_fd)
+        if target_fd is not None:
+            os.close(target_fd)
     return True
-
 
 def inventory(home, repo):
     done, todo = [], []
@@ -432,6 +507,8 @@ def inventory(home, repo):
     # Every home/repo read below is a pinned rel read (dir-fd
     # walk + O_NOFOLLOW): no is_symlink/is_file/static check
     # followed by a path-based read a parent swap could redirect.
+    # The one outside-repo read (a worktree gitdir target) is
+    # likewise pinned by its dir fd in _git_dir_ok.
     _mem_lst = _rel_lstat(home, "MEMORY.md")
     check("MEMORY.md 路由索引存在",
           _mem_lst is not None

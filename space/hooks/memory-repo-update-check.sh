@@ -65,7 +65,9 @@ except subprocess.TimeoutExpired:
 # Fail-closed vs seal-only degradation — the distinction is
 # whether an anchor was DECLARED/PROVEN and then found broken,
 # versus no anchor ever having been declared:
-#   * A stamp that exists but is corrupt/unreadable REFUSES
+#   * A stamp that exists but is corrupt/unreadable — including
+#     valid JSON carrying no valid commit ({} and friends; a
+#     legacy commitSha / SHA-in-version still counts) — REFUSES
 #     execution (exit 126): destroying
 #     local state must not switch content verification off.
 #     (Self-heal already blocks content overwrite the same way;
@@ -77,8 +79,12 @@ except subprocess.TimeoutExpired:
 #     missing (no git) REFUSES execution: the declared source
 #     is inconsistent with the deployment it claims to anchor.
 #     A clone-source stamp (source/mode says clone) whose
-#     commit is absent from the default clone refuses the same
-#     way — the stamp claims that clone as its source.
+#     commit is absent from the default clone — or whose
+#     default clone / its .git is gone entirely — refuses the
+#     same way: the stamp claims that clone as its source,
+#     and deleting it must not degrade to seal-only. (An
+#     archive stamp without repoDir claims no local source;
+#     its absent source stays seal-only below.)
 #   * Seal-only degradation (regular/no-symlink/no-hardlink/
 #     444/size, no content comparison) applies ONLY where no
 #     anchor was ever declared or the declared source is
@@ -88,9 +94,12 @@ except subprocess.TimeoutExpired:
 #     source directory is simply not recorded/kept), an
 #     archive stamp beside an UNDECLARED default clone/copy
 #     that lacks the stamp commit (stale neighbour, not the
-#     declared source — comparing would only misreject), or
-#     no git binary to read a git anchor with. Degraded is
-#     reported as downgraded, never as verified.
+#     declared source — comparing would only misreject).
+#     Separately, with no git binary a git anchor cannot be
+#     read at all, so even a declared git anchor degrades to
+#     seal-only then (a declared no-git canonical is still
+#     compared). Degraded is reported as downgraded, never
+#     as verified.
 # An archive extract whose SHA suffix matches the stamp is
 # stamp-anchored, so its canonical file is compared; a
 # declared no-git source is canonical-compared whatever its
@@ -194,7 +203,7 @@ try:
     # Deploy stamp: absent is pre-stamp; present but failing
     # acceptance/parsing is corrupt (degrades the anchor, see
     # header) — never silently treated as a trusted source.
-    stamp, stamp_corrupt = None, False
+    stamp, stamp_corrupt, stamp_present = None, False, False
     stamp_env = os.environ.get("MEMORY_SCHEME_VERSION_FILE")
     stamp_path = expand(stamp_env) if usable(stamp_env) else \
         os.path.join(home,
@@ -242,7 +251,7 @@ try:
             parsed = json.loads(raw.decode("utf8"))
             if not isinstance(parsed, dict):
                 raise ValueError("stamp not a JSON object")
-            stamp = parsed
+            stamp, stamp_present = parsed, True
         except (OSError, ValueError):
             stamp, stamp_corrupt = None, True
     def stamp_commit():
@@ -463,10 +472,17 @@ try:
         fail("deploy stamp present but corrupt/unreadable; "
              "refusing seal-only execution (rewrite a valid "
              "stamp or remove it, then retry)")
-    # A stamp carrying no valid commit anchors like a
-    # pre-stamp deployment (HEAD / declared canonical still
-    # enforced below); it never widens seal-only beyond the
-    # no-stamp case, so it is not refused outright.
+    if stamp_present and not sc:
+        # Present but no valid commit ({} / commit garbage /
+        # commitSha garbage): corrupt, exactly like unparseable
+        # JSON. Treating it as pre-stamp let replacing the stamp
+        # with {} switch content verification off in the
+        # no-.git archive case. Legacy commitSha / SHA-in-
+        # version stamps carry a valid sc and never reach here;
+        # a genuinely absent stamp stays pre-stamp.
+        fail("deploy stamp present but corrupt/unreadable "
+             "(no valid commit); refusing seal-only execution "
+             "(rewrite a valid stamp or remove it, then retry)")
     if os.path.lexists(os.path.join(repo, ".git")):
         if not git_dir_ok():
             fail("repo .git is not a valid git directory or "
@@ -534,6 +550,10 @@ try:
                 fail("declared repo canonical missing: "
                      f"{os.path.join(repo, repo_rel)}; "
                      "refusing seal-only execution")
+        elif sc and stamp_source == "clone":
+            fail(f"clone-source deploy stamp {sc[:12]} but no "
+                 f".git at {repo}; claimed clone anchor gone, "
+                 "refusing seal-only execution")
         elif sc:
             pass  # archive stamp, source undeclared/absent:
             # legitimate no-clone deployment, seal only.

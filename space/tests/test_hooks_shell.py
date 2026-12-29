@@ -653,13 +653,20 @@ class PendingPushChangeTest(HookShellTest):
         # literal home/~root/... path, so content heal landing
         # proves literal resolution; an expanduser regression
         # (/root/...) finds no source and leaves "drift".
-        literal = self.home / "~root/workspace/custom-repo"
+        literal = (self.home
+                   / "~root/workspace/muse-layered-memory-aaaaaaaaaaaa")
         (literal / "space/hooks").mkdir(parents=True)
         (literal / "space/hooks/memory-snapshot-daily.sh") \
             .write_text("literal\n")
+        (literal / "space/tools").mkdir(parents=True)
+        (literal / "space/tools/collect_memory_snapshot.py") \
+            .write_text(COLLECTOR)
         (tools / "scheme-version.json").write_text(json.dumps({
-            "version": 1, "source": "archive",
-            "repoDir": "~root/workspace/custom-repo"}))
+            "version": 1, "commit": "a" * 40,
+            "deployedAt": "2026-12-28T00:00:00Z",
+            "source": "archive",
+            "repoDir":
+                "~root/workspace/muse-layered-memory-aaaaaaaaaaaa"}))
         deployed.chmod(0o644); deployed.write_text("drift\n")
         # Self-heal backup names are second-resolution: clear the
         # previous heal's backup so this heal (same second) does
@@ -814,7 +821,7 @@ class PendingPushChangeTest(HookShellTest):
         scripts = self.home / "hooks/scripts"; scripts.mkdir(parents=True)
         deployed = scripts / "memory-snapshot-daily.sh"
         env = {"MEMORY_REPO_DIR": str(repo)}
-        for corrupt in ("{broken json", "[1,2]", "x" * 70000):
+        for corrupt in ("{broken json", "[1,2]", "{}", "x" * 70000):
             stamp.write_text(corrupt)
             deployed.write_text("deployed\n"); deployed.chmod(0o660)
             self.run_hook("memory-pending-push-watch", **env)
@@ -885,6 +892,8 @@ class PendingPushChangeTest(HookShellTest):
         # failure). An explicit env
         # MEMORY_REPO_DIR outside home stays usable (operator's
         # choice, containment applies to the stamp only).
+        if not shutil.which("git"):
+            self.skipTest("git unavailable")
         root = Path(self.tmp.name)
         outside = root / "outside-repo"
         (outside / "space/hooks").mkdir(parents=True)
@@ -893,8 +902,33 @@ class PendingPushChangeTest(HookShellTest):
         (outside / "space/tools").mkdir(parents=True)
         (outside / "space/tools/collect_memory_snapshot.py") \
             .write_text(COLLECTOR)
-        self._selfheal_repo({
-            "space/hooks/memory-snapshot-daily.sh": "default\n"})
+        default_repo = self._selfheal_repo({
+            "space/hooks/memory-snapshot-daily.sh": "default\n",
+            "space/tools/collect_memory_snapshot.py": COLLECTOR})
+        # Valid stamps only (a no-commit stamp is corrupt and
+        # blocks content heal): anchor each phase to that
+        # repo's HEAD commit.
+        def git_commit(repo):
+            env = {k: v for k, v in os.environ.items()
+                   if not k.startswith("GIT_")}
+            env.update({"GIT_CONFIG_GLOBAL": os.devnull,
+                        "GIT_CONFIG_SYSTEM": os.devnull,
+                        "HOME": str(self.home)})
+            for args in (["init", "-q"], ["add", "-A"],
+                         ["-c", "user.email=t@e.com",
+                          "-c", "user.name=t",
+                          "commit", "-q", "-m", "x"]):
+                proc = subprocess.run(
+                    ["git", "-C", str(repo), *args],
+                    capture_output=True, text=True, env=env,
+                    timeout=30)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+            proc = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"],
+                capture_output=True, text=True, env=env, timeout=30)
+            return proc.stdout.strip()
+        default_sha = git_commit(default_repo)
+        outside_sha = git_commit(outside)
         tools = self.home / "workspace/memory-tools"
         stamp = tools / "scheme-version.json"
         scripts = self.home / "hooks/scripts"; scripts.mkdir(parents=True)
@@ -909,8 +943,9 @@ class PendingPushChangeTest(HookShellTest):
         ]
         for repo_dir in escapes:
             stamp.write_text(json.dumps(
-                {"version": 1, "source": "archive",
-                 "repoDir": repo_dir}))
+                {"version": 1, "commit": default_sha,
+                 "deployedAt": "2026-12-26T00:00:00+08:00",
+                 "source": "archive", "repoDir": repo_dir}))
             deployed.write_text("drift\n"); deployed.chmod(0o644)
             for bak in (tools / "backups").glob("self-heal-*.bak"):
                 bak.unlink()
@@ -924,7 +959,13 @@ class PendingPushChangeTest(HookShellTest):
                     for e in payload["warnings"]),
                 (repo_dir, payload))
         # Env explicit outside-home repo wins over the escaping
-        # stamp and heals from there.
+        # stamp and heals from there (stamp re-anchored to the
+        # outside repo's HEAD for this phase).
+        stamp.write_text(json.dumps(
+            {"version": 1, "commit": outside_sha,
+             "deployedAt": "2026-12-26T00:00:00+08:00",
+             "source": "archive",
+             "repoDir": str(outside)}))
         deployed.write_text("drift\n"); deployed.chmod(0o644)
         for bak in (tools / "backups").glob("self-heal-*.bak"):
             bak.unlink()
@@ -943,8 +984,9 @@ class PendingPushChangeTest(HookShellTest):
             "space/hooks/memory-snapshot-daily.sh": "default\n"})
         tools = self.home / "workspace/memory-tools"
         (tools / "scheme-version.json").write_text(json.dumps(
-            {"version": 1, "source": "archive",
-             "repoDir": "/etc/evil-repo"}))
+            {"version": 1, "commit": "b" * 40,
+             "deployedAt": "2026-12-26T00:00:00+08:00",
+             "source": "archive", "repoDir": "/etc/evil-repo"}))
         scripts = self.home / "hooks/scripts"; scripts.mkdir(parents=True)
         deployed = scripts / "memory-snapshot-daily.sh"
         deployed.write_text("default\n"); deployed.chmod(0o444)
@@ -1606,6 +1648,88 @@ class VerifierAnchorTest(AuditHookTest):
             self.run_audit()
             self.assertEqual(len(self.events("wake")), 1, content)
 
+    def test_clone_source_stamp_clone_gone_refuses(self):
+        # Clone-source stamp, default clone/.git deleted whole:
+        # broken claimed anchor -> refuse, never seal-only.
+        # Archive stamp in the same spot stays seal-only.
+        self.write_audit("print('OK')\n")
+        self.stamp("b" * 40, source="clone")
+        self.run_audit()
+        self.assertEqual(len(self.events("wake")), 1)
+        self.stamp("b" * 40, source="archive")
+        self.run_audit()
+        self.assertEqual(self.events("wake"), [])
+        # Legacy maintainer mode claims clone the same way.
+        (self.tools / "scheme-version.json").write_text(json.dumps(
+            {"version": "b" * 40, "mode": "maintainer",
+             "deployedAt": "2026-12-26T00:00:00"}))
+        self.run_audit()
+        self.assertEqual(len(self.events("wake")), 1)
+
+    def test_stamp_without_valid_commit_is_corrupt(self):
+        # Valid JSON but no valid commit ({} / garbage commit):
+        # corrupt stamp -> refuse, even in the no-.git archive
+        # case where it used to degrade to seal-only.
+        marker = self.home / "audit-ran"
+        self.write_audit(
+            f"open({str(marker)!r}, 'w').write('ran')\n"
+            "print('OK')\n")
+        for content in ("{}",
+                        json.dumps({"version": 1,
+                                    "commit": "garbage",
+                                    "source": "archive",
+                                    "deployedAt":
+                                        "2026-12-26T00:00:00Z"}),
+                        json.dumps({"commitSha": "nope"})):
+            (self.tools / "scheme-version.json").write_text(content)
+            self.run_audit()
+            self.assertFalse(marker.exists(), content)
+            self.assertEqual(len(self.events("wake")), 1, content)
+        # Legacy commitSha stamp still anchors (seal-only here:
+        # archive claim, no clone) and the tool runs.
+        (self.tools / "scheme-version.json").write_text(json.dumps(
+            {"commitSha": "b" * 40, "mode": "normal",
+             "deployedAt": "2026-12-26T00:00:00"}))
+        self.run_audit()
+        self.assertTrue(marker.exists())
+        self.assertEqual(self.events("wake"), [])
+
+    def test_structurally_invalid_gitdir_refuses(self):
+        # .git file -> dir that looks git-ish but is missing a
+        # structural piece, or whose backlink points elsewhere.
+        self.repo.mkdir(parents=True)
+        self.write_audit("print('OK')\n")
+        self.stamp("b" * 40, source="archive")
+        cases = [
+            # (head, objects, refs, backlink, commondir)
+            (None, True, True, None, None),
+            ("ref: refs/heads/main\n", False, True, None, None),
+            ("ref: refs/heads/main\n", True, False, None, None),
+            ("ref: refs/heads/main\n", True, True,
+             "/somewhere/else/.git\n", None),
+            ("ref: refs/heads/main\n", True, True, None,
+             "../missing-common\n"),
+        ]
+        for i, (head, objects, refs, backlink, commondir) \
+                in enumerate(cases):
+            target = self.home / f"workspace/fake{i}.git"
+            target.mkdir(parents=True)
+            if head is not None:
+                (target / "HEAD").write_text(head)
+            if objects:
+                (target / "objects").mkdir()
+            if refs:
+                (target / "refs").mkdir()
+            if backlink is not None:
+                (target / "gitdir").write_text(backlink)
+            if commondir is not None:
+                (target / "commondir").write_text(commondir)
+            (self.repo / ".git").write_text(f"gitdir: {target}\n")
+            self.run_audit()
+            self.assertEqual(len(self.events("wake")), 1,
+                             (head, objects, refs, backlink,
+                              commondir))
+
     def test_exec_main_module_pickle_typing(self):
         # In-process exec must install the tool as __main__:
         # import __main__, pickle of tool-defined classes and
@@ -1652,10 +1776,27 @@ class HookDefinitionHygieneTest(unittest.TestCase):
 
     def test_no_duplicate_function_definitions(self):
         import collections, re
+        # Every shell definition form, not just line-start
+        # `name() {`: indented, `function name`, spaced parens,
+        # brace on the next line — a duplicate hiding in any of
+        # these forms must still be caught.
+        pattern = re.compile(
+            r"^[ \t]*(?:function[ \t]+"
+            r"([A-Za-z_][A-Za-z0-9_]*)[ \t]*(?:\([ \t]*\))?"
+            r"|([A-Za-z_][A-Za-z0-9_]*)[ \t]*\([ \t]*\))"
+            r"[ \t]*\r?\n?[ \t]*\{", re.M)
+        samples = ("foo() {\n}\n"
+                   "  foo() {\n}\n"
+                   "function foo {\n}\n"
+                   "function foo() {\n}\n"
+                   "foo () {\n}\n"
+                   "foo()\n{\n}\n")
+        self.assertEqual(
+            [a or b for a, b in pattern.findall(samples)],
+            ["foo"] * 6)
         for hook in sorted(HOOKS.glob("*.sh")):
-            names = re.findall(r"^([A-Za-z_][A-Za-z0-9_]*)\(\) \{",
-                               hook.read_text(encoding="utf8"),
-                               re.M)
+            names = [a or b for a, b in pattern.findall(
+                hook.read_text(encoding="utf8"))]
             dupes = [n for n, c in
                      collections.Counter(names).items() if c > 1]
             self.assertEqual(dupes, [], hook.name)

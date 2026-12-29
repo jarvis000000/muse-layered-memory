@@ -1884,7 +1884,9 @@ export function normalizeSchemeStamp(
   const deployedAt =
     typeof stamp.deployedAt === "string" ? stamp.deployedAt : "";
   if (!deployedAt.trim()) return fail("版本戳缺 deployedAt。");
-  if (!isIso8601StampTime(deployedAt.trim(), legacy)) {
+  // No trim: surrounding whitespace is malformed on the script
+  // side too (strict shared grammar, see isIso8601StampTime).
+  if (!isIso8601StampTime(deployedAt, legacy)) {
     return fail(
       legacy
         ? "版本戳 deployedAt 不是 ISO8601。"
@@ -1900,7 +1902,8 @@ export function normalizeSchemeStamp(
   }
   const repoDir = typeof stamp.repoDir === "string" ? stamp.repoDir : "";
   if (
-    repoDir &&
+    stamp.repoDir !== undefined &&
+    stamp.repoDir !== null &&
     (repoDir.length > 500 ||
       !repoDir.trim() ||
       [...repoDir].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127))
@@ -1911,21 +1914,33 @@ export function normalizeSchemeStamp(
 }
 
 /**
- * datetime.fromisoformat parity for stamp times: ISO date,
- * optional time (T or space separator, optional seconds and
- * fraction), optional timezone (Z or ±HH:MM[:SS] / ±HHMM).
- * Component overflow (Feb 30, hour 99) is rejected, not rolled
- * over the way Date.parse rolls it. Naive values are accepted
- * only for legacy stamps.
+ * Strict stamp-time grammar, identical in check_update.py /
+ * bootstrap.py / memory_audit.py (_is_iso8601_stamp_time):
+ * extended ISO date, optional T/space time, optional timezone
+ * (Z or ±HH / ±HHMM / ±HH:MM[:SS]) whose total magnitude is
+ * < 24h. Surrounding whitespace, basic format (20260101),
+ * week dates and arbitrary separators — accepted by Python's
+ * datetime.fromisoformat — are rejected on both sides, so the
+ * About page and the update check cannot disagree. Component
+ * overflow (Feb 30, hour 99) is rejected, not rolled over the
+ * way Date.parse rolls it. Naive values only for legacy.
  */
 function isIso8601StampTime(value: string, allowNaive: boolean): boolean {
   const m =
-    /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?\s*(Z|[+-]\d{2}(?::?\d{2}(?::\d{2})?)?)?)?$/.exec(
+    /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?[ \t]*(Z|[+-]\d{2}(?::\d{2}(?::\d{2})?|\d{2})?)?)?$/.exec(
       value,
     );
   if (!m) return false;
   const [, y, mo, d, h = "0", mi = "0", s = "0", tz] = m;
   if (!tz && !allowNaive) return false;
+  if (tz && tz !== "Z") {
+    const digits = tz.slice(1).replace(/:/g, "").padEnd(6, "0");
+    const offset =
+      Number(digits.slice(0, 2)) * 3600 +
+      Number(digits.slice(2, 4)) * 60 +
+      Number(digits.slice(4, 6));
+    if (offset >= 24 * 3600) return false;
+  }
   const utc = Date.UTC(+y!, +mo! - 1, +d!, +h, +mi, +s);
   const dt = new Date(utc);
   return (

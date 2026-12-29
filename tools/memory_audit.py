@@ -129,6 +129,43 @@ TS_SPACE_TOOLS = ("collect_memory_snapshot", "backup_retention",
                   "apply_write_queue")
 
 
+_STAMP_TIME_RE = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})"
+    r"(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?"
+    r"[ \t]*(Z|[+-]\d{2}(?::\d{2}(?::\d{2})?|\d{2})?)?)?$")
+
+
+def _is_iso8601_stamp_time(value, allow_naive):
+    """Strict stamp-time grammar, identical in check_update.py,
+    bootstrap.py, memory_audit.py and serverLogic.ts
+    isIso8601StampTime: extended ISO date, optional T/space
+    time, optional Z / ±HH / ±HHMM / ±HH:MM[:SS] offset whose
+    total magnitude is < 24h. Surrounding whitespace, basic
+    format (20260101), week dates and arbitrary separators —
+    all accepted by datetime.fromisoformat — are rejected, so
+    the About page and the update check cannot disagree on a
+    malformed stamp. Naive values only for legacy stamps."""
+    m = _STAMP_TIME_RE.match(value)
+    if not m:
+        return False
+    year, month, day, hour, minute, second, tz = m.groups()
+    if not tz and not allow_naive:
+        return False
+    try:
+        datetime(int(year), int(month), int(day),
+                 int(hour or 0), int(minute or 0),
+                 int(second or 0))
+    except ValueError:
+        return False
+    if tz and tz != "Z":
+        digits = tz[1:].replace(":", "")
+        digits = digits.ljust(6, "0")
+        offset = (int(digits[0:2]) * 3600
+                  + int(digits[2:4]) * 60 + int(digits[4:6]))
+        if offset >= 24 * 3600:
+            return False
+    return True
+
 def ts_space_pairs(home):
     """(deployed, repo) pairs for the actual space slug:
     $MEMORY_SPACE_SLUG > canonical memory-manager (present) >
@@ -1027,12 +1064,8 @@ def audit(home, repo_dir, now=None):
                 or not re.fullmatch(r"[0-9a-fA-F]{7,64}", commit):
             problems.append("commit is not a valid SHA")
         deployed_at = stamp.get("deployedAt")
-        try:
-            parsed_at = datetime.fromisoformat(
-                str(deployed_at).replace("Z", "+00:00"))
-            if parsed_at.tzinfo is None:
-                raise ValueError("no timezone")
-        except (ValueError, TypeError):
+        if not isinstance(deployed_at, str) \
+                or not _is_iso8601_stamp_time(deployed_at, False):
             problems.append("deployedAt is not timezone-bearing "
                             "ISO8601")
         source = stamp.get("source")

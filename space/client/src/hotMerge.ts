@@ -189,8 +189,21 @@ export function createHotMergeTracker(): HotMergeTracker {
       // path: this settle proves nothing about the current
       // version — success must not regress merged, failure
       // must not re-arm the backoff the seed just cleared.
+      // But a seed OLDER than the in-flight target (busy merging
+      // V3, cache seeded V2 over merged V1) does not supersede
+      // V3: comparable versions decide by order, and only an
+      // opaque pair falls back to the seeded-equality rule.
+      // Without this, settle(V3, ok) left merged at V2 and the
+      // next poll re-merged V3; settle(V3, fail) wrongly
+      // cleared the backoff V3's failure should arm.
+      const seededCmp =
+        seeded !== null && merged === seeded
+          ? compareSnapshotVersions(version, seeded)
+          : null;
       const superseded =
-        (seeded !== null && merged === seeded) ||
+        (seeded !== null &&
+          merged === seeded &&
+          (seededCmp === null || seededCmp <= 0)) ||
         (merged !== null &&
           merged !== version &&
           notNewer(version, merged));

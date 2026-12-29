@@ -377,6 +377,44 @@ def remote_main():
     return None, err
 
 
+_STAMP_TIME_RE = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})"
+    r"(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?"
+    r"[ \t]*(Z|[+-]\d{2}(?::\d{2}(?::\d{2})?|\d{2})?)?)?$")
+
+
+def _is_iso8601_stamp_time(value, allow_naive):
+    """Strict stamp-time grammar, identical in check_update.py,
+    bootstrap.py, memory_audit.py and serverLogic.ts
+    isIso8601StampTime: extended ISO date, optional T/space
+    time, optional Z / ±HH / ±HHMM / ±HH:MM[:SS] offset whose
+    total magnitude is < 24h. Surrounding whitespace, basic
+    format (20260101), week dates and arbitrary separators —
+    all accepted by datetime.fromisoformat — are rejected, so
+    the About page and the update check cannot disagree on a
+    malformed stamp. Naive values only for legacy stamps."""
+    m = _STAMP_TIME_RE.match(value)
+    if not m:
+        return False
+    year, month, day, hour, minute, second, tz = m.groups()
+    if not tz and not allow_naive:
+        return False
+    try:
+        datetime(int(year), int(month), int(day),
+                 int(hour or 0), int(minute or 0),
+                 int(second or 0))
+    except ValueError:
+        return False
+    if tz and tz != "Z":
+        digits = tz[1:].replace(":", "")
+        digits = digits.ljust(6, "0")
+        offset = (int(digits[0:2]) * 3600
+                  + int(digits[2:4]) * 60 + int(digits[4:6]))
+        if offset >= 24 * 3600:
+            return False
+    return True
+
+
 def normalize_stamp(stamp):
     """Canonical stamp {version:1, commit, deployedAt, source} from a
     parsed stamp dict, or (None, error). Legacy shapes are read
@@ -384,8 +422,9 @@ def normalize_stamp(stamp):
     canonical form — that rewrite is the migration):
       {"version": "<SHA>", "deployedAt": ..., "mode": "maintainer"}
       {"repo": ..., "version": ..., "commitSha": "<SHA>", ...}
-    Canonical version must be the int 1: bool True == 1 in Python,
-    so a plain != check would wave {"version": true} through."""
+    Canonical version must be the JSON number 1 (1.0 accepted:
+    JS cannot tell it from 1): bool True == 1 in Python, so a
+    plain != check would wave {"version": true} through."""
     if not isinstance(stamp, dict):
         return None, "deploy stamp is not a JSON object"
     version = stamp.get("version")
@@ -395,7 +434,12 @@ def normalize_stamp(stamp):
     # {"version": true, ...} are not legacy stamps. Legacy string
     # versions ("1" or the SHA itself) still normalize. Mirrors
     # tools/bootstrap.py normalize_stamp exactly.
-    if isinstance(version, bool) or isinstance(version, float) \
+    # JSON 1.0 parses to float here but to the number 1 in JS,
+    # so the About page cannot reject it; accept exactly 1.0
+    # (canonical writers emit int 1; audit still flags float
+    # as non-canonical). Bool/other numbers still rejected.
+    if isinstance(version, bool) \
+            or (isinstance(version, float) and version != 1.0) \
             or (isinstance(version, int) and version != 1):
         return None, "deploy stamp version is not 1"
     # Legacy shape = any field needed normalizing (commit from
@@ -419,6 +463,8 @@ def normalize_stamp(stamp):
         # be exactly int 1 (checked below when commit came from the
         # canonical field).
         version = 1
+    if version == 1.0 and not isinstance(version, bool):
+        version = 1
     if type(version) is not int or version != 1:
         return None, "deploy stamp version is not 1"
     source = stamp.get("source")
@@ -435,12 +481,7 @@ def normalize_stamp(stamp):
     deployed_at = stamp.get("deployedAt")
     if not isinstance(deployed_at, str) or not deployed_at.strip():
         return None, "deploy stamp deployedAt is missing"
-    try:
-        parsed_at = datetime.fromisoformat(
-            deployed_at.replace("Z", "+00:00"))
-        if parsed_at.tzinfo is None and not legacy:
-            raise ValueError("no timezone")
-    except ValueError:
+    if not _is_iso8601_stamp_time(deployed_at, legacy):
         return None, ("deploy stamp deployedAt is not "
                       "timezone-bearing ISO8601")
     repo_dir = stamp.get("repoDir")
