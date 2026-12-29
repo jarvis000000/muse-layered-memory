@@ -50,6 +50,183 @@ except subprocess.TimeoutExpired:
 ' "$secs" "$@"
 }
 
+# Deployed-script execution gate: a hook must never execute a
+# deployed Python script that is a symlink (or under a symlinked
+# parent), hardlinked, not chmod 444, empty/oversize, or — when a
+# repo canonical is declared/present — hash-different from that
+# canonical. Repo resolution mirrors self-heal/audit:
+# $MEMORY_REPO_DIR (operator-declared: canonical must exist and
+# match) > deploy-stamp repoDir contained under home (declared:
+# canonical must exist and match; an escaping repoDir is
+# untrusted and fails) > default clone (canonical compared when
+# present; absent is the ordinary no-clone deployment, where the
+# 444/regular/no-symlink seal is the gate). Execution is through
+# the verified fd (/dev/fd/N, python -I) so the bytes hashed are
+# the bytes run — no verify-then-swap window.
+DEPLOYED_SCRIPT_VERIFIER="$(cat <<'VERIFYPY'
+import hashlib, json, os, stat, sys
+mode, path, repo_rel = sys.argv[1], sys.argv[2], sys.argv[3]
+rest = sys.argv[4:]
+home = os.path.expanduser("~")
+def fail(reason):
+    print(f"deployed script unverified: {path}: {reason}",
+          file=sys.stderr)
+    sys.exit(126)
+# Parent containment: no symlinked component between home and
+# the script (lexical path under home only; an operator path
+# outside home still gets the final-component checks below).
+home_abs = os.path.abspath(home)
+path_abs = os.path.abspath(path)
+if path_abs == home_abs or path_abs.startswith(home_abs + os.sep):
+    cur = home_abs
+    for part in os.path.relpath(path_abs, home_abs).split(os.sep)[:-1]:
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            fail(f"parent directory is a symlink: {cur}")
+try:
+    fd = os.open(path, os.O_RDONLY
+                 | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_NONBLOCK", 0))
+except OSError as e:
+    fail(f"cannot open ({e})")
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        fail("not a regular file (symlink/FIFO/dir/device)")
+    if st.st_nlink > 1:
+        fail("hardlinked (other name unknowable)")
+    if (st.st_mode & 0o777) != 0o444:
+        fail(f"mode {st.st_mode & 0o777:03o} != 444")
+    if st.st_size <= 0 or st.st_size > 8 * 1024 * 1024:
+        fail(f"size {st.st_size} out of bounds")
+    digest = hashlib.sha256()
+    total = 0
+    while total <= 8 * 1024 * 1024:
+        chunk = os.read(fd, 262144)
+        if not chunk:
+            break
+        digest.update(chunk)
+        total += len(chunk)
+    if total != st.st_size:
+        fail("size changed while hashing")
+    deployed_hash = digest.hexdigest()
+    def expand(value):
+        if value == "~":
+            return home
+        if value.startswith("~/"):
+            return os.path.join(home, value[2:])
+        return value if os.path.isabs(value) \
+            else os.path.join(home, value)
+    def usable(value):
+        return isinstance(value, str) and bool(value.strip()) \
+            and len(value) <= 500 \
+            and not any(ord(c) < 32 or ord(c) == 127
+                        for c in value)
+    repo, declared = None, False
+    env_repo = os.environ.get("MEMORY_REPO_DIR")
+    if usable(env_repo):
+        repo, declared = expand(env_repo), True
+    else:
+        stamp_path = os.path.join(
+            home, "workspace/memory-tools/scheme-version.json")
+        stamp = None
+        try:
+            sfd = os.open(stamp_path, os.O_RDONLY
+                          | getattr(os, "O_NOFOLLOW", 0)
+                          | getattr(os, "O_NONBLOCK", 0))
+            try:
+                sst = os.fstat(sfd)
+                if stat.S_ISREG(sst.st_mode) \
+                        and sst.st_nlink == 1 \
+                        and sst.st_size <= 64 * 1024:
+                    raw = b""
+                    while len(raw) <= 64 * 1024:
+                        chunk = os.read(sfd, 65536)
+                        if not chunk:
+                            break
+                        raw += chunk
+                    parsed = json.loads(raw.decode("utf8"))
+                    if isinstance(parsed, dict):
+                        stamp = parsed
+            finally:
+                os.close(sfd)
+        except (OSError, ValueError):
+            stamp = None
+        stamp_repo = stamp.get("repoDir") if stamp else None
+        if usable(stamp_repo):
+            candidate = expand(stamp_repo)
+            home_real = os.path.realpath(home)
+            cand_real = os.path.realpath(candidate)
+            if cand_real == home_real or cand_real.startswith(
+                    home_real + os.sep):
+                repo, declared = candidate, True
+            else:
+                fail("stamp repoDir escapes home; hash source "
+                     "untrusted")
+        else:
+            repo = os.path.join(
+                home, "workspace/muse-layered-memory")
+    canonical = os.path.join(repo, repo_rel)
+    if os.path.lexists(canonical):
+        try:
+            cfd = os.open(canonical, os.O_RDONLY
+                          | getattr(os, "O_NOFOLLOW", 0)
+                          | getattr(os, "O_NONBLOCK", 0))
+        except OSError as e:
+            fail(f"repo canonical unreadable ({e})")
+        try:
+            cst = os.fstat(cfd)
+            repo_real = os.path.realpath(repo)
+            canon_real = os.path.realpath(canonical)
+            if not stat.S_ISREG(cst.st_mode) \
+                    or cst.st_size > 8 * 1024 * 1024 \
+                    or not (canon_real == repo_real
+                            or canon_real.startswith(
+                                repo_real + os.sep)):
+                fail("repo canonical not a contained regular file")
+            cdigest = hashlib.sha256()
+            ctotal = 0
+            while ctotal <= 8 * 1024 * 1024:
+                chunk = os.read(cfd, 262144)
+                if not chunk:
+                    break
+                cdigest.update(chunk)
+                ctotal += len(chunk)
+            if ctotal != cst.st_size \
+                    or cdigest.hexdigest() != deployed_hash:
+                fail("hash differs from repo canonical "
+                     f"{repo_rel} (drifted deployment; sync "
+                     "repo->deployed and chmod 444)")
+        finally:
+            os.close(cfd)
+    elif declared:
+        fail(f"declared repo canonical missing: {canonical}")
+    if mode == "--verify":
+        sys.exit(0)
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.set_inheritable(fd, True)
+    os.execv(sys.executable,
+             [sys.executable, "-I", f"/dev/fd/{fd}", *rest])
+except SystemExit:
+    raise
+except OSError as e:
+    fail(str(e))
+VERIFYPY
+)"
+# verify_deployed_script <path> <repo-rel>: 0 = verified;
+# nonzero + reason on stderr = do not execute.
+verify_deployed_script() {
+  python3 -c "$DEPLOYED_SCRIPT_VERIFIER" --verify "$1" "$2"
+}
+# run_verified_script <secs> <path> <repo-rel> [args...]:
+# verify + execute the verified bytes under the time limiter.
+run_verified_script() {
+  local secs="$1" script_path="$2" repo_rel="$3"
+  shift 3
+  run_limited "$secs" python3 -c "$DEPLOYED_SCRIPT_VERIFIER" \
+    --exec "$script_path" "$repo_rel" "$@"
+}
+
 # Daily check whether the muse-layered-memory scheme has a new
 # version (tools/check_update.py, deployed to
 # ~/workspace/memory-tools/). Simplified model: only "local differs
@@ -145,9 +322,22 @@ if [ "$LAST_DATE" = "$TODAY" ] && [ "$DRY" != "1" ]; then
 fi
 
 CHECK="$HOME/workspace/memory-tools/check_update.py"
-if [ ! -f "$CHECK" ]; then
-  PAYLOAD="$(jq -cn --arg date "$TODAY" \
-    '{date:$date,error:"check_update.py missing",mode:"unknown",status:"inconclusive",clone_exists:false,needs_clone:false,needs_deploy_stamp:false,inconclusive:true}')"
+# Never execute an unverified deployed check_update.py (symlink /
+# mode != 444 / hash drift): treat it like a missing script —
+# wake once ever until a verified deployment reappears.
+CHECK_UNVERIFIED=""
+if [ -e "$CHECK" ] || [ -L "$CHECK" ]; then
+  if CHECK_UNVERIFIED="$(verify_deployed_script "$CHECK" tools/check_update.py 2>&1 >/dev/null)"; then
+    CHECK_UNVERIFIED=""
+  elif [ -z "$CHECK_UNVERIFIED" ]; then
+    CHECK_UNVERIFIED="deployed script unverified: $CHECK"
+  fi
+fi
+if [ ! -f "$CHECK" ] || [ -n "$CHECK_UNVERIFIED" ]; then
+  CHECK_ERROR="check_update.py missing"
+  [ -n "$CHECK_UNVERIFIED" ] && CHECK_ERROR="check_update.py unverified (not executed): $(printf '%s' "$CHECK_UNVERIFIED" | tail -n 1 | head -c 300)"
+  PAYLOAD="$(jq -cn --arg date "$TODAY" --arg error "$CHECK_ERROR" \
+    '{date:$date,error:$error,mode:"unknown",status:"inconclusive",clone_exists:false,needs_clone:false,needs_deploy_stamp:false,inconclusive:true}')"
   log "daily repo update check" "$PAYLOAD"
   if [ "$MISSING_SCRIPT_NOTIFIED" = "1" ] && [ "$DRY" != "1" ]; then
     # Already reminded once; stay silent (but record today so the
@@ -163,7 +353,7 @@ if [ ! -f "$CHECK" ]; then
   exit 0
 fi
 
-OUT="$(run_limited 180 python3 "$CHECK" 2>/dev/null || echo '{}')"
+OUT="$(run_verified_script 180 "$CHECK" tools/check_update.py 2>/dev/null || echo '{}')"
 if ! printf '%s' "$OUT" | jq -e . >/dev/null 2>&1; then
   OUT='{}'
 fi

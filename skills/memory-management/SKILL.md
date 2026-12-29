@@ -177,6 +177,11 @@ following must be done and verified; report any missing piece as
 
 ### 1. Seven tools → `~/workspace/memory-tools/` (verify each runs)
 
+(`tools/bootstrap.py` is the eighth tool: read-only inventory run
+from the source tree, not deployed to memory-tools and not in the
+audit/bootstrap tool lists; a stray copy in memory-tools is an
+extra file — keep it repo-identical at chmod 444 or remove it.)
+
 - `tools/memory_audit.py` → `~/workspace/memory-tools/memory_audit.py`:
   index size / content leakage / broken references / unrouted topics /
   index-directory consistency, plus deployment health (five hook
@@ -287,7 +292,9 @@ recurring drift root cause. When the audit reports deployed-vs-repo
 drift, fix it repo→deployed only; never overwrite the repo with the
 deployed/snapshot version. Deployed hook/tool scripts are `chmod 444`
 read-only (hooks run via platform bash, tools via `python3 <path>` —
-no execute bit needed); sync order is chmod 644 → copy repo source →
+no execute bit needed — repo git modes are mixed 755/644 and are
+not a deployment criterion; judge by content hash + mode 444);
+sync order is chmod 644 → copy repo source →
 chmod 444, audit/bootstrap verify mode 444, and a 444/permission error
 on a script is never worked around by chmodding it writable. Shell
 writes to deployed scripts (chmod/cp/mv/rm/redirect) are equally
@@ -308,10 +315,17 @@ open and on sync, not only at flush.
 
 ### 3. Guard files and standing rules
 
-- `~/workspace/side-chat-memory-guard/README.md` and
+- `~/workspace/side-chat-memory-guard/README.md` created/refreshed
+  wholesale from guide §3.2 canonical text on every deploy/update
+  (stale wording — formal scan time, whitelist/authorized-hash/
+  baseline registration, evidence logs never scanned, scan_error
+  tolerance — must not survive an update), and
   `~/workspace/side-chat-memory-guard/authorized-hashes.txt` created
-  (guard explanation + authorized hashes; cleanup reports carry counts
-  and locations only, never cleaned content).
+  (state data: authorized hashes/baseline/whitelist are never
+  overwritten by the README refresh; cleanup reports carry counts
+  and locations only, never cleaned content). Topic files carrying
+  current guard wording are updated in the same change (historical
+  records verbatim, current wording as a dated entry).
 - `~/AGENTS.md` carries the layered-memory core rules (index-only
   `MEMORY.md`, layered loading/no duplicate indexing, topic-first
   writes, duplicate/conflict gate, evidence rule + evidence-log
@@ -325,8 +339,11 @@ open and on sync, not only at flush.
 - Space slug: canonical `memory-manager` for fresh installs; an
   existing deployment keeps its actual slug (e.g. `ji-yi-guan-li`)
   and is never renamed/recreated to match (guide §4.9). The skill's
-  `<your-space-slug>` placeholder is substituted with the actual
-  slug only after the space exists; Python/TS hard-coded paths are
+  slug placeholder (the angle-bracket token in the space entry
+  above — the skill's only literal placeholder occurrence, so a
+  wholesale substitution cannot corrupt this explanatory sentence)
+  is substituted with the actual slug only after the space exists;
+  Python/TS hard-coded paths are
   slug-adapted at deploy time, hook paths resolve via
   `$MEMORY_SPACE_SLUG`/detection. Fresh installs do not invent a slug.
 - Credential exclusion is the exact per-segment filename test
@@ -379,7 +396,12 @@ open and on sync, not only at flush.
   through the file-tool fallback and verify the real file changed,
   the backup exists, and the queue returned to zero.
 - About card versions match the local clone HEAD or the deploy-stamp
-  commit (no clone is the ordinary default); scheduled-task cards
+  commit (no clone is the ordinary default). Stamp commit / clone
+  HEAD / remote main are three different values: if all three differ,
+  reconcile by hand (guide §3.4) — the audit checks stamp shape only
+  and clone-mode `check_update.py` compares HEAD vs remote only, so
+  neither proves three-way agreement; never rewrite the stamp alone
+  to force agreement. Scheduled-task cards
   show all five hooks with real trigger records.
 - The owner personally clicks through the space (probes cannot
   substitute).

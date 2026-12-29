@@ -272,7 +272,8 @@ def _acquire_lock(lock_path, timeout=None, create=True):
         timeout = LOCK_TIMEOUT_SECONDS
     deadline = time.monotonic() + timeout
     while True:
-        flags = os.O_RDWR | (os.O_CREAT if create else 0)
+        flags = os.O_RDWR | (os.O_CREAT if create else 0) \
+            | getattr(os, "O_NONBLOCK", 0)
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
         try:
@@ -282,6 +283,11 @@ def _acquire_lock(lock_path, timeout=None, create=True):
         except OSError as e:
             raise ValueError(f"锁文件不合法或不可打开：{lock_path}（{e}）")
         try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode) or fst.st_nlink > 1:
+                os.close(fd)
+                raise ValueError(
+                    f"锁文件不合法（硬链接/非普通文件）：{lock_path}")
             while True:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -291,11 +297,6 @@ def _acquire_lock(lock_path, timeout=None, create=True):
                         os.close(fd)
                         return None
                     time.sleep(0.02)
-            fst = os.fstat(fd)
-            if not stat.S_ISREG(fst.st_mode) or fst.st_nlink > 1:
-                os.close(fd)
-                raise ValueError(
-                    f"锁文件不合法（硬链接/非普通文件）：{lock_path}")
             try:
                 path_ino = lock_path.lstat().st_ino
             except OSError:
@@ -452,39 +453,50 @@ def append_evidence(home, chat_id, request, evidence, now=None,
 
 
 def _scan_mem_names(mem_dir, want):
-    """Sorted names in mem_dir matching want(name), scanning at
-    most MAX_SCAN_ENTRIES entries through a pinned dir fd
-    (glob+sort would materialize a planted huge directory)."""
+    names, _truncated = _scan_mem_names_truncated(mem_dir, want)
+    return names
+
+
+def _scan_mem_names_truncated(mem_dir, want):
+    """(sorted names, scan_truncated): scanning at most
+    MAX_SCAN_ENTRIES entries through a pinned dir fd
+    (glob+sort would materialize a planted huge directory).
+    Truncation is REPORTED, never silent: a cleanup/list over a
+    truncated scan must not read as complete (files past the
+    scan cap were never examined)."""
     names = []
+    truncated = False
     try:
         dir_fd = os.open(mem_dir, os.O_RDONLY
                          | getattr(os, "O_DIRECTORY", 0)
                          | getattr(os, "O_NOFOLLOW", 0))
     except OSError:
-        return []
+        return [], False
     try:
         scanned = 0
         with os.scandir(dir_fd) as it:
             for entry in it:
                 scanned += 1
                 if scanned > MAX_SCAN_ENTRIES:
+                    truncated = True
                     break
                 if want(entry.name):
                     names.append(entry.name)
     except OSError:
-        return []
+        return [], truncated
     finally:
         os.close(dir_fd)
-    return sorted(names)
-
+    return sorted(names), truncated
 
 def list_evidence(home):
     home = require_home(home)
     mem_dir = _mem_dir(home)
     files = []
+    scan_truncated = False
     if mem_dir.is_dir():
-        for name in _scan_mem_names(
-                mem_dir, lambda n: evidence_prefix(n) is not None):
+        names, scan_truncated = _scan_mem_names_truncated(
+            mem_dir, lambda n: evidence_prefix(n) is not None)
+        for name in names:
             path = mem_dir / name
             prefix = evidence_prefix(name)
             try:
@@ -502,7 +514,7 @@ def list_evidence(home):
                     st.st_mtime, timezone.utc).isoformat()
                 .replace("+00:00", "Z"),
             })
-    return {"files": files}
+    return {"files": files, "scanTruncated": scan_truncated}
 
 
 def _normalize_keep(keep_chat_ids):
@@ -548,7 +560,8 @@ def cleanup_evidence(home, days=7, keep_chat_ids=None, dry_run=False,
         raise ValueError(
             f"--days 必须 ≥1（收到 {days!r}），拒绝执行 cleanup")
     if isinstance(max_deletions, bool) \
-            or not isinstance(max_deletions, int) or max_deletions < 1:
+            or not isinstance(max_deletions, int) \
+            or not 1 <= max_deletions <= 1000:
         raise ValueError(f"单次删除上限必须 ≥1（收到 {max_deletions!r}）")
     home = require_home(home)
     keep = _normalize_keep(keep_chat_ids)
@@ -571,9 +584,11 @@ def cleanup_evidence(home, days=7, keep_chat_ids=None, dry_run=False,
     candidates = []  # (mtime, name, path, inode) eligible
     grace_kept, collision_kept, collisions = [], [], []
     total = 0
+    scan_truncated = False
     if mem_dir.is_dir():
-        for name in _scan_mem_names(
-                mem_dir, lambda n: evidence_prefix(n) is not None):
+        names, scan_truncated = _scan_mem_names_truncated(
+            mem_dir, lambda n: evidence_prefix(n) is not None)
+        for name in names:
             path = mem_dir / name
             prefix = evidence_prefix(name)
             try:
@@ -718,10 +733,14 @@ def cleanup_evidence(home, days=7, keep_chat_ids=None, dry_run=False,
     # holds it (non-blocking flock probe). Fresh locks of live
     # evidence files stay.
     locks_deleted = []
+    locks_deferred = 0
     if mem_dir.is_dir():
         deleted_names = {Path(d).name for d in deleted}
-        for lock_name in _scan_mem_names(
-                mem_dir, lambda n: lock_prefix(n) is not None):
+        lock_names, lock_scan_truncated = \
+            _scan_mem_names_truncated(
+                mem_dir, lambda n: lock_prefix(n) is not None)
+        scan_truncated = scan_truncated or lock_scan_truncated
+        for lock_name in lock_names:
             lock = mem_dir / lock_name
             prefix = lock_prefix(lock_name)
             try:
@@ -736,6 +755,12 @@ def cleanup_evidence(home, days=7, keep_chat_ids=None, dry_run=False,
                 mem_dir / evidence_name).is_file()
             lock_old = _llst.st_mtime < cutoff
             if not (evidence_gone or lock_old):
+                continue
+            if len(locks_deleted) >= max_deletions:
+                # Lock deletions share the single-run cap: an
+                # unbounded stale-lock sweep is still a mass
+                # deletion in one run.
+                locks_deferred += 1
                 continue
             if dry_run:
                 locks_deleted.append(f"~/memory/{lock.name}")
@@ -758,20 +783,33 @@ def cleanup_evidence(home, days=7, keep_chat_ids=None, dry_run=False,
                 fcntl.flock(fd, fcntl.LOCK_UN)
                 os.close(fd)
             locks_deleted.append(f"~/memory/{lock.name}")
+    # Report lists are capped (counts stay exact): a poisoned
+    # directory must not turn the JSON receipt into megabytes.
+    report_cap = 100
+    deferred_names = [f"~/memory/{name}"
+                      for _, name, _, _ in deferred] \
+        + [f"~/memory/{name}" for name in lock_deferred]
     return {
-        "deleted": deleted,
+        "deleted": deleted[:report_cap],
+        "deletedCount": len(deleted),
         "kept": total - len(deleted),
         "days": days,
         "dryRun": bool(dry_run),
-        "remaining": len(deferred) + len(lock_deferred),
-        "deferred": [f"~/memory/{name}"
-                     for _, name, _, _ in deferred]
-        + [f"~/memory/{name}" for name in lock_deferred],
-        "graceKept": grace_kept,
-        "collisionKept": collision_kept,
-        "collisions": collisions,
+        "remaining": len(deferred) + len(lock_deferred)
+        + locks_deferred,
+        "deferred": deferred_names[:report_cap],
+        "deferredCount": len(deferred_names),
+        "graceKept": grace_kept[:report_cap],
+        "graceKeptCount": len(grace_kept),
+        "collisionKept": collision_kept[:report_cap],
+        "collisionKeptCount": len(collision_kept),
+        "collisions": collisions[:report_cap],
+        "collisionsCount": len(collisions),
         "maxDeletions": max_deletions,
-        "locksDeleted": locks_deleted,
+        "locksDeleted": locks_deleted[:report_cap],
+        "locksDeletedCount": len(locks_deleted),
+        "locksDeferred": locks_deferred,
+        "scanTruncated": scan_truncated,
     }
 
 

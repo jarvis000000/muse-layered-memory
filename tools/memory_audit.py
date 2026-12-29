@@ -191,6 +191,10 @@ HOOK_DEFINITION_KEYS = {
     "version", "id", "enabled", "script_path", "prompt",
     "poll_interval_secs", "script_timeout_secs", "delivery",
     "presentation_locale", "created_at_ms", "updated_at_ms",
+    # Fencing stamp written by apply_write_queue hook-toggle;
+    # without these the first UI toggle made every later audit
+    # warn "unknown keys" on a legitimate definition.
+    "settingId", "setAt",
 }
 SNAPSHOT_MAX_AGE_HOURS = 26
 # Directories holding full memory contents / guard state: owner-only
@@ -562,6 +566,355 @@ def _whitelist_problems(wl, now):
     return problems
 
 
+# --- inventory-scope semantic validation (collector parity) ---
+# Shape-only checking let a scope file the collector fails closed
+# over (fallback-invalid: only MEMORY.md collected) audit clean:
+# illegal added/removed entries, added/removed overlap, over-cap
+# lists, garbage entries metadata, secret entries. Mirror
+# collect_memory_snapshot.load_inventory_scope /
+# validate_scope_entries here so audit and collector agree on
+# whether the scope file is usable.
+_SCOPE_SECRET_RE = re.compile(
+    r"(\.env($|\.)|^\.envrc($|\.)|credentials?|secret|token|password"
+    r"|passwd|\.(pem|key|p12|pfx|keystore|jks)($|\.)"
+    r"|^id_(rsa|ed25519|ecdsa|dsa)($|[._-])|^\.netrc($|\.)"
+    r"|(^|[-_.])keys?($|[-_.]))", re.I)
+_SCOPE_SECRET_SEGMENTS = {".ssh", ".aws", ".gnupg", ".netrc"}
+_SCOPE_FORBIDDEN_DIRS = (
+    "hooks/scripts", "workspace/side-chat-memory-guard",
+    "workspace/memory-tools",
+    "workspace/ts-spaces/memory-manager/tools")
+_SCOPE_FILE_EXTS = {
+    ".txt", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".sh",
+    ".py", ".js", ".ts", ".tsx", ".html", ".css", ".bak", ".log",
+    ".env", ".pem", ".key"}
+_SCOPE_DEFAULT_COVERED_DIRS = (
+    "docs", "dreams", "memory/topics", "memory/people",
+    "memory/groups", "memory/materials")
+_SCOPE_STATIC_EXACT = {
+    "MEMORY.md", "IDENTITY.md", "USER.md", "SOUL.md", "AGENTS.md",
+    "HEARTBEAT.md", "TOOLS.md", "PROACTIVE_PREFERENCES.md",
+    "workspace/system/system_prompt.md",
+    "assets/onboarding_tour/memory_import.md",
+    "workspace/your_files/memory-system-reuse-guide.md",
+    ".hermes/memories/MEMORY.md", ".hermes/memories/USER.md",
+    ".hermes/SOUL.md", ".MEMORY.md.new"}
+_SCOPE_STATIC_RES = [re.compile(p) for p in (
+    r"^(docs|dreams)/([\w@.:-]+/)*[\w@.:-]+\.md$",
+    r"^memory/(topics|people|groups|materials)/[\w.-]+\.md$",
+    r"^memory/\d{4}-\d{2}-\d{2}\.md$",
+    r"^workspace/self_improvement/[\w@.:-]+/NOTES\.md$",
+    r"^workspace/custom-skills/[\w@.:-]+/SKILL\.md$",
+    r"^workspace/goals/[\w@.:-]+/GOAL\.md$",
+    r"^workspace/cron\.d/(minutely/(heartbeat|memory-pending-push-check)[\w@.:-]*|daily/memory-manager-[\w@.:-]*)\.md$",
+)]
+_SCOPE_DEFAULT_PATHS = frozenset(
+    list(_SCOPE_STATIC_EXACT) + [
+        "memory/topics/*.md", "memory/people/*.md",
+        "memory/groups/*.md", "memory/materials/*.md",
+        "memory/????-??-??.md", "memory/evidence-*.md",
+        "docs/**/*.md", "dreams/**/*.md",
+        "workspace/self_improvement/*/NOTES.md",
+        "workspace/custom-skills/*/SKILL.md",
+        "workspace/custom-skills/*/skill.yaml",
+        "workspace/goals/*/GOAL.md",
+        "config/skills.yaml", "config/home.yaml",
+        "config/workspace-state.json", "user/voice_lifecycle.json",
+        ".hermes/pending/memory/*.json",
+        "hooks/state/baseline-hashes.txt",
+        "hooks/state/candidates.json", "hooks/state/last-scan-date",
+        "workspace/memory-tools/pending-push.json",
+        "workspace/cron.d/minutely/heartbeat*.md",
+        "workspace/cron.d/minutely/memory-pending-push-check*.md",
+        "workspace/cron.d/daily/memory-manager-*.md",
+        "workspace/side-chat-memory-guard/README.md",
+        "workspace/side-chat-memory-guard/authorized-hashes.txt",
+        "workspace/ts-spaces/memory-manager/tools/collect_memory_snapshot.py",
+        "workspace/ts-spaces/memory-manager/tools/backup_retention.py",
+        "workspace/ts-spaces/memory-manager/tools/apply_write_queue.py",
+    ] + [f"hooks/definitions/{h}.json" for h in HOOK_IDS]
+    + [f"hooks/logs/{h}.jsonl" for h in HOOK_IDS]
+    + [f"hooks/scripts/{h}.sh" for h in HOOK_IDS]
+    + [f"workspace/memory-tools/{t}" for t in (
+        "memory_audit.py", "apply_write_queue.py",
+        "check_update.py", "collect_memory_snapshot.py",
+        "backup_retention.py", "find_duplicates.py",
+        "evidence_log.py")])
+_SCOPE_KEYS = {"version", "entries", "added", "removed",
+               "removedDefaults", "updatedAt", "setAt", "settingId"}
+
+
+def _scope_is_secret(rel):
+    return any(seg in _SCOPE_SECRET_SEGMENTS
+               or _SCOPE_SECRET_RE.search(seg)
+               for seg in rel.split("/"))
+
+
+def _scope_safe_rel(raw):
+    if not isinstance(raw, str) or not raw:
+        return None
+    if any(ord(c) < 32 or ord(c) == 127 for c in raw):
+        return None
+    rel = raw[2:] if raw.startswith("~/") else raw
+    if not rel or rel.startswith(("/", "~")) or "\\" in rel:
+        return None
+    if rel.endswith("/") or "//" in rel:
+        return None
+    if any(p in ("", ".", "..") for p in rel.split("/")):
+        return None
+    return rel
+
+
+def _scope_is_script(rel):
+    if rel.startswith("workspace/side-chat-memory-guard/"):
+        return True
+    if rel.startswith("hooks/scripts/") and rel.endswith(".sh"):
+        return True
+    return rel.endswith((".sh", ".py")) and (
+        rel.startswith("workspace/memory-tools/")
+        or "/tools/" in rel or rel.startswith("hooks/"))
+
+
+def _scope_glob_re(pattern):
+    out, i = [], 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out.append("(?:.*/)?"); i += 3
+        elif pattern.startswith("**", i):
+            out.append(".*"); i += 2
+        elif pattern[i] == "*":
+            out.append("[^/]*"); i += 1
+        elif pattern[i] == "?":
+            out.append("[^/]"); i += 1
+        else:
+            out.append(re.escape(pattern[i])); i += 1
+    return re.compile("^" + "".join(out) + "$")
+
+
+def _scope_matches(rel, entries):
+    for entry in entries:
+        if rel == entry:
+            return True
+        if "*" in entry or "?" in entry:
+            if _scope_glob_re(entry).match(rel):
+                return True
+            continue
+        if rel.startswith(entry + "/") \
+                and rel.lower().endswith(".md"):
+            return True
+    return False
+
+
+def _scope_entry_problem(raw, for_removed=False):
+    """None when a custom added/removed entry is legal (collector
+    validate_scope_entry), else a short reason."""
+    rel = _scope_safe_rel(raw)
+    if rel is None or len(rel) > 300:
+        return f"path not home-relative: {raw!r:.120}"
+    if "*" in rel or "?" in rel:
+        return f"wildcard in custom entry: ~/{rel}"
+    if _scope_is_secret(rel):
+        return f"secret-named entry: ~/{rel}"
+    if any(seg.startswith(".") for seg in rel.split("/")):
+        return f"hidden path entry: ~/{rel}"
+    if _scope_is_script(rel) or rel.endswith((".sh", ".py")):
+        return f"script/guard entry: ~/{rel}"
+    for forbidden in _SCOPE_FORBIDDEN_DIRS:
+        if rel == forbidden or rel.startswith(forbidden + "/") \
+                or forbidden.startswith(rel + "/"):
+            return f"script/guard zone entry: ~/{rel}"
+    if re.fullmatch(r"workspace/ts-spaces(/[\w-]+(/tools(/.*)?)?)?",
+                    rel):
+        return f"script/guard zone entry: ~/{rel}"
+    base = rel.rsplit("/", 1)[-1]
+    if base.lower() == ".md" or ("." in base
+            and not base.lower().endswith(".md")
+            and "." + base.rsplit(".", 1)[-1].lower()
+            in _SCOPE_FILE_EXTS):
+        return f"entry is not a .md file or directory: ~/{rel}"
+    if for_removed:
+        return None
+    if rel.lower().endswith(".md"):
+        if rel in _SCOPE_STATIC_EXACT or any(
+                p.match(rel) for p in _SCOPE_STATIC_RES):
+            return f"already in default scope: ~/{rel}"
+    elif any(rel == d or rel.startswith(d + "/")
+             for d in _SCOPE_DEFAULT_COVERED_DIRS):
+        return f"directory already in default scope: ~/{rel}"
+    return None
+
+
+def _scope_problems(scope, now):
+    """inventory-scope.json problems (collector parity)."""
+    if not isinstance(scope, dict):
+        return ["inventory-scope.json is not a JSON object; "
+                "collector fails closed (only MEMORY.md) over it"]
+    problems = []
+    if scope.get("version") != 1 \
+            or isinstance(scope.get("version"), bool):
+        problems.append("inventory-scope.json version is not 1; "
+                        "collector fails closed over it")
+    unknown = sorted(set(scope) - _SCOPE_KEYS)
+    if unknown:
+        problems.append(
+            f"inventory-scope.json has unknown keys {unknown}")
+    # added: strings or {path, kind} objects (collector tolerance)
+    added = None
+    added_raw = scope.get("added")
+    if not isinstance(added_raw, list):
+        problems.append("inventory-scope.json added is not an "
+                        "array; collector fails closed over it")
+    else:
+        added = []
+        for e in added_raw:
+            if isinstance(e, str):
+                added.append(e)
+            elif isinstance(e, dict) \
+                    and isinstance(e.get("path"), str) \
+                    and e.get("kind", "file") in ("file", "dir"):
+                added.append(e["path"])
+            else:
+                problems.append(
+                    "inventory-scope.json added entry is not a "
+                    "path string or {path, kind} object; "
+                    "collector fails closed over it")
+                added = None
+                break
+    removed = None
+    if "removed" in scope:
+        removed_raw = scope.get("removed")
+        if not isinstance(removed_raw, list) or not all(
+                isinstance(e, str) for e in removed_raw):
+            problems.append(
+                "inventory-scope.json removed is not a string "
+                "array; collector fails closed over it")
+        else:
+            removed = list(removed_raw)
+    elif "removedDefaults" in scope:
+        ids = scope.get("removedDefaults")
+        if isinstance(ids, list) and all(
+                isinstance(e, str) for e in ids):
+            removed = [i for i in ids if i in _SCOPE_DEFAULT_PATHS]
+    else:
+        problems.append(
+            "inventory-scope.json has neither removed nor "
+            "removedDefaults; collector fails closed over it")
+    if "removedDefaults" in scope:
+        ids = scope.get("removedDefaults")
+        if not isinstance(ids, list) or len(ids) > 200 or not all(
+                isinstance(e, str) and e and len(e) <= 300
+                for e in ids):
+            problems.append(
+                "inventory-scope.json removedDefaults is not a "
+                "bounded id string array; collector fails "
+                "closed over it")
+        else:
+            unmappable = [i for i in ids
+                          if i not in _SCOPE_DEFAULT_PATHS]
+            if unmappable:
+                problems.append(
+                    "inventory-scope.json removedDefaults has "
+                    f"unmappable ids {unmappable[:5]} (ignored "
+                    "by collector; those defaults stay in scope)")
+            if len(set(ids)) != len(ids):
+                problems.append(
+                    "inventory-scope.json removedDefaults has "
+                    "duplicate ids")
+    if "entries" in scope:
+        entries = scope.get("entries")
+        if not isinstance(entries, list) or len(entries) > 500:
+            problems.append(
+                "inventory-scope.json entries is not a bounded "
+                "array; collector fails closed over it")
+        else:
+            seen_paths = set()
+            for e in entries:
+                if not isinstance(e, dict) \
+                        or not isinstance(e.get("path"), str) \
+                        or len(e.get("path", "")) > 300 \
+                        or e.get("kind") not in (
+                            "file", "dir", "pattern") \
+                        or e.get("source") not in (
+                            "default", "custom") \
+                        or not isinstance(e.get("label"), str) \
+                        or len(e.get("label", "")) > 100 \
+                        or not isinstance(e.get("readonly"), bool) \
+                        or _scope_is_secret(
+                            e["path"].removeprefix("~/")):
+                    problems.append(
+                        "inventory-scope.json entries entry is "
+                        "malformed; collector fails closed over it")
+                    break
+                if e["path"] in seen_paths:
+                    problems.append(
+                        "inventory-scope.json entries has "
+                        f"duplicate path {e['path']!r:.120}")
+                    break
+                seen_paths.add(e["path"])
+    for key in ("settingId", "setAt", "updatedAt"):
+        if key in scope and (not isinstance(scope[key], str)
+                             or len(scope[key]) > 200):
+            problems.append(
+                f"inventory-scope.json {key} is not a short "
+                "string; collector fails closed over it")
+    if added is not None and removed is not None:
+        if len(added) > 200 or len(removed) > 200:
+            problems.append(
+                "inventory-scope.json added/removed over the "
+                "200-entry cap; collector fails closed over it")
+        # Secret entries are dropped by the collector loader (the
+        # rest of the scope still applies) — warn, never silent.
+        def _is_secret_entry(raw):
+            rel = raw[2:] if raw.startswith("~/") else raw
+            return _scope_is_secret(rel.rstrip("/"))
+        dropped = [e for e in added + removed
+                   if _is_secret_entry(e)]
+        if dropped:
+            problems.append(
+                "inventory-scope.json has secret-named entries "
+                f"dropped by collector: {dropped[:5]}")
+            added = [e for e in added if not _is_secret_entry(e)]
+            removed = [e for e in removed
+                       if not _is_secret_entry(e)]
+        for e in added:
+            problem = _scope_entry_problem(e)
+            if problem:
+                problems.append(
+                    f"inventory-scope.json added {problem}; "
+                    "collector fails closed over it")
+                break
+        for e in removed:
+            rel = _scope_safe_rel(e)
+            if rel is not None and rel in _SCOPE_DEFAULT_PATHS \
+                    and not _scope_is_secret(rel):
+                continue
+            problem = _scope_entry_problem(e, for_removed=True)
+            if problem:
+                problems.append(
+                    f"inventory-scope.json removed {problem}; "
+                    "collector fails closed over it")
+                break
+        added_set = {_scope_safe_rel(e) for e in added}
+        removed_set = {_scope_safe_rel(e) for e in removed}
+        added_set.discard(None); removed_set.discard(None)
+        overlap = None
+        for a in sorted(added_set):
+            for r in sorted(removed_set):
+                if _scope_matches(a, [r]) or _scope_matches(r, [a]):
+                    overlap = (a, r)
+                    break
+            if overlap:
+                break
+        if overlap:
+            problems.append(
+                "inventory-scope.json added/removed overlap: "
+                f"~/{overlap[0]} vs ~/{overlap[1]}; collector "
+                "fails closed over it")
+    problems.extend(stamp_problems(
+        scope, "inventory-scope.json", now))
+    return problems
+
+
 def audit(home, repo_dir, now=None):
     warnings = []
     notes = []
@@ -740,6 +1093,11 @@ def audit(home, repo_dir, now=None):
                 f"hook definition has unknown keys {unknown}: "
                 f"~/hooks/definitions/{hook_id}.json "
                 "(command/env/args-style keys can repoint the hook)")
+        warnings.extend(
+            f"hook definition {problem}: "
+            f"~/hooks/definitions/{hook_id}.json"
+            for problem in stamp_problems(
+                parsed, "fencing stamp", audit_now))
         if parsed.get("id") != hook_id:
             warnings.append(
                 f"hook definition id mismatch: "
@@ -1296,9 +1654,11 @@ def audit(home, repo_dir, now=None):
             else:
                 ids = mirror.get("ids")
                 count = mirror.get("count")
-                if not isinstance(ids, list) or not all(
+                if not isinstance(ids, list) or len(ids) > 10000 \
+                        or not all(
                         isinstance(i, int)
-                        and not isinstance(i, bool) and i > 0
+                        and not isinstance(i, bool)
+                        and 0 < i <= 9007199254740991
                         for i in ids) or len(set(ids)) != len(ids):
                     warnings.append(
                         "pending-push.json ids invalid "
@@ -1325,38 +1685,7 @@ def audit(home, repo_dir, now=None):
     else:
         try:
             scope = read_json_bounded(scope_file, 1024 * 1024)
-            scope_bad = not isinstance(scope, dict) \
-                or scope.get("version") != 1 \
-                or isinstance(scope.get("version"), bool) \
-                or not isinstance(scope.get("added"), list) \
-                or not isinstance(scope.get("removed"), list)
-            if not scope_bad:
-                scope_bad = not all(
-                    isinstance(x, str)
-                    for x in scope["added"] + scope["removed"])
-            if not scope_bad and "entries" in scope:
-                entries = scope.get("entries")
-                scope_bad = not isinstance(entries, list) or not all(
-                    isinstance(e, dict)
-                    and isinstance(e.get("path"), str)
-                    and e.get("kind") in ("file", "dir", "pattern")
-                    and e.get("source") in ("default", "custom")
-                    and isinstance(e.get("readonly"), bool)
-                    for e in entries)
-            if not scope_bad and "removedDefaults" in scope:
-                scope_bad = not isinstance(
-                    scope.get("removedDefaults"), list) or not all(
-                    isinstance(x, str)
-                    for x in scope["removedDefaults"])
-            if scope_bad:
-                warnings.append(
-                    "inventory-scope.json invalid (need version=1, "
-                    "added/removed string arrays, well-formed "
-                    "entries/removedDefaults); collector fails "
-                    "closed (only MEMORY.md) over it")
-            else:
-                warnings.extend(stamp_problems(
-                    scope, "inventory-scope.json", audit_now))
+            warnings.extend(_scope_problems(scope, audit_now))
         except (ValueError, OSError) as e:
             warnings.append(f"inventory-scope.json unparseable: {e} "
                             "(collector fails closed over it)")

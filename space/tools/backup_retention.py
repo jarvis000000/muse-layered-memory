@@ -54,10 +54,47 @@ NAME_RE = re.compile(r"^\.?[\w][\w.-]*$")
 
 
 def is_backup_name(name):
-    return (isinstance(name, str) and bool(name) and ".." not in name
+    return (isinstance(name, str) and bool(name)
+            and len(name.encode("utf8")) <= 255 and ".." not in name
             and "/" not in name and "\\" not in name
             and not any(ord(c) < 32 or ord(c) == 127 for c in name)
             and bool(NAME_RE.match(name)))
+
+
+def _decode_backup_source(encoded):
+    """Decode a v2/v2t backup-source encoding (see
+    apply_write_queue.encode_backup_source). Full form returns
+    the exact rel; truncated form returns a stable
+    "v2hash:<sha256-prefix>" grouping token (never a real path,
+    so content stays metadata-only and sourcePath stays empty,
+    while retention still groups per source). Malformed -> ""."""
+    if encoded.startswith("v2t-"):
+        m = re.fullmatch(r"v2t-.*-h([0-9a-f]{24})", encoded)
+        return f"v2hash:{m.group(1)}" if m else ""
+    if not encoded.startswith("v2-"):
+        return None
+    body = encoded[3:]
+    out = bytearray()
+    i = 0
+    while i < len(body):
+        ch = body[i]
+        if ch == "_":
+            nxt = body[i + 1:i + 2]
+            if nxt == "_":
+                out += b"_"; i += 2
+            elif nxt == "-":
+                out += b"/"; i += 2
+            elif nxt == "x" and re.fullmatch(
+                    r"[0-9a-f]{2}", body[i + 2:i + 4]):
+                out.append(int(body[i + 2:i + 4], 16)); i += 4
+            else:
+                return ""
+        else:
+            out += ch.encode("utf8"); i += 1
+    try:
+        return out.decode("utf8")
+    except UnicodeDecodeError:
+        return ""
 
 
 def guess_source_name(name):
@@ -65,6 +102,8 @@ def guess_source_name(name):
     # New: <rel__encoded>.<YYYYMMDD-HHMMSS-ffffff>.<kind>.bak
     # Old: <rel__encoded>.<YYYYMMDD-HHMMSS>.<kind>.bak (compatible)
     m = re.match(r"^(.+)\.\d{8}-\d{6}(?:-\d{6}|-[\w]+)?\..+$", name)
+    if m and m.group(1).startswith(("v2-", "v2t-")):
+        return _decode_backup_source(m.group(1)) or ""
     if m:
         return m.group(1).replace("__", "/")
     m = re.match(r"^(.+)-\d{4}-\d{2}-\d{2}(?:-\d{2}-\d{2}-\d{2})?-page-edit\.md$", name)
@@ -303,15 +342,22 @@ def main():
                     r"(\.\d{8}.*|-\d{4}-\d{2}-\d{2}.*|\.bak)$",
                     "", name) or name
                 source = f"__unrecognized__/{stem}"
+            # Future mtime is poison for ranking: it would make
+            # a planted backup the protected "newest" and expose
+            # the real newest to deletion. Clamp to now (the
+            # quarantine re-check still compares the raw mtime
+            # via the stored value below).
             groups.setdefault(source, []).append(
-                (st.st_mtime, name, st.st_ino))
+                (min(st.st_mtime, time.time()), name, st.st_ino,
+                 st.st_mtime))
         now = time.time()
         max_age = args.max_age_days * 86400
         kept = 0
         deleted = []
         for entries in groups.values():
             entries.sort(key=lambda e: (e[0], e[1]), reverse=True)
-            for rank, (mtime, name, inode) in enumerate(entries):
+            for rank, (mtime, name, inode, raw_mtime) \
+                    in enumerate(entries):
                 beyond_keep = rank >= args.keep
                 too_old = (now - mtime) > max_age
                 if rank > 0 and (beyond_keep or too_old):
@@ -336,7 +382,7 @@ def main():
                         except OSError:
                             lst = None
                         if lst is None or lst.st_ino != inode \
-                                or lst.st_mtime != mtime \
+                                or lst.st_mtime != raw_mtime \
                                 or not stat.S_ISREG(lst.st_mode) \
                                 or lst.st_nlink > 1:
                             try:

@@ -192,9 +192,7 @@ describe("500-window wiring pins", () => {
       ACTIONS.indexOf("async function applyPendingWriteOpsToSnapshot"),
       ACTIONS.indexOf("async function startSnapshotRefresh"),
     );
-    expect(overlay).toContain(
-      'inArray(schema.writeQueue.status, ["pending", "flushing", "failed"])',
-    );
+    expect(overlay).toContain("sortOverlayOps(");
     expect(overlay).not.toContain(".limit(500)");
   });
   test("stopRuns and refresh dedupe query their defining condition", () => {

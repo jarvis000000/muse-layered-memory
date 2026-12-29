@@ -157,6 +157,86 @@ class ApplyWriteQueueTest(unittest.TestCase):
         self.assertEqual(code, 0, r)
         self.assertEqual(target.read_text(), "v2\n")
 
+    def test_delete_file_alt_base_hashes_landed_and_not_landed(self):
+        # Cross-kind repair (save/delete-lines -> delete-file):
+        # baseHash = flushing base, altBaseHashes = [flushing
+        # result]. Either proven on-disk state deletes; a third
+        # state conflicts and is kept; malformed alt never widens.
+        target = self.home / "memory/topics/a.md"
+        def alt_op(alt=None):
+            return {"opId": 1, "kind": "delete-file", "summary": "s",
+                    "payloadJson": json.dumps({
+                        "path": "~/memory/topics/a.md",
+                        "baseHash": sha("v0\n"),
+                        "altBaseHashes": (
+                            [sha("v1\n")] if alt is None else alt)})}
+        for disk in ("v0\n", "v1\n"):
+            target.write_text(disk, encoding="utf8")
+            code, r = self.run_ops([alt_op()])
+            self.assertEqual(code, 0, (disk, r))
+            self.assertFalse(target.exists(), disk)
+        target.write_text("external\n", encoding="utf8")
+        code, r = self.run_ops([alt_op()])
+        self.assertEqual(code, 1, r)
+        self.assertEqual(target.read_text(), "external\n")
+        # Malformed alt entries do not accept the result state.
+        target.write_text("v1\n", encoding="utf8")
+        code, r = self.run_ops([alt_op(alt=["nope", 42, None])])
+        self.assertEqual(code, 1, r)
+        self.assertEqual(target.read_text(), "v1\n")
+
+    def test_delete_lines_stage_alt_base_hashes(self):
+        # Cross-kind repair (save -> delete-lines): stage
+        # re-based onto the flushing base, altBaseHashes =
+        # [flushing result]; items/afterHash were selected
+        # against the result content. Landed (disk = result)
+        # deletes normally; not landed (disk = base) deletes
+        # when the same deletion verifies against the base
+        # (here the save only changed the deleted entry's
+        # subordinate quote line, so context + afterHash hold
+        # for both); a third state conflicts untouched.
+        target = self.home / "memory/topics/a.md"
+        base = "keep\ntarget\n quote: old\nend\n"
+        result = "keep\ntarget\n quote: new\nend\n"
+        after = "keep\nend\n"
+        stage = delete_stage(
+            "~/memory/topics/a.md", result, after, [(2, "target")])
+        stage["baseHash"] = sha(base)
+        stage["altBaseHashes"] = [sha(result)]
+        for disk in (result, base):
+            target.write_text(disk, encoding="utf8")
+            code, r = self.run_ops([delete_lines_op([stage])])
+            self.assertEqual(code, 0, (disk, r))
+            self.assertEqual(target.read_text(), after, disk)
+        target.write_text("external\n", encoding="utf8")
+        code, r = self.run_ops([delete_lines_op([stage])])
+        self.assertEqual(code, 1, r)
+        self.assertEqual(target.read_text(), "external\n")
+        # Malformed alt: the result state is not accepted.
+        bad = dict(stage, altBaseHashes=["nope"])
+        target.write_text(result, encoding="utf8")
+        code, r = self.run_ops([delete_lines_op([bad])])
+        self.assertEqual(code, 1, r)
+        self.assertEqual(target.read_text(), result)
+
+    def test_delete_lines_many_duplicate_occurrences(self):
+        # 300 identical target lines with identical context:
+        # candidate assignment must stay near-linear (BIT over
+        # the shared candidate list), not rescan per item.
+        import time as _time
+        target = self.home / "memory/topics/a.md"
+        before = "keep\ntarget\nend\n" * 300
+        after = "keep\nend\n" * 300
+        target.write_text(before, encoding="utf8")
+        occurrences = [(3 * i + 2, "target") for i in range(300)]
+        stage = delete_stage(
+            "~/memory/topics/a.md", before, after, occurrences)
+        started = _time.monotonic()
+        code, r = self.run_ops([delete_lines_op([stage])])
+        self.assertEqual(code, 0, r)
+        self.assertEqual(target.read_text(), after)
+        self.assertLess(_time.monotonic() - started, 20)
+
     def test_audit_env_repo_dir_wins_over_escaping_stamp(self):
         # The stamp-escape warning says declare via
         # MEMORY_REPO_DIR; the applier audit path must read it:

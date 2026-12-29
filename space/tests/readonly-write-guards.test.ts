@@ -271,9 +271,10 @@ describe("actions.ts wiring (source pins)", () => {
     const block = ACTIONS.slice(start, start + 6000);
     // save (pre-existing) + delete-file + delete-lines stage;
     // done/cancelled excluded by the active-only query itself.
-    expect(block).toContain(
-      'inArray(schema.writeQueue.status, ["pending", "flushing", "failed"])',
-    );
+    // Active ops + done-after-capture (old collect cannot
+    // resurrect), ordered/filtered by sortOverlayOps.
+    expect(block).toContain("sortOverlayOps(");
+    expect(block).toContain("status} = 'done'");
     expect(
       block.split("if (isReadonlyScriptPath(").length - 1,
     ).toBeGreaterThanOrEqual(3);

@@ -21,6 +21,8 @@ import {
   type EffectiveScopeEntry,
 } from "./pathPolicy";
 import {
+  AUDIT_OUTPUT_MAX_BYTES,
+  auditChildEnv,
   auditVerdictFromRun,
   isValidCapturedAt,
   parseCapturedAtMs,
@@ -939,7 +941,10 @@ async function runAudit(home: string): Promise<{ ok: boolean | null; output: str
   }
   // Collector parity: empty script is a failure, never ok=true.
   try {
-    const text = await readBoundedText(join(home, scriptRel), 8192);
+    const text = await readBoundedText(join(home, scriptRel), 8192, {
+      nofollow: true,
+      singleLink: true,
+    });
     if (text === null) throw new Error("unreadable");
     if (!text.trim()) {
       const msg = "错误：审计脚本为空（~/workspace/memory-tools/memory_audit.py），未运行审计";
@@ -948,6 +953,40 @@ async function runAudit(home: string): Promise<{ ok: boolean | null; output: str
   } catch {
     return finish({ ok: null, output: "审计脚本不存在或读不到（~/workspace/memory-tools/memory_audit.py）", warnings: [], degradedReasons: [] });
   }
+  // Canonical hash parity: when the repo canonical exists, the
+  // deployed script must byte-match it before execution — a
+  // drifted/tampered audit is never run and never reports OK.
+  try {
+    const canonicalAbs = join(repoDir, "tools/memory_audit.py");
+    const canonical = await readBoundedBytes(canonicalAbs, 4_000_000, {
+      nofollow: true,
+      singleLink: true,
+    });
+    if (canonical) {
+      const deployed = await readBoundedBytes(join(home, scriptRel), 4_000_000, {
+        nofollow: true,
+        singleLink: true,
+      });
+      const hash = (b: Buffer) => createHash("sha256").update(b).digest("hex");
+      if (
+        !deployed ||
+        canonical.size > 4_000_000 ||
+        deployed.size > 4_000_000 ||
+        hash(canonical.bytes) !== hash(deployed.bytes)
+      ) {
+        const msg =
+          "错误：部署审计脚本与仓库 canonical 不一致（完整性校验失败），未运行审计、未报通过；请按 repo->deployed 方向同步";
+        return finish({ ok: false, output: msg, warnings: [msg], degradedReasons: [] });
+      }
+    }
+  } catch {
+    const msg = "错误：审计 canonical 不可信，未运行审计";
+    return finish({ ok: false, output: msg, warnings: [msg], degradedReasons: [] });
+  }
+  const integrityToken = crypto.randomUUID();
+  const expectedIntegrity =
+    "AUDIT-INTEGRITY: " +
+    createHash("sha256").update(integrityToken).digest("hex");
   // Explicit --home/--repo plus pinned env, collector parity:
   // residual MEMORY_TOOLS_HOME must not redirect the audit home;
   // the repo is the resolved one above ($MEMORY_REPO_DIR operator
@@ -964,15 +1003,37 @@ async function runAudit(home: string): Promise<{ ok: boolean | null; output: str
       // Same 30s budget as the collector's run_audit.
       {
         timeout: 30_000,
-        env: {
-          ...process.env,
-          HOME: home,
-          MEMORY_TOOLS_HOME: home,
-          MEMORY_REPO_DIR: repoDir,
-        },
+        maxBuffer: AUDIT_OUTPUT_MAX_BYTES,
+        env: auditChildEnv(process.env, home, repoDir, integrityToken),
       },
       (err, stdout, stderr) => {
-        const output = `${stdout ?? ""}${stderr ?? ""}`.trim();
+        const rawOutput = `${stdout ?? ""}${stderr ?? ""}`.trim();
+        // Output overflow is a failure, never a pass and never
+        // misreported as a timeout (execFile kills on maxBuffer
+        // too, so check it before the killed/timeout branch).
+        if (err && /maxBuffer/i.test(err.message)) {
+          const msg = "错误：审计输出超过上限，未报通过";
+          resolve(finish({ ok: false, output: msg, warnings: [msg], degradedReasons: [] }));
+          return;
+        }
+        const outputLines = rawOutput ? rawOutput.split("\n") : [];
+        if (!outputLines.some((l) => l.trim() === expectedIntegrity)) {
+          if (err && (err as { killed?: boolean }).killed) {
+            resolve(finish({ ok: null, output: "审计脚本运行失败：超时（30s）", warnings: [], degradedReasons: [] }));
+            return;
+          }
+          if (!rawOutput && err) {
+            resolve(finish({ ok: null, output: `审计脚本运行失败：${err.message}`, warnings: [], degradedReasons: [] }));
+            return;
+          }
+          const msg = "错误：审计完整性 token 校验失败（脚本未按协议回显本次 token），未报通过";
+          resolve(finish({ ok: false, output: msg, warnings: [msg], degradedReasons: [] }));
+          return;
+        }
+        const output = outputLines
+          .filter((l) => l.trim() !== expectedIntegrity)
+          .join("\n")
+          .trim();
         // Timeout parity with the collector: subprocess timeout is
         // ok=null (inconclusive) regardless of partial output.
         if (err && (err as { killed?: boolean }).killed) {
@@ -1343,7 +1404,7 @@ async function readHook(home: string, def: (typeof HOOKS)[number]): Promise<Hook
     if (!(await realpathWithin(home, join(home, defRel), "hooks/definitions"))) {
       throw new Error("hook definition realpath outside hooks/definitions");
     }
-    const defText = await readBoundedText(join(home, defRel), 262144, { nofollow: true });
+    const defText = await readBoundedText(join(home, defRel), 262144, { nofollow: true, singleLink: true });
     if (defText === null) throw new Error("hook definition unreadable/oversize");
     const raw = JSON.parse(defText) as Record<string, unknown>;
     if (typeof raw.enabled === "boolean") enabled = raw.enabled;
@@ -1362,6 +1423,7 @@ async function readHook(home: string, def: (typeof HOOKS)[number]): Promise<Hook
     // the final chunk.
     const text = await readBoundedText(join(home, logRel), 2 * 1024 * 1024, {
       nofollow: true,
+      singleLink: true,
       tail: true,
     });
     if (text === null) throw new Error("hook log unreadable");
@@ -1918,7 +1980,9 @@ export const handlers = definePrivilegedHandlers(Contracts, {
           constants.O_RDONLY | constants.O_NONBLOCK,
         );
         const s = await handle.stat();
-        if (!s.isFile()) continue;
+        // Hardlink: the other name is unknowable (could be a
+        // secret path) — never serve its bytes as an image.
+        if (!s.isFile() || s.nlink > 1) continue;
         if (s.size > 10 * 1024 * 1024) {
           return fail(`图片太大（${(s.size / 1024 / 1024).toFixed(1)} MB），空间内预览上限 10 MB。`);
         }
@@ -1961,14 +2025,14 @@ export const handlers = definePrivilegedHandlers(Contracts, {
     try {
       const abs = join(home, BACKUP_DIR_REL, name);
       const s = await lstat(abs);
-      if (!s.isFile() || s.isSymbolicLink()) {
-        return fail("备份不是普通文件（或为符号链接），已拒绝打开。");
+      if (!s.isFile() || s.isSymbolicLink() || s.nlink > 1) {
+        return fail("备份不是普通文件（或为符号链接/硬链接），已拒绝打开。");
       }
       if (!(await realpathWithin(home, abs, BACKUP_DIR_REL))) {
         return fail("备份真实路径不在备份目录内，已拒绝打开。");
       }
       const [bounded, listed] = await Promise.all([
-        readBoundedBytes(abs, 4_000_000 + 1024, { nofollow: true }),
+        readBoundedBytes(abs, 4_000_000 + 1024, { nofollow: true, singleLink: true }),
         listManagedFiles(home, scopeEntries),
       ]);
       if (!bounded) return fail("备份不是普通文件（或为符号链接），已拒绝打开。");
@@ -2039,8 +2103,8 @@ export const handlers = definePrivilegedHandlers(Contracts, {
       if (!lst) {
         return { ...empty, error: "脚本采集的快照文件不存在（~/workspace/memory-tools/memory-snapshot.json，特权通道看不到该文件或钩子尚未采集），已拒绝导入。" };
       }
-      if (!lst.isFile() || lst.isSymbolicLink()) {
-        return { ...empty, error: "脚本采集的快照不是普通文件（或为符号链接），已拒绝导入。" };
+      if (!lst.isFile() || lst.isSymbolicLink() || lst.nlink > 1) {
+        return { ...empty, error: "脚本采集的快照不是普通文件（或为符号链接/硬链接），已拒绝导入。" };
       }
       if (!(await realpathWithin(home, snapshotAbs, "workspace/memory-tools"))) {
         return { ...empty, error: "脚本采集的快照文件真实路径不在 ~/workspace/memory-tools/ 内，已拒绝导入。" };
@@ -2051,7 +2115,7 @@ export const handlers = definePrivilegedHandlers(Contracts, {
       const bounded = await readBoundedBytes(
         snapshotAbs,
         16 * 1024 * 1024,
-        { nofollow: true },
+        { nofollow: true, singleLink: true },
       );
       if (!bounded) {
         return { ...empty, error: "脚本采集的快照不是普通文件（或为符号链接），已拒绝导入。" };

@@ -50,6 +50,183 @@ except subprocess.TimeoutExpired:
 ' "$secs" "$@"
 }
 
+# Deployed-script execution gate: a hook must never execute a
+# deployed Python script that is a symlink (or under a symlinked
+# parent), hardlinked, not chmod 444, empty/oversize, or — when a
+# repo canonical is declared/present — hash-different from that
+# canonical. Repo resolution mirrors self-heal/audit:
+# $MEMORY_REPO_DIR (operator-declared: canonical must exist and
+# match) > deploy-stamp repoDir contained under home (declared:
+# canonical must exist and match; an escaping repoDir is
+# untrusted and fails) > default clone (canonical compared when
+# present; absent is the ordinary no-clone deployment, where the
+# 444/regular/no-symlink seal is the gate). Execution is through
+# the verified fd (/dev/fd/N, python -I) so the bytes hashed are
+# the bytes run — no verify-then-swap window.
+DEPLOYED_SCRIPT_VERIFIER="$(cat <<'VERIFYPY'
+import hashlib, json, os, stat, sys
+mode, path, repo_rel = sys.argv[1], sys.argv[2], sys.argv[3]
+rest = sys.argv[4:]
+home = os.path.expanduser("~")
+def fail(reason):
+    print(f"deployed script unverified: {path}: {reason}",
+          file=sys.stderr)
+    sys.exit(126)
+# Parent containment: no symlinked component between home and
+# the script (lexical path under home only; an operator path
+# outside home still gets the final-component checks below).
+home_abs = os.path.abspath(home)
+path_abs = os.path.abspath(path)
+if path_abs == home_abs or path_abs.startswith(home_abs + os.sep):
+    cur = home_abs
+    for part in os.path.relpath(path_abs, home_abs).split(os.sep)[:-1]:
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            fail(f"parent directory is a symlink: {cur}")
+try:
+    fd = os.open(path, os.O_RDONLY
+                 | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_NONBLOCK", 0))
+except OSError as e:
+    fail(f"cannot open ({e})")
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        fail("not a regular file (symlink/FIFO/dir/device)")
+    if st.st_nlink > 1:
+        fail("hardlinked (other name unknowable)")
+    if (st.st_mode & 0o777) != 0o444:
+        fail(f"mode {st.st_mode & 0o777:03o} != 444")
+    if st.st_size <= 0 or st.st_size > 8 * 1024 * 1024:
+        fail(f"size {st.st_size} out of bounds")
+    digest = hashlib.sha256()
+    total = 0
+    while total <= 8 * 1024 * 1024:
+        chunk = os.read(fd, 262144)
+        if not chunk:
+            break
+        digest.update(chunk)
+        total += len(chunk)
+    if total != st.st_size:
+        fail("size changed while hashing")
+    deployed_hash = digest.hexdigest()
+    def expand(value):
+        if value == "~":
+            return home
+        if value.startswith("~/"):
+            return os.path.join(home, value[2:])
+        return value if os.path.isabs(value) \
+            else os.path.join(home, value)
+    def usable(value):
+        return isinstance(value, str) and bool(value.strip()) \
+            and len(value) <= 500 \
+            and not any(ord(c) < 32 or ord(c) == 127
+                        for c in value)
+    repo, declared = None, False
+    env_repo = os.environ.get("MEMORY_REPO_DIR")
+    if usable(env_repo):
+        repo, declared = expand(env_repo), True
+    else:
+        stamp_path = os.path.join(
+            home, "workspace/memory-tools/scheme-version.json")
+        stamp = None
+        try:
+            sfd = os.open(stamp_path, os.O_RDONLY
+                          | getattr(os, "O_NOFOLLOW", 0)
+                          | getattr(os, "O_NONBLOCK", 0))
+            try:
+                sst = os.fstat(sfd)
+                if stat.S_ISREG(sst.st_mode) \
+                        and sst.st_nlink == 1 \
+                        and sst.st_size <= 64 * 1024:
+                    raw = b""
+                    while len(raw) <= 64 * 1024:
+                        chunk = os.read(sfd, 65536)
+                        if not chunk:
+                            break
+                        raw += chunk
+                    parsed = json.loads(raw.decode("utf8"))
+                    if isinstance(parsed, dict):
+                        stamp = parsed
+            finally:
+                os.close(sfd)
+        except (OSError, ValueError):
+            stamp = None
+        stamp_repo = stamp.get("repoDir") if stamp else None
+        if usable(stamp_repo):
+            candidate = expand(stamp_repo)
+            home_real = os.path.realpath(home)
+            cand_real = os.path.realpath(candidate)
+            if cand_real == home_real or cand_real.startswith(
+                    home_real + os.sep):
+                repo, declared = candidate, True
+            else:
+                fail("stamp repoDir escapes home; hash source "
+                     "untrusted")
+        else:
+            repo = os.path.join(
+                home, "workspace/muse-layered-memory")
+    canonical = os.path.join(repo, repo_rel)
+    if os.path.lexists(canonical):
+        try:
+            cfd = os.open(canonical, os.O_RDONLY
+                          | getattr(os, "O_NOFOLLOW", 0)
+                          | getattr(os, "O_NONBLOCK", 0))
+        except OSError as e:
+            fail(f"repo canonical unreadable ({e})")
+        try:
+            cst = os.fstat(cfd)
+            repo_real = os.path.realpath(repo)
+            canon_real = os.path.realpath(canonical)
+            if not stat.S_ISREG(cst.st_mode) \
+                    or cst.st_size > 8 * 1024 * 1024 \
+                    or not (canon_real == repo_real
+                            or canon_real.startswith(
+                                repo_real + os.sep)):
+                fail("repo canonical not a contained regular file")
+            cdigest = hashlib.sha256()
+            ctotal = 0
+            while ctotal <= 8 * 1024 * 1024:
+                chunk = os.read(cfd, 262144)
+                if not chunk:
+                    break
+                cdigest.update(chunk)
+                ctotal += len(chunk)
+            if ctotal != cst.st_size \
+                    or cdigest.hexdigest() != deployed_hash:
+                fail("hash differs from repo canonical "
+                     f"{repo_rel} (drifted deployment; sync "
+                     "repo->deployed and chmod 444)")
+        finally:
+            os.close(cfd)
+    elif declared:
+        fail(f"declared repo canonical missing: {canonical}")
+    if mode == "--verify":
+        sys.exit(0)
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.set_inheritable(fd, True)
+    os.execv(sys.executable,
+             [sys.executable, "-I", f"/dev/fd/{fd}", *rest])
+except SystemExit:
+    raise
+except OSError as e:
+    fail(str(e))
+VERIFYPY
+)"
+# verify_deployed_script <path> <repo-rel>: 0 = verified;
+# nonzero + reason on stderr = do not execute.
+verify_deployed_script() {
+  python3 -c "$DEPLOYED_SCRIPT_VERIFIER" --verify "$1" "$2"
+}
+# run_verified_script <secs> <path> <repo-rel> [args...]:
+# verify + execute the verified bytes under the time limiter.
+run_verified_script() {
+  local secs="$1" script_path="$2" repo_rel="$3"
+  shift 3
+  run_limited "$secs" python3 -c "$DEPLOYED_SCRIPT_VERIFIER" \
+    --exec "$script_path" "$repo_rel" "$@"
+}
+
 # Side-chat no-memory daily cleanup backstop (side-chat-no-memory:v1).
 # Polls hourly, formally scans once per Asia/Shanghai calendar day.
 # Silent + zero AI when clean; wakes an agent only on new candidates.
@@ -301,6 +478,13 @@ MAX_FILE_BYTES = 8 * 1024 * 1024
 MAX_LIST_BYTES = 4 * 1024 * 1024
 MAX_FILES = 20000
 MAX_CANDIDATES = 1000
+# Aggregate bounds: per-file caps alone allowed 20000 files x
+# 8MB of scanning and an unbounded all_hashes list/output/
+# baseline (one hash per marker line). Past these budgets the
+# scan reports truncation instead of growing without limit.
+MAX_SCAN_BYTES = 64 * 1024 * 1024
+MAX_ALL_HASHES = 100000
+MAX_KNOWN_HASHES = 200000
 
 
 def main(argv):
@@ -318,18 +502,31 @@ def main(argv):
                                 "line": 0, "hash": "scan_error"})
 
     def read_capped(f, cap):
+        # Fd-pinned: symlink/FIFO/hardlink swapped in after an
+        # lstat is never followed or blocked on.
         try:
-            st = os.lstat(f)
+            fd = os.open(f, os.O_RDONLY
+                         | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_NONBLOCK", 0))
         except OSError:
             return None
-        if not stat.S_ISREG(st.st_mode) or st.st_size > cap:
-            return None
         try:
-            with open(f, "rb") as fh:
-                data = fh.read(cap + 1)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1 \
+                    or st.st_size > cap:
+                return None
+            chunks, total = [], 0
+            while total <= cap:
+                chunk = os.read(fd, min(262144, cap + 1 - total))
+                if not chunk:
+                    break
+                chunks.append(chunk); total += len(chunk)
+            data = b"".join(chunks)
+            return data if len(data) <= cap else None
         except OSError:
             return None
-        return data if len(data) <= cap else None
+        finally:
+            os.close(fd)
 
     known = set()
     for f in (baseline_file, auth_file):
@@ -339,36 +536,81 @@ def main(argv):
         if data is None:
             scan_error(str(f))
             continue
-        known |= {l.strip() for l in
-                  data.decode("utf8", "ignore").splitlines() if l.strip()}
+        for line in data.decode("utf8", "ignore").splitlines():
+            line = line.strip()
+            if line and len(line) <= 128 \
+                    and len(known) < MAX_KNOWN_HASHES:
+                known.add(line)
 
     # Shared restriction whitelist: entries {hash,path,line,snippet}.
+    # Strict type validation: a whitelist that is a list, whose
+    # hashes is a string (iterating chars!), entries not a list,
+    # or entries with non-string/oversize fields is corrupt as a
+    # whole — exclude nothing and scan_error, never partially
+    # trust it and never crash the scan (wl.get on a list used
+    # to AttributeError past the except clause).
     wl_hashes, wl_by_path = set(), {}
+    wl_data = None
     try:
         wl_data = read_capped(whitelist_file, MAX_LIST_BYTES)
         if wl_data is None and os.path.lexists(whitelist_file):
             scan_error(str(whitelist_file))
             raise ValueError("whitelist unreadable/oversize")
         wl = json.loads(wl_data.decode("utf8")) if wl_data else {}
-        for h in wl.get("hashes", []) or []:
-            if isinstance(h, str):
-                wl_hashes.add(h)
-        for e in (wl.get("entries", []) or [])[:10000]:
+        if not isinstance(wl, dict):
+            raise ValueError("whitelist is not an object")
+        hashes = wl.get("hashes", [])
+        entries = wl.get("entries", [])
+        if hashes is None:
+            hashes = []
+        if entries is None:
+            entries = []
+        if not isinstance(hashes, list) or len(hashes) > 10000 \
+                or not all(isinstance(h, str) and h
+                           and len(h) <= 128 for h in hashes):
+            raise ValueError("whitelist hashes malformed")
+        if not isinstance(entries, list) or len(entries) > 10000:
+            raise ValueError("whitelist entries malformed")
+        count = wl.get("count")
+        if count is not None and (isinstance(count, bool)
+                or not isinstance(count, int) or count < 0
+                or (entries and count != len(entries))):
+            raise ValueError("whitelist count malformed")
+        parsed_hashes = set(hashes)
+        parsed_by_path = {}
+        for e in entries:
             if not isinstance(e, dict):
-                continue
-            if isinstance(e.get("hash"), str):
-                wl_hashes.add(e["hash"])
+                raise ValueError("whitelist entry not an object")
+            ehash = e.get("hash")
+            if ehash is not None:
+                if not isinstance(ehash, str) or not ehash \
+                        or len(ehash) > 128:
+                    raise ValueError("whitelist entry hash bad")
+                parsed_hashes.add(ehash)
             path = e.get("path", "")
             snippet = e.get("snippet", "")
-            if isinstance(path, str) and isinstance(snippet, str) and snippet:
+            if not isinstance(path, str) or len(path) > 512 \
+                    or not isinstance(snippet, str) \
+                    or len(snippet) > 100000:
+                raise ValueError("whitelist entry path/snippet bad")
+            if snippet:
                 rel = path[2:] if path.startswith("~/") else path
-                wl_by_path.setdefault(rel, []).append(
+                parsed_by_path.setdefault(rel, []).append(
                     (snippet, normalize_text(snippet)))
+        wl_hashes, wl_by_path = parsed_hashes, parsed_by_path
     except (OSError, ValueError):
-        pass  # missing/corrupt whitelist excludes nothing
+        # Missing/corrupt whitelist excludes nothing. A present
+        # but malformed one is a scan_error (unreadable/oversize
+        # already recorded one above; avoid double-counting by
+        # only recording when the file was readable).
+        if wl_data is not None:
+            scan_error(str(whitelist_file))
 
     marker = re.compile(r"旁聊|旁路聊天|side[ -]?chat", re.I)
     candidates, all_hashes = [], []
+    all_hash_set = set()
+    hashes_dropped = [0]
+    scan_bytes = [0]
     candidate_total = [0]  # incl. candidates beyond the stored cap
     excluded = [0]  # mutable counter for the closure
 
@@ -386,7 +628,12 @@ def main(argv):
                 whitelist_hit(rel, text, wl_hashes, wl_by_path):
             excluded[0] += 1
             return  # not a candidate, and not baselined either
-        all_hashes.append(h)
+        if h not in all_hash_set:
+            if len(all_hashes) < MAX_ALL_HASHES:
+                all_hash_set.add(h)
+                all_hashes.append(h)
+            else:
+                hashes_dropped[0] += 1
         if h not in known:
             add_candidate({"type": kind, "file": rel, "line": line_no, "hash": h})
 
@@ -426,10 +673,14 @@ def main(argv):
         if not contained(f):
             scan_error(rel)
             continue
+        if scan_bytes[0] > MAX_SCAN_BYTES:
+            scan_error(rel)
+            continue
         data = read_capped(f, MAX_FILE_BYTES)
         if data is None:
             scan_error(rel)
             continue
+        scan_bytes[0] += len(data)
         text = data.decode("utf8", "ignore")
         for i, line in enumerate(text.splitlines(), 1):
             if re.match(r"\s+- (quote|claim|sources|supersedes):", line):
@@ -441,7 +692,7 @@ def main(argv):
     if sc.is_dir() and not sc.is_symlink():
         seen_sc = set()
         try:
-            chat_dirs = sorted(sc.iterdir())
+            chat_dirs = sorted(sc.iterdir())[:5000]
         except OSError:
             chat_dirs = []
             scan_error("side-chats")
@@ -489,20 +740,27 @@ def main(argv):
     # the list is incomplete.
     total = candidate_total[0] + len(rule_candidates) \
         + scan_error_total[0]
-    truncated = total > MAX_CANDIDATES
+    truncated = total > MAX_CANDIDATES or hashes_dropped[0] > 0
     dropped = 0
     if truncated:
         keep_rule = len(rule_candidates)
         keep_scan = min(len(scan_errors),
                         MAX_CANDIDATES - 1 - keep_rule)
         keep_other = (MAX_CANDIDATES - 1 - keep_rule) - keep_scan
-        dropped = total - (keep_rule + keep_scan + keep_other)
+        dropped = total - (keep_rule + keep_scan + keep_other) \
+            + hashes_dropped[0]
         candidates = rule_candidates \
             + candidates[:keep_other] \
             + scan_errors[:keep_scan] \
             + [{"type": "scan_truncated", "file": "", "line": 0,
                 "hash": "scan_truncated",
                 "dropped_candidates": dropped}]
+    elif hashes_dropped[0] > 0:
+        dropped = hashes_dropped[0]
+        candidates = candidates + rule_candidates + scan_errors + [
+            {"type": "scan_truncated", "file": "", "line": 0,
+             "hash": "scan_truncated",
+             "dropped_candidates": dropped}]
     else:
         candidates = candidates + rule_candidates + scan_errors
 
@@ -545,10 +803,18 @@ fi
 # it also runs evidence_log.py cleanup --keep-chat-ids <live ids>.
 # Dry-run only reports. Failure is logged, never blocks the scan.
 EVIDENCE_LOG="$HOME/workspace/memory-tools/evidence_log.py"
-if [ -f "$EVIDENCE_LOG" ]; then
+# Never execute an unverified deployed evidence_log.py (symlink /
+# mode != 444 / hash drift): skip expiry, log the refusal.
+if [ -e "$EVIDENCE_LOG" ] || [ -L "$EVIDENCE_LOG" ]; then
+  if ! verify_deployed_script "$EVIDENCE_LOG" tools/evidence_log.py 2>/dev/null; then
+    log "evidence log cleanup skipped (deployed script unverified)" "{\"date\":\"$TODAY\"}" || true
+    EVIDENCE_LOG=""
+  fi
+fi
+if [ -n "$EVIDENCE_LOG" ]; then
   EVIDENCE_ARGS="cleanup --days 7"
   [ "$DRY" = "1" ] && EVIDENCE_ARGS="$EVIDENCE_ARGS --dry-run"
-  if EVIDENCE_OUT="$(run_limited 60 python3 "$EVIDENCE_LOG" $EVIDENCE_ARGS 2>/dev/null)"; then
+  if EVIDENCE_OUT="$(run_verified_script 60 "$EVIDENCE_LOG" tools/evidence_log.py $EVIDENCE_ARGS 2>/dev/null)"; then
     EVIDENCE_DELETED="$(printf '%s' "$EVIDENCE_OUT" | jq '.deleted | length' 2>/dev/null || echo 0)"
     case "$EVIDENCE_DELETED" in ''|*[!0-9]*) EVIDENCE_DELETED=0 ;; esac
     log "evidence log cleanup" "{\"date\":\"$TODAY\",\"deleted\":$EVIDENCE_DELETED,\"dry_run\":$([ "$DRY" = "1" ] && echo true || echo false)}" || true

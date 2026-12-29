@@ -8,7 +8,9 @@ deploying scripts, writing AGENTS.md rules, building the space) are
 performed by the agent with the owner's consent, per GUIDE §5/§6.
 
 Usage: python3 tools/bootstrap.py [--home DIR] [--repo DIR]
-Exit 0 always (inventory only); missing items are listed, not errors.
+Exit 0 only when the inventory is complete, 1 when to-dos
+remain, 2 when --home is not an existing directory
+(fail-closed: an incomplete deployment never exits clean).
 
 Update model (simplified): only "local differs from remote" is
 checked — clone HEAD vs remote main, or (no clone, the ordinary
@@ -25,11 +27,13 @@ never a to-do. Updating happens in the main chat (space About
 card hands over a prefilled prompt), never inside the space.
 """
 import argparse
+import hashlib
 import json
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import os
 import re
 import stat
+import sys
 from pathlib import Path
 
 STAMP_REL = Path("workspace/memory-tools/scheme-version.json")
@@ -201,6 +205,80 @@ TOOLS = ["memory_audit.py", "collect_memory_snapshot.py",
          "backup_retention.py", "apply_write_queue.py",
          "find_duplicates.py", "check_update.py", "evidence_log.py"]
 
+# Repo canonical for each deployed tool (hash-checked when a repo
+# is present: a drifted-but-parseable 444 script is a to-do, not
+# done — existence/syntax/mode alone was fail-open).
+TOOL_CANONICAL = {
+    "memory_audit.py": "tools/memory_audit.py",
+    "collect_memory_snapshot.py":
+        "space/tools/collect_memory_snapshot.py",
+    "backup_retention.py": "space/tools/backup_retention.py",
+    "apply_write_queue.py": "space/tools/apply_write_queue.py",
+    "find_duplicates.py": "tools/find_duplicates.py",
+    "check_update.py": "tools/check_update.py",
+    "evidence_log.py": "tools/evidence_log.py",
+}
+# GUIDE registry prompt hashes (mirror memory_audit).
+HOOK_PROMPT_SHA256 = {
+    "side-chat-memory-daily-cleanup": {
+        "824cd4a79f45738fa3832f968ed759218936b9a1b242a911f93a1296b15a162f",
+        "0b7e06ba3daf6e22deb3a3c870ac297685c06d15c674f31f45e5871adc757ec2"},
+    "memory-architecture-audit": {
+        "51f77edd7a8ea5f82d6e23a2065e5e97a43e9e5012e6fe5eb4fb13027d65826e",
+        "b0eebde392fce4fcefc83c8d1ca3b238f08bfb52ab4d21972ea197d732d8efd8"},
+    "memory-pending-push-watch": {
+        "91a8924ce1536baec04c71536877a003f818f6c5e4d5a35783120c7377fcaeec",
+        "27d64933b01191a91d117eb04dc8e1b43dd3583faa92dc6073e276ca45e43c5f"},
+    "memory-snapshot-daily": {
+        "d2f3a717c9ca997ecc16949e6cb22c7e1e8390fc4aabcd89f0f42ddc56dd4766",
+        "a2c153bd0c990e1cc7c1011665382086bb7dd69434019d17789a4141abc9fa74"},
+    "memory-repo-update-check": {
+        "df5f13b29f65e284a538445b13ccfcfb58c1b4c7cd3b27b7c013eaebacf0164d",
+        "8a53732f7d3bf528ea55eba113b85fdc280fa01492eb2fcfd6a97ae61054fa8d"},
+}
+
+
+def _parent_symlink(home, rel):
+    """First symlinked parent component of home/rel, else None.
+    Final-component O_NOFOLLOW reads still follow a symlinked
+    parent directory to outside the lexical home path."""
+    cur = home
+    for part in Path(rel).parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            return str(Path(rel).parent)
+    return None
+
+
+def _hash_drift(repo, repo_rel, deployed_bytes):
+    """True/False when a repo canonical exists to compare,
+    None when there is no canonical (no clone: unverifiable
+    here, audit reports degraded). A present-but-unreadable or
+    symlinked canonical counts as drift (unproven source)."""
+    if repo is None:
+        return None
+    canonical = Path(repo) / repo_rel
+    if not canonical.exists() and not canonical.is_symlink():
+        return None
+    data = None
+    if not canonical.is_symlink():
+        try:
+            data = _read_fd_bounded(canonical, 8 * 1024 * 1024)
+        except (OSError, ValueError):
+            data = None
+    if data is None:
+        return True
+    return hashlib.sha256(data).digest() != \
+        hashlib.sha256(deployed_bytes).digest()
+
+
+def _script_drift(repo, hook_id, script):
+    try:
+        raw = _read_fd_bounded(script, 8 * 1024 * 1024)
+    except (OSError, ValueError):
+        return True
+    return bool(_hash_drift(repo, f"space/hooks/{hook_id}.sh", raw))
+
 
 def inventory(home, repo):
     done, todo = [], []
@@ -211,7 +289,9 @@ def inventory(home, repo):
           and not (home / "MEMORY.md").is_symlink(),
           "按 GUIDE §1.3/§2.1 建纯索引（正文迁主题文件）")
     check("memory/topics/ 主题目录存在",
-          (home / "memory" / "topics").is_dir(),
+          (home / "memory" / "topics").is_dir()
+          and not (home / "memory").is_symlink()
+          and not (home / "memory" / "topics").is_symlink(),
           "按用户实际主题建主题文件并在 MEMORY.md 路由")
     agents = home / "AGENTS.md"
     agents_text = read_bounded_text(agents, 1_000_000) or ""
@@ -258,9 +338,31 @@ def inventory(home, repo):
     # Substantive check, not existence only: an installed skill that
     # still carries the <your-space-slug> placeholder points at no
     # real space, so it is a to-do, not done.
+    skill_parent_link = _parent_symlink(
+        home, "workspace/custom-skills/memory-management/SKILL.md")
+    skill_drift = False
+    if repo is not None and skill_text:
+        canonical_skill = read_bounded_text(
+            Path(repo) / "skills/memory-management/SKILL.md",
+            1_000_000)
+        if canonical_skill is not None:
+            placeholder = "<your-space-slug>"
+            if placeholder in canonical_skill:
+                capture = r"(?P<slug><your-space-slug>|[\w-]+)"
+                pattern = re.escape(canonical_skill).replace(
+                    re.escape(placeholder), capture)
+                first = pattern.find(capture)
+                pattern = pattern[:first + len(capture)] + pattern[
+                    first + len(capture):].replace(
+                        capture, "(?P=slug)")
+                skill_drift = re.fullmatch(
+                    pattern, skill_text, re.S) is None
+            else:
+                skill_drift = skill_text != canonical_skill
     check("memory-management skill 已安装",
           bool(skill_text.strip())
-          and "<your-space-slug>" not in skill_text,
+          and "<your-space-slug>" not in skill_text
+          and skill_parent_link is None and not skill_drift,
           "复制 skills/memory-management/SKILL.md 到 "
           "~/workspace/custom-skills/memory-management/ 并把 "
           "<your-space-slug> 占位替换为真实空间 slug"
@@ -273,7 +375,10 @@ def inventory(home, repo):
         # broken deployment must not inventory as done. compile()
         # only parses; nothing is executed or written (no pycache).
         problem = ""
-        if tool_path.is_symlink():
+        if _parent_symlink(
+                home, f"workspace/memory-tools/{tool}") is not None:
+            problem = "部署目录经符号链接指向别处"
+        elif tool_path.is_symlink():
             problem = "部署文件是符号链接（须为真实 444 文件）"
         elif not tool_path.is_file():
             problem = "文件不存在"
@@ -289,6 +394,16 @@ def inventory(home, repo):
                     compile(source, str(tool_path), "exec")
                 except (SyntaxError, ValueError) as exc:
                     problem = f"语法错误（{exc}）"
+            if not problem:
+                try:
+                    deployed_raw = _read_fd_bounded(
+                        tool_path, 8 * 1024 * 1024)
+                except (OSError, ValueError):
+                    deployed_raw = b""
+                    problem = "部署脚本不是普通单链接文件"
+            if not problem and _hash_drift(
+                    repo, TOOL_CANONICAL[tool], deployed_raw):
+                problem = "部署脚本与仓库 canonical 哈希不一致（漂移）"
             if not problem and \
                     (tool_path.stat().st_mode & 0o777) != 0o444:
                 problem = ("部署脚本须 chmod 444 只读"
@@ -302,7 +417,11 @@ def inventory(home, repo):
         definition = home / "hooks" / "definitions" / f"{hook_id}.json"
         enabled = False
         problem = ""
-        if definition.is_symlink():
+        if _parent_symlink(
+                home, f"hooks/definitions/{hook_id}.json") \
+                is not None:
+            problem = "定义目录经符号链接指向别处"
+        elif definition.is_symlink():
             problem = "定义文件是符号链接"
         elif not definition.is_file():
             problem = "定义文件不存在"
@@ -338,7 +457,11 @@ def inventory(home, repo):
                     "prompt", "poll_interval_secs",
                     "script_timeout_secs", "delivery",
                     "presentation_locale", "created_at_ms",
-                    "updated_at_ms"}
+                    "updated_at_ms",
+                    # hook-toggle fencing stamp (apply writes it;
+                    # rejecting it made every toggled hook a
+                    # permanent bootstrap to-do).
+                    "settingId", "setAt"}
                 if not enabled:
                     problem = f"未启用（enabled={parsed.get('enabled')!r}）"
                 elif parsed.get("id") != hook_id:
@@ -366,10 +489,50 @@ def inventory(home, repo):
                         or not parsed["prompt"].strip():
                     enabled = False
                     problem = "定义 prompt 缺失（须与 GUIDE 注册表一致）"
-        script = home / "hooks" / "scripts" / f"{hook_id}.sh"
-        if enabled and (script.is_symlink() or not script.is_file()):
+                elif hashlib.sha256(
+                        parsed["prompt"].encode("utf8")
+                        ).hexdigest() not in \
+                        HOOK_PROMPT_SHA256[hook_id]:
+                    enabled = False
+                    problem = "定义 prompt 与 GUIDE 注册表哈希不一致（漂移）"
+                elif parsed.get("delivery") is not None and \
+                        parsed.get("delivery") not in (
+                            [{"surface": "main"}],
+                            {"surface": "main"}):
+                    enabled = False
+                    problem = "定义 delivery 不是 main chat"
+                elif "settingId" in parsed and (
+                        not isinstance(parsed["settingId"], str)
+                        or len(parsed["settingId"]) > 200):
+                    enabled = False
+                    problem = "定义 settingId fencing 字段不合法"
+                elif "setAt" in parsed and (
+                        not isinstance(parsed["setAt"], str)
+                        or len(parsed["setAt"]) > 64):
+                    enabled = False
+                    problem = "定义 setAt fencing 字段不合法"
+        script_name = f"{hook_id}.sh"
+        try:
+            if isinstance(parsed, dict) and str(
+                    parsed.get("script_path", "")).endswith("-2.sh"):
+                script_name = f"{hook_id}-2.sh"
+        except NameError:
+            pass
+        script = home / "hooks" / "scripts" / script_name
+        if enabled and _parent_symlink(
+                home, f"hooks/scripts/{script_name}") is not None:
+            enabled = False
+            problem = "钩子脚本目录经符号链接指向别处"
+        elif enabled and (script.is_symlink()
+                          or not script.is_file()):
             enabled = False
             problem = "钩子脚本不存在"
+        elif enabled and script.stat().st_size <= 0:
+            enabled = False
+            problem = "钩子脚本为空"
+        elif enabled and _script_drift(repo, hook_id, script):
+            enabled = False
+            problem = "钩子脚本与仓库 canonical 哈希不一致（漂移）"
         elif enabled and (script.stat().st_mode & 0o777) != 0o444:
             enabled = False
             problem = ("钩子脚本须 chmod 444 只读"
@@ -379,12 +542,54 @@ def inventory(home, repo):
               f"复制 space/hooks/{hook_id}.sh 到 ~/hooks/scripts/、"
               "chmod 444 只读、注册启用并 dry-run 验证"
               + (f"（当前：{problem}）" if problem else ""))
+    snapshot_path = (home / "workspace/memory-tools"
+                     / "memory-snapshot.json")
+    snapshot_problem = ""
+    if _parent_symlink(
+            home, "workspace/memory-tools/memory-snapshot.json") \
+            is not None or snapshot_path.is_symlink() \
+            or not snapshot_path.is_file():
+        snapshot_problem = "快照缺失或经符号链接指向别处"
+    elif (snapshot_path.stat().st_mode & 0o777) != 0o600:
+        snapshot_problem = "快照权限须为 600（含全部记忆正文）"
+    else:
+        snapshot_raw = read_bounded_text(
+            snapshot_path, 64 * 1024 * 1024)
+        try:
+            snapshot_obj = loads_json_safe(snapshot_raw) \
+                if snapshot_raw is not None else None
+        except ValueError:
+            snapshot_obj = None
+        if not isinstance(snapshot_obj, dict) \
+                or not isinstance(snapshot_obj.get("files"), list) \
+                or not snapshot_obj["files"] \
+                or not isinstance(
+                    snapshot_obj.get("memoryChars"), int) \
+                or snapshot_obj["memoryChars"] <= 0:
+            snapshot_problem = "快照为空/不可解析（files/memoryChars 不合法）"
+        else:
+            captured = snapshot_obj.get("capturedAt")
+            try:
+                captured_dt = datetime.fromisoformat(
+                    str(captured).replace("Z", "+00:00"))
+                if captured_dt.tzinfo is None:
+                    captured_dt = captured_dt.replace(
+                        tzinfo=timezone.utc)
+            except ValueError:
+                captured_dt = None
+            now = datetime.now(timezone.utc)
+            if captured_dt is None:
+                snapshot_problem = "快照 capturedAt 缺失/不合法"
+            elif captured_dt > now + timedelta(minutes=5):
+                snapshot_problem = "快照 capturedAt 在未来"
+            elif now - captured_dt > timedelta(hours=26):
+                snapshot_problem = "快照已过期（capturedAt 超 26 小时）"
     check("快照文件存在（首次手动同步已做）",
-          (home / "workspace/memory-tools/memory-snapshot.json").is_file()
-          and not (home / "workspace/memory-tools"
-                   / "memory-snapshot.json").is_symlink(),
+          not snapshot_problem,
           "空间建好后首次手动同步快照：空间隔离读不到本机文件，"
-          "auto 导入会唤醒 Muse 采集推送兜底，确认空间显示真实文件数")
+          "auto 导入会唤醒 Muse 采集推送兜底，确认空间显示真实文件数"
+          + (f"（当前：{snapshot_problem}）"
+             if snapshot_problem else ""))
     # Version tracking is by deploy stamp; a clone is optional
     # (maintainer mode) and never a to-do when absent.
     stamp, stamp_err = read_stamp(home)
@@ -401,8 +606,30 @@ def inventory(home, repo):
             '"deployedAt":"<ISO8601 时间>","source":"archive"}'
             "（从克隆部署则 source 为 \"clone\"）；"
             "无版本戳时更新检查只能报 needs_deploy_stamp")
-    if repo is not None and (repo / ".git").exists():
+    git_path = Path(repo) / ".git" if repo is not None else None
+    git_ok = False
+    if git_path is not None and not git_path.is_symlink():
+        if git_path.is_dir():
+            git_ok = True
+        elif git_path.is_file():
+            git_text = read_bounded_text(git_path, 4096) or ""
+            if git_text.strip().startswith("gitdir:"):
+                target = git_text.strip()[len("gitdir:"):].strip()
+                target_path = Path(target) if Path(
+                    target).is_absolute() else Path(repo) / target
+                try:
+                    target_path.resolve().relative_to(
+                        Path(repo).resolve())
+                    git_ok = target_path.is_dir()
+                except (ValueError, OSError):
+                    git_ok = False
+    if git_ok:
         done.append("仓库克隆存在（可选：更新检查比对本地 HEAD 与远端，不同即有更新）")
+    elif git_path is not None and (git_path.exists()
+                                   or git_path.is_symlink()):
+        todo.append("仓库 .git 损坏/经符号链接指向别处 — "
+                    "修复克隆或删除残留 .git（无克隆是默认常态，"
+                    "更新检查回退版本戳比对）")
     else:
         done.append("无本地克隆（普通用户默认：更新检查比对版本戳 commit 与远端，不同即有更新，不算待办）")
     return done, todo
@@ -427,6 +654,10 @@ def main(argv=None):
         repo = Path(args.repo)
     else:
         repo = home / args.repo
+    if not home.is_dir():
+        print(f"错误: home 不存在或不是目录：{home}",
+              file=sys.stderr)
+        return 2
     done, todo = inventory(home, repo)
     print("已就位：")
     for item in done:
@@ -440,7 +671,7 @@ def main(argv=None):
               "（或无克隆降级 2 且仅哈希比对跳过、不得报干净）、"
               "落盘链实测一笔（含 L0 文件走文件工具兜底）、"
               "关于卡片与版本戳一致、用户亲自点空间验手感。")
-    return 0
+    return 1 if todo else 0
 
 
 if __name__ == "__main__":

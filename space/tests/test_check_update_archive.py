@@ -10,6 +10,8 @@ Temp dirs only; subprocess and urlopen are mocked, no network.
 import importlib.util
 import os
 import json
+import re
+from datetime import datetime, timezone
 import tempfile
 import unittest
 import subprocess
@@ -47,14 +49,30 @@ def write_stamp(path, commit=LOCAL_SHA, **overrides):
 
 
 class FakeProc:
+    """subprocess.Popen stand-in with real pipes (git_run now
+    captures bounded output via select on the pipe fds)."""
+
     def __init__(self, returncode=0, stdout="", stderr=""):
         self.returncode = returncode
-        self.stdout = stdout
-        self.stderr = stderr
+        self.stdout = self._pipe(stdout)
+        self.stderr = self._pipe(stderr)
+
+    @staticmethod
+    def _pipe(text):
+        read_fd, write_fd = os.pipe()
+        os.write(write_fd, text.encode("utf8"))
+        os.close(write_fd)
+        return os.fdopen(read_fd, "rb")
+
+    def kill(self):
+        pass
+
+    def wait(self, timeout=None):
+        return self.returncode
 
 
 def ls_remote_run(remote=REMOTE_SHA):
-    """subprocess.run stand-in answering only git ls-remote."""
+    """subprocess.Popen stand-in answering only git ls-remote."""
     def run(cmd, **kwargs):
         assert cmd[0] == "git" and cmd[1] == "ls-remote", cmd
         # The hook must never hang on a credential prompt.
@@ -74,7 +92,7 @@ class ArchiveCheckTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def check(self, run):
-        with mock.patch.object(check_update.subprocess, "run", run):
+        with mock.patch.object(check_update.subprocess, "Popen", run):
             return check_update.check(self.absent_clone,
                                       stamp_path=self.stamp)
 
@@ -207,7 +225,7 @@ class ArchiveCheckTest(unittest.TestCase):
             if cmd[1] == "ls-remote":
                 return FakeProc(0, LOCAL_SHA + "\trefs/heads/main\n")
             raise AssertionError(cmd)
-        with mock.patch.object(check_update.subprocess, "run", run):
+        with mock.patch.object(check_update.subprocess, "Popen", run):
             out = check_update.check(clone, stamp_path=self.stamp)
         self.assertEqual(out["mode"], "clone")
         self.assertTrue(out["clone_exists"])
@@ -235,7 +253,7 @@ class BrokenGitFallbackTest(unittest.TestCase):
             if cmd[1] == "ls-remote":
                 return FakeProc(0, f"{remote}\trefs/heads/main\n")
             raise AssertionError(cmd)
-        with mock.patch.object(check_update.subprocess, "run", run):
+        with mock.patch.object(check_update.subprocess, "Popen", run):
             return check_update.check(self.clone, stamp_path=self.stamp)
 
     def test_broken_git_falls_back_to_stamp_up_to_date(self):
@@ -272,7 +290,7 @@ class BrokenGitFallbackTest(unittest.TestCase):
             if cmd[1:3] == ["rev-parse", "HEAD"]:
                 return FakeProc(0, "HEAD\n")  # unborn/garbage
             return FakeProc(0, f"{REMOTE_SHA}\trefs/heads/main\n")
-        with mock.patch.object(check_update.subprocess, "run", run):
+        with mock.patch.object(check_update.subprocess, "Popen", run):
             out = check_update.check(self.clone, stamp_path=self.stamp)
         self.assertEqual(out["mode"], "archive")
         self.assertEqual(out["status"], "up_to_date")
@@ -312,7 +330,11 @@ class BootstrapStampTest(unittest.TestCase):
         for tool in bootstrap.TOOLS:
             (tools / tool).write_text("# tool\n", encoding="utf-8")
             (tools / tool).chmod(0o444)
-        (tools / "memory-snapshot.json").write_text("{}", encoding="utf-8")
+        (tools / "memory-snapshot.json").write_text(json.dumps({
+            "files": [{"path": "~/MEMORY.md"}], "memoryChars": 10,
+            "capturedAt": datetime.now(timezone.utc).isoformat(),
+        }), encoding="utf-8")
+        (tools / "memory-snapshot.json").chmod(0o600)
         definitions = home / "hooks" / "definitions"
         definitions.mkdir(parents=True)
         expected = {
@@ -321,13 +343,17 @@ class BootstrapStampTest(unittest.TestCase):
             "memory-pending-push-watch": (60, 120),
             "memory-snapshot-daily": (3600, 600),
             "memory-repo-update-check": (3600, 600)}
+        guide = (REPO / "GUIDE.zh-CN.md").read_text(encoding="utf8")
         for hook_id in bootstrap.HOOK_IDS:
             poll, timeout = expected[hook_id]
+            prompt = re.search(
+                rf"`{hook_id}`：\n\n```text\n(.*?)\n```",
+                guide, re.S).group(1)
             (definitions / f"{hook_id}.json").write_text(
                 json.dumps({
                     "id": hook_id, "enabled": True,
                     "script_path": f"~/hooks/scripts/{hook_id}.sh",
-                    "prompt": "canonical prompt",
+                    "prompt": prompt,
                     "poll_interval_secs": poll,
                     "script_timeout_secs": timeout,
                     "delivery": [{"surface": "main"}]}),
@@ -382,7 +408,7 @@ class BootstrapStampTest(unittest.TestCase):
         definition.write_text(json.dumps({
             "id": "memory-snapshot-daily", "enabled": True,
             "script_path": "~/hooks/scripts/memory-snapshot-daily.sh",
-            "prompt": "canonical prompt",
+            "prompt": re.search(r"`memory-snapshot-daily`：\n\n```text\n(.*?)\n```", (REPO / "GUIDE.zh-CN.md").read_text(encoding="utf8"), re.S).group(1),
             "poll_interval_secs": 3600, "script_timeout_secs": 600,
             "delivery": [{"surface": "main"}]}), encoding="utf-8")
         (self.home / "hooks/scripts/memory-snapshot-daily.sh").unlink()

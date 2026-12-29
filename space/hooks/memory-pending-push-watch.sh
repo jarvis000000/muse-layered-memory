@@ -51,6 +51,183 @@ except subprocess.TimeoutExpired:
 ' "$secs" "$@"
 }
 
+# Deployed-script execution gate: a hook must never execute a
+# deployed Python script that is a symlink (or under a symlinked
+# parent), hardlinked, not chmod 444, empty/oversize, or — when a
+# repo canonical is declared/present — hash-different from that
+# canonical. Repo resolution mirrors self-heal/audit:
+# $MEMORY_REPO_DIR (operator-declared: canonical must exist and
+# match) > deploy-stamp repoDir contained under home (declared:
+# canonical must exist and match; an escaping repoDir is
+# untrusted and fails) > default clone (canonical compared when
+# present; absent is the ordinary no-clone deployment, where the
+# 444/regular/no-symlink seal is the gate). Execution is through
+# the verified fd (/dev/fd/N, python -I) so the bytes hashed are
+# the bytes run — no verify-then-swap window.
+DEPLOYED_SCRIPT_VERIFIER="$(cat <<'VERIFYPY'
+import hashlib, json, os, stat, sys
+mode, path, repo_rel = sys.argv[1], sys.argv[2], sys.argv[3]
+rest = sys.argv[4:]
+home = os.path.expanduser("~")
+def fail(reason):
+    print(f"deployed script unverified: {path}: {reason}",
+          file=sys.stderr)
+    sys.exit(126)
+# Parent containment: no symlinked component between home and
+# the script (lexical path under home only; an operator path
+# outside home still gets the final-component checks below).
+home_abs = os.path.abspath(home)
+path_abs = os.path.abspath(path)
+if path_abs == home_abs or path_abs.startswith(home_abs + os.sep):
+    cur = home_abs
+    for part in os.path.relpath(path_abs, home_abs).split(os.sep)[:-1]:
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            fail(f"parent directory is a symlink: {cur}")
+try:
+    fd = os.open(path, os.O_RDONLY
+                 | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_NONBLOCK", 0))
+except OSError as e:
+    fail(f"cannot open ({e})")
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        fail("not a regular file (symlink/FIFO/dir/device)")
+    if st.st_nlink > 1:
+        fail("hardlinked (other name unknowable)")
+    if (st.st_mode & 0o777) != 0o444:
+        fail(f"mode {st.st_mode & 0o777:03o} != 444")
+    if st.st_size <= 0 or st.st_size > 8 * 1024 * 1024:
+        fail(f"size {st.st_size} out of bounds")
+    digest = hashlib.sha256()
+    total = 0
+    while total <= 8 * 1024 * 1024:
+        chunk = os.read(fd, 262144)
+        if not chunk:
+            break
+        digest.update(chunk)
+        total += len(chunk)
+    if total != st.st_size:
+        fail("size changed while hashing")
+    deployed_hash = digest.hexdigest()
+    def expand(value):
+        if value == "~":
+            return home
+        if value.startswith("~/"):
+            return os.path.join(home, value[2:])
+        return value if os.path.isabs(value) \
+            else os.path.join(home, value)
+    def usable(value):
+        return isinstance(value, str) and bool(value.strip()) \
+            and len(value) <= 500 \
+            and not any(ord(c) < 32 or ord(c) == 127
+                        for c in value)
+    repo, declared = None, False
+    env_repo = os.environ.get("MEMORY_REPO_DIR")
+    if usable(env_repo):
+        repo, declared = expand(env_repo), True
+    else:
+        stamp_path = os.path.join(
+            home, "workspace/memory-tools/scheme-version.json")
+        stamp = None
+        try:
+            sfd = os.open(stamp_path, os.O_RDONLY
+                          | getattr(os, "O_NOFOLLOW", 0)
+                          | getattr(os, "O_NONBLOCK", 0))
+            try:
+                sst = os.fstat(sfd)
+                if stat.S_ISREG(sst.st_mode) \
+                        and sst.st_nlink == 1 \
+                        and sst.st_size <= 64 * 1024:
+                    raw = b""
+                    while len(raw) <= 64 * 1024:
+                        chunk = os.read(sfd, 65536)
+                        if not chunk:
+                            break
+                        raw += chunk
+                    parsed = json.loads(raw.decode("utf8"))
+                    if isinstance(parsed, dict):
+                        stamp = parsed
+            finally:
+                os.close(sfd)
+        except (OSError, ValueError):
+            stamp = None
+        stamp_repo = stamp.get("repoDir") if stamp else None
+        if usable(stamp_repo):
+            candidate = expand(stamp_repo)
+            home_real = os.path.realpath(home)
+            cand_real = os.path.realpath(candidate)
+            if cand_real == home_real or cand_real.startswith(
+                    home_real + os.sep):
+                repo, declared = candidate, True
+            else:
+                fail("stamp repoDir escapes home; hash source "
+                     "untrusted")
+        else:
+            repo = os.path.join(
+                home, "workspace/muse-layered-memory")
+    canonical = os.path.join(repo, repo_rel)
+    if os.path.lexists(canonical):
+        try:
+            cfd = os.open(canonical, os.O_RDONLY
+                          | getattr(os, "O_NOFOLLOW", 0)
+                          | getattr(os, "O_NONBLOCK", 0))
+        except OSError as e:
+            fail(f"repo canonical unreadable ({e})")
+        try:
+            cst = os.fstat(cfd)
+            repo_real = os.path.realpath(repo)
+            canon_real = os.path.realpath(canonical)
+            if not stat.S_ISREG(cst.st_mode) \
+                    or cst.st_size > 8 * 1024 * 1024 \
+                    or not (canon_real == repo_real
+                            or canon_real.startswith(
+                                repo_real + os.sep)):
+                fail("repo canonical not a contained regular file")
+            cdigest = hashlib.sha256()
+            ctotal = 0
+            while ctotal <= 8 * 1024 * 1024:
+                chunk = os.read(cfd, 262144)
+                if not chunk:
+                    break
+                cdigest.update(chunk)
+                ctotal += len(chunk)
+            if ctotal != cst.st_size \
+                    or cdigest.hexdigest() != deployed_hash:
+                fail("hash differs from repo canonical "
+                     f"{repo_rel} (drifted deployment; sync "
+                     "repo->deployed and chmod 444)")
+        finally:
+            os.close(cfd)
+    elif declared:
+        fail(f"declared repo canonical missing: {canonical}")
+    if mode == "--verify":
+        sys.exit(0)
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.set_inheritable(fd, True)
+    os.execv(sys.executable,
+             [sys.executable, "-I", f"/dev/fd/{fd}", *rest])
+except SystemExit:
+    raise
+except OSError as e:
+    fail(str(e))
+VERIFYPY
+)"
+# verify_deployed_script <path> <repo-rel>: 0 = verified;
+# nonzero + reason on stderr = do not execute.
+verify_deployed_script() {
+  python3 -c "$DEPLOYED_SCRIPT_VERIFIER" --verify "$1" "$2"
+}
+# run_verified_script <secs> <path> <repo-rel> [args...]:
+# verify + execute the verified bytes under the time limiter.
+run_verified_script() {
+  local secs="$1" script_path="$2" repo_rel="$3"
+  shift 3
+  run_limited "$secs" python3 -c "$DEPLOYED_SCRIPT_VERIFIER" \
+    --exec "$script_path" "$repo_rel" "$@"
+}
+
 # Safe state-file write: tmp in same dir + rename. A symlinked
 # state file is replaced itself, never followed/truncated; a
 # symlinked state dir is refused.
@@ -333,6 +510,21 @@ PYEOF
 # Returns normally in all cases (pending-push logic continues).
 check_memory_changes() {
   local fp count prev
+  # Self-heal ran first; if it could not repair the collector
+  # (drifted/symlinked/mode != 444, guard-blocked, dirty repo),
+  # the collector is unverified and must not be imported for the
+  # fingerprint nor executed for a collect. Skip this poll
+  # without advancing the fingerprint; self-heal retries next
+  # minute and the hourly snapshot hook reports the failure.
+  local collector="$HOME/workspace/memory-tools/collect_memory_snapshot.py"
+  [ -e "$collector" ] || [ -L "$collector" ] \
+    || collector="$HOME/workspace/ts-spaces/$SPACE_SLUG/tools/collect_memory_snapshot.py"
+  if ! verify_deployed_script "$collector" \
+        space/tools/collect_memory_snapshot.py 2>/dev/null; then
+    log "memory change collect skipped (collector unverified)" \
+      '{"memoryChanged":false,"collected":false,"collectorUnverified":true}'
+    return 0
+  fi
   read -r fp count <<EOF
 $(memory_fingerprint)
 EOF
@@ -343,8 +535,6 @@ EOF
   fi
   prev="$(cat "$FINGERPRINT_FILE" 2>/dev/null || echo "")"
   [ "$prev" = "$fp" ] && return 0
-  local collector="$HOME/workspace/memory-tools/collect_memory_snapshot.py"
-  [ -f "$collector" ] || collector="$HOME/workspace/ts-spaces/$SPACE_SLUG/tools/collect_memory_snapshot.py"
   local snapshot="$HOME/workspace/memory-tools/memory-snapshot.json"
   mkdir -p -m 700 "$HOME/workspace/memory-tools"
   # Collect lock: the hourly snapshot hook (and a manual collect)
@@ -354,16 +544,37 @@ EOF
   # fingerprint is NOT advanced, so any change it missed is
   # re-collected next minute.
   if [ "$DRY" != "1" ]; then
-    # Append-open, never truncate a planted lock symlink target.
-    if [ -L "$HOME/workspace/memory-tools" ] || [ -L "$HOME/workspace/memory-tools/.collect.lock" ]; then
-      log "memory change collect skipped (collect lock symlink)" \
+    # Lock open must never block or truncate: a planted FIFO at
+    # .collect.lock made append-open (>>) hang the minute poll
+    # forever. Refuse symlink/non-regular lock or symlinked
+    # parents, open RDWR (<> never blocks on a FIFO), then
+    # fstat-verify the fd is the regular single-link file named.
+    if [ -L "$HOME/workspace" ] || [ -L "$HOME/workspace/memory-tools" ] \
+        || [ -L "$HOME/workspace/memory-tools/.collect.lock" ] \
+        || { [ -e "$HOME/workspace/memory-tools/.collect.lock" ] \
+             && [ ! -f "$HOME/workspace/memory-tools/.collect.lock" ]; }; then
+      log "memory change collect skipped (collect lock symlink/non-regular)" \
         "$(jq -cn --argjson files "${count:-0}" \
           '{memoryChanged:true,files:$files,collected:false,lockSymlink:true}')"
       return 0
     fi
-    exec 9>>"$HOME/workspace/memory-tools/.collect.lock"
-    if [ -L "$HOME/workspace/memory-tools/.collect.lock" ]; then
+    if ! { exec 9<>"$HOME/workspace/memory-tools/.collect.lock"; } 2>/dev/null; then
+      log "memory change collect skipped (collect lock unopenable)" \
+        "$(jq -cn --argjson files "${count:-0}" \
+          '{memoryChanged:true,files:$files,collected:false,lockSymlink:true}')"
+      return 0
+    fi
+    if [ -L "$HOME/workspace/memory-tools/.collect.lock" ] \
+        || ! python3 -c 'import os, stat, sys
+st = os.fstat(9)
+lst = os.lstat(sys.argv[1])
+sys.exit(0 if stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+         and (st.st_dev, st.st_ino) == (lst.st_dev, lst.st_ino)
+         else 1)' "$HOME/workspace/memory-tools/.collect.lock"; then
       exec 9>&-
+      log "memory change collect skipped (collect lock swapped)" \
+        "$(jq -cn --argjson files "${count:-0}" \
+          '{memoryChanged:true,files:$files,collected:false,lockSymlink:true}')"
       return 0
     fi
     if ! flock -n 9; then
@@ -378,7 +589,7 @@ EOF
   tmp_snap="$(mktemp "$HOME/workspace/memory-tools/.memory-snapshot.json.tmp-XXXXXX")"
   tmp_err="$(mktemp "$HOME/workspace/memory-tools/.collector-err-XXXXXX")"
   set +e
-  run_limited 35 python3 "$collector" > "$tmp_snap" 2> "$tmp_err"
+  run_verified_script 35 "$collector" space/tools/collect_memory_snapshot.py > "$tmp_snap" 2> "$tmp_err"
   status=$?
   err="$(cat "$tmp_err")"
   set -e
@@ -1063,22 +1274,78 @@ if [ ! -f "$MIRROR" ]; then
   self_heal "missing"
 fi
 
+# Bounded, strict mirror parse: a planted multi-GB mirror, a
+# symlink/FIFO mirror, unbounded/duplicate/non-int ids, a
+# count/ids mismatch, or a future updatedAt (mirror would look
+# fresh forever and never self-heal) are all "invalid" and
+# route to the once-a-day self-heal wake instead of being
+# trusted by the minute poll.
 PARSED="$(python3 -c '
-import json, sys
-try:
-    with open(sys.argv[1], encoding="utf8") as f:
-        data = json.load(f)
-    ids = [int(i) for i in data.get("ids", [])]
-    count = int(data.get("count", len(ids)))
-    if count <= 0:
-        ids = []
-    updated = data.get("updatedAt") or ""
-    print(json.dumps({"count": max(count, len(ids)), "ids": ids,
-                      "updatedAt": updated}))
-except Exception:
+import json, os, stat, sys, time
+from datetime import datetime, timezone
+def invalid():
     print(json.dumps({"count": 0, "ids": [], "invalid": True}))
+    sys.exit(0)
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY
+                 | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_NONBLOCK", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1 \
+                or st.st_size > 1024 * 1024:
+            invalid()
+        raw = b""
+        while len(raw) <= 1024 * 1024:
+            chunk = os.read(fd, 262144)
+            if not chunk:
+                break
+            raw += chunk
+        if len(raw) > 1024 * 1024:
+            invalid()
+    finally:
+        os.close(fd)
+    data = json.loads(raw.decode("utf8"))
+    if not isinstance(data, dict):
+        invalid()
+    ids = data.get("ids")
+    count = data.get("count")
+    if not isinstance(ids, list) or len(ids) > 10000 \
+            or not all(isinstance(i, int)
+                       and not isinstance(i, bool)
+                       and 0 < i <= 9007199254740991
+                       for i in ids) \
+            or len(set(ids)) != len(ids) \
+            or not isinstance(count, int) \
+            or isinstance(count, bool) or count != len(ids):
+        invalid()
+    updated = data.get("updatedAt") or ""
+    if updated:
+        if not isinstance(updated, str) or len(updated) > 64:
+            invalid()
+        parsed = datetime.fromisoformat(
+            updated.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        if parsed.timestamp() > time.time() + 300:
+            invalid()
+    set_at = data.get("setAt")
+    if set_at is not None:
+        if not isinstance(set_at, str) or len(set_at) > 64:
+            invalid()
+        parsed = datetime.fromisoformat(
+            set_at.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        if parsed.timestamp() > time.time() + 86400:
+            invalid()
+    print(json.dumps({"count": count, "ids": ids,
+                      "updatedAt": updated}))
+except SystemExit:
+    raise
+except Exception:
+    invalid()
 ' "$MIRROR")"
-
 COUNT="$(printf '%s' "$PARSED" | jq -r '.count')"
 case "$COUNT" in ''|*[!0-9]*) COUNT=0 ;; esac
 IDS_JSON="$(printf '%s' "$PARSED" | jq -c '.ids')"
@@ -1102,6 +1369,10 @@ if [ "$COUNT" -le 0 ]; then
   if [ "$MIRROR_EPOCH" -le 0 ]; then
     MIRROR_EPOCH="$(stat -c %Y "$MIRROR" 2>/dev/null || echo 0)"
     case "$MIRROR_EPOCH" in ''|*[!0-9]*) MIRROR_EPOCH=0 ;; esac
+  fi
+  if [ "$MIRROR_EPOCH" -gt $((NOW_EPOCH + 300)) ]; then
+    # Future stamp/mtime: the mirror would look fresh forever.
+    self_heal "future"
   fi
   if [ "$MIRROR_EPOCH" -gt 0 ] && [ $((NOW_EPOCH - MIRROR_EPOCH)) -gt 86400 ]; then
     self_heal "stale"

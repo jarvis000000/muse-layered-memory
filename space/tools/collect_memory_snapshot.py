@@ -1074,6 +1074,25 @@ def contained_abs(rel):
 # cannot make every hourly collect stream it whole (caps are
 # enforced BEFORE the read, not after).
 FILE_HASH_CAP_BYTES = 8_000_000
+# Aggregate hash budget for one collect (files + backups):
+# per-file caps alone allowed 2000 files x 8MB + 1000 backups
+# x 8MB of hashing per hourly collect. Past the budget a file
+# hashes a bounded prefix + size + mtime_ns marker instead
+# (fingerprint still moves on change) and is marked truncated.
+TOTAL_HASH_BUDGET_BYTES = 64_000_000
+
+
+class HashBudget:
+    """Shared remaining-bytes counter for content hashing."""
+
+    def __init__(self, total=TOTAL_HASH_BUDGET_BYTES):
+        self.remaining = max(0, int(total))
+
+    def allowance(self, per_file_cap=FILE_HASH_CAP_BYTES):
+        return max(0, min(per_file_cap, self.remaining))
+
+    def spend(self, n):
+        self.remaining = max(0, self.remaining - max(0, int(n)))
 
 
 def read_text(rel, max_bytes=None):
@@ -1124,7 +1143,7 @@ def _daily_is_old(rel):
 
 
 def file_info(rel, group, scene, readonly=False, with_content=True,
-              content_budget=None):
+              content_budget=None, hash_budget=None):
     rel = safe_rel(rel)
     if rel is None or len("~/"+rel) > MAX_FILE_PATH_CHARS:
         return None
@@ -1166,14 +1185,22 @@ def file_info(rel, group, scene, readonly=False, with_content=True,
         chars = 0
         head = bytearray()
         tail = bytearray()
-        if lst.st_size > FILE_HASH_CAP_BYTES:
-            # Oversize: bounded prefix hash + size marker (same
-            # scheme as backup hashing), head/tail slices only.
-            # chars is the byte size (an upper bound; the file is
+        hash_cap = hash_budget.allowance() \
+            if hash_budget is not None else FILE_HASH_CAP_BYTES
+        hash_truncated = lst.st_size > hash_cap
+        if hash_truncated:
+            # Oversize / aggregate-budget exhausted: bounded
+            # prefix hash + size/mtime marker (same scheme as
+            # backup hashing), head/tail slices only. chars is
+            # the byte size (an upper bound; the file is
             # truncated/not editable either way).
-            prefix = _read_fd_upto(fd, FILE_HASH_CAP_BYTES)
+            prefix = _read_fd_upto(fd, hash_cap) if hash_cap else b""
+            if hash_budget is not None:
+                hash_budget.spend(len(prefix))
             digest.update(prefix)
-            digest.update(f"\0oversize\0{lst.st_size}".encode())
+            digest.update(
+                f"\0oversize\0{lst.st_size}\0{lst.st_mtime_ns}"
+                .encode())
             chars = lst.st_size
             if keep:
                 head = bytearray(prefix[:keep])
@@ -1181,6 +1208,11 @@ def file_info(rel, group, scene, readonly=False, with_content=True,
                     os.lseek(fd, max(0, lst.st_size - keep),
                              os.SEEK_SET)
                     tail = bytearray(_read_fd_upto(fd, keep))
+                    if hash_budget is not None:
+                        # Tail reads count against the aggregate
+                        # budget too (many .jsonl tails must not
+                        # re-open the unbounded-read hole).
+                        hash_budget.spend(len(tail))
         else:
             # Stream the file: contentHash covers the full BYTES
             # (not a lossy errors="replace" decode, whose
@@ -1201,11 +1233,14 @@ def file_info(rel, group, scene, readonly=False, with_content=True,
                 if keep and rel.endswith(".jsonl"):
                     tail = (tail + chunk)[-keep:]
             chars += len(decoder.decode(b"", final=True))
+            if hash_budget is not None:
+                hash_budget.spend(total)
     except OSError:
         return None
     finally:
         os.close(fd)
-    truncated = metadata_only or chars > CONTENT_CAP
+    truncated = metadata_only or chars > CONTENT_CAP \
+        or hash_truncated
     if metadata_only:
         content = ""
     elif chars > CONTENT_CAP:
@@ -1219,6 +1254,10 @@ def file_info(rel, group, scene, readonly=False, with_content=True,
         content = content[:MAX_FILE_CONTENT_CHARS]
     else:
         content = bytes(head).decode("utf8", errors="replace")
+        if hash_truncated and content:
+            content += ("\n\n[空间快照截断：聚合哈希预算已用完，"
+                        "此文件只带入部分内容，不能在空间里编辑。]\n")
+            content = content[:MAX_FILE_CONTENT_CHARS]
     if content_budget is not None \
             and len(content.encode("utf8")) > content_budget:
         content = ""
@@ -1298,8 +1337,10 @@ def list_dir(rel, pattern=None, cap=10000):
     return names
 
 
-def collect_files(memory_text):
+def collect_files(memory_text, hash_budget=None):
     global LAST_SCOPE
+    if hash_budget is None:
+        hash_budget = HashBudget()
     scope = load_inventory_scope()
     LAST_SCOPE = scope
     routes, group_order = parse_routing(memory_text, scope)
@@ -1325,7 +1366,8 @@ def collect_files(memory_text):
             return
         info = file_info(rel, group, scene,
                          readonly=is_script_rel(rel),
-                         content_budget=budget_left)
+                         content_budget=budget_left,
+                         hash_budget=hash_budget)
         if info:
             budget_left -= len(info["content"].encode("utf8"))
             files.append(info)
@@ -1505,6 +1547,42 @@ BACKUP_CONTENT_PER_FILE = 200_000
 BACKUP_CONTENT_TOTAL = 1_000_000
 
 
+def _decode_backup_source(encoded):
+    """Decode a v2/v2t backup-source encoding (see
+    apply_write_queue.encode_backup_source). Full form returns
+    the exact rel; truncated form returns a stable
+    "v2hash:<sha256-prefix>" grouping token (never a real path,
+    so content stays metadata-only and sourcePath stays empty,
+    while retention still groups per source). Malformed -> ""."""
+    if encoded.startswith("v2t-"):
+        m = re.fullmatch(r"v2t-.*-h([0-9a-f]{24})", encoded)
+        return f"v2hash:{m.group(1)}" if m else ""
+    if not encoded.startswith("v2-"):
+        return None
+    body = encoded[3:]
+    out = bytearray()
+    i = 0
+    while i < len(body):
+        ch = body[i]
+        if ch == "_":
+            nxt = body[i + 1:i + 2]
+            if nxt == "_":
+                out += b"_"; i += 2
+            elif nxt == "-":
+                out += b"/"; i += 2
+            elif nxt == "x" and re.fullmatch(
+                    r"[0-9a-f]{2}", body[i + 2:i + 4]):
+                out.append(int(body[i + 2:i + 4], 16)); i += 4
+            else:
+                return ""
+        else:
+            out += ch.encode("utf8"); i += 1
+    try:
+        return out.decode("utf8")
+    except UnicodeDecodeError:
+        return ""
+
+
 def guess_source_name(name):
     """Original filename guessed from a backup name, or '' if unknown.
 
@@ -1515,6 +1593,8 @@ def guess_source_name(name):
     # New: <rel__encoded>.<YYYYMMDD-HHMMSS-ffffff>.<kind>.bak
     # Old: <rel__encoded>.<YYYYMMDD-HHMMSS>.<kind>.bak (still recognized)
     m = re.match(r"^(.+)\.\d{8}-\d{6}(?:-\d{6}|-[\w]+)?\..+$", name)
+    if m and m.group(1).startswith(("v2-", "v2t-")):
+        return _decode_backup_source(m.group(1)) or ""
     if m:
         # New naming encodes the full relative path with "__" so same-named
         # files (NOTES.md / SKILL.md / GOAL.md ...) stay distinguishable:
@@ -1557,11 +1637,12 @@ def _backup_content_allowed(guessed, scope):
     return is_inventoried(guessed, scope)
 
 
-def _hash_fd_bounded(fd, size, cap=8_000_000):
+def _hash_fd_bounded(fd, size, cap=8_000_000, mtime_ns=0):
     """sha256 of fd bytes, reading at most cap bytes; oversize
-    files hash (prefix + size) so the fingerprint still moves
-    when the prefix or size changes without reading unbounded.
-    The fd is already pinned/verified by the caller."""
+    files hash (prefix + size + mtime) so the fingerprint still
+    moves when the prefix, size or mtime changes without
+    reading unbounded. The fd is already pinned/verified by
+    the caller."""
     digest = hashlib.sha256()
     total = 0
     try:
@@ -1575,7 +1656,7 @@ def _hash_fd_bounded(fd, size, cap=8_000_000):
     except OSError:
         return ""
     if size > cap:
-        digest.update(f"\0oversize\0{size}".encode())
+        digest.update(f"\0oversize\0{size}\0{mtime_ns}".encode())
     return digest.hexdigest()
 
 
@@ -1587,7 +1668,8 @@ class _RevStr(str):
         return str(self) > str(other)
 
 
-def collect_backups(managed_paths, content_budget=None, scope=None):
+def collect_backups(managed_paths, content_budget=None, scope=None,
+                    hash_budget=None):
     """List ~/workspace/memory-tools/backups/ newest first.
 
     Backups are created before every page edit / organize / modify.
@@ -1701,7 +1783,14 @@ def collect_backups(managed_paths, content_budget=None, scope=None):
                         or fst.st_nlink > 1:
                     raise OSError("backup swapped or hardlinked")
                 e["sizeBytes"] = fst.st_size
-                content_hash = _hash_fd_bounded(fd, fst.st_size)
+                hash_cap = hash_budget.allowance() \
+                    if hash_budget is not None else 8_000_000
+                content_hash = _hash_fd_bounded(
+                    fd, fst.st_size, cap=hash_cap,
+                    mtime_ns=fst.st_mtime_ns)
+                if hash_budget is not None:
+                    hash_budget.spend(
+                        min(fst.st_size, hash_cap))
                 if _backup_content_allowed(e["_guessed"], scope) \
                         and e["sizeBytes"] <= BACKUP_CONTENT_PER_FILE \
                         and e["sizeBytes"] <= budget:
@@ -2445,10 +2534,13 @@ def main(argv=None):
         print("~/MEMORY.md 为空，拒绝生成空快照。", file=sys.stderr)
         return 1
 
+    hash_budget = HashBudget()
     (files, group_order, topic_count, daily_count, people_count,
-     truncated, content_budget) = collect_files(memory_text)
+     truncated, content_budget) = collect_files(
+         memory_text, hash_budget=hash_budget)
     backups = collect_backups([f["path"] for f in files],
-                              content_budget, scope=LAST_SCOPE)
+                              content_budget, scope=LAST_SCOPE,
+                              hash_budget=hash_budget)
     # Audit runs before the fingerprint in every mode: the audit
     # status is part of the fingerprint (see snapshot_fingerprint),
     # so --fingerprint must agree with a full collect.

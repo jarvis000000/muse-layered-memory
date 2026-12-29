@@ -436,12 +436,25 @@ export const AUDIT_SLICE_CAPS = {
  * notOlder comparison (NaN, or a lexicographic fallback that can
  * judge legal ISO collects older forever).
  */
-export function isValidCapturedAt(capturedAt: string): boolean {
-  return (
-    capturedAt.length > 0 &&
-    capturedAt.length <= AUDIT_SLICE_CAPS.capturedAtChars &&
-    Number.isFinite(parseCapturedAtMs(capturedAt))
-  );
+/** Clock-skew allowance for a collect stamped slightly ahead of
+ * the space server. Beyond this a capturedAt is poison, not a
+ * collect: stored, it would judge every real collect older
+ * (rollback guard / mirror notOlder) until wall-clock catches
+ * up — a year-9999 stamp bricks sync permanently. */
+export const CAPTURED_AT_MAX_FUTURE_MS = 15 * 60_000;
+
+export function isValidCapturedAt(
+  capturedAt: string,
+  nowMs: number = Date.now(),
+): boolean {
+  if (
+    capturedAt.length === 0 ||
+    capturedAt.length > AUDIT_SLICE_CAPS.capturedAtChars
+  ) {
+    return false;
+  }
+  const ms = parseCapturedAtMs(capturedAt);
+  return Number.isFinite(ms) && ms <= nowMs + CAPTURED_AT_MAX_FUTURE_MS;
 }
 
 /**
@@ -507,6 +520,7 @@ export function planAuditMirrorRefresh<
 >(
   latest: TSnapshot,
   collected: CollectedAuditSlice,
+  nowMs: number = Date.now(),
 ): AuditMirrorRefreshPlan<TSnapshot> {
   if (
     !collected.capturedAt ||
@@ -518,6 +532,15 @@ export function planAuditMirrorRefresh<
     };
   }
   const capturedMs = parseCapturedAtMs(collected.capturedAt);
+  if (
+    Number.isFinite(capturedMs) &&
+    capturedMs > nowMs + CAPTURED_AT_MAX_FUTURE_MS
+  ) {
+    return {
+      action: "reject",
+      reason: `采集 capturedAt 在未来（${collected.capturedAt}），已拒绝以免毒化新旧判定`,
+    };
+  }
   if (!Number.isFinite(capturedMs)) {
     // An unparseable capturedAt must never be mirrored/merged: once
     // stored, lexicographic fallback could judge every later legal
@@ -1091,10 +1114,15 @@ export const QUEUED_SIBLING_EXISTS_SQL =
  */
 export function queuedSiblingGuardSql(
   sibling: { id: number; payloadHash: string } | null,
+  siblingDedupeKey?: string,
 ): string {
+  const keySql =
+    siblingDedupeKey === undefined
+      ? "write_queue.dedupe_key"
+      : `'${siblingDedupeKey.replace(/\0/g, "").replace(/'/g, "''")}'`;
   const base =
     "exists (select 1 from write_queue as sibling " +
-    "where sibling.dedupe_key = write_queue.dedupe_key " +
+    `where sibling.dedupe_key = ${keySql} ` +
     "and sibling.id <> write_queue.id " +
     "and sibling.status in ('pending', 'failed')";
   if (sibling === null) return `not ${base})`;
@@ -1194,8 +1222,10 @@ export function flushingFailureCaseSql(input: {
  * Sibling payload repair for the superseded-by-queued branch,
  * per kind. Cancelling the flushing op is only correct when the
  * queued sibling is a self-contained latest state — true for the
- * setting/mirror/whitelist kinds, false for the two chained
- * kinds:
+ * setting/mirror/whitelist kinds, false for the chained file
+ * kinds (same-kind save/delete-lines and cross-kind
+ * save<->delete-file, delete-lines->save/delete-file,
+ * save->delete-lines on the same target file):
  * - save-file: the sibling was saved against the snapshot AFTER
  *   the flushing save, so its baseHash is the flushing op's
  *   RESULT hash. The failure verdict does not prove the flushing
@@ -1229,9 +1259,13 @@ export function flushingFailureCaseSql(input: {
  */
 export function mergeFlushingFailureSiblingPayload(input: {
   kind: string;
+  flushingKind?: string;
+  siblingKind?: string;
   flushingPayloadJson: string;
   siblingPayloadJson: string;
 }): { payloadJson: string; summary?: string } | null {
+  const flushingKind = input.flushingKind ?? input.kind;
+  const siblingKind = input.siblingKind ?? input.kind;
   const parseObject = (json: string): Record<string, unknown> | null => {
     try {
       const parsed = JSON.parse(json) as unknown;
@@ -1245,48 +1279,62 @@ export function mergeFlushingFailureSiblingPayload(input: {
   const flushing = parseObject(input.flushingPayloadJson);
   const sibling = parseObject(input.siblingPayloadJson);
   if (!flushing || !sibling) return null;
-  if (input.kind === "save-file") {
-    if (typeof flushing.baseHash !== "string") return null;
-    if (typeof sibling.content !== "string") return null;
-    const siblingBase =
-      typeof sibling.baseHash === "string" ? sibling.baseHash : "";
-    const sha256Re = /^[0-9a-f]{64}$/;
-    // Already repaired (base rewritten, result hash carried as an
-    // accepted alternate): never repair twice. A sibling already
-    // on the flushing base with no alternate needs none either —
-    // it lands on the not-landed state, and if the flushing op
-    // did land its content is the newer save the sibling was
-    // written against only when base == result, handled below.
-    const existingAlt = Array.isArray(sibling.altBaseHashes)
-      ? sibling.altBaseHashes.filter(
+  const sha256Re = /^[0-9a-f]{64}$/;
+  const altOf = (o: Record<string, unknown>): string[] =>
+    Array.isArray(o.altBaseHashes)
+      ? o.altBaseHashes.filter(
           (h): h is string => typeof h === "string" && sha256Re.test(h),
         )
       : [];
+  // Cap is 4 on the apply side. Truncation must keep the MOST
+  // RECENT proven states (the flushing result first): keeping
+  // the oldest four dropped exactly the state the disk most
+  // likely holds after a long chain of failures.
+  const capAlt = (priority: string[], base: string): string[] =>
+    [...new Set(priority)].filter((h) => sha256Re.test(h) && h !== base).slice(0, 4);
+  const validStages = (value: unknown): Array<Record<string, unknown>> | null => {
+    if (!Array.isArray(value) || value.length === 0) return null;
+    for (const stage of value) {
+      if (!stage || typeof stage !== "object" || Array.isArray(stage)) return null;
+      const st = stage as Record<string, unknown>;
+      if (
+        typeof st.path !== "string" ||
+        typeof st.baseHash !== "string" ||
+        typeof st.afterHash !== "string" ||
+        !Array.isArray(st.items) ||
+        st.items.length === 0 ||
+        !st.items.every(
+          (i) => !!i && typeof i === "object" &&
+            typeof (i as Record<string, unknown>).contextHash === "string",
+        )
+      ) return null;
+    }
+    return value as Array<Record<string, unknown>>;
+  };
+
+  if (flushingKind === "save-file" && siblingKind === "save-file") {
+    if (typeof flushing.baseHash !== "string") return null;
+    if (typeof sibling.content !== "string") return null;
+    if (flushing.path !== sibling.path) return null;
+    const siblingBase = typeof sibling.baseHash === "string" ? sibling.baseHash : "";
+    const existingAlt = altOf(sibling);
     if (
       siblingBase === flushing.baseHash &&
       (siblingBase !== "" ||
         (sibling.baseMissing === true && sibling.createIfMissing === true))
-    ) {
-      return null;
-    }
+    ) return null;
     const flushingResult =
       typeof flushing.newHash === "string" && sha256Re.test(flushing.newHash)
-        ? flushing.newHash
-        : null;
+        ? flushing.newHash : null;
     if (
       flushingResult !== null &&
       siblingBase !== flushingResult &&
       !existingAlt.includes(siblingBase)
-    ) {
-      return null;
-    }
-    const altBaseHashes = [
-      ...new Set(
-        [...existingAlt, siblingBase].filter(
-          (h) => sha256Re.test(h) && h !== flushing.baseHash,
-        ),
-      ),
-    ].slice(0, 4);
+    ) return null;
+    const altBaseHashes = capAlt(
+      [siblingBase, ...[...existingAlt].reverse()],
+      flushing.baseHash,
+    );
     const repaired: Record<string, unknown> = {
       ...sibling,
       baseHash: flushing.baseHash,
@@ -1298,47 +1346,115 @@ export function mergeFlushingFailureSiblingPayload(input: {
     }
     return { payloadJson: JSON.stringify(repaired) };
   }
-  if (input.kind === "delete-lines") {
-    const validStages = (value: unknown): Array<Record<string, unknown>> | null => {
-      if (!Array.isArray(value) || value.length === 0) return null;
-      for (const stage of value) {
-        if (!stage || typeof stage !== "object" || Array.isArray(stage)) {
-          return null;
-        }
-        const s = stage as Record<string, unknown>;
-        if (
-          typeof s.path !== "string" ||
-          typeof s.baseHash !== "string" ||
-          typeof s.afterHash !== "string" ||
-          !Array.isArray(s.items) ||
-          s.items.length === 0 ||
-          !s.items.every(
-            (i) =>
-              !!i &&
-              typeof i === "object" &&
-              typeof (i as Record<string, unknown>).contextHash === "string",
-          )
-        ) {
-          return null;
-        }
-      }
-      return value as Array<Record<string, unknown>>;
-    };
+
+  if (flushingKind === "delete-lines" && siblingKind === "delete-lines") {
     const flushingStages = validStages(flushing.stages);
     const siblingStages = validStages(sibling.stages);
     if (!flushingStages || !siblingStages) return null;
-    // Already repaired (a previous failure transition prepended
-    // these exact stages): never prepend twice.
     const alreadyPrepended = flushingStages.every(
-      (stage, i) =>
-        JSON.stringify(stage) === JSON.stringify(siblingStages[i]),
+      (stage, i) => JSON.stringify(stage) === JSON.stringify(siblingStages[i]),
     );
     if (alreadyPrepended) return null;
     const stages = [...flushingStages, ...siblingStages];
-    const items = stages.flatMap((s) => s.items as unknown[]);
+    const items = stages.flatMap((st) => st.items as unknown[]);
     return {
       payloadJson: JSON.stringify({ ...sibling, version: 2, items, stages }),
-      summary: `删除限制文案 ${items.length} 条（涉及 ${new Set(stages.map((s) => s.path)).size} 个文件，baseHash+上下文哈希校验，落盘前逐文件备份）`,
+      summary: `删除限制文案 ${items.length} 条（涉及 ${new Set(stages.map((st) => st.path)).size} 个文件，baseHash+上下文哈希校验，落盘前逐文件备份）`,
+    };
+  }
+
+  // ---- cross-kind chains (same target file, different dedupeKey) ----
+  // The queued sibling was authored against the optimistic state
+  // AFTER the flushing op, so its base is the flushing op's
+  // result. If the flushing op is cancelled/failed, the disk may
+  // hold its base (not landed) or its result (landed, receipt
+  // lost): re-base the sibling onto the flushing base and carry
+  // the result in altBaseHashes, exactly like save->save.
+  if (flushingKind === "save-file" && siblingKind === "delete-file") {
+    if (flushing.path !== sibling.path) return null;
+    if (typeof flushing.baseHash !== "string" || !sha256Re.test(flushing.baseHash)) return null;
+    const siblingBase = typeof sibling.baseHash === "string" ? sibling.baseHash : "";
+    const result = typeof flushing.newHash === "string" ? flushing.newHash : "";
+    if (siblingBase === flushing.baseHash && altOf(sibling).includes(result)) return null;
+    if (siblingBase !== result && siblingBase !== flushing.baseHash) return null;
+    return {
+      payloadJson: JSON.stringify({
+        ...sibling,
+        baseHash: flushing.baseHash,
+        altBaseHashes: capAlt([result, ...[...altOf(sibling)].reverse()], flushing.baseHash),
+      }),
+    };
+  }
+  if (flushingKind === "delete-file" && siblingKind === "save-file") {
+    // Recreate-after-delete queued behind a flushing delete: if
+    // the delete landed the file is missing (createIfMissing);
+    // if it did not, the file still holds the delete's base and
+    // the save must accept exactly that version.
+    if (flushing.path !== sibling.path) return null;
+    if (typeof sibling.content !== "string") return null;
+    const deleteBase = typeof flushing.baseHash === "string" ? flushing.baseHash : "";
+    if (!sha256Re.test(deleteBase)) return null;
+    const siblingBase = typeof sibling.baseHash === "string" ? sibling.baseHash : "";
+    if (siblingBase === deleteBase && sibling.createIfMissing === true) return null;
+    if (siblingBase !== "" && siblingBase !== deleteBase) return null;
+    const repaired: Record<string, unknown> = {
+      ...sibling,
+      baseHash: deleteBase,
+      createIfMissing: true,
+    };
+    delete repaired.baseMissing;
+    return { payloadJson: JSON.stringify(repaired) };
+  }
+  if (
+    flushingKind === "delete-lines" &&
+    (siblingKind === "save-file" || siblingKind === "delete-file")
+  ) {
+    const stages = validStages(flushing.stages);
+    if (!stages) return null;
+    const path = sibling.path;
+    if (typeof path !== "string") return null;
+    const fileStages = stages.filter((st) => st.path === path);
+    if (fileStages.length === 0) return null;
+    const firstBase = fileStages[0]!.baseHash as string;
+    const lastAfter = fileStages[fileStages.length - 1]!.afterHash as string;
+    if (!sha256Re.test(firstBase) || !sha256Re.test(lastAfter)) return null;
+    const siblingBase = typeof sibling.baseHash === "string" ? sibling.baseHash : "";
+    if (siblingBase === firstBase && altOf(sibling).includes(lastAfter)) return null;
+    if (siblingBase !== lastAfter && siblingBase !== firstBase) return null;
+    if (siblingKind === "save-file" && typeof sibling.content !== "string") return null;
+    return {
+      payloadJson: JSON.stringify({
+        ...sibling,
+        baseHash: firstBase,
+        altBaseHashes: capAlt([lastAfter, ...[...altOf(sibling)].reverse()], firstBase),
+      }),
+    };
+  }
+  if (flushingKind === "save-file" && siblingKind === "delete-lines") {
+    // Stages selected against the flushing save's content. Re-base
+    // those stages onto the flushing base and carry its result
+    // as an alternate; stages for other files are untouched. If
+    // the save never landed, item/context verification on the
+    // apply side still arbitrates (a line only present in the
+    // saved content conflicts honestly instead of blind-deleting).
+    if (typeof flushing.baseHash !== "string" || !sha256Re.test(flushing.baseHash)) return null;
+    const result = typeof flushing.newHash === "string" ? flushing.newHash : "";
+    const stages = validStages(sibling.stages);
+    if (!stages) return null;
+    let changed = false;
+    const repairedStages = stages.map((st) => {
+      if (st.path !== flushing.path || st.baseHash !== result) return st;
+      changed = true;
+      return {
+        ...st,
+        baseHash: flushing.baseHash,
+        altBaseHashes: capAlt([result], flushing.baseHash as string),
+      };
+    });
+    if (!changed) return null;
+    const items = repairedStages.flatMap((st) => st.items as unknown[]);
+    return {
+      payloadJson: JSON.stringify({ ...sibling, version: 2, items, stages: repairedStages }),
     };
   }
   return null;
@@ -1665,3 +1781,149 @@ export function buildWriteQueuePreviewItem(
         : row.error.slice(0, 500),
   };
 }
+
+/* ---------------- enqueue summary / done-dedupe / overlay -------- */
+
+/**
+ * An enqueue that already landed in the queue must not throw
+ * because the summary read afterwards failed: callers treat a
+ * throw as "never queued" and roll back the optimistic snapshot
+ * (and restore ops the enqueue cancelled), which would revert
+ * UI state for an op that IS queued and resurrect cancelled
+ * predecessors. Summary failure degrades to the fallback; the
+ * next poll re-reads the real counts.
+ */
+export async function settleEnqueuedSummary<T>(
+  load: () => Promise<T>,
+  fallback: T,
+): Promise<T> {
+  try {
+    return await load();
+  } catch {
+    return fallback;
+  }
+}
+
+/**
+ * Kinds that must never recentDone-dedupe: explicit owner file
+ * actions whose identical payload may legitimately need to land
+ * again (file reverted/recreated since the identical payload
+ * landed — delete-backups names can be recreated by a later
+ * edit's backup). The apply script's own checks arbitrate.
+ */
+export const DONE_DEDUPE_EXEMPT_KINDS = new Set([
+  "save-file",
+  "delete-file",
+  "delete-lines",
+  "delete-backups",
+]);
+
+export interface OverlayOpRow {
+  id: number;
+  kind: string;
+  status: string;
+  createdAt: Date;
+  appliedAt: Date | null;
+}
+
+/**
+ * Snapshot overlay order + inclusion. Active ops overlay in
+ * effective-enqueue order (createdAt is bumped on payload
+ * replace, so a replaced payload sorts at its replace time, not
+ * its row's birth — ordering by id applied a newest save before
+ * the delete-lines it was authored after). DONE file ops whose
+ * landing (appliedAt) is AFTER the incoming snapshot's
+ * capturedAt also overlay: that collect predates the landing,
+ * so without the overlay an old collect resurrects a deleted
+ * file / reverts a landed save. Done ops landed before the
+ * collect are already reflected in it and never overlay.
+ */
+export function sortOverlayOps<T extends OverlayOpRow>(
+  rows: ReadonlyArray<T>,
+  capturedAt: string,
+): T[] {
+  const capturedMs = parseCapturedAtMs(capturedAt);
+  const effectiveMs = (r: T): number =>
+    r.status === "done" && r.appliedAt
+      ? r.appliedAt.getTime()
+      : r.createdAt.getTime();
+  return rows
+    .filter((r) => {
+      if (r.status === "pending" || r.status === "flushing" || r.status === "failed") {
+        return true;
+      }
+      if (r.status !== "done" || !r.appliedAt) return false;
+      if (!DONE_DEDUPE_EXEMPT_KINDS.has(r.kind) && r.kind !== "hook-toggle") {
+        return false;
+      }
+      return Number.isFinite(capturedMs) && r.appliedAt.getTime() > capturedMs;
+    })
+    .sort((a, b) => effectiveMs(a) - effectiveMs(b) || a.id - b.id);
+}
+
+/* ---------------- snapshot version publish guard ----------------- */
+
+/** Counter suffix of a composed snapshot version "capturedAt|N". */
+export function snapshotVersionCounter(version: string): number {
+  const m = /\|(\d+)$/.exec(version);
+  return m ? Number(m[1]) : 0;
+}
+
+/**
+ * A bump may publish its composed version only when its counter
+ * is at least the standing one: concurrent bumps assign counters
+ * atomically but publish afterwards, so an older bump finishing
+ * last must not regress the version the poll compares against.
+ */
+export function shouldPublishSnapshotVersion(
+  existingVersion: string,
+  candidateCounter: number,
+): boolean {
+  return candidateCounter >= snapshotVersionCounter(existingVersion);
+}
+
+/* ---------------- pending-push sweep eligibility ----------------- */
+
+/**
+ * Runs the legacy sweep may queue for main-chat push: finished
+ * with a conclusion. A CANCELLED run (owner stopped it) must
+ * never be swept — its summary is the stop notice, and pushing
+ * it resurrects a task the owner explicitly abandoned. Running
+ * runs queue via their own write-back.
+ */
+export function isSweepableRunStatus(status: string): boolean {
+  return status === "done" || status === "failed";
+}
+
+/* ---------------- audit child environment ------------------------ */
+
+/**
+ * Environment for the privileged audit child: strip interpreter /
+ * loader injection vars (PYTHONPATH & friends, GIT_*, LD_*,
+ * DYLD_*) inherited from the space runtime, then pin home/repo
+ * and the per-run integrity token the audit echoes back as
+ * sha256(token) — collector parity, so a static "print OK"
+ * script or stale output cannot pass as a clean audit.
+ */
+export function auditChildEnv(
+  base: Record<string, string | undefined>,
+  home: string,
+  repoDir: string,
+  integrityToken: string,
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(base)) {
+    if (v === undefined) continue;
+    if (/^(PYTHON|GIT_|LD_|DYLD_)/.test(k)) continue;
+    env[k] = v;
+  }
+  env.HOME = home;
+  env.MEMORY_TOOLS_HOME = home;
+  env.MEMORY_REPO_DIR = repoDir;
+  env.MEMORY_AUDIT_INTEGRITY_TOKEN = integrityToken;
+  return env;
+}
+
+/** Audit output cap: beyond this the run is an overflow failure,
+ * never a pass and never a silent truncation. */
+export const AUDIT_OUTPUT_MAX_BYTES = 2 * 1024 * 1024;

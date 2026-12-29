@@ -803,23 +803,36 @@ class CheckUpdateTest(unittest.TestCase):
                 Path.home() / "workspace/muse-layered-memory")
 
     def test_git_missing_and_timeout_no_traceback(self):
-        real_run = check_update.subprocess.run
+        real_popen = check_update.subprocess.Popen
+        writers = []
         try:
             def missing(*a, **k):
                 raise FileNotFoundError("git")
-            check_update.subprocess.run = missing
+            check_update.subprocess.Popen = missing
             rc, _out, err = check_update.git_run(["rev-parse", "HEAD"])
             self.assertIsNone(rc)
             self.assertIn("not found", err)
 
             def slow(*a, **k):
-                raise check_update.subprocess.TimeoutExpired("git", 60)
-            check_update.subprocess.run = slow
-            rc, _out, err = check_update.git_run(["fetch"])
+                # Pipes held open with no output: git_run's own
+                # deadline must fire (bounded capture, no hang).
+                import types
+                proc = types.SimpleNamespace(returncode=None)
+                for attr in ("stdout", "stderr"):
+                    read_fd, write_fd = os.pipe()
+                    writers.append(write_fd)
+                    setattr(proc, attr, os.fdopen(read_fd, "rb"))
+                proc.kill = lambda: None
+                proc.wait = lambda timeout=None: -9
+                return proc
+            check_update.subprocess.Popen = slow
+            rc, _out, err = check_update.git_run(["fetch"], timeout=0.2)
             self.assertIsNone(rc)
             self.assertIn("timed out", err)
         finally:
-            check_update.subprocess.run = real_run
+            check_update.subprocess.Popen = real_popen
+            for fd in writers:
+                os.close(fd)
 
 
 class RestrictionHashMirrorTest(unittest.TestCase):

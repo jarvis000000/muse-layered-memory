@@ -21,6 +21,7 @@ import {
 import * as schema from "./schema";
 import {
   AUDIT_SLICE_CAPS,
+  DONE_DEDUPE_EXEMPT_KINDS,
   WRITE_OP_FLUSH_TIMEOUT_ERROR,
   boolSettingReceiptNoteOk,
   buildWriteQueuePreviewItem,
@@ -31,6 +32,7 @@ import {
   fingerprintUpToDate,
   flushingFailureCaseSql,
   isOlderCapturedAt,
+  isSweepableRunStatus,
   isOwnerViewer,
   isValidCapturedAt,
   markPushedDecision,
@@ -48,6 +50,10 @@ import {
   resolveAuditState,
   samePendingMirrorState,
   selectDoneRowsToPrune,
+  settleEnqueuedSummary,
+  shouldPublishSnapshotVersion,
+  sortOverlayOps,
+  supersededByQueuedError,
   SETTING_SUPERSEDED_ERROR,
   settingReconciliation,
   supersededSettingRowIds,
@@ -625,7 +631,7 @@ function validateSnapshotData(
   if (!isValidCapturedAt(parsed.data.capturedAt)) {
     return {
       ok: false,
-      error: `快照 capturedAt 不可解析（${parsed.data.capturedAt.slice(0, 80)}）`,
+      error: `快照 capturedAt 不可解析或在未来（${parsed.data.capturedAt.slice(0, 80)}）`,
     };
   }
   const part = partitionSnapshotEntries(
@@ -989,7 +995,14 @@ async function cancelReadonlyWriteOps(
     .orderBy(desc(schema.writeQueue.id))
     .limit(200);
   for (const r of cancelled.slice(20)) {
-    await db.delete(schema.writeQueue).where(eq(schema.writeQueue.id, r.id));
+    await db
+      .delete(schema.writeQueue)
+      .where(
+        and(
+          eq(schema.writeQueue.id, r.id),
+          eq(schema.writeQueue.status, "cancelled"),
+        ),
+      );
   }
   return cancelledRows;
 }
@@ -1244,7 +1257,12 @@ async function bumpSnapshotVersion(
 ): Promise<void> {
   const db = ctx.db<typeof schema>();
   // Atomic counter increment (no read-modify-write race), then publish
-  // the composed version the poll path reads.
+  // the composed version the poll path reads. Publishing is CAS-guarded
+  // by counter: concurrent bumps assign counters atomically but publish
+  // afterwards, so an older bump finishing last must not regress the
+  // composed version. The published capturedAt is the STANDING
+  // snapshot's (a bump for an older store finishing after a newer store
+  // must not move the version's capturedAt backwards either).
   const [row] = await db
     .insert(schema.appState)
     .values({
@@ -1260,11 +1278,31 @@ async function bumpSnapshotVersion(
       },
     })
     .returning({ value: schema.appState.value });
-  await appStateSet(
-    ctx,
-    "snapshot_version",
-    `${capturedAt}|${row?.value ?? "1"}`,
-  );
+  const counter = Number(row?.value ?? "1") || 1;
+  const [standing] = await db
+    .select({ capturedAt: schema.memorySnapshot.capturedAt })
+    .from(schema.memorySnapshot)
+    .where(eq(schema.memorySnapshot.id, 1));
+  const standingMs = standing ? parseCapturedAtMs(standing.capturedAt) : Number.NaN;
+  const ownMs = parseCapturedAtMs(capturedAt);
+  const publishCapturedAt =
+    Number.isFinite(standingMs) && (!Number.isFinite(ownMs) || standingMs > ownMs)
+      ? standing!.capturedAt
+      : capturedAt;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const existing = await appStateGet(ctx, "snapshot_version");
+    if (!shouldPublishSnapshotVersion(existing, counter)) return;
+    if (
+      await appStateCasSet(
+        ctx,
+        "snapshot_version",
+        existing,
+        `${publishCapturedAt}|${counter}`,
+      )
+    ) {
+      return;
+    }
+  }
 }
 
 /**
@@ -1354,7 +1392,37 @@ async function failFlushingWriteOps(
       //   chain idempotency cover the flushing op having landed).
       const chained =
         !readonly &&
-        (row.kind === "save-file" || row.kind === "delete-lines");
+        (row.kind === "save-file" ||
+          row.kind === "delete-file" ||
+          row.kind === "delete-lines");
+      // Target paths of the flushing op, for cross-kind sibling
+      // discovery (save<->delete-file share a path under different
+      // dedupeKeys; delete-lines is one global key whose stages
+      // name their files).
+      const flushingPaths = ((): string[] => {
+        try {
+          const payload = JSON.parse(row.payloadJson) as Record<string, unknown>;
+          const paths: string[] = [];
+          if (typeof payload.path === "string") paths.push(payload.path);
+          for (const stage of Array.isArray(payload.stages) ? payload.stages : []) {
+            const sp = (stage as Record<string, unknown>)?.path;
+            if (typeof sp === "string") paths.push(sp);
+          }
+          return [...new Set(paths)];
+        } catch {
+          return [];
+        }
+      })();
+      const relatedKeys = [
+        ...new Set([
+          row.dedupeKey,
+          "delete-lines",
+          ...flushingPaths.flatMap((path) => [
+            `save-file:${path}`,
+            `delete-file:${path}`,
+          ]),
+        ]),
+      ];
       let landed: { status: string } | undefined;
       for (let attempt = 0; ; attempt++) {
         const owned = await db
@@ -1374,72 +1442,112 @@ async function failFlushingWriteOps(
           )
           .limit(1);
         if (owned.length === 0) break;
-        let guardSibling:
-          | { id: number; payloadHash: string }
-          | null
-          | undefined;
+        const guardFragments: string[] = [];
+        let crossCancel = false;
         if (chained) {
           const siblings = await db
             .select()
             .from(schema.writeQueue)
             .where(
               and(
-                eq(schema.writeQueue.dedupeKey, row.dedupeKey),
+                inArray(schema.writeQueue.dedupeKey, relatedKeys),
                 ne(schema.writeQueue.id, row.id),
                 inArray(schema.writeQueue.status, ["pending", "failed"]),
               ),
             )
-            .orderBy(desc(schema.writeQueue.id))
-            .limit(1);
-          const sibling = siblings[0];
-          if (!sibling) {
-            guardSibling = null;
-          } else if (sibling.kind !== row.kind) {
-            guardSibling = { id: sibling.id, payloadHash: sibling.payloadHash };
-          } else {
+            .orderBy(desc(schema.writeQueue.id));
+          const sameKey = siblings.find((x) => x.dedupeKey === row.dedupeKey);
+          if (!sameKey) guardFragments.push(queuedSiblingGuardSql(null));
+          let casMissed = false;
+          for (const sibling of siblings) {
             const merged = mergeFlushingFailureSiblingPayload({
               kind: row.kind,
+              flushingKind: row.kind,
+              siblingKind: sibling.kind,
               flushingPayloadJson: row.payloadJson,
               siblingPayloadJson: sibling.payloadJson,
             });
-            if (!merged) {
-              guardSibling = { id: sibling.id, payloadHash: sibling.payloadHash };
-            } else {
-              const repairedHash = await sha256Hex(merged.payloadJson);
-              const repaired = await db
-                .update(schema.writeQueue)
-                .set({
-                  payloadJson: merged.payloadJson,
-                  payloadHash: repairedHash,
-                  ...(merged.summary !== undefined
-                    ? { summary: merged.summary }
-                    : {}),
-                  // Fresh payload: a failed sibling becomes pending
-                  // again (its old failure was against the unrepaired
-                  // chain), attempts kept like an enqueue replace.
-                  status: "pending",
-                  error: "",
-                  updatedAt: new Date(),
-                })
-                .where(
-                  and(
-                    eq(schema.writeQueue.id, sibling.id),
-                    eq(schema.writeQueue.kind, sibling.kind),
-                    eq(schema.writeQueue.payloadHash, sibling.payloadHash),
-                    inArray(schema.writeQueue.status, ["pending", "failed"]),
-                  ),
-                )
-                .returning({ id: schema.writeQueue.id });
-              if (repaired.length === 0) {
-                if (attempt >= 2) {
-                  throw new Error(
-                    "排队中的更新操作并发变更，兄弟载荷修复未落定，本项保持落盘中待超时重试。",
-                  );
-                }
-                continue;
+            const isCross = sibling.dedupeKey !== row.dedupeKey;
+            // A cross-kind sibling carrying a final file state
+            // (save/delete) supersedes the flushing op once
+            // repaired (or already repaired): cancelling the
+            // flushing op prevents its later retry from
+            // overwriting/resurrecting over that final state.
+            // delete-lines siblings do not cancel a flushing save
+            // (their items were selected against its content).
+            const alreadyRepairedBase = ((): boolean => {
+              try {
+                const sp = JSON.parse(sibling.payloadJson) as Record<string, unknown>;
+                const fp = JSON.parse(row.payloadJson) as Record<string, unknown>;
+                return (
+                  typeof sp.baseHash === "string" &&
+                  sp.baseHash !== "" &&
+                  sp.baseHash === fp.baseHash
+                );
+              } catch {
+                return false;
               }
-              guardSibling = { id: sibling.id, payloadHash: repairedHash };
+            })();
+            if (
+              isCross &&
+              (sibling.kind === "save-file" || sibling.kind === "delete-file") &&
+              (merged !== null || alreadyRepairedBase)
+            ) {
+              crossCancel = true;
             }
+            if (!merged) {
+              guardFragments.push(
+                queuedSiblingGuardSql(
+                  { id: sibling.id, payloadHash: sibling.payloadHash },
+                  isCross ? sibling.dedupeKey : undefined,
+                ),
+              );
+              continue;
+            }
+            const repairedHash = await sha256Hex(merged.payloadJson);
+            const repaired = await db
+              .update(schema.writeQueue)
+              .set({
+                payloadJson: merged.payloadJson,
+                payloadHash: repairedHash,
+                ...(merged.summary !== undefined
+                  ? { summary: merged.summary }
+                  : {}),
+                // Fresh repaired payload: pending again with a
+                // fresh attempt budget (its old failures were
+                // against the unrepaired chain).
+                status: "pending",
+                error: "",
+                attempts: 0,
+                updatedAt: new Date(),
+              })
+              .where(
+                and(
+                  eq(schema.writeQueue.id, sibling.id),
+                  eq(schema.writeQueue.kind, sibling.kind),
+                  eq(schema.writeQueue.payloadHash, sibling.payloadHash),
+                  inArray(schema.writeQueue.status, ["pending", "failed"]),
+                ),
+              )
+              .returning({ id: schema.writeQueue.id });
+            if (repaired.length === 0) {
+              casMissed = true;
+              break;
+            }
+            guardFragments.push(
+              queuedSiblingGuardSql(
+                { id: sibling.id, payloadHash: repairedHash },
+                isCross ? sibling.dedupeKey : undefined,
+              ),
+            );
+          }
+          if (casMissed) {
+            if (attempt >= 2) {
+              throw new Error(
+                "排队中的更新操作并发变更，兄弟载荷修复未落定，本项保持落盘中待超时重试。",
+              );
+            }
+            continue;
           }
         }
         const caseSql = flushingFailureCaseSql({
@@ -1451,8 +1559,12 @@ async function failFlushingWriteOps(
         const transitioned = await db
           .update(schema.writeQueue)
           .set({
-            status: sql.raw(caseSql.statusSql),
-            error: sql.raw(caseSql.errorSql),
+            status: crossCancel
+              ? sql.raw(`'cancelled'`)
+              : sql.raw(caseSql.statusSql),
+            error: crossCancel
+              ? supersededByQueuedError(entry.error)
+              : sql.raw(caseSql.errorSql),
             batchId: "",
             token: "",
             updatedAt: new Date(),
@@ -1467,9 +1579,9 @@ async function failFlushingWriteOps(
               ...(entry.token !== undefined
                 ? [eq(schema.writeQueue.token, entry.token)]
                 : []),
-              ...(guardSibling !== undefined
-                ? [sql`${sql.raw(queuedSiblingGuardSql(guardSibling))}`]
-                : []),
+              ...guardFragments.map(
+                (fragment) => sql`${sql.raw(fragment)}`,
+              ),
             ),
           )
           .returning({
@@ -1582,13 +1694,21 @@ async function loadWriteQueueSummary(ctx: Ctx): Promise<WriteQueueSummary> {
     )
     .orderBy(desc(schema.writeQueue.updatedAt))
     .limit(1);
-  const errorRows = await db
-    .select()
-    .from(schema.writeQueue)
-    .where(inArray(schema.writeQueue.status, ["failed", "cancelled"]))
-    .orderBy(desc(schema.writeQueue.id))
-    .limit(50);
-  summary.lastError = pickWriteQueueLastError(errorRows);
+  const [failedRows, cancelledRows] = await Promise.all([
+    db
+      .select()
+      .from(schema.writeQueue)
+      .where(eq(schema.writeQueue.status, "failed"))
+      .orderBy(desc(schema.writeQueue.id))
+      .limit(50),
+    db
+      .select()
+      .from(schema.writeQueue)
+      .where(eq(schema.writeQueue.status, "cancelled"))
+      .orderBy(desc(schema.writeQueue.id))
+      .limit(50),
+  ]);
+  summary.lastError = pickWriteQueueLastError([...failedRows, ...cancelledRows]);
   summary.total = summary.pending + summary.flushing + summary.failed;
   summary.updatedAt = latestActive ? fmtTime(latestActive.updatedAt) : "";
   summary.oldestPendingAt = oldest ? fmtTimeFull(oldest.createdAt) : "";
@@ -1992,6 +2112,14 @@ async function enqueueWriteOpOnce(
         error: "",
         batchId: "",
         token: "",
+        // A replaced payload is a NEW op for retry/overlay
+        // purposes: inheriting the old payload's attempts would
+        // exhaust the auto-retry cap before this payload ever
+        // flushed, and keeping the row's birth createdAt would
+        // overlay it before intermediate ops it was authored
+        // after. Both clocks restart at the replace.
+        attempts: 0,
+        createdAt: now,
         updatedAt: now,
       })
       .where(
@@ -2032,9 +2160,7 @@ async function enqueueWriteOpOnce(
     const latestDone = rows.find((r) => r.status === "done");
     const recentDone =
       flushing ||
-      kind === "save-file" ||
-      kind === "delete-file" ||
-      kind === "delete-lines" ||
+      DONE_DEDUPE_EXEMPT_KINDS.has(kind) ||
       !latestDone ||
       latestDone.payloadHash !== payloadHash
         ? undefined
@@ -2044,7 +2170,15 @@ async function enqueueWriteOpOnce(
           ? latestDone
           : undefined;
     const whitelistAlreadyLanded =
-      !flushing && !!latestDone && sameWhitelistState(latestDone);
+      !flushing &&
+      !!latestDone &&
+      sameWhitelistState(latestDone) &&
+      // A force/all marker upgrade is new authorization (the hook
+      // file may have been wiped/shrunk since the unmarked state
+      // landed): never swallow it into the landed dedupe.
+      !(newHasMarker &&
+        whitelistField(latestDone.payloadJson, "force") !== true &&
+        whitelistField(latestDone.payloadJson, "all") !== true);
     // forceMirrorResync (listPendingPushes, the hook's self-heal
     // entry): the mirror FILE may be corrupt/missing on disk even
     // though the same count/ids landed before — the server cannot
@@ -2101,7 +2235,19 @@ async function enqueueWriteOpOnce(
   } catch {
     // Next enqueue prunes again.
   }
-  return loadWriteQueueSummary(ctx);
+  // The op is queued (or correctly deduped) at this point: a
+  // summary-read failure must never throw past here, or callers
+  // roll back the optimistic snapshot and restore cancelled
+  // predecessors for an op that IS in the queue.
+  return settleEnqueuedSummary(
+    () => loadWriteQueueSummary(ctx),
+    {
+      ...EMPTY_WRITE_QUEUE,
+      pending: 1,
+      total: 1,
+      lastError: "队列状态读取失败，稍后轮询刷新",
+    },
+  );
 }
 
 function writeFlushMessage(
@@ -2159,29 +2305,35 @@ async function cancelSupersededSettingOps(
   rows?: WriteOpRow[],
   onlyKind?: WriteOpKind,
 ): Promise<number[]> {
-  const allDesiredByKind: Array<{
-    kind: WriteOpKind;
-    settingId: string | null;
-    error: string;
-  }> = [
-    {
-      kind: "praise-memory-setting" as const,
-      settingId: (await loadPraiseDesiredState(ctx)).settingId,
-      error: PRAISE_SUPERSEDED_ERROR,
-    },
-    {
-      kind: "evidence-card-setting" as const,
-      settingId: (await loadEvidenceDesiredState(ctx)).settingId,
-      error: SETTING_SUPERSEDED_ERROR,
-    },
-    {
-      kind: "inventory-scope-setting" as const,
+  const loadDesired = async (
+    kind: WriteOpKind,
+  ): Promise<{ settingId: string | null; error: string }> => {
+    if (kind === "praise-memory-setting") {
+      return {
+        settingId: (await loadPraiseDesiredState(ctx)).settingId,
+        error: PRAISE_SUPERSEDED_ERROR,
+      };
+    }
+    if (kind === "evidence-card-setting") {
+      return {
+        settingId: (await loadEvidenceDesiredState(ctx)).settingId,
+        error: SETTING_SUPERSEDED_ERROR,
+      };
+    }
+    return {
       settingId: (await loadInventoryScopeState(ctx)).settingId || null,
       error: SETTING_SUPERSEDED_ERROR,
-    },
-  ];
-  const desiredByKind = allDesiredByKind.filter(
-    (d) => !onlyKind || d.kind === onlyKind,
+    };
+  };
+  const kinds: WriteOpKind[] = onlyKind
+    ? [onlyKind]
+    : [
+        "praise-memory-setting",
+        "evidence-card-setting",
+        "inventory-scope-setting",
+      ];
+  const desiredByKind = await Promise.all(
+    kinds.map(async (kind) => ({ kind, ...(await loadDesired(kind)) })),
   );
   const db = ctx.db<typeof schema>();
   const cancelledIds: number[] = [];
@@ -2211,6 +2363,21 @@ async function cancelSupersededSettingOps(
     for (const id of ids) {
       const row = byId.get(id);
       if (!row) continue;
+      // Recheck the desired state at cancel time: a toggle that
+      // landed after our first read may have made THIS row the
+      // desired one again (or superseded it with yet another
+      // settingId whose op replaces it) — cancelling on the stale
+      // read would kill the live op (superseded误杀).
+      const fresh = await loadDesired(desired.kind);
+      if (!fresh.settingId) continue;
+      const stillSuperseded =
+        desired.kind === "praise-memory-setting"
+          ? supersededPraiseRowIds(
+              { enabled: false, settingId: fresh.settingId, present: true },
+              [row],
+            ).length > 0
+          : supersededSettingRowIds(fresh.settingId, [row]).length > 0;
+      if (!stillSuperseded) continue;
       // Guarded by the exact row state read above (kind +
       // payloadHash): a row concurrently replaced with the NEW
       // desired payload (same id, new hash) must not be cancelled
@@ -2252,7 +2419,15 @@ async function cancelSupersededSettingOps(
       .orderBy(desc(schema.writeQueue.id))
       .limit(200);
     for (const r of superseded.slice(5)) {
-      await db.delete(schema.writeQueue).where(eq(schema.writeQueue.id, r.id));
+      await db
+        .delete(schema.writeQueue)
+        .where(
+          and(
+            eq(schema.writeQueue.id, r.id),
+            eq(schema.writeQueue.status, "cancelled"),
+            eq(schema.writeQueue.error, error),
+          ),
+        );
     }
   }
   return cancelledIds;
@@ -2559,13 +2734,16 @@ async function applyPendingWriteOpsToSnapshot(
   // Active only, no cap: done/cancelled history must not push
   // still-queued optimistic writes out of the overlay window
   // (the incoming snapshot would silently revert them in UI).
-  const rows = await db
-    .select()
-    .from(schema.writeQueue)
-    .where(
-      inArray(schema.writeQueue.status, ["pending", "flushing", "failed"]),
-    )
-    .orderBy(asc(schema.writeQueue.id));
+  const capturedMs = parseCapturedAtMs(snapshot.capturedAt);
+  const rows = sortOverlayOps(
+    await db
+      .select()
+      .from(schema.writeQueue)
+      .where(
+        sql`${schema.writeQueue.status} in ('pending', 'flushing', 'failed') or (${schema.writeQueue.status} = 'done' and ${schema.writeQueue.appliedAt} is not null and ${Number.isFinite(capturedMs) ? sql`${schema.writeQueue.appliedAt} > ${capturedMs}` : sql`1 = 0`})`,
+      ),
+    snapshot.capturedAt,
+  );
   for (const row of rows) {
     let payload: Record<string, unknown>;
     try {
@@ -2794,7 +2972,7 @@ async function storeSnapshot(
   // whose capturedAt cannot be ordered must never be stored.
   if (!isValidCapturedAt(parsed.capturedAt)) {
     throw new Error(
-      `快照 capturedAt 不可解析（${parsed.capturedAt.slice(0, 80)}），已拒绝保存。`,
+      `快照 capturedAt 不可解析或在未来（${parsed.capturedAt.slice(0, 80)}），已拒绝保存。`,
     );
   }
   // Hot-update rule ( owner feedback): storing a snapshot
@@ -2838,13 +3016,24 @@ async function storeSnapshot(
   if (!storedOk) {
     throw new Error("快照写入冲突：并发写入后重试仍未成功，请重新同步。");
   }
-  const prune = await pruneStaleWhitelist(ctx, parsed);
+  // Snapshot is CAS-stored from here: side-effect failures
+  // (whitelist prune, meta, version bump, mirror enqueue) must
+  // not report the store as failed — callers would retry/reject
+  // a snapshot that stands. Each is best-effort; the next
+  // store/open re-runs them.
+  const prune = await pruneStaleWhitelist(ctx, parsed).catch(() => ({
+    pruned: 0,
+    migrated: 0,
+    syncOk: false,
+    syncError: "",
+  }));
   const summary = `MEMORY.md ${parsed.memoryChars} 字 · 盘点文件 ${parsed.files.length} 个 · 分类 ${parsed.groupOrder.length} 类 · 主题 ${parsed.topicCount} · 每日流水 ${parsed.dailyCount} · 人物 ${parsed.peopleCount} · 记忆备份 ${parsed.backups.length} 个 · 审计${parsed.auditWarnings.length > 0 ? `告警 ${parsed.auditWarnings.length}${parsed.auditDegradedReasons.length > 0 ? "，验证不完整（降级）" : ""}` : parsed.auditOk === true && parsed.auditDegradedReasons.length === 0 ? "干净告警 0" : parsed.auditDegradedReasons.length > 0 ? "验证不完整（降级），告警 0" : parsed.auditOk === false ? "未通过，告警 0" : "未知"} · ${parsed.hooks.map((h) => `${h.name}上次正式扫描 ${h.lastFormalAt || "无"}`).join("；")}${prune.pruned > 0 ? ` · 已清理失效白名单 ${prune.pruned} 条（白名单同步已入写队列，离开空间时统一落盘）` : ""} · 快照采集于 ${fmtCapturedAt(parsed.capturedAt)}（Asia/Shanghai）`;
   await db
     .insert(schema.meta)
     .values({ id: 1, snapshot: summary, refreshedAt: parsed.capturedAt })
-    .onConflictDoUpdate({ target: schema.meta.id, set: { snapshot: summary, refreshedAt: parsed.capturedAt } });
-  await bumpSnapshotVersion(ctx, parsed.capturedAt);
+    .onConflictDoUpdate({ target: schema.meta.id, set: { snapshot: summary, refreshedAt: parsed.capturedAt } })
+    .catch(() => undefined);
+  await bumpSnapshotVersion(ctx, parsed.capturedAt).catch(() => undefined);
   // Mirror the audit slice into app_state so the lightweight getRuns
   // poll can patch the header badge without parsing the full snapshot:
   // a fixed warning must disappear as soon as the newest collect
@@ -2852,9 +3041,9 @@ async function storeSnapshot(
   await writeAuditMirrorCas(ctx, {
     auditOk: parsed.auditOk, auditWarnings: parsed.auditWarnings, auditDegradedReasons: parsed.auditDegradedReasons,
     capturedAt: parsed.capturedAt,
-  });
-  await setRefreshError(ctx, "");
-  await enqueuePendingMirror(ctx);
+  }).catch(() => undefined);
+  await setRefreshError(ctx, "").catch(() => undefined);
+  await enqueuePendingMirror(ctx).catch(() => undefined);
   return {
     summary,
     prunedWhitelist: prune.pruned,
@@ -3724,6 +3913,24 @@ async function enqueueWhitelistSync(
   whitelistCount: number;
   writeQueue: WriteQueueSummary;
 }> {
+  // Serialized read->enqueue: two concurrent whitelist changes
+  // must not let the older read replace the newer queued state.
+  // The read happens INSIDE the lock, so whichever sync runs
+  // last exports the newest DB state.
+  return keyedSerializer.run("sync:whitelist", () =>
+    enqueueWhitelistSyncInner(ctx, opts),
+  );
+}
+
+async function enqueueWhitelistSyncInner(
+  ctx: Ctx,
+  opts?: { force?: boolean; all?: boolean },
+): Promise<{
+  syncOk: boolean;
+  syncError: string;
+  whitelistCount: number;
+  writeQueue: WriteQueueSummary;
+}> {
   const db = ctx.db<typeof schema>();
   // ALL rows, never a limit() prefix: exporting a truncated
   // whitelist would silently drop confirmed entries from the hook
@@ -4150,6 +4357,16 @@ async function enqueuePendingPush(
  * is the only scheduled pending-push check.
  */
 async function enqueuePendingMirror(
+  ctx: Ctx,
+  opts: { forceResync?: boolean } = {},
+): Promise<WriteQueueSummary> {
+  // Same old-read overwrite guard as whitelist-sync.
+  return keyedSerializer.run("sync:pending-mirror", () =>
+    enqueuePendingMirrorInner(ctx, opts),
+  );
+}
+
+async function enqueuePendingMirrorInner(
   ctx: Ctx,
   opts: { forceResync?: boolean } = {},
 ): Promise<WriteQueueSummary> {
@@ -4725,7 +4942,10 @@ async function sweepPendingPushes(ctx: Ctx) {
         and(
           eq(schema.taskRuns.pushToMain, 1),
           ne(schema.taskRuns.pushedToMain, 1),
-          ne(schema.taskRuns.status, "running"),
+          // Only finished conclusions sweep (isSweepableRunStatus):
+          // a cancelled run's summary is the stop notice — pushing
+          // it resurrects a task the owner abandoned.
+          inArray(schema.taskRuns.status, ["done", "failed"]),
           ne(schema.taskRuns.kind, "repush"),
           ne(schema.taskRuns.kind, "update-main-chat"),
           sql`coalesce(${schema.taskRuns.finishedAt}, ${schema.taskRuns.createdAt}) >= ${weekAgo}`,
@@ -4740,7 +4960,7 @@ async function sweepPendingPushes(ctx: Ctx) {
       )
       .orderBy(desc(schema.taskRuns.id))
       .limit(5);
-    const candidates = rows;
+    const candidates = rows.filter((r) => isSweepableRunStatus(r.status));
     for (const run of candidates) {
       await enqueuePendingPush(ctx, run, run.summary);
     }
@@ -5625,20 +5845,26 @@ export const Actions = {
       // Non-done only, newest 501: done history can no longer push
       // pending ops out of the preview window, and capped tells
       // the page the list is truncated instead of silently short.
-      const fetched = await db
-        .select()
-        .from(schema.writeQueue)
-        .where(
-          inArray(schema.writeQueue.status, [
-            "pending",
-            "flushing",
-            "failed",
-            "cancelled",
-          ]),
-        )
-        .orderBy(desc(schema.writeQueue.id))
-        .limit(501);
-      const { items: rows, capped } = cappedList(fetched, 500);
+      const [activeFetched, cancelledFetched] = await Promise.all([
+        db
+          .select()
+          .from(schema.writeQueue)
+          .where(
+            inArray(schema.writeQueue.status, ["pending", "flushing", "failed"]),
+          )
+          .orderBy(desc(schema.writeQueue.id))
+          .limit(501),
+        db
+          .select()
+          .from(schema.writeQueue)
+          .where(eq(schema.writeQueue.status, "cancelled"))
+          .orderBy(desc(schema.writeQueue.id))
+          .limit(20),
+      ]);
+      const { items: activeRows, capped } = cappedList(activeFetched, 500);
+      const rows = [...activeRows, ...cancelledFetched].sort(
+        (a, b) => b.id - a.id,
+      );
       const items = [...rows]
         .reverse()
         .map((row) => buildWriteQueuePreviewItem(row, fmtTimeFull));
@@ -6158,7 +6384,13 @@ export const Actions = {
       let done = 0;
       let failed = 0;
       const problems: string[] = [];
+      const seenReceiptIds = new Set<number>();
       for (const result of args.results) {
+        if (seenReceiptIds.has(result.opId)) {
+          problems.push(`回执含重复 opId=${result.opId}，重复项已忽略`);
+          continue;
+        }
+        seenReceiptIds.add(result.opId);
         const op = valid.get(result.opId);
         if (!op) continue;
         const readonlyTargets = readonlyRowTargets(op);
@@ -6396,6 +6628,7 @@ export const Actions = {
       writeQueue: writeQueueOut,
     }),
     async handler(ctx, args) {
+      return keyedSerializer.run("file-write", async () => {
       const noBackup = { backupPath: "", backupName: "", backupSizeBytes: 0, backupModifiedAt: "" };
       if (!isOwner(ctx)) {
         return { ok: false, ...noBackup, sizeBytes: 0, modifiedAt: "", note: "", error: "只有用户能编辑记忆文件。", writeQueue: EMPTY_WRITE_QUEUE };
@@ -6579,6 +6812,7 @@ export const Actions = {
         error: "",
         writeQueue,
       };
+      });
     },
   }),
 
@@ -6597,6 +6831,7 @@ export const Actions = {
       writeQueue: writeQueueOut,
     }),
     async handler(ctx, args) {
+      return keyedSerializer.run("file-write", async () => {
       const noBackup = { backupPath: "", backupName: "", backupSizeBytes: 0, backupModifiedAt: "" };
       if (!isOwner(ctx)) {
         return { ok: false, ...noBackup, prunedWhitelist: 0, note: "", error: "只有用户能删除记忆文件。", writeQueue: EMPTY_WRITE_QUEUE };
@@ -6714,6 +6949,7 @@ export const Actions = {
         error: "",
         writeQueue,
       };
+      });
     },
   }),
 
@@ -6945,7 +7181,26 @@ export const Actions = {
       }
       const snapshot = await loadSnapshot(ctx);
       const backup = snapshot?.backups.find((b) => b.name === args.name);
-      if (backup && (backup.content || backup.truncated)) {
+      // A snapshot backup whose carried content is shorter (in
+      // bytes) than its declared size is truncated whatever the
+      // flag says (legacy/poisoned rows): restoring it would
+      // write a prefix over the source file.
+      const backupContentIncomplete =
+        !!backup &&
+        backup.sizeBytes > 0 &&
+        new TextEncoder().encode(backup.content).length < backup.sizeBytes;
+      if (backup && (backup.content || backup.truncated || backupContentIncomplete)) {
+        if (backupContentIncomplete && !backup.truncated) {
+          return {
+            name: backup.name,
+            content: backup.content,
+            sizeBytes: backup.sizeBytes,
+            modifiedAt: backup.modifiedAt,
+            sourcePath: backup.sourcePath,
+            truncated: true,
+            error: "这个备份在快照里的内容不完整（短于备份大小），禁止用截断内容恢复；文件本身还在备份目录里，请同步快照或让 Muse 在本机恢复。",
+          };
+        }
         return {
           name: backup.name,
           content: backup.content,
@@ -7006,6 +7261,7 @@ export const Actions = {
       writeQueue: writeQueueOut,
     }),
     async handler(ctx, args) {
+      return keyedSerializer.run("file-write", async () => {
       if (!isOwner(ctx)) {
         return { ok: false, deleted: [], failed: [], note: "", error: "只有用户能删除记忆备份。", writeQueue: EMPTY_WRITE_QUEUE };
       }
@@ -7087,6 +7343,7 @@ export const Actions = {
         error: "",
         writeQueue,
       };
+      });
     },
   }),
 
@@ -7911,6 +8168,7 @@ export const Actions = {
       writeQueue: writeQueueOut,
     }),
     async handler(ctx, args) {
+      return keyedSerializer.run("file-write", async () => {
       const empty = {
         deleted: 0,
         notFound: 0,
@@ -8203,6 +8461,7 @@ export const Actions = {
         error: "",
         writeQueue,
       };
+      });
     },
   }),
 

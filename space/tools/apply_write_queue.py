@@ -172,6 +172,7 @@ Home override for tests: --home or $MEMORY_TOOLS_HOME (default ~).
 Timestamps stored are UTC ISO8601 with Z.
 """
 import argparse
+import bisect
 import fcntl
 import hashlib
 import json
@@ -481,12 +482,53 @@ def is_backup_name(name) -> bool:
     return (
         isinstance(name, str)
         and bool(name)
+        and len(name.encode("utf8")) <= 255
         and "/" not in name
         and "\\" not in name
         and ".." not in name
         and not any(ord(c) < 32 or ord(c) == 127 for c in name)
         and bool(BACKUP_NAME_RE.match(name))
     )
+
+
+def encode_backup_source(rel: str) -> str:
+    """Unambiguous, length-bounded backup-name source encoding.
+
+    Legacy "<rel with / -> __>" is kept when it is already
+    unambiguous and short (no "__" in rel, no v2- prefix, name
+    fits), so existing backups keep grouping with new ones.
+    Otherwise v2 escaping: "_"->"__", "/"->"_-", any other byte
+    outside [A-Za-z0-9.-] (UTF-8 bytes included) -> "_xHH" —
+    a__b/c.md and a/b__c.md no longer collide into one guessed
+    source (retention grouping / backup-content gating used to
+   串源). Encodings over the cap truncate to
+    "v2t-<prefix>-h<sha256(rel)[:24]>": the full name always
+    fits the 255-byte filename limit (a long rel used to make
+    backup() fail ENAMETOOLONG and abort the whole op), the
+    hash keeps retention grouping per-source, and guessers
+    return a v2hash token instead of a wrong path."""
+    legacy = rel.replace("/", "__")
+    if "__" not in rel and not rel.startswith(("v2-", "v2t-")) \
+            and len(legacy.encode("utf8")) <= 160 \
+            and BACKUP_NAME_RE.match(legacy) \
+            and ".." not in legacy:
+        return legacy
+    out = []
+    for byte in rel.encode("utf8"):
+        ch = chr(byte)
+        if ch.isascii() and (ch.isalnum() or ch in ".-"):
+            out.append(ch)
+        elif ch == "_":
+            out.append("__")
+        elif ch == "/":
+            out.append("_-")
+        else:
+            out.append(f"_x{byte:02x}")
+    encoded = "v2-" + "".join(out)
+    if len(encoded) <= 170:
+        return encoded
+    digest = hashlib.sha256(rel.encode("utf8")).hexdigest()[:24]
+    return f"v2t-{encoded[3:120]}-h{digest}"
 
 
 # --- delete-lines guards (baseHash + per-item context hash) ---
@@ -511,6 +553,21 @@ def is_backup_name(name) -> bool:
 SUBORDINATE_LINE_RE = re.compile(
     r"\s+(quote|claim|sources?|原文|来源)\s*[:：]", re.I)
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def alt_base_hashes(raw) -> list:
+    """Proven alternate base states from a chained-sibling repair
+    payload (altBaseHashes): only well-formed sha256 entries
+    count, deduped, capped at 4 (most-recent first as produced
+    by the server) — a malformed list never widens the accepted
+    set. Shared by save-file / delete-file / delete-lines stage."""
+    hashes = []
+    if isinstance(raw, list):
+        for h in raw[:4]:
+            if isinstance(h, str) and SHA256_HEX_RE.match(h) \
+                    and h not in hashes:
+                hashes.append(h)
+    return hashes
 
 
 def delete_lines_context_hash(prev_line, target_text, next_line) -> str:
@@ -1589,7 +1646,9 @@ class Applier:
                 # Frozen/coarse clock: vary the stamp so retries
                 # can actually land on a fresh name.
                 stamp = f"{stamp}-{attempt}"
-            name = f"{rel.replace('/', '__')}.{stamp}.{kind}.bak"
+            if not re.fullmatch(r"[\w-]+", kind):
+                raise OpError(f"备份 kind 不合法：{kind!r}")
+            name = f"{encode_backup_source(rel)}.{stamp}.{kind}.bak"
             if not is_backup_name(name):
                 raise OpError(f"生成的备份名不合法：{name}")
             try:
@@ -1735,7 +1794,7 @@ class Applier:
         ids = p.get("ids")
         if not isinstance(ids, list) or len(ids) > 10000 or not all(
                 isinstance(i, int) and not isinstance(i, bool)
-                and i > 0 for i in ids):
+                and 0 < i <= 9007199254740991 for i in ids):
             raise OpError("pending-mirror 需要正整数 ids 数组")
         if len(set(ids)) != len(ids):
             raise OpError("pending-mirror ids 有重复")
@@ -2024,13 +2083,7 @@ class Applier:
         # states; any third state still conflicts. Only well-
         # formed sha256 alternates count, capped — a malformed
         # list never widens the accepted set.
-        alt_hashes = []
-        raw_alt = p.get("altBaseHashes")
-        if isinstance(raw_alt, list):
-            for h in raw_alt[:4]:
-                if isinstance(h, str) and SHA256_HEX_RE.match(h) \
-                        and h not in alt_hashes:
-                    alt_hashes.append(h)
+        alt_hashes = alt_base_hashes(p.get("altBaseHashes"))
         accepted_hashes = ([base_hash] if SHA256_HEX_RE.match(base_hash)
                            else []) + alt_hashes
         current = self.read_target(abs_path, allow_missing=True)
@@ -2098,28 +2151,36 @@ class Applier:
         original = self.read_target(abs_path, allow_missing=True)
         if original is None:
             return f"~/{rel} 文件已不存在，无需删除（no-op）"
-        # Version check: only delete the exact version the owner saw
-        # in the space. A missing/malformed baseHash, or a file that
-        # changed after enqueue, conflicts and the file is kept
-        # (never delete a newer version sight unseen).
+        # Version check: only delete a proven version — baseHash,
+        # or an altBaseHashes state from a cross-kind chained-
+        # sibling repair (save/delete-lines flushing op may or
+        # may not have landed; disk holds its base or its
+        # result, both proven). A missing/malformed base with no
+        # valid alt, or any third state, conflicts and the file
+        # is kept (never delete a newer version sight unseen).
         base_hash = p.get("baseHash")
-        if not isinstance(base_hash, str) \
-                or not SHA256_HEX_RE.match(base_hash):
+        accepted_hashes = (
+            [base_hash] if isinstance(base_hash, str)
+            and SHA256_HEX_RE.match(base_hash) else []
+        ) + alt_base_hashes(p.get("altBaseHashes"))
+        if not accepted_hashes:
             raise OpError(
                 "冲突：delete-file 缺少合法 baseHash，拒绝无版本核对"
                 "删除（请重新同步快照后重试）", code="conflict")
-        if sha256_hex(original) != base_hash:
+        current_hash = sha256_hex(original)
+        if current_hash not in accepted_hashes:
             raise OpError(
-                "冲突：文件已被其他修改（当前 hash 与 baseHash 不符），"
-                "未删除", code="conflict")
+                "冲突：文件已被其他修改（当前 hash 既非 baseHash/"
+                "altBaseHashes），未删除", code="conflict")
         if self.dry_run:
             return f"dry-run：将删除 ~/{rel}（no-op，未写入）"
         name = self.backup(rel, original, "pre-delete")
         # Quarantine-rename + hash verify + unlink: only the
-        # exact baseHash version is deleted, even if the name
-        # was swapped after the backup.
+        # exact proven version present is deleted, even if the
+        # name was swapped after the backup.
         try:
-            self.quarantine_delete(abs_path, expected_hash=base_hash)
+            self.quarantine_delete(
+                abs_path, expected_hash=current_hash)
         except PermissionError as e:
             raise permission_op_error(f"删除 ~/{rel}", e)
         self.memory_changed = True
@@ -2138,6 +2199,14 @@ class Applier:
         raw_stages = p.get("stages")
         if raw_stages is None and isinstance(p.get("files"), list) \
                 and p["files"] and isinstance(p.get("items"), list):
+            # Group items by path once: scanning all items per
+            # file was O(files x items) planning.
+            items_by_path = {}
+            for it in p["items"]:
+                if isinstance(it, dict):
+                    items_by_path.setdefault(
+                        it.get("path") or p.get("path"),
+                        []).append(it)
             raw_stages = []
             for entry in p["files"]:
                 if not isinstance(entry, dict):
@@ -2145,11 +2214,8 @@ class Applier:
                                   code="conflict")
                 raw_stages.append({
                     **entry,
-                    "items": [
-                        it for it in p["items"]
-                        if isinstance(it, dict)
-                        and (it.get("path") or p.get("path"))
-                        == entry.get("path")],
+                    "items": items_by_path.get(
+                        entry.get("path"), []),
                 })
         if raw_stages is None and p.get("baseHash") \
                 and isinstance(p.get("items"), list) and p["items"]:
@@ -2158,6 +2224,7 @@ class Applier:
             raw_stages = [{
                 "path": p.get("path") or first.get("path"),
                 "baseHash": p.get("baseHash"),
+                "altBaseHashes": p.get("altBaseHashes"),
                 "afterHash": p.get("afterHash"),
                 "items": p["items"],
             }]
@@ -2222,8 +2289,15 @@ class Applier:
                     "line": line,
                     "contextHash": context_hash,
                 })
-            stages.append({"path": path, "baseHash": base_hash,
-                           "afterHash": after_hash, "items": norm_items})
+            stages.append({
+                "path": path, "baseHash": base_hash,
+                # Cross-kind repair (save->delete-lines): stage
+                # re-based onto the flushing base, its result in
+                # altBaseHashes. Either proven state may be on
+                # disk; planning accepts both (below).
+                "altBaseHashes": alt_base_hashes(
+                    stage.get("altBaseHashes")),
+                "afterHash": after_hash, "items": norm_items})
         # Total caps across stages (per-stage caps alone allowed
         # many stages x 5000 items of quadratic planning).
         total_items = sum(len(st["items"]) for st in stages)
@@ -2247,13 +2321,65 @@ class Applier:
     def _plan_delete_lines_stage(self, plan, stage):
         """Verify one stage against the plan's simulated content and
         advance it. Returns (deleted, already_deleted). Raises
-        OpError(conflict) without touching disk on any mismatch."""
+        OpError(conflict) without touching disk on any mismatch.
+
+        Complexity: indexes are built once per stage — stripped
+        text -> indices, long-line prefix -> indices, next
+        non-subordinate index per line (reverse scan), context
+        hashes cached per (prev idx, target, next idx) and
+        candidate lists per (target, contextHash) with a BIT for
+        nearest-unused assignment, subordinate ranges merged as
+        intervals. The previous per-item full scans (occurrence
+        search, deleted-adjacency re-framing, subordinate walks)
+        were O(items x lines) and wedged large batches."""
         rel = plan["rel"]
         text = plan["text"]
         lines = text.split("\n")
         current_hash = sha256_hex(text.encode("utf8"))
         items = stage["items"]
-        if current_hash != stage["baseHash"]:
+        # Next non-subordinate index for every line, O(lines).
+        next_ctx = [len(lines)] * (len(lines) + 1)
+        nxt = len(lines)
+        for i in range(len(lines) - 1, -1, -1):
+            next_ctx[i] = nxt
+            if not SUBORDINATE_LINE_RE.match(lines[i]):
+                nxt = i
+        # Stripped-text index + long-line prefix index, O(lines).
+        by_text = {}
+        by_prefix = {}
+        for i, line in enumerate(lines):
+            stripped = line.strip()
+            by_text.setdefault(stripped, []).append(i)
+            if len(stripped) >= 2000:
+                by_prefix.setdefault(stripped[:2000], []).append(i)
+
+        def pool_for(target):
+            pool = by_text.get(target)
+            if pool:
+                return pool
+            if len(target) >= 2000:
+                return by_prefix.get(target[:2000], [])
+            return []
+
+        _hash_cache = {}
+
+        def context_hash_at(idx, target):
+            prev_idx = idx - 1
+            next_idx = next_ctx[idx]
+            key = (prev_idx, target, next_idx)
+            cached = _hash_cache.get(key)
+            if cached is None:
+                cached = delete_lines_context_hash(
+                    lines[prev_idx] if prev_idx >= 0 else None,
+                    target,
+                    lines[next_idx]
+                    if next_idx < len(lines) else None)
+                _hash_cache[key] = cached
+            return cached
+
+        if current_hash != stage["baseHash"] \
+                and current_hash not in stage.get(
+                    "altBaseHashes", []):
             # Retry / already-applied check FIRST. An exact afterHash
             # match is conclusive on its own: the file is byte-for-byte
             # the post-delete state, so succeed without re-framing
@@ -2269,12 +2395,40 @@ class Applier:
             # adjacent as the deletion left them. Only then is this a
             # success no-op; a second identical line elsewhere
             # (different context) is never deleted on retry.
-            already = all(
-                _deleted_context_present(
-                    lines, it["text"], it["contextHash"])
-                and not _context_occurrence_present(
-                    lines, it["text"], it["contextHash"])
-                for it in items)
+            # Batched: distinct (target, hash) pairs only, occurrence
+            # hashes from the text index, adjacency hashes grouped
+            # by target over deduped adjacent pairs with early exit.
+            wanted = {(it["text"], it["contextHash"])
+                      for it in items}
+            present = set()
+            for target in {target for target, _ in wanted}:
+                for i in pool_for(target):
+                    present.add((target, context_hash_at(i, target)))
+            if wanted & present:
+                already = False
+            else:
+                pairs = {(None, lines[0] if lines else None)}
+                pairs.update(zip(lines, lines[1:]))
+                if lines:
+                    pairs.add((lines[-1], None))
+                if lines in ([], [""]):
+                    pairs.add((None, None))
+                needed = {}
+                for target, context_hash in wanted:
+                    needed.setdefault(target, set()).add(context_hash)
+                already = True
+                for target, hashes in needed.items():
+                    remaining = set(hashes)
+                    for prev_line, next_line in pairs:
+                        digest = delete_lines_context_hash(
+                            prev_line, target, next_line)
+                        if digest in remaining:
+                            remaining.discard(digest)
+                            if not remaining:
+                                break
+                    if remaining:
+                        already = False
+                        break
             if already:
                 return 0, len(items)
             raise OpError(
@@ -2284,41 +2438,107 @@ class Applier:
         # Pristine base: locate each occurrence by text + context
         # hash (nearest recorded line breaks ties), never by text
         # alone, so duplicate identical lines delete the intended
-        # occurrence only.
+        # occurrence only. Candidate lists are built once per
+        # (target, contextHash); a BIT over each list finds the
+        # nearest unused candidate in O(log n) per item.
+        candidate_cache = {}
+
+        def candidates_for(target, context_hash):
+            key = (target, context_hash)
+            entry = candidate_cache.get(key)
+            if entry is None:
+                cands = [i for i in pool_for(target)
+                         if context_hash_at(i, target)
+                         == context_hash]
+                # BIT of unused flags (1 = unused).
+                bit = [0] * (len(cands) + 1)
+                for j in range(1, len(cands) + 1):
+                    bit[j] += 1
+                    parent = j + (j & -j)
+                    if parent < len(bit):
+                        bit[parent] += bit[j]
+                entry = [cands, bit, len(cands)]
+                candidate_cache[key] = entry
+            return entry
+
+        def bit_add(bit, idx, delta):
+            j = idx + 1
+            while j < len(bit):
+                bit[j] += delta
+                j += j & -j
+
+        def bit_sum(bit, idx):
+            """Unused count in cands[:idx] (idx exclusive)."""
+            total, j = 0, idx
+            while j > 0:
+                total += bit[j]
+                j -= j & -j
+            return total
+
+        def bit_kth(bit, k):
+            """Index of the k-th unused (0-based k), or None."""
+            if k < 0:
+                return None
+            idx, step = 0, 1 << (len(bit).bit_length())
+            while step:
+                nxt_idx = idx + step
+                if nxt_idx < len(bit) and bit[nxt_idx] <= k:
+                    k -= bit[nxt_idx]
+                    idx = nxt_idx
+                step >>= 1
+            return idx if idx < len(bit) - 1 else None
+
         remove = set()
-        # Index stripped line text -> indices once, instead of
-        # scanning every line per item (O(items x lines)).
-        by_text = {}
-        for i, line in enumerate(lines):
-            by_text.setdefault(line.strip(), []).append(i)
+        subordinate_ranges = []
         for it in items:
             target = it["text"]
-            pool = by_text.get(target, [])
-            if len(target) >= 2000 and not pool:
-                # Long-target prefix match (see
-                # _delete_line_matches): fall back to a scan,
-                # bounded by the total-text cap.
-                pool = [i for i, line in enumerate(lines)
-                        if _delete_line_matches(line, target)]
-            candidates = [
-                i for i in pool
-                if i not in remove
-                and _context_hash_at(lines, i, target)
-                == it["contextHash"]]
-            if not candidates:
+            cands, bit, unused = candidates_for(
+                target, it["contextHash"])
+            if unused <= 0:
                 raise OpError(
                     f"冲突：~/{rel} 第 {it['line']} 行目标的上下文"
                     "哈希无匹配，未删行，请重新扫描后重试",
                     code="conflict")
             want = it["line"]
-            best = min(candidates,
-                       key=lambda i: (abs(i + 1 - want) if want else i, i))
+            if want:
+                # Nearest unused to the recorded line (ties keep
+                # the smaller index, matching the old min()).
+                pos = bisect.bisect_left(
+                    cands, want - 1)
+                before = bit_sum(bit, pos)
+                options = []
+                succ = bit_kth(bit, before)
+                if succ is not None and succ < len(cands):
+                    options.append(succ)
+                pred = bit_kth(bit, before - 1)
+                if pred is not None and pred < len(cands):
+                    options.append(pred)
+                best_pos = min(
+                    options,
+                    key=lambda j: (abs(cands[j] + 1 - want),
+                                   cands[j]))
+            else:
+                best_pos = bit_kth(bit, 0)
+            best = cands[best_pos]
+            bit_add(bit, best_pos, -1)
+            candidate_cache[(target, it["contextHash"])][2] -= 1
             remove.add(best)
-            for j in range(best + 1, len(lines)):
-                if SUBORDINATE_LINE_RE.match(lines[j]):
-                    remove.add(j)
-                else:
-                    break
+            if next_ctx[best] > best + 1:
+                subordinate_ranges.append(
+                    (best + 1, next_ctx[best]))
+        # Merge subordinate intervals; expand each line once.
+        subordinate_ranges.sort()
+        merged_start = merged_end = None
+        for start, end in subordinate_ranges:
+            if merged_start is None:
+                merged_start, merged_end = start, end
+            elif start <= merged_end:
+                merged_end = max(merged_end, end)
+            else:
+                remove.update(range(merged_start, merged_end))
+                merged_start, merged_end = start, end
+        if merged_start is not None:
+            remove.update(range(merged_start, merged_end))
         new_text = "\n".join(
             line for i, line in enumerate(lines) if i not in remove)
         if sha256_hex(new_text.encode("utf8")) != stage["afterHash"]:
@@ -2327,7 +2547,6 @@ class Applier:
                 "未删行，请重新扫描后重试", code="conflict")
         plan["text"] = new_text
         return len(items), 0
-
     def op_delete_lines(self, p):
         stages = self._delete_lines_stages(p)
         # Plan every file/stage in memory first: any conflict
@@ -2335,8 +2554,15 @@ class Applier:
         # a multi-file delete-lines never half-lands.
         plans = {}
         order = []
+        _resolve_cache = {}
+
+        def resolve_cached(path):
+            if path not in _resolve_cache:
+                _resolve_cache[path] = self.resolve(path)
+            return _resolve_cache[path]
+
         for stage in stages:
-            rel, abs_path = self.resolve(stage["path"])
+            rel, abs_path = resolve_cached(stage["path"])
             if rel in plans:
                 continue
             original = self.read_target(abs_path, allow_missing=True)
@@ -2372,7 +2598,7 @@ class Applier:
         already_stages = set()
         stages_by_rel = {}
         for idx, stage in enumerate(stages):
-            rel, _ = self.resolve(stage["path"])
+            rel, _ = resolve_cached(stage["path"])
             stages_by_rel.setdefault(rel, []).append(idx)
         for rel, indices in stages_by_rel.items():
             current_hash = sha256_hex(
@@ -2385,7 +2611,7 @@ class Applier:
                 already_stages.add(idx)
         total_deleted = total_already = 0
         for idx, stage in enumerate(stages):
-            rel, _ = self.resolve(stage["path"])
+            rel, _ = resolve_cached(stage["path"])
             plan = plans[rel]
             if idx in already_stages:
                 deleted, already = 0, len(stage["items"])

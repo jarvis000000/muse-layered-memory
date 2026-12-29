@@ -19,6 +19,7 @@ MAX_FILE_BYTES = 2_000_000
 MAX_LINE_CHARS = 10000
 MAX_ROWS = 200000
 MAX_TOTAL_GRAMS = 2_000_000
+MAX_TOTAL_BYTES = 64_000_000
 
 
 def norm(s):
@@ -59,7 +60,10 @@ def collect_files(home):
 
 def collect_rows(home, files):
     rows = []
+    total_bytes = 0
     for p in files:
+        if total_bytes > MAX_TOTAL_BYTES:
+            break
         try:
             # Fd-pinned read: O_NOFOLLOW + regular + single-link
             # on the inode actually read (hardlink to a secret
@@ -83,6 +87,7 @@ def collect_rows(home, files):
                     total += len(chunk)
                 if total > MAX_FILE_BYTES:
                     continue
+                total_bytes += total
                 text = b"".join(chunks).decode(
                     "utf8", errors="ignore")
             finally:
@@ -121,6 +126,9 @@ def main(argv=None):
     args = ap.parse_args(argv)
     home = pathlib.Path(args.home).expanduser() if args.home \
         else pathlib.Path.home()
+    if not home.is_dir():
+        print(f"错误: home 不存在或不是目录：{home}")
+        return 2
     rows = collect_rows(home, collect_files(home))
 
     exact = defaultdict(list)
@@ -131,10 +139,11 @@ def main(argv=None):
     for v in exact.values():
         if len(v) > 1 and len({x[0] for x in v}) > 1:
             n += 1
-            for x in v:
-                print(f"- {x[0]}:{x[1]} {x[2][:90]}")
-            print()
-    print(f"完全重复组: {n}\n")
+            if n <= 80:
+                for x in v[:20]:
+                    print(f"- {x[0]}:{x[1]} {x[2][:90]}")
+                print()
+    print(f"完全重复组: {n} (显示前80组)\n")
 
     print("## 高相似候选 (Jaccard>=0.75, 跨文件)")
     # 快速版(2026-12-26): gram 集合预计算 + 高频 gram 截断(df>20 不建索引)
@@ -163,6 +172,7 @@ def main(argv=None):
             if df[g] <= 20:
                 idx[g].append(j)
     cand = []
+    cand_total = 0
     for j, r in enumerate(rows):
         gs = gsets[j]
         if not gs:
@@ -183,11 +193,14 @@ def main(argv=None):
             union = len(gs) + len(ks) - inter
             sim = inter / union if union else 0
             if sim >= 0.75:
+                cand_total += 1
                 cand.append((sim, r, rows[k]))
+                if len(cand) > 10000:
+                    cand = sorted(cand, reverse=True)[:80]
     for sim, a, b in sorted(cand, reverse=True)[:80]:
         print(f"- [{sim:.2f}] {a[0]}:{a[1]} {a[2][:70]}")
         print(f"       {b[0]}:{b[1]} {b[2][:70]}")
-    print(f"高相似候选: {len(cand)} (显示前80)")
+    print(f"高相似候选: {cand_total} (显示前80)")
     return 0
 
 

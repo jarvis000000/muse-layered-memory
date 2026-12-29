@@ -96,3 +96,32 @@ export function createHotMergeTracker(): HotMergeTracker {
     },
   };
 }
+
+/**
+ * A fetched overview may replace the cache only when the cache
+ * did not change while the fetch was in flight. An optimistic
+ * mutation patch (save/delete/whitelist…) landing during the
+ * fetch would otherwise be overwritten by the stale fetch
+ * result; the caller re-fetches instead (the server snapshot
+ * then includes the mutation) rather than patching stale data.
+ */
+export function shouldApplyFetchedOverview<T>(
+  capturedBeforeFetch: T,
+  current: T,
+): boolean {
+  return capturedBeforeFetch === current;
+}
+
+/**
+ * Own-save echo detection for the file conflict prompt: only the
+ * exact content this page just saved is an echo. A boolean flag
+ * swallowed the NEXT external change too when it arrived in the
+ * same batch as the save patch — the conflict prompt never
+ * showed and the AI version silently replaced the saved one.
+ */
+export function isOwnSaveEcho(
+  nextContent: string,
+  ownSavedContent: string | null,
+): boolean {
+  return ownSavedContent !== null && nextContent === ownSavedContent;
+}

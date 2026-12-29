@@ -90,8 +90,12 @@ class CollectLockHookTest(unittest.TestCase):
         for name in ("memory-snapshot-daily.sh",
                      "memory-pending-push-watch.sh"):
             text = (REPO / "space/hooks" / name).read_text()
-            self.assertIn('exec 9>>"$HOME/workspace/memory-tools/'
+            # RDWR open: append-open (>>) blocks forever on a
+            # planted FIFO before flock applies; <> never blocks
+            # and never truncates.
+            self.assertIn('exec 9<>"$HOME/workspace/memory-tools/'
                           '.collect.lock"', text, name)
+            self.assertNotIn('exec 9>>"', text, name)
             self.assertNotIn('exec 9>"', text, name)
             self.assertIn("write_state_file()", text, name)
             self.assertNotIn('> "$LAST_', text, name)

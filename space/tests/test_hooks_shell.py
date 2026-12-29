@@ -96,8 +96,8 @@ class HookShellTest(unittest.TestCase):
         self.fakebin = fakebin
         tools = self.home / "workspace/memory-tools"
         tools.mkdir(parents=True)
-        (tools / "collect_memory_snapshot.py").write_text(COLLECTOR)
-        (tools / "backup_retention.py").write_text(RETENTION)
+        self.write_deployed(tools / "collect_memory_snapshot.py", COLLECTOR)
+        self.write_deployed(tools / "backup_retention.py", RETENTION)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -132,6 +132,16 @@ class HookShellTest(unittest.TestCase):
                          f"{name}: stdout={proc.stdout} stderr={proc.stderr}")
         return proc
 
+    @staticmethod
+    def write_deployed(path, text):
+        """Deployed scripts are chmod 444; hooks refuse to
+        execute anything else (symlink/mode/hash gate)."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists() or path.is_symlink():
+            path.chmod(0o644)
+        path.write_text(text, encoding="utf8")
+        path.chmod(0o444)
+
     def events(self, kind=None):
         rows = []
         for line in self.events_file.read_text(encoding="utf8").splitlines():
@@ -149,6 +159,20 @@ class HookShellTest(unittest.TestCase):
 
 
 class SnapshotHookTest(HookShellTest):
+    def test_collect_lock_fifo_refused_not_hung(self):
+        # A planted FIFO at .collect.lock must not hang the
+        # hourly hook (append-open blocked forever); it is
+        # refused and reported as a collect failure.
+        lock = (self.home
+                / "workspace/memory-tools/.collect.lock")
+        os.mkfifo(lock)
+        started = time.monotonic()
+        self.run_hook("memory-snapshot-daily")
+        self.assertLess(time.monotonic() - started, 20)
+        payloads = [json.loads(p) for _k, _r, p in self.events()]
+        self.assertTrue(any("collect lock" in str(p.get("error", ""))
+                            for p in payloads), payloads)
+
     def test_retention_disabled_reports_would_delete_not_deleted(self):
         self.run_hook(
             "memory-snapshot-daily",
@@ -174,8 +198,8 @@ class SnapshotHookTest(HookShellTest):
     def test_memory_tools_preferred_ts_spaces_fallback(self):
         ts = self.home / "workspace/ts-spaces/memory-manager/tools"
         ts.mkdir(parents=True)
-        (ts / "collect_memory_snapshot.py").write_text(TS_COLLECTOR)
-        (ts / "backup_retention.py").write_text(TS_RETENTION)
+        self.write_deployed(ts / "collect_memory_snapshot.py", TS_COLLECTOR)
+        self.write_deployed(ts / "backup_retention.py", TS_RETENTION)
         # Both present: memory-tools collector (1 file) wins over
         # the ts-spaces copy (9 files).
         self.run_hook("memory-snapshot-daily", COLLECT_FILES="1")
@@ -256,8 +280,8 @@ class SnapshotHookTest(HookShellTest):
 
 class AuditHookTest(HookShellTest):
     def write_audit(self, body):
-        (self.home / "workspace/memory-tools/memory_audit.py") \
-            .write_text(body)
+        self.write_deployed(
+            self.home / "workspace/memory-tools/memory_audit.py", body)
 
     def test_warnings_failed_wake_retries_next_poll(self):
         self.write_audit(
@@ -285,6 +309,33 @@ class AuditHookTest(HookShellTest):
         self.assertEqual(recorded,
                          {"date": "2026-12-26", "execution_failed": True})
 
+    def test_exit0_with_warnings_is_failure_not_clean(self):
+        # Fail-closed: an audit that prints warning lines but
+        # exits 0 must never be classified clean.
+        self.write_audit("print('- some warning')\n")
+        state = self.state / "memory-architecture-audit"
+        self.run_hook("memory-architecture-audit")
+        recorded = json.loads((state / "last-wake.json").read_text())
+        self.assertEqual(recorded,
+                         {"date": "2026-12-26",
+                          "execution_failed": True})
+        self.assertEqual(len(self.events("wake")), 1)
+        self.assertFalse(any("clean" in reason
+                             for _k, reason, _p in self.events()))
+
+    def test_unverified_audit_script_not_executed(self):
+        # Mode != 444 deployed script: refused before execution.
+        marker = self.home / "audit-ran"
+        self.write_audit(
+            f"open({str(marker)!r}, 'w').write('ran')\n"
+            "print('OK')\n")
+        audit = (self.home
+                 / "workspace/memory-tools/memory_audit.py")
+        audit.chmod(0o644)
+        self.run_hook("memory-architecture-audit")
+        self.assertFalse(marker.exists())
+        self.assertEqual(len(self.events("wake")), 1)
+
     def test_clean_marks_scanned_without_wake(self):
         self.write_audit("print('OK')\n")
         state = self.state / "memory-architecture-audit"
@@ -307,8 +358,9 @@ class UpdateHookTest(HookShellTest):
 
     def setUp(self):
         super().setUp()
-        (self.home / "workspace/memory-tools/check_update.py") \
-            .write_text(CHECK_UPDATE)
+        self.write_deployed(
+            self.home / "workspace/memory-tools/check_update.py",
+            CHECK_UPDATE)
         self.state_file = (self.state / "memory-repo-update-check"
                            / "state.json")
 
@@ -420,6 +472,28 @@ class PendingPushChangeTest(HookShellTest):
         self.run_hook("memory-pending-push-watch", COLLECT_FILES="9")
         self.assertEqual(len(json.loads(snap.read_text())["files"]), 9)
         self.assertEqual(self.events("wake"), [])
+
+    def test_unverified_collector_not_imported_or_executed(self):
+        # Hardlinked collector (mode 444, self-heal mode-only
+        # cannot repair the extra link): fingerprint import and
+        # collect must both be skipped, fingerprint not advanced.
+        tools = self.home / "workspace/memory-tools"
+        marker = self.home / "collector-ran"
+        body = (
+            f"open({str(marker)!r}, 'w').write('ran')\n"
+            "import json\n"
+            "print(json.dumps({'files': [{}], "
+            "'memoryChars': 10}))\n")
+        self.write_deployed(
+            tools / "collect_memory_snapshot.py", body)
+        os.link(tools / "collect_memory_snapshot.py",
+                tools / "collector-hardlink.py")
+        self.run_hook("memory-pending-push-watch")
+        self.assertFalse(marker.exists())
+        self.assertFalse((tools / "memory-snapshot.json").exists())
+        reasons = [r for _k, r, _p in self.events("log")]
+        self.assertTrue(any("collector unverified" in r
+                            for r in reasons), reasons)
 
     def test_self_heals_drifted_deployed_scripts(self):
         # Old snapshot content bulk-written over a deployed script
@@ -906,8 +980,9 @@ class PendingPushChangeTest(HookShellTest):
         # the deployed copy) triggers a pure-script recollect.
         tools = self.home / "workspace/memory-tools"
         real = (REPO / "space/tools/collect_memory_snapshot.py")
-        (tools / "collect_memory_snapshot.py").write_text(
-            real.read_text(encoding="utf8"), encoding="utf8")
+        self.write_deployed(
+            tools / "collect_memory_snapshot.py",
+            real.read_text(encoding="utf8"))
         docs = self.home / "docs"
         docs.mkdir(parents=True)
         (docs / "guide.md").write_text("v1")

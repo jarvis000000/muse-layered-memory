@@ -46,8 +46,10 @@ from datetime import datetime
 import os
 import pathlib
 import re
+import select
 import stat
 import subprocess
+import time
 import sys
 import urllib.error
 import urllib.request
@@ -165,19 +167,64 @@ def git_run(args, cwd=None, timeout=60):
                GIT_CONFIG_GLOBAL=os.devnull,
                GIT_CONFIG_SYSTEM=os.devnull,
                GIT_PROTOCOL_FROM_USER="0")
+    # Bounded capture: capture_output would buffer unbounded
+    # stdout/stderr from a poisoned git/repo into memory.
     try:
-        proc = subprocess.run(
-            ["git", *args], cwd=cwd, capture_output=True, text=True,
-            timeout=timeout, env=env,
-        )
+        proc = subprocess.Popen(
+            ["git", *args], cwd=cwd, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, env=env)
     except FileNotFoundError:
         return None, "", GIT_MISSING
-    except subprocess.TimeoutExpired:
-        return None, "", f"git {' '.join(args[:2])} timed out after {timeout}s"
     except OSError as exc:
         return None, "", f"git failed to run: {exc}"
-    err = proc.stderr.strip().splitlines()
-    return proc.returncode, proc.stdout.strip(), (err[-1] if err else "")
+    cap = 1_000_000
+    chunks = {proc.stdout: [], proc.stderr: []}
+    sizes = {proc.stdout: 0, proc.stderr: 0}
+    deadline = time.monotonic() + timeout
+    overflow = False
+    try:
+        open_streams = list(chunks)
+        while open_streams:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                proc.kill()
+                proc.wait()
+                return None, "", (
+                    f"git {' '.join(args[:2])} timed out "
+                    f"after {timeout}s")
+            ready, _, _ = select.select(
+                open_streams, [], [], min(remaining, 1.0))
+            for stream in ready:
+                data = os.read(stream.fileno(), 65536)
+                if not data:
+                    open_streams.remove(stream)
+                    continue
+                sizes[stream] += len(data)
+                if sizes[stream] > cap:
+                    overflow = True
+                    proc.kill()
+                    open_streams = []
+                    break
+                chunks[stream].append(data)
+        proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        return None, "", (
+            f"git {' '.join(args[:2])} timed out after {timeout}s")
+    finally:
+        for stream in chunks:
+            try:
+                stream.close()
+            except OSError:
+                pass
+    if overflow:
+        return None, "", "git output over size cap"
+    out = b"".join(chunks[proc.stdout]).decode(
+        "utf8", errors="replace").strip()
+    err_lines = b"".join(chunks[proc.stderr]).decode(
+        "utf8", errors="replace").strip().splitlines()
+    return proc.returncode, out, (err_lines[-1] if err_lines else "")
 
 
 def ls_remote_main():

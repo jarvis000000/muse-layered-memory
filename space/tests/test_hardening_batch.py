@@ -661,18 +661,27 @@ class LowRiskToolsTest(HomeCase):
     def test_check_update_git_env_sanitized(self):
         seen = {}
 
-        def fake_run(cmd, **kwargs):
+        def fake_popen(cmd, **kwargs):
             seen["cmd"] = cmd
             seen["env"] = kwargs.get("env", {})
             seen["cwd"] = kwargs.get("cwd")
-            return mock.Mock(returncode=0, stdout="a" * 40 + "\trefs",
-                             stderr="")
+            # git_run captures bounded output via select on pipes.
+            def pipe(text):
+                read_fd, write_fd = os.pipe()
+                os.write(write_fd, text.encode())
+                os.close(write_fd)
+                return os.fdopen(read_fd, "rb")
+            proc = mock.Mock(returncode=0)
+            proc.stdout = pipe("a" * 40 + "\trefs")
+            proc.stderr = pipe("")
+            proc.wait = lambda timeout=None: 0
+            return proc
 
         with mock.patch.dict(os.environ,
                              {"GIT_DIR": "/evil", "GIT_SSH_COMMAND": "x",
                               "https_proxy": "http://evil"}), \
-                mock.patch.object(check_update.subprocess, "run",
-                                  fake_run):
+                mock.patch.object(check_update.subprocess, "Popen",
+                                  fake_popen):
             sha, err = check_update.ls_remote_main()
         self.assertEqual(sha, "a" * 40)
         self.assertNotIn("GIT_DIR", seen["env"])

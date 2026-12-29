@@ -451,16 +451,15 @@ describe("actions.ts wiring (source pins)", () => {
     expect(block).toContain("payloadHash: repairedHash");
     // Repair/cancel race: ownership re-read + sibling guard in
     // the cancellation statement itself.
-    expect(block).toContain("queuedSiblingGuardSql(guardSibling)");
+    expect(block).toContain("queuedSiblingGuardSql(");
+    expect(block).toContain("guardFragments");
     expect(block).toContain('eq(schema.writeQueue.status, "flushing")');
     expect(block).toContain("flushingFailureCaseSql({");
     expect(block).toContain("sql.raw(caseSql.statusSql)");
     expect(block).toContain("sql.raw(caseSql.errorSql)");
     // Sibling repair is kind-scoped and guarded by the exact
     // sibling state read.
-    expect(block).toContain(
-      'row.kind === "save-file" || row.kind === "delete-lines"',
-    );
+    expect(block).toContain('row.kind === "delete-file"');
     expect(block).toContain(
       "eq(schema.writeQueue.payloadHash, sibling.payloadHash)",
     );

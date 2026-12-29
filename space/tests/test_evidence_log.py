@@ -296,7 +296,7 @@ class EvidenceLogTest(unittest.TestCase):
         self.assertFalse(missing.exists())
         # Existing home without memory/ yet still lists cleanly.
         self.assertEqual(evidence_log.list_evidence(self.home),
-                         {"files": []})
+                         {"files": [], "scanTruncated": False})
 
     def test_unicode_evidence_name_recognized_and_dir_700(self):
         # JS/Python agree on Unicode evidence names: a manually

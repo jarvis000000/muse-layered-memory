@@ -23,7 +23,12 @@ import {
   praisePollObserve,
   praisePollReset,
 } from "./praisePoll";
-import { createHotMergeTracker } from "./hotMerge";
+import {
+  createHotMergeTracker,
+  isOwnSaveEcho,
+  shouldApplyFetchedOverview,
+} from "./hotMerge";
+import { backupRestoreProblem } from "./restoreGuard";
 import {
   chunkArray,
   DELETE_BACKUPS_BATCH_MAX,
@@ -1189,13 +1194,30 @@ export function App() {
       while (version) {
         let ok = false;
         try {
-          const fresh = await api.getOverview({});
+          // Re-fetch while the cache keeps changing under us
+          // (optimistic mutation patches): applying a fetch that
+          // started before such a patch would overwrite it with
+          // stale data. Bounded; the last fetch applies anyway
+          // (server snapshot includes queued optimistic edits).
+          let fresh: Overview;
+          for (let attempt = 0; ; attempt++) {
+            const before = queryClient.getQueryData<Overview>(["overview"]);
+            fresh = await api.getOverview({});
+            const current = queryClient.getQueryData<Overview>(["overview"]);
+            if (attempt >= 2 || shouldApplyFetchedOverview(before, current)) {
+              break;
+            }
+          }
           patchOverview(queryClient, () => fresh);
           const current = viewRef.current;
           if (current.type === "file") {
+            const beforeFile = queryClient.getQueryData(["file", current.path]);
             const file = await api.readFile({ path: current.path });
             if (!file.error) {
-              queryClient.setQueryData(["file", current.path], file);
+              const currentFile = queryClient.getQueryData(["file", current.path]);
+              if (shouldApplyFetchedOverview(beforeFile, currentFile)) {
+                queryClient.setQueryData(["file", current.path], file);
+              }
             } else if (fresh.files.some((f) => f.path === current.path)) {
               // Overview merged but the open file did not: keep the
               // version unmerged so the next poll retries the pair
@@ -1203,9 +1225,13 @@ export function App() {
               throw new Error(file.error);
             }
           } else if (current.type === "backup") {
+            const beforeBackup = queryClient.getQueryData(["backup", current.name]);
             const backup = await api.readBackup({ name: current.name });
             if (!backup.error) {
-              queryClient.setQueryData(["backup", current.name], backup);
+              const currentBackup = queryClient.getQueryData(["backup", current.name]);
+              if (shouldApplyFetchedOverview(beforeBackup, currentBackup)) {
+                queryClient.setQueryData(["backup", current.name], backup);
+              }
             } else if (fresh.backups.some((b) => b.name === current.name)) {
               throw new Error(backup.error);
             }
@@ -4250,7 +4276,7 @@ function FileDetail({
   // of overwriting (conflict = the AI's latest content).
   const [conflict, setConflict] = useState<string | null>(null);
   const baseContentRef = useRef<string | null>(null);
-  const ownSaveRef = useRef(false);
+  const ownSaveRef = useRef<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   // Preview and editor keep separate positions; neither overwrites
   // the other (the edit container is overflow-hidden, its scrollTop
@@ -4309,7 +4335,7 @@ function FileDetail({
         setSaveError(result.error || "保存失败。");
         return;
       }
-      ownSaveRef.current = true;
+      ownSaveRef.current = content;
       const msg = result.note
         ? `${path} ${result.note}`
         : `已保存 ${path}（${fmtSize(result.sizeBytes)}）${result.backupPath ? `，原文件备份在 ${result.backupPath}` : ""}。`;
@@ -4476,10 +4502,14 @@ function FileDetail({
     const prev = baseContentRef.current;
     baseContentRef.current = next;
     if (prev === null || prev === next) return;
-    if (ownSaveRef.current) {
-      ownSaveRef.current = false;
+    if (isOwnSaveEcho(next, ownSaveRef.current)) {
+      ownSaveRef.current = null;
       return;
     }
+    // Not our echo: an external change arriving in the same
+    // batch as our save patch must still prompt, not be
+    // swallowed by the own-save flag.
+    ownSaveRef.current = null;
     if (mode === "edit" && draft !== null && draft !== prev && draft !== next) {
       setConflict(next);
     } else if (mode === "edit" && draft !== null && draft === prev) {
@@ -6076,8 +6106,9 @@ function useRestoreBackup() {
   return useMutation({
     mutationFn: async (backup: Backup) => {
       const read = await api.readBackup({ name: backup.name });
-      if (read.error) throw new Error(read.error);
-      const saved = await api.saveFile({ path: backup.sourcePath, content: read.content, createIfMissing: true });
+      const problem = backupRestoreProblem(backup, read);
+      if (problem) throw new Error(problem);
+      const saved = await api.saveFile({ path: backup.sourcePath || read.sourcePath, content: read.content, createIfMissing: true });
       if (!saved.ok) throw new Error(saved.error || "恢复失败。");
       return { backup, saved, content: read.content };
     },

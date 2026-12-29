@@ -232,7 +232,8 @@ describe("state-type payloads carry unique settingId/setAt (source pin)", () => 
     // Flushing combinations: queued slot decided first, a
     // different flushing state blocks done dedupe.
     expect(ACTIONS).toContain("A flushing + B pending + A again replaces");
-    expect(ACTIONS).toContain("!flushing && !!latestDone && sameWhitelistState(latestDone)");
+    expect(ACTIONS).toContain("sameWhitelistState(latestDone)");
+    expect(ACTIONS).toContain("DONE_DEDUPE_EXEMPT_KINDS.has(kind)");
     expect(ACTIONS).toContain('kind === "save-file" ||');
     expect(ACTIONS).toContain('kind === "delete-file" ||');
     expect(ACTIONS).toContain("whitelistAlreadyLanded");

@@ -141,7 +141,7 @@ describe("audit badge freshness", () => {
     // collector parity, residual env cannot redirect the audit.
     expect(privileged).toContain("resolveAuditRepoDir(home)");
     expect(privileged).toContain('"--repo", repoDir');
-    expect(privileged).toContain("MEMORY_REPO_DIR: repoDir");
+    expect(privileged).toContain("auditChildEnv(process.env, home, repoDir, integrityToken)");
     expect(privileged).not.toContain("can't open file|No such file");
   });
   test("client poll patch clears fixed warnings, keeps cache identity when unchanged", () => {
