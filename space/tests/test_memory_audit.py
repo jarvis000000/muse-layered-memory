@@ -414,6 +414,161 @@ class AuditHealthTest(AuditHealthFixture, unittest.TestCase):
         self.assertTrue(any("ts-spaces fallback copy differs" in w
                             for w in warnings), warnings)
 
+    def test_sha256_file_bounded_no_follow(self):
+        import os
+        target = self.home / "target.py"
+        target.write_text("# x\n")
+        link = self.home / "link.py"
+        link.symlink_to(target)
+        with self.assertRaises(OSError):
+            audit_mod.sha256_file(link)
+        fifo = self.home / "fifo.py"
+        os.mkfifo(fifo)
+        # O_NONBLOCK + fstat: raises instead of blocking forever.
+        with self.assertRaises(ValueError):
+            audit_mod.sha256_file(fifo)
+        big = self.home / "big.py"
+        with open(big, "wb") as fh:
+            fh.truncate(audit_mod.SHA256_MAX_BYTES + 1)
+        with self.assertRaises(ValueError):
+            audit_mod.sha256_file(big)
+        self.assertEqual(len(audit_mod.sha256_file(target)), 64)
+
+    def test_canonical_symlink_and_escape_warn(self):
+        # Canonical symlink to identical content: if followed it
+        # would pass clean; it must warn and skip instead.
+        repo = self.home / "repo"
+        self._matching_repo(repo)
+        canonical = repo / "tools/memory_audit.py"
+        canonical.unlink()
+        canonical.symlink_to(
+            self.home / "workspace/memory-tools/memory_audit.py")
+        warnings, _ = audit_mod.audit(self.home, repo)
+        self.assertTrue(
+            any("canonical" in w and "symlink" in w
+                and "tools/memory_audit.py" in w
+                for w in warnings), warnings)
+        # Canonical under a symlinked subdir escaping the repo:
+        # lstat is a regular file, realpath leaves the repo.
+        canonical.unlink()
+        (repo / "tools").rename(repo / "tools-real")
+        outside = Path(self.tmp.name) / "outside-tools"
+        outside.mkdir()
+        (outside / "memory_audit.py").write_text("# deployed\n")
+        (repo / "tools").symlink_to(outside,
+                                    target_is_directory=True)
+        warnings, _ = audit_mod.audit(self.home, repo)
+        self.assertTrue(
+            any("canonical" in w and "escapes" in w
+                and "tools/memory_audit.py" in w
+                for w in warnings), warnings)
+
+    def test_skill_canonical_symlink_and_oversize_warn(self):
+        # Skill branch: symlink canonical and oversize deployed
+        # skill warn with no traceback (read_bounded raises are
+        # caught, not propagated out of audit()).
+        repo = self.home / "repo"
+        self._matching_repo(repo)
+        canonical = (repo
+                     / "skills/memory-management/SKILL.md")
+        canonical.unlink()
+        canonical.symlink_to(
+            self.home
+            / "workspace/custom-skills/memory-management/SKILL.md")
+        warnings, _ = audit_mod.audit(self.home, repo)
+        self.assertTrue(
+            any("canonical" in w and "symlink" in w
+                and "SKILL.md" in w for w in warnings), warnings)
+        canonical.unlink()
+        canonical.write_text("# deployed\n")
+        deployed = (self.home
+                    / "workspace/custom-skills/memory-management"
+                    / "SKILL.md")
+        deployed.write_text("x" * 2_000_001)
+        warnings, _ = audit_mod.audit(self.home, repo)
+        self.assertTrue(
+            any("deployed skill unreadable/oversize" in w
+                for w in warnings), warnings)
+
+    def test_variant_and_ts_canonical_problems_warn(self):
+        # -2 copy present but its canonical (main deployed, no
+        # clone) missing: warn instead of silently skipping.
+        variant = (self.home
+                   / "hooks/scripts/memory-snapshot-daily-2.sh")
+        variant.write_text("# deployed\n"); variant.chmod(0o444)
+        (self.home / "hooks/scripts/memory-snapshot-daily.sh") \
+            .unlink()
+        warnings, _ = audit_mod.audit(self.home, self.home / "no-repo")
+        self.assertTrue(
+            any("memory-snapshot-daily-2.sh" in w
+                and "canonical absent" in w for w in warnings),
+            warnings)
+        # ts-spaces copy present, repo canonical a symlink:
+        # warn, no silent fallback to the primary deployment.
+        repo = self.home / "repo"
+        (repo / "space/tools").mkdir(parents=True)
+        (repo / "space/tools/collect_memory_snapshot.py") \
+            .symlink_to(self.home / "workspace/memory-tools"
+                        / "collect_memory_snapshot.py")
+        ts = self.home / "workspace/ts-spaces/memory-manager/tools"
+        ts.mkdir(parents=True)
+        (ts / "collect_memory_snapshot.py").write_text("# deployed\n")
+        warnings, _ = audit_mod.audit(self.home, repo)
+        self.assertTrue(
+            any("ts-spaces hash check skipped" in w
+                and "symlink" in w for w in warnings), warnings)
+
+    def test_scan_log_fifo_symlink_parent_warn_not_followed(self):
+        # count=0 whitelist (fixture) triggers the scan-log wipe
+        # check. FIFO log must not hang the audit; symlink log
+        # and symlinked hooks/logs parent must warn, not be
+        # followed for excluded_whitelist evidence.
+        import os
+        import subprocess
+        import sys
+        logs = self.home / "hooks/logs"
+        logs.mkdir(parents=True)
+        log_file = logs / "side-chat-memory-daily-cleanup.jsonl"
+        os.mkfifo(log_file)
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("MEMORY_")}
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(REPO / "tools/memory_audit.py"),
+                 "--home", str(self.home),
+                 "--repo", str(self.home / "no-repo")],
+                capture_output=True, text=True, env=env, timeout=20)
+        finally:
+            log_file.unlink()
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertIn("scan log unreadable/untrusted", proc.stdout)
+        # Symlink log pointing at evidence outside: warned, and
+        # the target's excluded_whitelist is NOT read as proof.
+        outside = Path(self.tmp.name) / "outside.jsonl"
+        outside.write_text(json.dumps(
+            {"payload": {"excluded_whitelist": 78}}) + "\n")
+        log_file.symlink_to(outside)
+        warnings, _ = audit_mod.audit(self.home, self.home / "no-repo")
+        self.assertTrue(any("scan log unreadable/untrusted" in w
+                            for w in warnings), warnings)
+        self.assertFalse(any("excluded_whitelist=78" in w
+                             for w in warnings), warnings)
+        # Symlinked parent directory: same, via containment.
+        log_file.unlink()
+        logs.rmdir()
+        outside_dir = Path(self.tmp.name) / "outside-logs"
+        outside_dir.mkdir()
+        (outside_dir / "side-chat-memory-daily-cleanup.jsonl") \
+            .write_text(json.dumps(
+                {"payload": {"excluded_whitelist": 78}}) + "\n")
+        logs.symlink_to(outside_dir, target_is_directory=True)
+        warnings, _ = audit_mod.audit(self.home, self.home / "no-repo")
+        self.assertTrue(any("scan log unreadable/untrusted" in w
+                            and "parent" in w for w in warnings),
+                        warnings)
+        self.assertFalse(any("excluded_whitelist=78" in w
+                             for w in warnings), warnings)
+
     def test_deployed_differs_from_repo_warns(self):
         repo = self.home / "repo"
         (repo / "tools").mkdir(parents=True)

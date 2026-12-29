@@ -13,10 +13,13 @@ The hooks' `date` calls are faked via PATH so the Shanghai
 time-of-day gates are deterministic; wake failure is injected via
 WAKE_FAIL=1 in the fake hook runtime.
 """
+import contextlib
+import io
 import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -750,6 +753,112 @@ class PendingPushChangeTest(HookShellTest):
         self.assertEqual(deployed.stat().st_mode & 0o777, 0o444)
         self.assertEqual(self.events("wake"), [])
 
+    def test_self_heal_stamp_repo_dir_escape_falls_back_default(self):
+        # Stamp-derived repoDir escaping home (absolute, ~/..,
+        # ../.., symlink out) is ignored: heal comes from the
+        # default clone, never the outside "repo", and the
+        # escape is recorded in errors. An explicit env
+        # MEMORY_REPO_DIR outside home stays usable (operator's
+        # choice, containment applies to the stamp only).
+        root = Path(self.tmp.name)
+        outside = root / "outside-repo"
+        (outside / "space/hooks").mkdir(parents=True)
+        (outside / "space/hooks/memory-snapshot-daily.sh") \
+            .write_text("evil\n")
+        self._selfheal_repo({
+            "space/hooks/memory-snapshot-daily.sh": "default\n"})
+        tools = self.home / "workspace/memory-tools"
+        stamp = tools / "scheme-version.json"
+        scripts = self.home / "hooks/scripts"; scripts.mkdir(parents=True)
+        deployed = scripts / "memory-snapshot-daily.sh"
+        link = self.home / "workspace/link-repo"
+        link.symlink_to(outside, target_is_directory=True)
+        escapes = [
+            str(outside),
+            "~/../outside-repo",
+            f"../../{root.name}/outside-repo",
+            "~/workspace/link-repo",
+        ]
+        for repo_dir in escapes:
+            stamp.write_text(json.dumps(
+                {"version": 1, "source": "archive",
+                 "repoDir": repo_dir}))
+            deployed.write_text("drift\n"); deployed.chmod(0o644)
+            for bak in (tools / "backups").glob("self-heal-*.bak"):
+                bak.unlink()
+            self.run_hook("memory-pending-push-watch")
+            self.assertEqual(deployed.read_text(), "default\n",
+                             repo_dir)
+            payload = self.last_payload("log", "self-heal")
+            self.assertTrue(
+                any("stamp repoDir escapes home" in e
+                    for e in payload["errors"]),
+                (repo_dir, payload))
+        # Env explicit outside-home repo wins over the escaping
+        # stamp and heals from there.
+        deployed.write_text("drift\n"); deployed.chmod(0o644)
+        for bak in (tools / "backups").glob("self-heal-*.bak"):
+            bak.unlink()
+        self.run_hook("memory-pending-push-watch",
+                      MEMORY_REPO_DIR=str(outside))
+        self.assertEqual(deployed.read_text(), "evil\n")
+        self.assertEqual(self.events("wake"), [])
+
+    def test_self_heal_git_calls_share_global_deadline(self):
+        # Fake git that always hangs until its timeout: the
+        # recorded timeouts must share one 25s budget
+        # (10 rev-parse + 5+5+5 head-blob, then deadline), not
+        # stack a fresh cap per call. Exec the embedded
+        # self-heal python with a fake monotonic clock advanced
+        # by each timeout, so the test runs instantly.
+        repo = self.home / "workspace/custom-repo"
+        (repo / ".git").mkdir(parents=True)
+        hooks = ["side-chat-memory-daily-cleanup",
+                 "memory-architecture-audit",
+                 "memory-pending-push-watch",
+                 "memory-snapshot-daily",
+                 "memory-repo-update-check"]
+        (repo / "space/hooks").mkdir(parents=True)
+        scripts = self.home / "hooks/scripts"; scripts.mkdir(parents=True)
+        for h in hooks:
+            (repo / f"space/hooks/{h}.sh").write_text("new\n")
+            deployed = scripts / f"{h}.sh"
+            deployed.write_text("old\n"); deployed.chmod(0o644)
+        tools = self.home / "workspace/memory-tools"
+        (tools / "scheme-version.json").write_text(json.dumps(
+            {"version": 1, "commit": "b" * 40, "source": "archive"}))
+        hook = (HOOKS / "memory-pending-push-watch.sh").read_text(
+            encoding="utf8")
+        start = hook.index("self_heal_scripts()")
+        code = hook[hook.index("\n", hook.index("<<'PYEOF'", start)) + 1:]
+        code = code[:code.index("\nPYEOF")]
+        clock = [1000.0]
+        timeouts = []
+
+        def hung_git(argv, **kw):
+            timeouts.append(kw["timeout"])
+            clock[0] += kw["timeout"]
+            raise subprocess.TimeoutExpired(argv, kw["timeout"])
+
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("MEMORY_", "HATCH_HOOK_"))}
+        env.update({"DRY": "0", "SPACE_SLUG": "memory-manager",
+                    "MEMORY_REPO_DIR": str(repo)})
+        out = io.StringIO()
+        with mock.patch.object(subprocess, "run", hung_git), \
+                mock.patch.object(time, "monotonic",
+                                  lambda: clock[0]), \
+                mock.patch.object(os, "environ", env), \
+                mock.patch("sys.argv",
+                           ["self-heal", str(self.home)]), \
+                contextlib.redirect_stdout(out):
+            exec(compile(code, "self-heal", "exec"),
+                 {"__name__": "__main__"})
+        self.assertEqual(timeouts, [10, 5, 5, 5])
+        self.assertLessEqual(sum(timeouts), 25)
+        result = json.loads(out.getvalue())
+        self.assertTrue(result["errors"], result)
+
     def test_fingerprint_covers_docs_and_backups(self):
         # Fingerprint scope = collector inventory, not just
         # L0+memory: a docs change (real collector importable via
@@ -830,6 +939,56 @@ class PendingPushChangeTest(HookShellTest):
         self.run_hook("memory-pending-push-watch", COLLECT_FILES="2")
         self.assertEqual(len(json.loads(snap.read_text())["files"]), 2)
         self.assertEqual(len(self.events("wake")), 1)
+
+
+class SideChatCleanupTest(HookShellTest):
+    def _seed_truncation_home(self, baseline):
+        # 1000 memory_entry candidates + 1 scan_error (symlink
+        # escaping home): over the 1000 cap, the scan_error must
+        # be retained, 2 memory entries dropped and counted.
+        (self.home / "AGENTS.md").write_text(
+            "side-chat-no-memory:v1\n")
+        topics = self.home / "memory/topics"
+        topics.mkdir(parents=True)
+        (topics / "a.md").write_text(
+            "".join(f"- 旁聊条目 {i}\n" for i in range(1000)),
+            encoding="utf8")
+        outside = Path(self.tmp.name) / "outside.md"
+        outside.write_text("x\n")
+        (self.home / "memory/evil.md").symlink_to(outside)
+        if baseline:
+            state = self.state / "side-chat-memory-daily-cleanup"
+            state.mkdir(parents=True)
+            (state / "baseline-hashes.txt").write_text("")
+
+    def test_truncation_keeps_scan_error_and_counts_dropped(self):
+        self._seed_truncation_home(baseline=True)
+        self.run_hook("side-chat-memory-daily-cleanup")
+        payload = self.last_payload("wake", "candidates found")
+        candidates = payload["candidates"]
+        self.assertEqual(len(candidates), 1000)
+        types = [c["type"] for c in candidates]
+        self.assertEqual(types.count("scan_error"), 1)
+        self.assertEqual(types.count("scan_truncated"), 1)
+        self.assertEqual(types.count("memory_entry"), 998)
+        self.assertIs(payload["truncated"], True)
+        self.assertEqual(payload["dropped_candidates"], 2)
+        marker = next(c for c in candidates
+                      if c["type"] == "scan_truncated")
+        self.assertEqual(marker["dropped_candidates"], 2)
+        log = self.last_payload("log", "daily scan")
+        self.assertIs(log["truncated"], True)
+        self.assertEqual(log["dropped_candidates"], 2)
+
+    def test_baseline_log_carries_dropped(self):
+        self._seed_truncation_home(baseline=False)
+        self.run_hook("side-chat-memory-daily-cleanup")
+        self.assertEqual(self.events("wake"), [])
+        log = self.last_payload("log", "baseline established")
+        self.assertIs(log["truncated"], True)
+        self.assertEqual(log["dropped_candidates"], 2)
+        silent = self.last_payload("silent", "baseline established")
+        self.assertEqual(silent["dropped_candidates"], 2)
 
 
 if __name__ == "__main__":

@@ -49,7 +49,10 @@ run_limited() {
 # escaping file, a corrupt/oversize whitelist, or a huge tree must
 # never crash or hang the whole scan — the offending file becomes
 # a scan_error candidate (type/file only) and the rest still
-# scans. Dry-run writes nothing: candidates travel on stdout, no
+# scans. Candidate cap: scan_errors are retained first, the
+# over-limit remainder is counted (truncated/dropped_candidates
+# in every log/wake/baseline payload, plus a scan_truncated
+# candidate), never silently dropped. Dry-run writes nothing: candidates travel on stdout, no
 # candidates file, no baseline/scan-date/state-dir creation.
 # Evidence logs (~/memory/evidence-*.md) are never scanned: they are
 # script-written流水 quoting past reports (which legitimately mention
@@ -233,8 +236,10 @@ def main(argv):
     home = pathlib.Path.home()
     home_real = home.resolve()
     scan_errors = []
+    scan_error_total = [0]  # incl. errors beyond the stored cap
 
     def scan_error(rel):
+        scan_error_total[0] += 1
         if len(scan_errors) < MAX_CANDIDATES:
             scan_errors.append({"type": "scan_error", "file": rel,
                                 "line": 0, "hash": "scan_error"})
@@ -291,7 +296,13 @@ def main(argv):
 
     marker = re.compile(r"旁聊|旁路聊天|side[ -]?chat", re.I)
     candidates, all_hashes = [], []
+    candidate_total = [0]  # incl. candidates beyond the stored cap
     excluded = [0]  # mutable counter for the closure
+
+    def add_candidate(candidate):
+        candidate_total[0] += 1
+        if len(candidates) < MAX_CANDIDATES:
+            candidates.append(candidate)
 
     def consider(kind, rel, line_no, text):
         # Baseline/authorized hash: unchanged legacy sha256 key, so
@@ -304,7 +315,7 @@ def main(argv):
             return  # not a candidate, and not baselined either
         all_hashes.append(h)
         if h not in known:
-            candidates.append({"type": kind, "file": rel, "line": line_no, "hash": h})
+            add_candidate({"type": kind, "file": rel, "line": line_no, "hash": h})
 
     def contained(f):
         try:
@@ -386,14 +397,34 @@ def main(argv):
     rule_ok = agents_data is not None and \
         b"side-chat-no-memory:v1" in agents_data
     if not rule_ok:
-        candidates.append({"type": "rule_missing", "file": "AGENTS.md", "line": 0, "hash": "rule_missing"})
-    candidates.extend(scan_errors)
-    if len(candidates) > MAX_CANDIDATES:
-        candidates = candidates[:MAX_CANDIDATES]
+        add_candidate({"type": "rule_missing", "file": "AGENTS.md", "line": 0, "hash": "rule_missing"})
+    # Truncation must never silently swallow scan_errors: they
+    # are retained first (a flood of memory_entry candidates
+    # cannot crowd out the "part of the tree could not be
+    # scanned" signal), the over-limit remainder is counted in
+    # dropped_candidates, and one slot carries an explicit
+    # scan_truncated candidate so the wake payload itself says
+    # the list is incomplete.
+    total = candidate_total[0] + scan_error_total[0]
+    truncated = total > MAX_CANDIDATES
+    dropped = 0
+    if truncated:
+        keep_scan = min(len(scan_errors), MAX_CANDIDATES - 1)
+        keep_other = (MAX_CANDIDATES - 1) - keep_scan
+        dropped = total - (keep_scan + keep_other)
+        candidates = candidates[:keep_other] \
+            + scan_errors[:keep_scan] \
+            + [{"type": "scan_truncated", "file": "", "line": 0,
+                "hash": "scan_truncated",
+                "dropped_candidates": dropped}]
+    else:
+        candidates = candidates + scan_errors
 
     print(json.dumps(
         {"candidates": candidates, "all_hashes": all_hashes, "rule_ok": rule_ok,
-         "excluded_whitelist": excluded[0]}, ensure_ascii=False))
+         "excluded_whitelist": excluded[0],
+         "truncated": truncated, "dropped_candidates": dropped},
+        ensure_ascii=False))
 
 
 if __name__ == "__main__":
@@ -447,6 +478,10 @@ COUNT="$(printf '%s' "$CANDIDATES_JSON" | jq '.candidates | length')"
 RULE_OK="$(printf '%s' "$CANDIDATES_JSON" | jq -r '.rule_ok')"
 EXCLUDED="$(printf '%s' "$CANDIDATES_JSON" | jq -r '.excluded_whitelist // 0')"
 case "$EXCLUDED" in ''|*[!0-9]*) EXCLUDED=0 ;; esac
+TRUNCATED="$(printf '%s' "$CANDIDATES_JSON" | jq -r '.truncated // false')"
+case "$TRUNCATED" in true|false) ;; *) TRUNCATED=false ;; esac
+DROPPED="$(printf '%s' "$CANDIDATES_JSON" | jq -r '.dropped_candidates // 0')"
+case "$DROPPED" in ''|*[!0-9]*) DROPPED=0 ;; esac
 
 if [ "$BASELINE_EXISTS" = "0" ]; then
   # First scan: pre-existing entries are baselined, never retroactively deleted.
@@ -454,16 +489,16 @@ if [ "$BASELINE_EXISTS" = "0" ]; then
     printf '%s' "$CANDIDATES_JSON" | jq -r '.all_hashes[]' > "$BASELINE_FILE"
     printf '%s' "$TODAY" > "$LAST_SCAN_FILE"
   fi
-  log "baseline established" "{\"date\":\"$TODAY\",\"baselined\":$COUNT,\"rule_ok\":$RULE_OK,\"excluded_whitelist\":$EXCLUDED}"
-  silent "baseline established; pre-existing entries not retroactively cleaned" "{\"date\":\"$TODAY\",\"baselined_candidates\":$COUNT,\"rule_ok\":$RULE_OK,\"excluded_whitelist\":$EXCLUDED}"
+  log "baseline established" "{\"date\":\"$TODAY\",\"baselined\":$COUNT,\"rule_ok\":$RULE_OK,\"excluded_whitelist\":$EXCLUDED,\"truncated\":$TRUNCATED,\"dropped_candidates\":$DROPPED}"
+  silent "baseline established; pre-existing entries not retroactively cleaned" "{\"date\":\"$TODAY\",\"baselined_candidates\":$COUNT,\"rule_ok\":$RULE_OK,\"excluded_whitelist\":$EXCLUDED,\"truncated\":$TRUNCATED,\"dropped_candidates\":$DROPPED}"
   exit 0
 fi
 
-log "daily scan" "{\"date\":\"$TODAY\",\"candidates\":$COUNT,\"rule_ok\":$RULE_OK,\"excluded_whitelist\":$EXCLUDED}"
+log "daily scan" "{\"date\":\"$TODAY\",\"candidates\":$COUNT,\"rule_ok\":$RULE_OK,\"excluded_whitelist\":$EXCLUDED,\"truncated\":$TRUNCATED,\"dropped_candidates\":$DROPPED}"
 
 if [ "$COUNT" -gt 0 ]; then
   PAYLOAD="$(printf '%s' "$CANDIDATES_JSON" | jq -c --arg date "$TODAY" --argjson excluded_whitelist "$EXCLUDED" \
-    '{date:$date,candidates:.candidates,excluded_whitelist:$excluded_whitelist}')"
+    '{date:$date,candidates:.candidates,excluded_whitelist:$excluded_whitelist,truncated:(.truncated // false),dropped_candidates:(.dropped_candidates // 0)}')"
   # Wake first; mark today scanned only after a successful wake
   # so a failed wake retries next hour instead of swallowing the
   # candidates until tomorrow.
@@ -479,5 +514,5 @@ else
   if [ "$DRY" != "1" ]; then
     printf '%s' "$TODAY" > "$LAST_SCAN_FILE"
   fi
-  silent "no unauthorized side-chat memory candidates" "{\"date\":\"$TODAY\",\"candidates\":0,\"rule_ok\":$RULE_OK,\"excluded_whitelist\":$EXCLUDED}"
+  silent "no unauthorized side-chat memory candidates" "{\"date\":\"$TODAY\",\"candidates\":0,\"rule_ok\":$RULE_OK,\"excluded_whitelist\":$EXCLUDED,\"truncated\":$TRUNCATED,\"dropped_candidates\":$DROPPED}"
 fi

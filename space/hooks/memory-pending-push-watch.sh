@@ -381,6 +381,17 @@ self_heal_scripts() {
   local result healed
   result="$(run_limited 30 python3 - "$HOME" <<'PYEOF' 2>/dev/null || echo '{"healed":[],"errors":["self-heal crashed"],"skipped":[]}'
 import hashlib, json, os, re, stat, subprocess, sys, tempfile, time
+# Global deadline for the whole self-heal pass: the shell wraps
+# this in run_limited 30, so every git subprocess below shares
+# one 25s budget (timeout=min(cap, remaining)) instead of each
+# call getting a fresh cap — a hung git must not stack
+# 10+10+5*N seconds and get the poll platform-killed mid-heal.
+_deadline = time.monotonic() + 25
+def _git_timeout(cap):
+    remaining = _deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("self-heal global deadline exceeded")
+    return min(cap, remaining)
 home = sys.argv[1]
 dry = os.environ.get("DRY") == "1"
 space_slug = os.environ.get("SPACE_SLUG") or "memory-manager"
@@ -430,16 +441,40 @@ _stamp_data = _stamp()
 # serverLogic.resolveRepoDir parity): only "~"/"~/" expand,
 # against home; "~user/..." is relative under home, never
 # another user's home; other relative paths resolve under home.
+# Containment split by source: an explicit $MEMORY_REPO_DIR is
+# the operator's choice and may live outside home, but a
+# stamp-derived repoDir is deployment data — a stamp pointing
+# outside home (absolute, "~/..", "../..", or a symlink out)
+# would heal deployed scripts from an attacker-chosen "repo",
+# so it is ignored, the default clone is used instead, and the
+# escape is recorded in errors (audit main() parity).
+_repo_errors = []
 def _resolve_repo(value):
     if value == "~":
         return home
     if value.startswith("~/"):
         return os.path.join(home, value[2:])
     return value if os.path.isabs(value) else os.path.join(home, value)
-_repo_value = os.environ.get("MEMORY_REPO_DIR") or _stamp_data.get("repoDir")
-repo = _resolve_repo(
-    _repo_value if isinstance(_repo_value, str) and _repo_value
-    else os.path.join(home, "workspace/muse-layered-memory"))
+_default_repo = os.path.join(home, "workspace/muse-layered-memory")
+_env_repo = os.environ.get("MEMORY_REPO_DIR")
+_stamp_repo = _stamp_data.get("repoDir")
+if isinstance(_env_repo, str) and _env_repo:
+    repo = _resolve_repo(_env_repo)
+elif isinstance(_stamp_repo, str) and _stamp_repo:
+    _candidate = _resolve_repo(_stamp_repo)
+    _home_real = os.path.realpath(home)
+    _cand_real = os.path.realpath(_candidate)
+    _prefix = _home_real if _home_real.endswith(os.sep) \
+        else _home_real + os.sep
+    if _cand_real == _home_real or _cand_real.startswith(_prefix):
+        repo = _candidate
+    else:
+        repo = _default_repo
+        _repo_errors.append(
+            f"stamp repoDir escapes home ({_stamp_repo!r}); "
+            "ignored, using default repo path")
+else:
+    repo = _default_repo
 hooks = ["side-chat-memory-daily-cleanup", "memory-architecture-audit",
          "memory-pending-push-watch", "memory-snapshot-daily",
          "memory-repo-update-check"]
@@ -464,7 +499,7 @@ pairs = [
       f"space/tools/{n}.py", False, True)
      for n in ("collect_memory_snapshot", "backup_retention",
                "apply_write_queue")]
-healed, errors, skipped = [], [], []
+healed, errors, skipped = [], list(_repo_errors), []
 
 def digest_bytes(data):
     return hashlib.sha256(data).hexdigest()
@@ -478,7 +513,7 @@ def repo_commit():
         return m.group(1)
     try:
         r = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"],
-                           capture_output=True, text=True, timeout=10)
+                           capture_output=True, text=True, timeout=_git_timeout(10))
         sha = r.stdout.strip()
         if r.returncode == 0 and re.fullmatch(r"[0-9a-f]{7,64}", sha):
             return sha
@@ -525,7 +560,7 @@ def version_guard_allows():
     try:
         r = subprocess.run(
             ["git", "-C", repo, "merge-base", "--is-ancestor", sc, rc],
-            capture_output=True, text=True, timeout=10)
+            capture_output=True, text=True, timeout=_git_timeout(10))
         if r.returncode == 0:
             return True, ""
     except Exception:
@@ -572,7 +607,7 @@ def head_blob(repo_rel):
         try:
             r = subprocess.run(
                 ["git", "-C", repo, "show", f"HEAD:{repo_rel}"],
-                capture_output=True, timeout=5)
+                capture_output=True, timeout=_git_timeout(5))
             result = r.stdout if r.returncode == 0 else False
         except Exception:
             result = False

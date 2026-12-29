@@ -329,7 +329,7 @@ python3 ~/workspace/memory-tools/evidence_log.py list             # 输出 JSON 
 `memory-pending-push-watch`：
 
 ```text
-记忆管理空间待推送钩子唤醒（快照变更采集为纯脚本、不唤醒；仅采集失败每日至多唤醒一次）。执行前先读 ~/workspace/custom-skills/memory-management/SKILL.md。payload 含 count/ids 时：在实际 slug 的记忆管理空间（新装 `memory-manager`，既有部署以实际 slug 为准、不要改名重建）用 listPendingPushes 领取待推送结论，完整推送到主聊天（编号可直接回复），成功后 markPushed；存量 update-main-chat 条目已退役、不可领取、永不自动执行（更新只走空间「关于」复制更新提示词粘贴到主聊天，GUIDE §8），不要执行也不要转发。payload 含 collectFailed=true 时：变更触发的纯脚本采集失败，核查采集器并手动重跑验证快照文件更新，无法修复向用户报告；正常变更采集不唤醒、不会收到 memoryChanged 成功 payload。mirrorState 自愈（镜像缺失/损坏/超 24 小时）时：用 listPendingPushes 重新同步镜像并推送队列项。payload 若是 dependency missing：报告缺哪个工具并修复依赖，不要静默。不要用 AI 定时轮询替代本钩子。
+记忆管理空间待推送钩子唤醒（快照变更采集为纯脚本、不唤醒；仅采集失败每日至多唤醒一次）。执行前先读 ~/workspace/custom-skills/memory-management/SKILL.md。payload 含 count/ids 时：在实际 slug 的记忆管理空间（新装 `memory-manager`，既有部署以实际 slug 为准、不要改名重建）用 listPendingPushes 领取待推送结论，完整推送到主聊天（编号可直接回复），成功后 markPushed 回执并必须回传领取返回的 attempts（领取代次，必填；代次不一致的回执会被拒绝、须重新领取，失败回执同样回传 attempts）；手工同步待推送镜像时 count、ids、setAt、updatedAt 一并写（setAt/updatedAt 写当前时间）；存量 update-main-chat 条目已退役、不可领取、永不自动执行（更新只走空间「关于」复制更新提示词粘贴到主聊天，GUIDE §8），不要执行也不要转发。payload 含 collectFailed=true 时：变更触发的纯脚本采集失败，核查采集器并手动重跑验证快照文件更新，无法修复向用户报告；正常变更采集不唤醒、不会收到 memoryChanged 成功 payload。mirrorState 自愈（镜像缺失/损坏/超 24 小时）时：用 listPendingPushes 重新同步镜像并推送队列项。payload 若是 dependency missing：报告缺哪个工具并修复依赖，不要静默。不要用 AI 定时轮询替代本钩子。
 ```
 
 `memory-snapshot-daily`：
@@ -398,8 +398,8 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 | `addToWhitelist` | 勾选确认保留的条目入白名单，并同步钩子共用白名单文件（入写队列） |
 | `removeFromWhitelist` | 移除白名单条目或清空，并同步钩子共用白名单文件（入写队列） |
 | `deleteRestrictionLines` | 删除勾选的限制文案行：快照删行 + 入写队列真实删行（先备份） |
-| `listPendingPushes` | 主代理领取待推送队列（结论推送到主聊天，pushText 为可原样推送全文；存量 `update-main-chat` 条目不可领取、永不自动执行） |
-| `markPushed` | 主代理推送回执（成功显示已推送与时间，失败保留待重试） |
+| `listPendingPushes` | 主代理领取待推送队列（结论推送到主聊天，pushText 为可原样推送全文，领取返回 attempts 代次、回执必须回传；存量 `update-main-chat` 条目不可领取、永不自动执行） |
+| `markPushed` | 主代理推送回执（必须回传领取的 attempts 代次、只有 claimed 同代回执生效；成功显示已推送与时间，失败保留待重试） |
 | `getEvidenceCardSetting` | 读证据导航卡片开关（关于区） |
 | `setEvidenceCardSetting` | 写证据卡片开关并入写队列同步 `evidence-card.json` |
 | `getPraiseMemorySetting` | 读夸奖记忆开关（关于区，默认关） |

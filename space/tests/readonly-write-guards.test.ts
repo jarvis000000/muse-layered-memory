@@ -26,6 +26,10 @@ const SCHEMA = readFileSync(
   join(import.meta.dir, "../server/src/schema.ts"),
   "utf8",
 );
+const SERVER_LOGIC = readFileSync(
+  join(import.meta.dir, "../server/src/serverLogic.ts"),
+  "utf8",
+);
 const SKILL = readFileSync(
   join(import.meta.dir, "../../skills/memory-management/SKILL.md"),
   "utf8",
@@ -160,15 +164,18 @@ describe("actions.ts wiring (source pins)", () => {
 
   test("2. flush cancels queued readonly ops pre-dispatch, terminally", () => {
     const start = ACTIONS.indexOf("async function flushWriteQueue(");
-    const block = ACTIONS.slice(start, start + 1600);
-    expect(block).toContain("cancelReadonlyWriteOps(ctx, allRows)");
+    const block = ACTIONS.slice(start, start + 2400);
+    expect(block).toContain("cancelReadonlyWriteOps(ctx, beforeCancel)");
+    // Targets are chosen from a re-select AFTER the cancels, so a
+    // row replaced mid-cancel is judged by its new payload.
+    expect(block).toContain("const rows = await loadAllRows();");
     expect(block.indexOf("cancelReadonlyWriteOps")).toBeLessThan(
       block.indexOf("const flushing ="),
     );
     // Cancelled is a real terminal status, excluded from counts.
     expect(SCHEMA).toContain('"cancelled"');
     expect(ACTIONS).toContain('status: "cancelled"');
-    expect(ACTIONS).toContain("已取消（只读不可落盘）");
+    expect(SERVER_LOGIC).toContain("已取消（只读不可落盘）");
     // getWriteQueueBatch never hands readonly ops to the agent.
     expect(ACTIONS).toContain("cancelReadonlyWriteOps(ctx, flushingRows)");
     expect(ACTIONS).toContain("本批操作全部指向只读脚本/工具文件，已取消");
@@ -206,9 +213,11 @@ describe("actions.ts wiring (source pins)", () => {
 
   test("3. saveWriteQueueResult rejects readonly ok=true, cancels op", () => {
     expect(ACTIONS).toContain("ok=true 回执已拒绝");
-    expect(ACTIONS).toContain(
-      'status: readonlyTargets.length > 0 ? "cancelled" : "failed"',
-    );
+    // The cancel itself is the shared failFlushingWriteOps
+    // transition (readonly verdict cancels terminally; behaviour
+    // proven in write-queue-transitions.test.ts).
+    expect(ACTIONS).toContain("async function failFlushingWriteOps(");
+    expect(ACTIONS).toContain("readonlyError: problem");
     expect(ACTIONS).toContain("已取消且不会重试");
   });
 

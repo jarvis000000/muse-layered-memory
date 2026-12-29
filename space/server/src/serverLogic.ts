@@ -143,8 +143,11 @@ export function pickWriteQueueLastError(
     if (!r.error) continue;
     // A superseded praise row is not a failure and must never
     // surface as lastError (literal mirrors
-    // praiseMemorySetting.PRAISE_SUPERSEDED_ERROR).
+    // praiseMemorySetting.PRAISE_SUPERSEDED_ERROR). Same for a
+    // flushing op cancelled because a newer payload is already
+    // queued behind it (WRITE_OP_SUPERSEDED_BY_QUEUED_ERROR).
     if (r.error === "superseded by newer praise setting") continue;
+    if (r.error.startsWith(WRITE_OP_SUPERSEDED_BY_QUEUED_ERROR)) continue;
     if (r.status === "failed" && (!failed || r.id > failed.id)) {
       failed = { id: r.id, error: r.error };
     } else if (
@@ -937,4 +940,370 @@ export function cappedList<T>(
   limit: number,
 ): { items: T[]; capped: boolean } {
   return { items: rows.slice(0, limit), capped: rows.length > limit };
+}
+
+/* ---------------- write-queue flushing failure transition -------- */
+
+/** Error recorded on a flushing op cancelled (not failed) because
+ * a newer payload for the same dedupeKey is already queued behind
+ * it. NOT a failure: the queued newer payload is the state that
+ * lands, so the old payload must never retry over it. */
+export const WRITE_OP_SUPERSEDED_BY_QUEUED_ERROR =
+  "已有更新排队，旧载荷不再重试";
+
+/**
+ * EXISTS probe for a queued (pending/failed) sibling of the row an
+ * UPDATE is transitioning, as a literal SQL fragment over the
+ * write_queue table. actions.ts embeds it in the single-statement
+ * CASE transition (failFlushingWriteOps) so the verdict and the
+ * write are atomic: the partial unique index allows only ONE
+ * pending/failed row per dedupeKey, so a flushing row that fails
+ * while a newer payload is queued behind it CANNOT become failed
+ * (unique-index conflict — the whole summary/flush/receipt path
+ * used to throw) and must become cancelled instead. Exported as a
+ * literal so tests execute the exact fragment against SQLite.
+ */
+export const QUEUED_SIBLING_EXISTS_SQL =
+  "exists (select 1 from write_queue as sibling " +
+  "where sibling.dedupe_key = write_queue.dedupe_key " +
+  "and sibling.id <> write_queue.id " +
+  "and sibling.status in ('pending', 'failed'))";
+
+export interface FlushingFailureTransition {
+  status: "failed" | "cancelled";
+  /** Cancelled because a newer payload is queued behind it. */
+  supersededByQueued: boolean;
+}
+
+/**
+ * Decision half of failFlushingWriteOps: a readonly-target op is
+ * cancelled terminally (never failed-retained for a retry that
+ * must not happen); a flushing op with a queued sibling is
+ * cancelled as superseded-by-queued (the unique index forbids a
+ * second pending/failed row for the key, and the newer payload
+ * wins anyway); anything else becomes failed, retained for retry.
+ */
+export function flushingFailureTransition(input: {
+  readonly: boolean;
+  hasQueuedSibling: boolean;
+}): FlushingFailureTransition {
+  if (input.readonly) return { status: "cancelled", supersededByQueued: false };
+  if (input.hasQueuedSibling) {
+    return { status: "cancelled", supersededByQueued: true };
+  }
+  return { status: "failed", supersededByQueued: false };
+}
+
+/* ---------------- pending-mirror dedupe identity ----------------- */
+
+/**
+ * Content-addressed identity of a pending-mirror payload: count +
+ * ids ONLY. The payload also carries setAt (the fencing stamp the
+ * apply script compares against the mirror file's updatedAt so a
+ * late old batch never rolls a newer mirror back), but setAt is
+ * not part of the state — re-enqueueing the same count/ids with a
+ * fresh setAt is the same state and must keep/skip like
+ * whitelist-sync, never churn a new op (and a new wake) per poll.
+ * Returns null for a payload that does not prove a well-formed
+ * mirror state (unparseable, count/ids disagreeing): such a row
+ * is never judged same-state.
+ */
+export function pendingMirrorStateKey(payloadJson: string): string | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payloadJson) as unknown;
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+  const p = parsed as Record<string, unknown>;
+  if (
+    typeof p.count !== "number" ||
+    !Number.isInteger(p.count) ||
+    p.count < 0 ||
+    !Array.isArray(p.ids) ||
+    !p.ids.every(
+      (id) => typeof id === "number" && Number.isInteger(id) && id > 0,
+    ) ||
+    p.count !== p.ids.length
+  ) {
+    return null;
+  }
+  return JSON.stringify([p.count, p.ids]);
+}
+
+/** Same pending-mirror state (count+ids), ignoring setAt. */
+export function samePendingMirrorState(
+  aPayloadJson: string,
+  bPayloadJson: string,
+): boolean {
+  const a = pendingMirrorStateKey(aPayloadJson);
+  return a !== null && a === pendingMirrorStateKey(bPayloadJson);
+}
+
+/* ---------------- pending-push claim fencing (markPushed) -------- */
+
+export type MarkPushedDecision =
+  | "transition"
+  | "already-pushed"
+  | "reject-stale-claim"
+  | "reject-not-claimed";
+
+/**
+ * Fencing verdict for a markPushed receipt. `attempts` is the
+ * claim generation listPendingPushes handed out and is REQUIRED
+ * on the receipt: only the exact claim (status=claimed, same
+ * generation) may transition the row. A pushed row receipts
+ * idempotently ONLY for the same generation that pushed it — a
+ * stale claimer whose claim expired and was re-claimed (and
+ * pushed) by someone else must not get a success receipt for a
+ * push it did not make. Pending/failed rows were never claimed
+ * (or the claim already receipted failed), so no receipt lands
+ * without a fresh claim first.
+ */
+export function markPushedDecision(
+  row: { status: string; attempts: number },
+  receiptAttempts: number,
+): MarkPushedDecision {
+  if (row.status === "pushed") {
+    return row.attempts === receiptAttempts
+      ? "already-pushed"
+      : "reject-stale-claim";
+  }
+  if (row.status !== "claimed") return "reject-not-claimed";
+  return row.attempts === receiptAttempts
+    ? "transition"
+    : "reject-stale-claim";
+}
+
+/* ---------------- CAS read-modify-write (injected effects) ------- */
+
+export interface CasMutateDeps<T> {
+  /** Raw persisted value ("" = absent). */
+  readRaw: () => Promise<string>;
+  /** Parse/normalize a raw value into state. */
+  parse: (raw: string) => T;
+  /** Land `next` only if the persisted raw still equals prevRaw. */
+  cas: (prevRaw: string, next: T) => Promise<boolean>;
+}
+
+/**
+ * CAS read-modify-write loop with injected effects (the
+ * repo_update_state writers in actions.ts are the production
+ * caller; tests inject an in-memory store). The mutate callback
+ * recomputes from the FRESHEST persisted state on every attempt
+ * and may return null to leave state as-is. `committed` is true
+ * only when the desired state actually stands because of this
+ * call — the CAS landed, or the persisted state already equalled
+ * the desired one. A null verdict (a newer writer owns the
+ * state) and retry exhaustion are committed=false: callers must
+ * not report success from a side-effect flag set inside the
+ * callback, which fires even on attempts whose CAS then loses.
+ */
+export async function casMutate<T>(
+  deps: CasMutateDeps<T>,
+  mutate: (prev: T) => T | null,
+  maxAttempts = 3,
+): Promise<{ state: T; committed: boolean }> {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const raw = await deps.readRaw();
+    const prev = deps.parse(raw);
+    const next = mutate(prev);
+    if (!next) return { state: prev, committed: false };
+    if (JSON.stringify(next) === JSON.stringify(prev)) {
+      return { state: prev, committed: true };
+    }
+    if (await deps.cas(raw, next)) return { state: next, committed: true };
+  }
+  return { state: deps.parse(await deps.readRaw()), committed: false };
+}
+
+/* ---------------- write-queue preview items ---------------------- */
+
+export const WRITE_OP_KIND_LABELS: Record<string, string> = {
+  "whitelist-sync": "白名单同步",
+  "pending-mirror": "待推送镜像同步",
+  "evidence-card-setting": "证据卡片开关同步",
+  "praise-memory-setting": "夸奖记忆开关同步",
+  "inventory-scope-setting": "盘点范围同步",
+  "save-file": "保存文件",
+  "delete-file": "删除文件",
+  "delete-lines": "删除限制文案行",
+  "hook-toggle": "钩子启停",
+  "delete-backups": "删除备份",
+};
+export const WRITE_OP_STATUS_LABELS: Record<string, string> = {
+  pending: "待落盘",
+  flushing: "落盘中",
+  failed: "落盘失败（保留重试）",
+  cancelled: "已取消（只读不可落盘）",
+};
+
+function previewTargetList(paths: string[]): string {
+  const uniq = [...new Set(paths.filter(Boolean))];
+  if (uniq.length === 0) return "";
+  if (uniq.length <= 3) return uniq.join("、");
+  return `${uniq.slice(0, 3).join("、")} 等 ${uniq.length} 个文件`;
+}
+
+export interface WriteQueuePreviewRow {
+  id: number;
+  kind: string;
+  payloadJson: string;
+  summary: string;
+  status: string;
+  error: string;
+  attempts: number;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+/** Target file an op will land on, derived from the payload's
+ * path-like fields only (never the payload content itself). */
+export function writeQueuePreviewTarget(
+  row: Pick<WriteQueuePreviewRow, "kind" | "payloadJson">,
+): string {
+  let payload: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(row.payloadJson) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      payload = parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Unparseable payload: preview still lists the op by summary.
+  }
+  const str = (v: unknown) => (typeof v === "string" ? v : "");
+  switch (row.kind) {
+    case "save-file":
+    case "delete-file":
+      return str(payload.path);
+    case "delete-lines": {
+      const stages = Array.isArray(payload.stages) ? payload.stages : [];
+      const items = Array.isArray(payload.items) ? payload.items : [];
+      const paths = [
+        ...stages.map((st) =>
+          st && typeof st === "object"
+            ? str((st as Record<string, unknown>).path)
+            : "",
+        ),
+        ...items.map((it) =>
+          it && typeof it === "object"
+            ? str((it as Record<string, unknown>).path)
+            : "",
+        ),
+      ];
+      return previewTargetList(paths);
+    }
+    case "delete-backups": {
+      const names = Array.isArray(payload.names)
+        ? payload.names.filter((n): n is string => typeof n === "string")
+        : [];
+      const shown = names.slice(0, 3).join("、");
+      const suffix = names.length > 3 ? ` 等 ${names.length} 个备份` : "";
+      return `~/workspace/memory-tools/backups/${shown ? `（${shown}${suffix}）` : ""}`;
+    }
+    case "hook-toggle":
+      return str(payload.hookId)
+        ? `~/hooks/definitions/${str(payload.hookId)}.json`
+        : "~/hooks/definitions/";
+    case "whitelist-sync":
+      return "~/workspace/memory-tools/restriction-whitelist.json";
+    case "pending-mirror":
+      return "~/workspace/memory-tools/pending-push.json";
+    case "evidence-card-setting":
+      return "~/workspace/memory-tools/evidence-card.json";
+    case "praise-memory-setting":
+      return "~/workspace/memory-tools/praise-memory.json";
+    case "inventory-scope-setting":
+      return "~/workspace/memory-tools/inventory-scope.json";
+    default:
+      return "";
+  }
+}
+
+/**
+ * Why a cancelled op was cancelled, as an explicit field so the
+ * client never has to guess from the error text: "readonly" (a
+ * readonly script/tool target, refused), "superseded" (a praise
+ * setting replaced by a newer desired settingId) or
+ * "superseded-by-queued" (a flushing payload replaced by a newer
+ * queued payload for the same target). "" when not cancelled.
+ * The praise literal mirrors praiseMemorySetting
+ * .PRAISE_SUPERSEDED_ERROR.
+ */
+export type WriteOpCancelledKind =
+  | ""
+  | "readonly"
+  | "superseded"
+  | "superseded-by-queued";
+
+export function writeOpCancelledKind(row: {
+  status: string;
+  error: string;
+}): WriteOpCancelledKind {
+  if (row.status !== "cancelled") return "";
+  if (row.error === "superseded by newer praise setting") return "superseded";
+  if (row.error.startsWith(WRITE_OP_SUPERSEDED_BY_QUEUED_ERROR)) {
+    return "superseded-by-queued";
+  }
+  return "readonly";
+}
+
+export interface WriteQueuePreviewItem {
+  id: number;
+  kind: string;
+  kindLabel: string;
+  target: string;
+  summary: string;
+  status: string;
+  statusLabel: string;
+  /** True when cancelled because a newer state superseded it
+   * (praise setting or queued payload) — not a failure, never
+   * retried, excluded from the dialog's 待落盘 count. */
+  superseded: boolean;
+  cancelledKind: WriteOpCancelledKind;
+  enqueuedAt: string;
+  updatedAt: string;
+  attempts: number;
+  error: string;
+}
+
+/** Build one preview item. `fmtTime` formats enqueue/update
+ * instants for display (actions.ts passes its Asia/Shanghai
+ * formatter); the item NEVER carries payloadJson/batchId/token. */
+export function buildWriteQueuePreviewItem(
+  row: WriteQueuePreviewRow,
+  fmtTime: (d: Date) => string,
+): WriteQueuePreviewItem {
+  const cancelledKind = writeOpCancelledKind(row);
+  const superseded =
+    cancelledKind === "superseded" ||
+    cancelledKind === "superseded-by-queued";
+  return {
+    id: row.id,
+    kind: row.kind,
+    kindLabel: WRITE_OP_KIND_LABELS[row.kind] ?? row.kind,
+    target: writeQueuePreviewTarget(row).slice(0, 500),
+    summary: row.summary.slice(0, 500),
+    status: row.status,
+    // Superseded rows reuse terminal "cancelled" but are not
+    // readonly refusals — label them honestly.
+    statusLabel:
+      cancelledKind === "superseded"
+        ? "已取消（被更新的夸奖开关取代）"
+        : cancelledKind === "superseded-by-queued"
+          ? "已取消（已有更新排队，旧载荷不再重试）"
+          : (WRITE_OP_STATUS_LABELS[row.status] ?? row.status),
+    superseded,
+    cancelledKind,
+    enqueuedAt: fmtTime(row.createdAt),
+    updatedAt: fmtTime(row.updatedAt),
+    attempts: row.attempts,
+    error:
+      cancelledKind === "superseded"
+        ? "已被更新的夸奖记忆开关设置取代，不会落盘"
+        : row.error.slice(0, 500),
+  };
 }

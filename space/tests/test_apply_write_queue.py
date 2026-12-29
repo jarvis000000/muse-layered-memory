@@ -440,7 +440,8 @@ class ApplyWriteQueueTest(unittest.TestCase):
                 {"hash": "h1", "path": "~/memory/topics/a.md", "line": 3,
                  "snippet": "- 旁聊条目"}]}},
             {"opId": 2, "kind": "pending-mirror",
-             "payloadJson": {"count": 2, "ids": [7, 8]}},
+             "payloadJson": {"count": 2, "ids": [7, 8],
+                             "setAt": "2026-01-01T00:00:00Z"}},
         ]
         code, r = self.run_ops(ops)
         self.assertEqual(code, 0, r)
@@ -449,8 +450,13 @@ class ApplyWriteQueueTest(unittest.TestCase):
         self.assertEqual(wl["hashes"], ["h1"])
         self.assertTrue(wl["updatedAt"].endswith("Z"))
         pm = json.loads((self.home / "workspace/memory-tools/pending-push.json").read_text())
-        self.assertEqual(set(pm), {"count", "ids", "updatedAt"})
+        # setAt stored alongside count/ids; updatedAt is the
+        # landing time, not the payload setAt.
+        self.assertEqual(set(pm), {"count", "ids", "updatedAt", "setAt"})
         self.assertEqual((pm["count"], pm["ids"]), (2, [7, 8]))
+        self.assertEqual(pm["setAt"], "2026-01-01T00:00:00Z")
+        self.assertTrue(pm["updatedAt"].endswith("Z"))
+        self.assertNotEqual(pm["updatedAt"], pm["setAt"])
         leftovers = [p.name for p in (self.home / "workspace/memory-tools").iterdir()
                      if ".tmp-" in p.name]
         self.assertEqual(leftovers, [])

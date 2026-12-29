@@ -129,12 +129,61 @@ PRIVATE_DIRS = [
 ]
 
 
+SHA256_MAX_BYTES = 8 * 1024 * 1024
+
+
 def sha256_file(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+    """Bounded no-follow hash: O_NOFOLLOW|O_NONBLOCK + fstat
+    S_ISREG + 8 MiB cap. A planted symlink/FIFO/oversize file
+    raises OSError/ValueError (callers warn and skip) instead
+    of being followed, blocking the audit on a FIFO open, or
+    being hashed unbounded."""
+    fd = os.open(path, os.O_RDONLY
+                 | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_NONBLOCK", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("not a regular file (symlink/FIFO/dir)")
+        if st.st_size > SHA256_MAX_BYTES:
+            raise ValueError(
+                f"over size cap ({st.st_size} > {SHA256_MAX_BYTES})")
+        h = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > SHA256_MAX_BYTES:
+                raise ValueError("over size cap")
             h.update(chunk)
-    return h.hexdigest()
+        return h.hexdigest()
+    finally:
+        os.close(fd)
+
+
+def _canonical_problem(canonical, root):
+    """None when canonical is a regular file (lstat, never a
+    symlink) whose realpath stays inside root (the repo clone,
+    or home for a deployed-file canonical); else a short reason.
+    "absent" is returned verbatim for a missing canonical so
+    callers keep their absent-specific wording/fallback."""
+    try:
+        lst = canonical.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return "absent"
+    except OSError as e:
+        return f"unreadable ({e})"
+    if stat.S_ISLNK(lst.st_mode):
+        return "is a symlink (canonical must be a real file)"
+    if not stat.S_ISREG(lst.st_mode):
+        return "is not a regular file (FIFO/dir/device)"
+    root_real = Path(os.path.realpath(root))
+    cand_real = Path(os.path.realpath(canonical))
+    if cand_real != root_real and root_real not in cand_real.parents:
+        return f"escapes {root} (realpath {cand_real})"
+    return None
 
 
 def read_bounded(path, max_bytes):
@@ -514,21 +563,44 @@ def audit(home, repo_dir, now=None):
         if not repo_present:
             continue
         canonical = repo_dir / repo_rel
-        if not canonical.is_file():
+        problem = _canonical_problem(canonical, repo_dir)
+        if problem == "absent":
             # A clone missing a canonical file is itself broken;
             # skipping silently would fake a clean comparison.
             warnings.append(f"hash check skipped, repo file absent: "
                             f"{repo_rel} (clone incomplete; "
                             f"~/{deployed_rel} unverified)")
-        elif repo_rel == "skills/memory-management/SKILL.md" and \
-                skill_matches_repo(
+            continue
+        if problem is not None:
+            # Symlink/non-regular/escaping canonical: comparing
+            # against it would audit whatever it points at.
+            warnings.append(f"hash check skipped, repo canonical "
+                            f"{problem}: {repo_rel} "
+                            f"(~/{deployed_rel} unverified)")
+            continue
+        if repo_rel == "skills/memory-management/SKILL.md":
+            try:
+                matches = skill_matches_repo(
                     read_bounded(deployed, 2_000_000).decode(
                         "utf8", errors="replace"),
                     read_bounded(canonical, 2_000_000).decode(
-                        "utf8", errors="replace")):
-            notes.append("deployed skill matches repo "
-                         "(slug-normalized)")
-        elif sha256_file(deployed) != sha256_file(canonical):
+                        "utf8", errors="replace"))
+            except (OSError, ValueError) as e:
+                warnings.append(
+                    f"deployed skill unreadable/oversize: "
+                    f"~/{deployed_rel} ({e}; unverified)")
+                continue
+            if matches:
+                notes.append("deployed skill matches repo "
+                             "(slug-normalized)")
+                continue
+        try:
+            differs = sha256_file(deployed) != sha256_file(canonical)
+        except (OSError, ValueError) as e:
+            warnings.append(f"hash check failed: ~/{deployed_rel} "
+                            f"!= {repo_rel} ({e}; unverified)")
+            continue
+        if differs:
             warnings.append(f"deployed file differs from repo: "
                             f"~/{deployed_rel} != {repo_rel} "
                             "(fix repo->deployed: sync the repo source over the "
@@ -566,16 +638,34 @@ def audit(home, repo_dir, now=None):
     for deployed_rel, repo_rel in HOOK_VARIANT_PAIRS:
         deployed = home / deployed_rel
         if deployed.is_symlink() or not deployed.is_file():
+            # Absence is fine; a symlink -2 copy already warned
+            # in the read-only-mode loop above.
             continue
         if repo_present:
             canonical = repo_dir / repo_rel
+            canonical_root = repo_dir
         else:
             # No clone: the -2 copy must still match the main
             # deployed script (the platform may run either).
             canonical = home / deployed_rel.replace("-2.sh", ".sh")
+            canonical_root = home
             repo_rel = f"~/{deployed_rel.replace('-2.sh', '.sh')}"
-        if canonical.is_file() and not canonical.is_symlink() \
-                and sha256_file(deployed) != sha256_file(canonical):
+        problem = _canonical_problem(canonical, canonical_root)
+        if problem is not None:
+            # A present -2 copy with no trustworthy canonical is
+            # unverified — warn, never silently skip (the
+            # platform may be running exactly this copy).
+            warnings.append(f"hash check skipped, canonical "
+                            f"{problem}: {repo_rel} "
+                            f"(~/{deployed_rel} unverified)")
+            continue
+        try:
+            differs = sha256_file(deployed) != sha256_file(canonical)
+        except (OSError, ValueError) as e:
+            warnings.append(f"hash check failed: ~/{deployed_rel} "
+                            f"!= {repo_rel} ({e}; unverified)")
+            continue
+        if differs:
             warnings.append(f"deployed file differs from repo: "
                             f"~/{deployed_rel} != {repo_rel} "
                             "(fix repo->deployed: sync the repo source over the "
@@ -596,15 +686,23 @@ def audit(home, repo_dir, now=None):
             continue
         canonical = None
         canonical_desc = ""
-        if repo_dir is not None and (repo_dir / repo_rel).is_file():
-            canonical = repo_dir / repo_rel
-            canonical_desc = repo_rel
-        else:
+        canonical_root = None
+        if repo_dir is not None:
+            repo_canonical = repo_dir / repo_rel
+            if _canonical_problem(repo_canonical, repo_dir) != "absent":
+                # Present (good or bad): a symlink/escaping repo
+                # canonical warns below instead of silently
+                # falling back to the primary deployment.
+                canonical = repo_canonical
+                canonical_desc = repo_rel
+                canonical_root = repo_dir
+        if canonical is None:
             primary = (home / "workspace/memory-tools"
                        / Path(deployed_rel).name)
-            if primary.is_file():
+            if _canonical_problem(primary, home) != "absent":
                 canonical = primary
                 canonical_desc = f"~/workspace/memory-tools/{primary.name}"
+                canonical_root = home
         if canonical is None:
             # Present fallback copy with nothing to compare against
             # (no clone, primary deployment also missing): the copy
@@ -612,7 +710,21 @@ def audit(home, repo_dir, now=None):
             warnings.append(f"ts-spaces hash check skipped, no "
                             f"canonical to compare: ~/{deployed_rel} "
                             "(fallback copy unverified)")
-        elif sha256_file(deployed) != sha256_file(canonical):
+            continue
+        problem = _canonical_problem(canonical, canonical_root)
+        if problem is not None:
+            warnings.append(f"ts-spaces hash check skipped, "
+                            f"canonical {problem}: {canonical_desc} "
+                            f"(~/{deployed_rel} unverified)")
+            continue
+        try:
+            differs = sha256_file(deployed) != sha256_file(canonical)
+        except (OSError, ValueError) as e:
+            warnings.append(f"ts-spaces hash check failed: "
+                            f"~/{deployed_rel} != {canonical_desc} "
+                            f"({e}; unverified)")
+            continue
+        if differs:
             warnings.append(f"ts-spaces fallback copy differs from "
                             f"{canonical_desc}: ~/{deployed_rel} "
                             "(stale fallback would run old code; "
@@ -730,11 +842,50 @@ def audit(home, repo_dir, now=None):
                 log_file = (home / "hooks/logs"
                             / "side-chat-memory-daily-cleanup.jsonl")
                 try:
-                    with open(log_file, "rb") as _fh:
-                        _fh.seek(0, 2)
-                        _fh.seek(max(0, _fh.tell() - 2_000_000))
-                        _log_text = _fh.read().decode(
+                    # Bounded no-follow tail read with parent
+                    # containment: a symlinked hooks/logs parent,
+                    # a symlink/FIFO log, or an unreadable log
+                    # must warn (wipe check incomplete) instead
+                    # of being followed, blocking on a FIFO, or
+                    # silently passing. A genuinely absent log
+                    # (no scan yet) stays quiet.
+                    _log_parent = log_file.parent
+                    if os.path.lexists(_log_parent) and Path(
+                            os.path.realpath(_log_parent)) != \
+                            Path(os.path.realpath(home)) \
+                            / "hooks" / "logs":
+                        raise ValueError(
+                            "hooks/logs parent is symlinked or "
+                            "escapes home")
+                    _fd = os.open(
+                        log_file, os.O_RDONLY
+                        | getattr(os, "O_NOFOLLOW", 0)
+                        | getattr(os, "O_NONBLOCK", 0))
+                    try:
+                        _lst = os.fstat(_fd)
+                        if not stat.S_ISREG(_lst.st_mode):
+                            raise ValueError(
+                                "not a regular file "
+                                "(symlink/FIFO/dir)")
+                        os.lseek(
+                            _fd,
+                            max(0, _lst.st_size - 2_000_000),
+                            os.SEEK_SET)
+                        _chunks, _total = [], 0
+                        while _total <= 2_000_000:
+                            _chunk = os.read(
+                                _fd, min(1024 * 1024,
+                                         2_000_001 - _total))
+                            if not _chunk:
+                                break
+                            _chunks.append(_chunk)
+                            _total += len(_chunk)
+                        if _total > 2_000_000:
+                            raise ValueError("over size cap")
+                        _log_text = b"".join(_chunks).decode(
                             "utf8", errors="replace")
+                    finally:
+                        os.close(_fd)
                     for line in _log_text.splitlines()[-200:]:
                         if '"excluded_whitelist"' in line:
                             try:
@@ -753,8 +904,14 @@ def audit(home, repo_dir, now=None):
                                 evidence.append(
                                     f"scan log excluded_whitelist={n}")
                                 break
-                except OSError:
-                    pass
+                except (FileNotFoundError, NotADirectoryError):
+                    pass  # no scan log yet: nothing to check
+                except (OSError, ValueError) as e:
+                    warnings.append(
+                        "side-chat cleanup scan log unreadable/"
+                        "untrusted: ~/hooks/logs/"
+                        "side-chat-memory-daily-cleanup.jsonl "
+                        f"({e}); whitelist wipe check incomplete")
                 backup_dir = tools_dir / "backups"
                 try:
                     for bak in sorted(backup_dir.glob(

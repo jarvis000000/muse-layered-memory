@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -301,6 +302,58 @@ class ApplyFencingTest(HomeCase):
                               {"count": 2, "ids": [3, 4]}})
         self.assertIn("count=2", note)
         self.assertIn("ids=2", note)
+
+    def test_pending_mirror_set_at_fencing(self):
+        applier = self.applier()
+        target = (self.home / "workspace/memory-tools"
+                  / "pending-push.json")
+        now = datetime.now(timezone.utc)
+
+        def iso(dt):
+            return dt.astimezone(timezone.utc).isoformat() \
+                .replace("+00:00", "Z")
+
+        def mirror(ids, set_at=None):
+            payload = {"count": len(ids), "ids": ids}
+            if set_at is not None:
+                payload["setAt"] = iso(set_at)
+            return applier.apply({"kind": "pending-mirror",
+                                  "payloadJson": payload})
+
+        # Delayed landing must not mis-fence: first mirror set
+        # 2h ago lands now (updatedAt=now); a second mirror set
+        # 1h ago is newer by setAt even though its setAt is
+        # older than the file's updatedAt landing time.
+        mirror([1], now - timedelta(hours=2))
+        data = json.loads(target.read_text())
+        self.assertEqual(data["setAt"], iso(now - timedelta(hours=2)))
+        self.assertGreater(
+            apply_queue.parse_iso8601(data["updatedAt"]),
+            now - timedelta(hours=1))
+        note = mirror([2], now - timedelta(hours=1))
+        self.assertNotIn("过期跳过", note)
+        self.assertEqual(json.loads(target.read_text())["ids"], [2])
+        # Older setAt fences: late old batch does not roll back.
+        note = mirror([3], now - timedelta(hours=3))
+        self.assertIn("过期跳过", note)
+        self.assertEqual(json.loads(target.read_text())["ids"], [2])
+        # Legacy payload without setAt never fences.
+        note = mirror([4])
+        self.assertNotIn("过期跳过", note)
+        data = json.loads(target.read_text())
+        self.assertEqual(data["ids"], [4])
+        self.assertNotIn("setAt", data)
+        # Legacy file without setAt carries no fencing stamp:
+        # its fresh updatedAt does not block a setAt payload.
+        target.write_text(json.dumps(
+            {"count": 1, "ids": [9], "updatedAt": iso(now)}))
+        note = mirror([5], now - timedelta(hours=1))
+        self.assertNotIn("过期跳过", note)
+        self.assertEqual(json.loads(target.read_text())["ids"], [5])
+        # Future setAt (>5min) still rejected, file untouched.
+        with self.assertRaises(apply_queue.OpError):
+            mirror([6], now + timedelta(hours=1))
+        self.assertEqual(json.loads(target.read_text())["ids"], [5])
 
     def test_scope_corrupt_only_memory_writable_but_repairable(self):
         self.write("workspace/memory-tools/inventory-scope.json",

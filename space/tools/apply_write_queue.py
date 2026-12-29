@@ -1463,36 +1463,44 @@ class Applier:
             raise OpError(
                 f"pending-mirror count 与 ids 条数不一致"
                 f"（count={count!r}，ids={len(ids)}）")
-        # Optional payload timestamp (updatedAt/setAt): when the
-        # sender provides one it must be a sane, non-future
-        # instant and acts as a fencing stamp against the
-        # existing mirror; a future stamp is rejected outright
-        # rather than written (it would make the mirror look
-        # fresh forever and fence out real updates).
-        stamp_raw = p.get("updatedAt", p.get("setAt"))
-        stamp_dt = None
-        if stamp_raw is not None:
-            stamp_dt = parse_iso8601(stamp_raw)
-            if stamp_dt is None:
+        # Optional payload timestamps: any provided updatedAt/
+        # setAt must be a sane, non-future instant (a future
+        # stamp is rejected outright rather than written — it
+        # would make the mirror look fresh forever and fence
+        # out real updates). Fencing is setAt against setAt
+        # only (stored_set_at/setting_is_stale, like the setting
+        # ops): updatedAt in the file is the LANDING time of
+        # the last apply, so comparing a sender setAt against
+        # it mis-fences a legitimately newer mirror whose
+        # batch merely landed late. A legacy payload without
+        # setAt never fences, and a legacy file without setAt
+        # carries no fencing stamp.
+        set_at_dt = None
+        for key in ("setAt", "updatedAt"):
+            if p.get(key) is None:
+                continue
+            parsed = parse_iso8601(p.get(key))
+            if parsed is None:
                 raise OpError("pending-mirror 时间戳不是合法 ISO8601")
-            if stamp_dt > datetime.now(timezone.utc) \
+            if parsed > datetime.now(timezone.utc) \
                     + timedelta(minutes=5):
                 raise OpError("pending-mirror 时间戳在未来，拒绝写入")
+            if key == "setAt":
+                set_at_dt = parsed
         target = self.home / "workspace/memory-tools/pending-push.json"
-        existing = read_state_json(target)
-        if stamp_dt is not None and existing:
-            existing_dt = parse_iso8601(existing.get("updatedAt"))
-            if existing_dt is not None and existing_dt > stamp_dt \
-                    and existing_dt <= datetime.now(timezone.utc) \
-                    + timedelta(days=1):
-                # Late old batch: keep the newer mirror. Note
-                # still carries count/ids of THIS payload for the
-                # server receipt cross-check, marked superseded.
-                return (f"待推送镜像已过期跳过 pending-push.json "
-                        f"count={count} ids={len(ids)}"
-                        "（已有更新镜像，不回滚，no-op）")
+        if set_at_dt is not None and self.setting_is_stale(
+                "workspace/memory-tools/pending-push.json", set_at_dt):
+            # Late old batch: keep the newer mirror. Note
+            # still carries count/ids of THIS payload for the
+            # server receipt cross-check, marked superseded.
+            return (f"待推送镜像已过期跳过 pending-push.json "
+                    f"count={count} ids={len(ids)}"
+                    "（已有更新镜像，不回滚，no-op）")
         payload = {"count": count, "ids": ids,
                    "updatedAt": utc_now_iso()}
+        if set_at_dt is not None:
+            payload["setAt"] = set_at_dt.astimezone(timezone.utc) \
+                .isoformat().replace("+00:00", "Z")
         if self.dry_run:
             return (f"dry-run：将写 pending-push.json count={count} "
                     f"ids={len(ids)}（no-op，未写入）")
@@ -1506,7 +1514,8 @@ class Applier:
             if old_bytes is not None else None,
             create_only=old_bytes is None)
         back = json.loads(target.read_text(encoding="utf8"))
-        if back.get("count") != count or back.get("ids") != ids:
+        if back.get("count") != count or back.get("ids") != ids \
+                or back.get("setAt") != payload.get("setAt"):
             raise OpError("待推送镜像回读验证不一致")
         return (f"待推送镜像已写 pending-push.json count={count} "
                 f"ids={len(ids)}")

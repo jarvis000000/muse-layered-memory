@@ -928,6 +928,10 @@ function WriteQueuePreviewDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [queueCounts]);
   const items = preview.data?.items ?? [];
+  // Title counts only ops that will actually land: cancelled
+  // rows (readonly refusals, superseded old payloads) are listed
+  // for visibility but are not 待落盘.
+  const activeCount = items.filter((i) => i.status !== "cancelled").length;
   const waiting = queue.pending + queue.failed;
   const canFlush = waiting > 0 && queue.flushing === 0 && !flushing;
   return createPortal(
@@ -944,7 +948,7 @@ function WriteQueuePreviewDialog({
       >
         <div className="flex items-center justify-between px-4 pt-4">
           <p className="text-base font-medium md:text-sm">
-            待落盘内容{items.length > 0 ? `（${items.length} 项）` : ""}
+            待落盘内容{activeCount > 0 ? `（${activeCount} 项）` : ""}
           </p>
           <button
             type="button"
@@ -957,7 +961,7 @@ function WriteQueuePreviewDialog({
           </button>
         </div>
         <p className="px-4 pt-1 text-[13px] text-[var(--dim)]">
-          以下操作已在空间里生效，落盘后写入真实文件；离开空间时也会统一落盘。标「已取消（只读不可落盘）」的是指向执行类脚本/工具文件的操作，已拒绝落盘、不会重试。
+          以下操作已在空间里生效，落盘后写入真实文件；离开空间时也会统一落盘。标「已取消（只读不可落盘）」的是指向执行类脚本/工具文件的操作，已拒绝落盘、不会重试；标「已取消（被更新的夸奖开关取代）」或「已取消（已有更新排队，旧载荷不再重试）」的是已被更新设置/更新排队载荷取代的旧操作（superseded），不会落盘、不会重试，由取代它的新操作落盘，标题计数也不含已取消项。
           {queue.expectedFlush ? `预计方式：${queue.expectedFlush}。` : ""}
           {preview.data?.capped
             ? "列表已截断：仅显示最新 500 项，更早的待落盘操作未列出（落盘时仍会全部处理）。"
@@ -1004,7 +1008,21 @@ function WriteQueuePreviewDialog({
                   )}
                   <p className="mt-0.5 break-words text-[13px] text-[var(--dim)]">{item.summary}</p>
                   {item.error && (
-                    <p className="mt-0.5 break-words text-[13px] text-[var(--accent)]">{item.error}</p>
+                    <p
+                      className="mt-0.5 break-words text-[13px]"
+                      style={{
+                        // Failed = needs attention (accent);
+                        // cancelled (readonly refusal or
+                        // superseded) is terminal history, dim —
+                        // never dressed up as a failure.
+                        color:
+                          item.status === "failed"
+                            ? "var(--accent)"
+                            : "var(--dim)",
+                      }}
+                    >
+                      {item.error}
+                    </p>
                   )}
                 </li>
               ))}
@@ -1219,8 +1237,13 @@ export function App() {
     if (prev && [...prev].some((id) => !runningIds.has(id))) {
       markOverviewRefreshPending();
     }
+    // dataUpdatedAt is a dependency on purpose: a poll whose
+    // payload is structurally identical keeps the same `data`
+    // identity, and without the timestamp this effect would not
+    // re-run — a failed hot-merge would then never retry until
+    // some unrelated field changed.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [runsPoll.data]);
+  }, [runsPoll.data, runsPoll.dataUpdatedAt]);
   // Leaving the space / page hidden: flush the write queue in ONE
   // batched wake (keepalive fetch so it survives page teardown; the
   // server no-ops when the queue is empty and never double-wakes a

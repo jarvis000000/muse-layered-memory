@@ -3,14 +3,19 @@
 // The owner asked to see WHAT will land before flushing: clicking the
 // 待落盘计数 chip opens a dialog listing each queued op (kind, target
 // file, summary, enqueue time, status) with 立即落盘 + 关闭 inside,
-// while the existing inline 立即落盘 button stays. actions.ts/App.tsx
-// cannot be imported here (space SDK tarball), so the target
-// derivation is mirrored as a pure function and both sources are
+// while the existing inline 立即落盘 button stays. Target
+// derivation and item construction are pure functions in
+// serverLogic.ts and are exercised directly; actions.ts/App.tsx
+// wiring (which cannot be imported here — space SDK tarball) is
 // pinned by text assertions — above all that the preview action
 // never returns payloadJson/batchId/token.
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import {
+  buildWriteQueuePreviewItem,
+  writeQueuePreviewTarget,
+} from "../server/src/serverLogic.ts";
 
 const ACTIONS = readFileSync(
   join(import.meta.dir, "../server/src/actions.ts"),
@@ -20,63 +25,10 @@ const APP = readFileSync(join(import.meta.dir, "../client/src/App.tsx"), "utf8")
 const GUIDE_ZH = readFileSync(join(import.meta.dir, "../../GUIDE.zh-CN.md"), "utf8");
 const GUIDE_EN = readFileSync(join(import.meta.dir, "../../GUIDE.en.md"), "utf8");
 
-/** Mirror of writeQueuePreviewTarget's per-kind derivation. */
-function previewTarget(kind: string, payload: Record<string, unknown>): string {
-  const str = (v: unknown) => (typeof v === "string" ? v : "");
-  const list = (paths: string[]) => {
-    const uniq = [...new Set(paths.filter(Boolean))];
-    if (uniq.length === 0) return "";
-    if (uniq.length <= 3) return uniq.join("、");
-    return `${uniq.slice(0, 3).join("、")} 等 ${uniq.length} 个文件`;
-  };
-  switch (kind) {
-    case "save-file":
-    case "delete-file":
-      return str(payload.path);
-    case "delete-lines": {
-      const stages = Array.isArray(payload.stages) ? payload.stages : [];
-      const items = Array.isArray(payload.items) ? payload.items : [];
-      return list([
-        ...stages.map((st) =>
-          st && typeof st === "object"
-            ? str((st as Record<string, unknown>).path)
-            : "",
-        ),
-        ...items.map((it) =>
-          it && typeof it === "object"
-            ? str((it as Record<string, unknown>).path)
-            : "",
-        ),
-      ]);
-    }
-    case "delete-backups": {
-      const names = Array.isArray(payload.names)
-        ? payload.names.filter((n): n is string => typeof n === "string")
-        : [];
-      const shown = names.slice(0, 3).join("、");
-      const suffix = names.length > 3 ? ` 等 ${names.length} 个备份` : "";
-      return `~/workspace/memory-tools/backups/${shown ? `（${shown}${suffix}）` : ""}`;
-    }
-    case "hook-toggle":
-      return str(payload.hookId)
-        ? `~/hooks/definitions/${str(payload.hookId)}.json`
-        : "~/hooks/definitions/";
-    case "whitelist-sync":
-      return "~/workspace/memory-tools/restriction-whitelist.json";
-    case "pending-mirror":
-      return "~/workspace/memory-tools/pending-push.json";
-    case "evidence-card-setting":
-      return "~/workspace/memory-tools/evidence-card.json";
-    case "praise-memory-setting":
-      return "~/workspace/memory-tools/praise-memory.json";
-    case "inventory-scope-setting":
-      return "~/workspace/memory-tools/inventory-scope.json";
-    default:
-      return "";
-  }
-}
+const previewTarget = (kind: string, payload: Record<string, unknown>) =>
+  writeQueuePreviewTarget({ kind, payloadJson: JSON.stringify(payload) });
 
-describe("write-queue preview target derivation (mirror)", () => {
+describe("write-queue preview target derivation (real function)", () => {
   test("file ops target their path, never the content", () => {
     expect(previewTarget("save-file", { path: "~/MEMORY.md", content: "secret" })).toBe("~/MEMORY.md");
     expect(previewTarget("delete-file", { path: "~/memory/topics/x.md" })).toBe("~/memory/topics/x.md");
@@ -99,6 +51,85 @@ describe("write-queue preview target derivation (mirror)", () => {
       "~/hooks/definitions/memory-architecture-audit.json",
     );
     expect(previewTarget("delete-backups", { names: ["a.bak", "b.bak", "c.bak", "d.bak"] })).toContain("等 4 个备份");
+  });
+  test("corrupt payload still previews by summary, target empty", () => {
+    expect(writeQueuePreviewTarget({ kind: "save-file", payloadJson: "{nope" })).toBe("");
+  });
+});
+
+describe("preview item construction (real function)", () => {
+  const fmt = (d: Date) => d.toISOString();
+  const row = (over: Record<string, unknown> = {}) => ({
+    id: 7,
+    kind: "save-file",
+    payloadJson: JSON.stringify({ path: "~/MEMORY.md", content: "secret" }),
+    summary: "保存 ~/MEMORY.md",
+    status: "pending",
+    error: "",
+    attempts: 0,
+    createdAt: new Date("2026-12-29T01:00:00Z"),
+    updatedAt: new Date("2026-12-29T02:00:00Z"),
+    ...over,
+  });
+  test("pending item: labels, target, no payload/token leak", () => {
+    const item = buildWriteQueuePreviewItem(row(), fmt);
+    expect(item.kindLabel).toBe("保存文件");
+    expect(item.statusLabel).toBe("待落盘");
+    expect(item.target).toBe("~/MEMORY.md");
+    expect(item.superseded).toBe(false);
+    expect(item.cancelledKind).toBe("");
+    expect(item.enqueuedAt).toBe("2026-12-29T01:00:00.000Z");
+    expect(Object.keys(item)).not.toContain("payloadJson");
+    expect(Object.keys(item)).not.toContain("batchId");
+    expect(Object.keys(item)).not.toContain("token");
+    expect(JSON.stringify(item)).not.toContain("secret");
+  });
+  test("failed item keeps its error and failed label", () => {
+    const item = buildWriteQueuePreviewItem(
+      row({ status: "failed", error: "冲突：文件已变化", attempts: 2 }),
+      fmt,
+    );
+    expect(item.statusLabel).toBe("落盘失败（保留重试）");
+    expect(item.error).toBe("冲突：文件已变化");
+    expect(item.superseded).toBe(false);
+    expect(item.cancelledKind).toBe("");
+  });
+  test("readonly cancelled: explicit kind, not superseded", () => {
+    const item = buildWriteQueuePreviewItem(
+      row({ status: "cancelled", error: "只读脚本不可落盘：~/hooks/scripts/x.sh" }),
+      fmt,
+    );
+    expect(item.statusLabel).toBe("已取消（只读不可落盘）");
+    expect(item.cancelledKind).toBe("readonly");
+    expect(item.superseded).toBe(false);
+  });
+  test("praise superseded: explicit kind + friendly error", () => {
+    const item = buildWriteQueuePreviewItem(
+      row({
+        kind: "praise-memory-setting",
+        payloadJson: JSON.stringify({ enabled: true }),
+        status: "cancelled",
+        error: "superseded by newer praise setting",
+      }),
+      fmt,
+    );
+    expect(item.statusLabel).toBe("已取消（被更新的夸奖开关取代）");
+    expect(item.cancelledKind).toBe("superseded");
+    expect(item.superseded).toBe(true);
+    expect(item.error).toContain("已被更新的夸奖记忆开关设置取代");
+  });
+  test("superseded-by-queued: explicit kind, original reason kept", () => {
+    const item = buildWriteQueuePreviewItem(
+      row({
+        status: "cancelled",
+        error: "已有更新排队，旧载荷不再重试（原失败原因：落盘超时）",
+      }),
+      fmt,
+    );
+    expect(item.statusLabel).toBe("已取消（已有更新排队，旧载荷不再重试）");
+    expect(item.cancelledKind).toBe("superseded-by-queued");
+    expect(item.superseded).toBe(true);
+    expect(item.error).toContain("原失败原因：落盘超时");
   });
 });
 
@@ -153,6 +184,14 @@ describe("preview dialog UI (source pinned)", () => {
     }
     expect(block).toContain("立即落盘");
     expect(block).toContain("关闭");
+    // Title counts only non-cancelled ops; the explanation covers
+    // superseded cancellations; error colour is failed=accent,
+    // cancelled=dim (never dress terminal history as failure).
+    expect(block).toContain('items.filter((i) => i.status !== "cancelled")');
+    expect(block).toContain("superseded");
+    expect(block).toContain('item.status === "failed"');
+    expect(block).toContain('"var(--accent)"');
+    expect(block).toContain('"var(--dim)"');
     // 落盘后重拉: queue counts moving while open refetches the list.
     expect(block).toContain("queueCounts");
     expect(block).toContain("preview.refetch()");

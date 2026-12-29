@@ -18,9 +18,11 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  WRITE_OP_KIND_LABELS,
   boolSettingReceiptNoteOk,
   parseBoolSettingEnabled,
   pickWriteQueueLastError,
+  writeQueuePreviewTarget,
 } from "../server/src/serverLogic";
 import {
   newPraisePollState,
@@ -127,10 +129,16 @@ describe("praise-memory wiring (source pinned)", () => {
   test("schema enum and write-op kind carry praise-memory-setting", () => {
     expect(SCHEMA).toContain('"praise-memory-setting"');
     expect(ACTIONS).toContain('| "praise-memory-setting"');
-    expect(ACTIONS).toContain('"praise-memory-setting": "夸奖记忆开关同步"');
-    expect(ACTIONS).toContain(
-      'case "praise-memory-setting":\n      return "~/workspace/memory-tools/praise-memory.json";',
+    // Preview label/target are pure serverLogic, exercised for real.
+    expect(WRITE_OP_KIND_LABELS["praise-memory-setting"]).toBe(
+      "夸奖记忆开关同步",
     );
+    expect(
+      writeQueuePreviewTarget({
+        kind: "praise-memory-setting",
+        payloadJson: "{}",
+      }),
+    ).toBe("~/workspace/memory-tools/praise-memory.json");
   });
   test("actions delegate to the behaviour-tested handler core", () => {
     // Only the wiring that behaviour tests cannot reach (SDK

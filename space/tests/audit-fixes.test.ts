@@ -15,7 +15,9 @@ import { join } from "node:path";
 import {
   PUSH_CLAIM_TTL_MS,
   cappedList,
+  casMutate,
   isOwnerViewer,
+  markPushedDecision,
   pushClaimable,
   selectDoneRowsToPrune,
   settingReconciliation,
@@ -338,9 +340,91 @@ describe("6 update-check overwrite race + pending-push claim", () => {
       updateCheckingMayOverwrite({ checkRunId: 6, status: "checking" }, 5),
     ).toBe(false);
   });
-  test("repo update state writes go through CAS mutate", () => {
-    expect(ACTIONS).toContain("mutateRepoUpdateState");
-    expect(ACTIONS).not.toContain("saveRepoUpdateState");
+  test("CAS mutate: committed only when the desired state lands", async () => {
+    // Injected in-memory store: raw string + CAS on raw equality,
+    // exactly the app_state contract actions.ts wires in.
+    const makeStore = (initial: string) => {
+      let raw = initial;
+      return {
+        deps: {
+          readRaw: async () => raw,
+          parse: (r: string) => (r ? JSON.parse(r) : { v: 0 }),
+          cas: async (prevRaw: string, next: { v: number }) => {
+            if (raw !== prevRaw) return false;
+            raw = JSON.stringify(next);
+            return true;
+          },
+        },
+        raw: () => raw,
+      };
+    };
+    // Lands first try.
+    const a = makeStore("");
+    expect(await casMutate(a.deps, () => ({ v: 1 }))).toEqual({
+      state: { v: 1 },
+      committed: true,
+    });
+    expect(a.raw()).toBe('{"v":1}');
+    // Null verdict (a newer writer owns the state): not committed,
+    // state untouched — a caller must not report success.
+    const b = makeStore('{"v":9}');
+    expect(await casMutate(b.deps, () => null)).toEqual({
+      state: { v: 9 },
+      committed: false,
+    });
+    expect(b.raw()).toBe('{"v":9}');
+    // Already the desired state: committed without a write.
+    const c = makeStore('{"v":3}');
+    expect(await casMutate(c.deps, () => ({ v: 3 }))).toEqual({
+      state: { v: 3 },
+      committed: true,
+    });
+    // Lost race once, recompute from the freshest state, then land.
+    const d = makeStore('{"v":1}');
+    let casCalls = 0;
+    const flaky = {
+      ...d.deps,
+      cas: async (prevRaw: string, next: { v: number }) => {
+        casCalls += 1;
+        if (casCalls === 1) {
+          // Concurrent writer lands between read and CAS.
+          await d.deps.cas(prevRaw, { v: 2 });
+          return false;
+        }
+        return d.deps.cas(prevRaw, next);
+      },
+    };
+    const seen: number[] = [];
+    const landed = await casMutate(flaky, (prev) => {
+      seen.push(prev.v);
+      return { v: prev.v + 10 };
+    });
+    expect(seen).toEqual([1, 2]);
+    expect(landed).toEqual({ state: { v: 12 }, committed: true });
+    // Retry exhaustion: callback ran (a side-effect flag inside it
+    // would read true) but nothing landed — committed=false and
+    // the standing state is reported, never the desired one.
+    const e = makeStore('{"v":1}');
+    let callbackRan = false;
+    const exhausted = await casMutate(
+      { ...e.deps, cas: async () => false },
+      () => {
+        callbackRan = true;
+        return { v: 99 };
+      },
+    );
+    expect(callbackRan).toBe(true);
+    expect(exhausted).toEqual({ state: { v: 1 }, committed: false });
+    expect(e.raw()).toBe('{"v":1}');
+    // Null on a later attempt (newer state arrived mid-retry)
+    // also stops uncommitted.
+    const f = makeStore('{"v":5}');
+    let attempts = 0;
+    const superseded = await casMutate(
+      { ...f.deps, cas: async () => false },
+      (prev) => (++attempts === 1 ? { v: 6 } : null),
+    );
+    expect(superseded).toEqual({ state: { v: 5 }, committed: false });
   });
   test("pushClaimable: pending/failed, claim expiry, legacy kind", () => {
     const now = 1_000_000_000;
@@ -358,10 +442,33 @@ describe("6 update-check overwrite race + pending-push claim", () => {
     expect(pushClaimable(row("pushed"), now)).toBe(false);
     expect(pushClaimable(row("pending", "update-main-chat"), now)).toBe(false);
   });
-  test("listPendingPushes claims atomically; markPushed checks generation", () => {
-    expect(ACTIONS).toContain('status: "claimed"');
-    expect(ACTIONS).toContain("Claim generation from listPendingPushes");
-    expect(SCHEMA).toContain('"claimed"');
+  test("markPushed fencing: only the exact claim receipts", () => {
+    // The claim that listPendingPushes handed out (attempts=2).
+    expect(markPushedDecision({ status: "claimed", attempts: 2 }, 2)).toBe(
+      "transition",
+    );
+    // Stale claimer (claim expired, re-claimed as attempts=3):
+    // its receipt must not land over the new claim.
+    expect(markPushedDecision({ status: "claimed", attempts: 3 }, 2)).toBe(
+      "reject-stale-claim",
+    );
+    // Pushed idempotency is generation-scoped: the generation
+    // that pushed may re-receipt, a stale one may not claim the
+    // success.
+    expect(markPushedDecision({ status: "pushed", attempts: 3 }, 3)).toBe(
+      "already-pushed",
+    );
+    expect(markPushedDecision({ status: "pushed", attempts: 3 }, 2)).toBe(
+      "reject-stale-claim",
+    );
+    // Never claimed (or claim already receipted failed): no
+    // receipt without a fresh claim first, whatever attempts say.
+    expect(markPushedDecision({ status: "pending", attempts: 0 }, 0)).toBe(
+      "reject-not-claimed",
+    );
+    expect(markPushedDecision({ status: "failed", attempts: 2 }, 2)).toBe(
+      "reject-not-claimed",
+    );
   });
 });
 

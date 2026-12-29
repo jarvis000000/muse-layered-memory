@@ -1,5 +1,5 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, asc, count, desc, eq, inArray, notExists, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, inArray, ne, notExists, sql } from "drizzle-orm";
 import { Contracts } from "@space/privileged";
 import {
   DEFAULT_INVENTORY_SCOPE,
@@ -21,13 +21,18 @@ import {
 import * as schema from "./schema";
 import {
   AUDIT_SLICE_CAPS,
+  QUEUED_SIBLING_EXISTS_SQL,
+  WRITE_OP_SUPERSEDED_BY_QUEUED_ERROR,
   boolSettingReceiptNoteOk,
+  buildWriteQueuePreviewItem,
   cappedList,
+  casMutate,
   decideUpdateCheckClaim,
   fingerprintUpToDate,
   isOlderCapturedAt,
   isOwnerViewer,
   isValidCapturedAt,
+  markPushedDecision,
   mergeDeleteBackupsPayload,
   parseAuditStateMirror,
   parseBoolSettingEnabled,
@@ -38,6 +43,7 @@ import {
   planRefreshMemory,
   pushClaimable,
   resolveAuditState,
+  samePendingMirrorState,
   selectDoneRowsToPrune,
   settingReconciliation,
   shouldClearHookDesired,
@@ -51,7 +57,6 @@ import {
 } from "./serverLogic";
 import {
   buildPraiseMemorySettingOp,
-  isSupersededPraiseError,
   parsePraiseDesiredState,
   PRAISE_SUPERSEDED_ERROR,
   praiseReconciliation,
@@ -875,8 +880,14 @@ async function cancelReadonlyWriteOps(
   if (targets.length === 0) return [];
   const db = ctx.db<typeof schema>();
   const now = new Date();
+  const cancelledRows: WriteOpRow[] = [];
   for (const row of targets) {
-    await db
+    // Guarded by the exact row state read above (kind +
+    // payloadHash): a row concurrently replaced with a different
+    // (legitimate) payload must not be cancelled on the strength
+    // of the stale read. Only rows the UPDATE actually transitioned
+    // (returning non-empty) count as cancelled.
+    const gone = await db
       .update(schema.writeQueue)
       .set({
         status: "cancelled",
@@ -888,13 +899,17 @@ async function cancelReadonlyWriteOps(
       .where(
         and(
           eq(schema.writeQueue.id, row.id),
+          eq(schema.writeQueue.kind, row.kind),
+          eq(schema.writeQueue.payloadHash, row.payloadHash),
           inArray(schema.writeQueue.status, [
             "pending",
             "failed",
             "flushing",
           ]),
         ),
-      );
+      )
+      .returning({ id: schema.writeQueue.id });
+    if (gone.length > 0) cancelledRows.push(row);
   }
   // Prune old cancelled rows (keep latest 20 for the preview).
   const cancelled = await db
@@ -906,7 +921,7 @@ async function cancelReadonlyWriteOps(
   for (const r of cancelled.slice(20)) {
     await db.delete(schema.writeQueue).where(eq(schema.writeQueue.id, r.id));
   }
-  return targets;
+  return cancelledRows;
 }
 
 /**
@@ -1159,8 +1174,105 @@ async function bumpSnapshotVersion(
   );
 }
 
+/**
+ * Transition flushing ops whose batch failed (stale-expire, spawn
+ * failure rollback, whole-batch failure receipt, per-op failure
+ * receipt — all four paths go through here). One UPDATE per row,
+ * with the verdict computed IN the statement
+ * (serverLogic.flushingFailureTransition):
+ * - readonly-target op: cancelled terminally, never retained for
+ *   a retry that must not happen;
+ * - a newer payload for the same dedupeKey is already queued
+ *   (pending/failed sibling EXISTS): cancelled as
+ *   superseded-by-queued. Becoming "failed" here would violate
+ *   the partial unique index (one pending/failed row per
+ *   dedupeKey) and throw out of the summary/flush/receipt path —
+ *   and the newer queued payload is the state that must land
+ *   anyway, so the old payload must never retry over it;
+ * - otherwise: failed, retained for retry.
+ * The EXISTS probe and the write are one statement, so a sibling
+ * queued between a separate check and the update can neither
+ * slip past nor cause a unique-index conflict. Returns the
+ * per-row outcome; counts only rows that truly became failed /
+ * cancelled (returning), never guard-missed rows.
+ * `continueOnError` (stale-expire sweep) isolates per-row
+ * failures so one bad row cannot block the rest of the sweep.
+ */
+async function failFlushingWriteOps(
+  ctx: Ctx,
+  entries: Array<{
+    row: WriteOpRow;
+    error: string;
+    /** Error recorded instead when the row is a readonly target
+     * (defaults to the plain readonly refusal reason). */
+    readonlyError?: string;
+    batchId?: string;
+    token?: string;
+  }>,
+  opts: { continueOnError?: boolean } = {},
+): Promise<{
+  failed: number;
+  cancelled: number;
+  outcomes: Map<number, "failed" | "cancelled">;
+}> {
+  const db = ctx.db<typeof schema>();
+  const outcomes = new Map<number, "failed" | "cancelled">();
+  let failed = 0;
+  let cancelled = 0;
+  for (const entry of entries) {
+    const { row } = entry;
+    try {
+      const readonlyTargets = readonlyRowTargets(row);
+      const readonly = readonlyTargets.length > 0;
+      const siblingExists = sql.raw(QUEUED_SIBLING_EXISTS_SQL);
+      const transitioned = await db
+        .update(schema.writeQueue)
+        .set({
+          status: sql`case when ${readonly ? 1 : 0} = 1 then 'cancelled' when ${siblingExists} then 'cancelled' else 'failed' end`,
+          error: sql`case when ${readonly ? 1 : 0} = 1 then ${entry.readonlyError ?? readonlyWriteError(readonlyTargets)} when ${siblingExists} then ${`${WRITE_OP_SUPERSEDED_BY_QUEUED_ERROR}（原失败原因：${entry.error}）`} else ${entry.error} end`,
+          batchId: "",
+          token: "",
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(schema.writeQueue.id, row.id),
+            eq(schema.writeQueue.status, "flushing"),
+            ...(entry.batchId !== undefined
+              ? [eq(schema.writeQueue.batchId, entry.batchId)]
+              : []),
+            ...(entry.token !== undefined
+              ? [eq(schema.writeQueue.token, entry.token)]
+              : []),
+          ),
+        )
+        .returning({
+          id: schema.writeQueue.id,
+          status: schema.writeQueue.status,
+        });
+      const landed = transitioned[0];
+      if (!landed) continue;
+      if (landed.status === "failed") {
+        failed += 1;
+        outcomes.set(row.id, "failed");
+      } else if (landed.status === "cancelled") {
+        cancelled += 1;
+        outcomes.set(row.id, "cancelled");
+      }
+    } catch (e) {
+      if (!opts.continueOnError) throw e;
+      // One row's failure must not block the rest of the sweep;
+      // it stays flushing and the next sweep retries it.
+    }
+  }
+  return { failed, cancelled, outcomes };
+}
+
 /** Flushing ops whose agent never receipted become failed (retained for
-    retry) instead of 落盘中 forever. */
+    retry) instead of 落盘中 forever — or cancelled when a newer
+    payload is already queued behind them / they target readonly
+    scripts (failFlushingWriteOps). Per-row failures are isolated:
+    the sweep is called from read paths and must not throw. */
 async function expireStaleWriteOps(ctx: Ctx): Promise<void> {
   const db = ctx.db<typeof schema>();
   const cutoff = Date.now() - WRITE_FLUSH_TIMEOUT_MS;
@@ -1169,35 +1281,26 @@ async function expireStaleWriteOps(ctx: Ctx): Promise<void> {
     .from(schema.writeQueue)
     .where(eq(schema.writeQueue.status, "flushing"))
     .limit(200);
-  for (const r of rows) {
-    if (r.updatedAt.getTime() >= cutoff) continue;
-    // A stale flushing readonly-script op is cancelled outright,
-    // never failed-retained for a retry that must not happen.
-    const readonlyTargets = readonlyRowTargets(r);
-    await db
-      .update(schema.writeQueue)
-      .set({
-        status: readonlyTargets.length > 0 ? "cancelled" : "failed",
-        error:
-          readonlyTargets.length > 0
-            ? readonlyWriteError(readonlyTargets)
-            : "落盘超时：唤醒的 Muse 超过 12 分钟未回执，已保留在队列，下次离开空间或点「立即落盘」自动重试。",
-        token: "",
-        batchId: "",
-        updatedAt: new Date(),
-      })
-      .where(
-        and(
-          eq(schema.writeQueue.id, r.id),
-          eq(schema.writeQueue.status, "flushing"),
-          eq(schema.writeQueue.batchId, r.batchId),
-        ),
-      );
-  }
+  const stale = rows.filter((r) => r.updatedAt.getTime() < cutoff);
+  if (stale.length === 0) return;
+  await failFlushingWriteOps(
+    ctx,
+    stale.map((r) => ({
+      row: r,
+      error:
+        "落盘超时：唤醒的 Muse 超过 12 分钟未回执，已保留在队列，下次离开空间或点「立即落盘」自动重试。",
+      batchId: r.batchId,
+    })),
+    { continueOnError: true },
+  );
 }
 
 async function loadWriteQueueSummary(ctx: Ctx): Promise<WriteQueueSummary> {
-  await expireStaleWriteOps(ctx);
+  // The stale sweep is best-effort on this read path: a sweep
+  // failure (e.g. a transient DB error) must never take the
+  // queue summary — and every action returning it — down with it.
+  // The next poll/flush sweeps again.
+  await expireStaleWriteOps(ctx).catch(() => undefined);
   const db = ctx.db<typeof schema>();
   // Aggregate counts (no row cap): a 500-row window silently
   // under-reported pending/failed once done history grew.
@@ -1269,87 +1372,6 @@ async function loadWriteQueueSummary(ctx: Ctx): Promise<WriteQueueSummary> {
    Read-only and owner-only; the response NEVER carries payloadJson,
    batchId or token (payloads can hold full file contents). Target
    is derived from the payload's path-like fields only. */
-const WRITE_OP_KIND_LABELS: Record<string, string> = {
-  "whitelist-sync": "白名单同步",
-  "pending-mirror": "待推送镜像同步",
-  "evidence-card-setting": "证据卡片开关同步",
-  "praise-memory-setting": "夸奖记忆开关同步",
-  "inventory-scope-setting": "盘点范围同步",
-  "save-file": "保存文件",
-  "delete-file": "删除文件",
-  "delete-lines": "删除限制文案行",
-  "hook-toggle": "钩子启停",
-  "delete-backups": "删除备份",
-};
-const WRITE_OP_STATUS_LABELS: Record<string, string> = {
-  pending: "待落盘",
-  flushing: "落盘中",
-  failed: "落盘失败（保留重试）",
-  cancelled: "已取消（只读不可落盘）",
-};
-
-function previewTargetList(paths: string[]): string {
-  const uniq = [...new Set(paths.filter(Boolean))];
-  if (uniq.length === 0) return "";
-  if (uniq.length <= 3) return uniq.join("、");
-  return `${uniq.slice(0, 3).join("、")} 等 ${uniq.length} 个文件`;
-}
-
-function writeQueuePreviewTarget(row: WriteOpRow): string {
-  let payload: Record<string, unknown> = {};
-  try {
-    const parsed = JSON.parse(row.payloadJson) as unknown;
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      payload = parsed as Record<string, unknown>;
-    }
-  } catch {
-    // Unparseable payload: preview still lists the op by summary.
-  }
-  const str = (v: unknown) => (typeof v === "string" ? v : "");
-  switch (row.kind) {
-    case "save-file":
-    case "delete-file":
-      return str(payload.path);
-    case "delete-lines": {
-      const stages = Array.isArray(payload.stages) ? payload.stages : [];
-      const items = Array.isArray(payload.items) ? payload.items : [];
-      const paths = [
-        ...stages.map((st) =>
-          st && typeof st === "object" ? str((st as Record<string, unknown>).path) : "",
-        ),
-        ...items.map((it) =>
-          it && typeof it === "object" ? str((it as Record<string, unknown>).path) : "",
-        ),
-      ];
-      return previewTargetList(paths);
-    }
-    case "delete-backups": {
-      const names = Array.isArray(payload.names)
-        ? payload.names.filter((n): n is string => typeof n === "string")
-        : [];
-      const shown = names.slice(0, 3).join("、");
-      const suffix = names.length > 3 ? ` 等 ${names.length} 个备份` : "";
-      return `~/workspace/memory-tools/backups/${shown ? `（${shown}${suffix}）` : ""}`;
-    }
-    case "hook-toggle":
-      return str(payload.hookId)
-        ? `~/hooks/definitions/${str(payload.hookId)}.json`
-        : "~/hooks/definitions/";
-    case "whitelist-sync":
-      return "~/workspace/memory-tools/restriction-whitelist.json";
-    case "pending-mirror":
-      return "~/workspace/memory-tools/pending-push.json";
-    case "evidence-card-setting":
-      return "~/workspace/memory-tools/evidence-card.json";
-    case "praise-memory-setting":
-      return "~/workspace/memory-tools/praise-memory.json";
-    case "inventory-scope-setting":
-      return "~/workspace/memory-tools/inventory-scope.json";
-    default:
-      return "";
-  }
-}
-
 const writeQueuePreviewItemOut = z.object({
   id: z.number(),
   kind: z.string(),
@@ -1358,35 +1380,20 @@ const writeQueuePreviewItemOut = z.object({
   summary: z.string(),
   status: z.string(),
   statusLabel: z.string(),
+  // Explicit cancellation classification so the client never
+  // guesses from error text: superseded (a newer state replaced
+  // this op — not a failure, never retried, excluded from the
+  // 待落盘 count) and cancelledKind ("" / "readonly" /
+  // "superseded" / "superseded-by-queued"). Item construction
+  // lives in serverLogic.buildWriteQueuePreviewItem
+  // (behaviour-tested there).
+  superseded: z.boolean(),
+  cancelledKind: z.enum(["", "readonly", "superseded", "superseded-by-queued"]),
   enqueuedAt: z.string(),
   updatedAt: z.string(),
   attempts: z.number(),
   error: z.string(),
 });
-
-function writeQueuePreviewItem(row: WriteOpRow) {
-  const superseded =
-    row.status === "cancelled" && isSupersededPraiseError(row.error);
-  return {
-    id: row.id,
-    kind: row.kind,
-    kindLabel: WRITE_OP_KIND_LABELS[row.kind] ?? row.kind,
-    target: writeQueuePreviewTarget(row).slice(0, 500),
-    summary: row.summary.slice(0, 500),
-    status: row.status,
-    // Superseded praise rows reuse terminal "cancelled" but are
-    // not readonly refusals — label them honestly.
-    statusLabel: superseded
-      ? "已取消（被更新的夸奖开关取代）"
-      : (WRITE_OP_STATUS_LABELS[row.status] ?? row.status),
-    enqueuedAt: fmtTimeFull(row.createdAt),
-    updatedAt: fmtTimeFull(row.updatedAt),
-    attempts: row.attempts,
-    error: superseded
-      ? "已被更新的夸奖记忆开关设置取代，不会落盘"
-      : row.error.slice(0, 500),
-  };
-}
 
 async function loadPendingWriteOp(
   ctx: Ctx,
@@ -1544,7 +1551,11 @@ async function ensureWriteQueueDedupeIndex(ctx: Ctx): Promise<void> {
  * whitelist-sync goes further: its payload is content-addressed
  * (deterministic settingId/setAt), so when the LATEST done op
  * already carries the identical state no new pending op is added,
- * however long ago it landed. Flushing combinations follow the
+ * however long ago it landed. pending-mirror is content-addressed
+ * the same way by count+ids: its payload carries a setAt fencing
+ * stamp, but setAt never participates in same-state identity —
+ * same count/ids keeps/skips, different count/ids replaces or
+ * inserts carrying the fresh setAt. Flushing combinations follow the
  * same latest-state-wins rule: re-enqueueing the flushing state is
  * a no-op only when nothing different is queued behind it (A
  * flushing + B pending + A again replaces B, so the rollback is
@@ -1645,10 +1656,20 @@ async function enqueueWriteOpOnce(
   const newHasMarker =
     whitelistField(payloadJson, "force") === true ||
     whitelistField(payloadJson, "all") === true;
+  // pending-mirror identity is likewise content-addressed: count
+  // + ids only (serverLogic.samePendingMirrorState). The payload
+  // carries setAt as the apply script's fencing stamp, but setAt
+  // is not state — the same count/ids re-enqueued with a fresh
+  // setAt keeps/skips exactly like whitelist-sync, while a
+  // different count/ids replaces/inserts carrying the new setAt.
+  const sameMirrorState = (r: WriteOpRow): boolean =>
+    kind === "pending-mirror" &&
+    samePendingMirrorState(r.payloadJson, payloadJson);
   const flushing = rows.find((r) => r.status === "flushing");
   const flushingSame =
     flushing &&
     (flushing.payloadHash === payloadHash ||
+      sameMirrorState(flushing) ||
       (sameWhitelistState(flushing) &&
         // A marker upgrade while flushing still queues behind it.
         (!newHasMarker ||
@@ -1667,6 +1688,7 @@ async function enqueueWriteOpOnce(
     existing &&
     ((existing.status === "pending" &&
       existing.payloadHash === payloadHash) ||
+      sameMirrorState(existing) ||
       (sameWhitelistState(existing) &&
         // Same entries already queued/failed: keep that op (and
         // its marker) unless this enqueue upgrades it with a
@@ -1724,9 +1746,10 @@ async function enqueueWriteOpOnce(
     // differ from when the identical payload landed — the apply
     // script's baseHash/context check arbitrates and receipts a
     // genuine already-done as an explicit no-op), and
-    // whitelist-sync dedupes against the latest done op regardless
-    // of age (content-addressed payload; identical to the last
-    // landed state = already on disk).
+    // whitelist-sync and pending-mirror dedupe against the latest
+    // done op regardless of age (content-addressed identity —
+    // whitelist settingId, mirror count+ids ignoring setAt;
+    // identical to the last landed state = already on disk).
     const DEDUPE_WINDOW_MS = 30 * 60 * 1000;
     const latestDone = rows.find((r) => r.status === "done");
     const recentDone =
@@ -1744,7 +1767,9 @@ async function enqueueWriteOpOnce(
           : undefined;
     const whitelistAlreadyLanded =
       !flushing && !!latestDone && sameWhitelistState(latestDone);
-    if (!recentDone && !whitelistAlreadyLanded) {
+    const mirrorAlreadyLanded =
+      !flushing && !!latestDone && sameMirrorState(latestDone);
+    if (!recentDone && !whitelistAlreadyLanded && !mirrorAlreadyLanded) {
       await db.insert(schema.writeQueue).values({
         kind,
         dedupeKey: op.dedupeKey,
@@ -1833,8 +1858,9 @@ function writeFlushMessage(
  * them and write the old enabled value back. Runs on every flush
  * (leave/manual/auto) and on praise reconciliation reads — not
  * only when the About panel happens to read a done proof. The
- * UPDATE carries a status guard so a row concurrently claimed to
- * flushing is never overwritten. Superseded cancelled rows are
+ * UPDATE carries status + kind + payloadHash guards so a row
+ * concurrently claimed to flushing, or replaced with the new
+ * desired payload, is never overwritten. Superseded cancelled rows are
  * pruned to the latest few (preview history), like readonly
  * cancellations. Returns cancelled ids.
  */
@@ -1860,9 +1886,18 @@ async function cancelSupersededPraiseOps(
       .limit(500));
   const ids = supersededPraiseRowIds(desired, praiseRows);
   if (ids.length === 0) return [];
+  const byId = new Map(praiseRows.map((r) => [r.id, r]));
   const now = new Date();
+  const cancelledIds: number[] = [];
   for (const id of ids) {
-    await db
+    const row = byId.get(id);
+    if (!row) continue;
+    // Guarded by the exact row state read above (kind +
+    // payloadHash): a row concurrently replaced with the NEW
+    // desired payload (same id, new hash) must not be cancelled
+    // on the strength of the stale read. Only rows the UPDATE
+    // actually transitioned (returning non-empty) count.
+    const gone = await db
       .update(schema.writeQueue)
       .set({
         status: "cancelled",
@@ -1874,9 +1909,13 @@ async function cancelSupersededPraiseOps(
       .where(
         and(
           eq(schema.writeQueue.id, id),
+          eq(schema.writeQueue.kind, "praise-memory-setting"),
+          eq(schema.writeQueue.payloadHash, row.payloadHash),
           inArray(schema.writeQueue.status, ["pending", "failed"]),
         ),
-      );
+      )
+      .returning({ id: schema.writeQueue.id });
+    if (gone.length > 0) cancelledIds.push(id);
   }
   // Prune old superseded rows (keep latest 5 for the preview).
   const superseded = await db
@@ -1893,7 +1932,7 @@ async function cancelSupersededPraiseOps(
   for (const r of superseded.slice(5)) {
     await db.delete(schema.writeQueue).where(eq(schema.writeQueue.id, r.id));
   }
-  return ids;
+  return cancelledIds;
 }
 
 /**
@@ -1915,27 +1954,31 @@ async function flushWriteQueue(
 }> {
   await expireStaleWriteOps(ctx);
   const db = ctx.db<typeof schema>();
-  const allRows = await db
-    .select()
-    .from(schema.writeQueue)
-    .orderBy(schema.writeQueue.id)
-    .limit(500);
+  const loadAllRows = () =>
+    db
+      .select()
+      .from(schema.writeQueue)
+      .orderBy(schema.writeQueue.id)
+      .limit(500);
+  const beforeCancel = await loadAllRows();
   // Pre-dispatch readonly filter: legacy queued save/delete/
   // delete-lines ops naming readonly script/tool targets are
   // cancelled here (terminal, reason recorded) and NEVER dispatched
   // to Muse — dispatching them would invite a file-tool fallback
   // write-back of stale snapshot content over deployed scripts.
-  const cancelled = await cancelReadonlyWriteOps(ctx, allRows);
+  await cancelReadonlyWriteOps(ctx, beforeCancel);
   // Superseded praise rows (old settingId) are cancelled here too,
   // before targets are chosen: a leave/manual flush must never
   // retry a failed old-settingId row and write the old value back,
   // even if the About panel was never opened to reconcile.
-  const supersededIds = await cancelSupersededPraiseOps(ctx, allRows);
-  const cancelledIds = new Set([
-    ...cancelled.map((r) => r.id),
-    ...supersededIds,
-  ]);
-  const rows = allRows.filter((r) => !cancelledIds.has(r.id));
+  await cancelSupersededPraiseOps(ctx, beforeCancel);
+  // Re-select after the two cancels before choosing targets: the
+  // cancels are payloadHash-guarded, so a row replaced with a
+  // newer payload mid-cancel survives with its NEW state — the
+  // pre-cancel snapshot would either dispatch the stale payload
+  // or wrongly exclude the surviving row by id. Targets, the
+  // flushing check and claim guards all read this fresh state.
+  const rows = await loadAllRows();
   const flushing = rows.filter((r) => r.status === "flushing");
   if (flushing.length > 0) {
     return {
@@ -1973,34 +2016,48 @@ async function flushWriteQueue(
   const token = crypto.randomUUID();
   const sessionId = crypto.randomUUID();
   const now = new Date();
-  const claimedRows = await db
-    .update(schema.writeQueue)
-    .set({
-      status: "flushing",
-      batchId,
-      token,
-      attempts: sql`${schema.writeQueue.attempts} + 1`,
-      error: "",
-      updatedAt: now,
-    })
-    .where(
-      and(
-        inArray(
-          schema.writeQueue.id,
-          targets.map((o) => o.id),
+  // Claim per row, guarded by the exact payload read above
+  // (payloadHash): a row replaced with a newer payload between
+  // target selection and claim must not be dispatched carrying
+  // the stale payload the batch message was built from — it
+  // stays queued for the next flush instead. The notExists
+  // probe excludes OUR batchId so rows this loop already claimed
+  // do not block the rest, while another batch's flushing rows
+  // block every claim: whichever flush claims a row first wins,
+  // the loser claims nothing and never double-wakes.
+  const claimed: WriteOpRow[] = [];
+  for (const target of targets) {
+    const won = await db
+      .update(schema.writeQueue)
+      .set({
+        status: "flushing",
+        batchId,
+        token,
+        attempts: sql`${schema.writeQueue.attempts} + 1`,
+        error: "",
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(schema.writeQueue.id, target.id),
+          eq(schema.writeQueue.payloadHash, target.payloadHash),
+          inArray(schema.writeQueue.status, ["pending", "failed"]),
+          notExists(
+            db
+              .select({ one: sql`1` })
+              .from(schema.writeQueue)
+              .where(
+                and(
+                  eq(schema.writeQueue.status, "flushing"),
+                  ne(schema.writeQueue.batchId, batchId),
+                ),
+              ),
+          ),
         ),
-        inArray(schema.writeQueue.status, ["pending", "failed"]),
-        notExists(
-          db
-            .select({ one: sql`1` })
-            .from(schema.writeQueue)
-            .where(eq(schema.writeQueue.status, "flushing")),
-        ),
-      ),
-    )
-    .returning({ id: schema.writeQueue.id });
-  const claimedIds = new Set(claimedRows.map((r) => r.id));
-  const claimed = targets.filter((o) => claimedIds.has(o.id));
+      )
+      .returning({ id: schema.writeQueue.id });
+    if (won.length > 0) claimed.push(target);
+  }
   if (claimed.length === 0) {
     // Lost the claim race (another flush is in flight) or every target
     // changed state underneath us: never double-wake.
@@ -2039,22 +2096,19 @@ async function flushWriteQueue(
     };
   }
   if (!result.ok) {
-    await db
-      .update(schema.writeQueue)
-      .set({
-        status: "failed",
+    // Roll the claimed batch back through the shared transition:
+    // rows a newer payload queued behind during the spawn attempt
+    // cancel as superseded-by-queued instead of colliding with
+    // the unique index on becoming failed.
+    await failFlushingWriteOps(
+      ctx,
+      claimed.map((row) => ({
+        row,
         error: `唤醒 Muse 落盘失败：${result.error}（已保留在队列，下次离开空间或点「立即落盘」重试）`,
-        batchId: "",
-        token: "",
-        updatedAt: new Date(),
-      })
-      .where(
-        and(
-          eq(schema.writeQueue.batchId, batchId),
-          eq(schema.writeQueue.token, token),
-          eq(schema.writeQueue.status, "flushing"),
-        ),
-      );
+        batchId,
+        token,
+      })),
+    );
     if (run) {
       await db
         .update(schema.taskRuns)
@@ -3697,8 +3751,14 @@ async function enqueuePendingPush(
  * main agent. The mirror file itself is written by the write-queue
  * flush (owner leaves the space, or immediately when nobody is in
  * the space — see maybeAutoFlushWriteQueue), because the privileged
- * channel cannot reach the real home. Identical mirror state already
- * landed is skipped, so this never wakes AI in a loop.
+ * channel cannot reach the real home. The payload carries setAt
+ * (enqueue instant) as a fencing stamp: the apply script refuses
+ * to let a late old batch roll the mirror file back over a newer
+ * updatedAt. Dedupe identity is count+ids only (content-addressed
+ * like whitelist-sync; setAt does not participate), so identical
+ * mirror state already queued/landed keeps/skips and this never
+ * wakes AI in a loop, while a changed count/ids replaces/inserts
+ * carrying the fresh setAt.
  * There is no periodic AI cron fallback: the per-minute script hook
  * is the only scheduled pending-push check.
  */
@@ -3707,7 +3767,11 @@ async function enqueuePendingMirror(ctx: Ctx): Promise<WriteQueueSummary> {
   return enqueueWriteOp(ctx, {
     kind: "pending-mirror",
     dedupeKey: "pending-mirror",
-    payload: { count: pending.length, ids: pending.map((p) => p.id) },
+    payload: {
+      count: pending.length,
+      ids: pending.map((p) => p.id),
+      setAt: new Date().toISOString(),
+    },
     summary: `同步待推送镜像（待推送 ${pending.length} 条）`,
   });
 }
@@ -4496,9 +4560,8 @@ const EMPTY_REPO_UPDATE: RepoUpdateState = {
   message: "",
 };
 
-async function loadRepoUpdateState(ctx: Ctx): Promise<RepoUpdateState> {
+function parseRepoUpdateState(raw: string): RepoUpdateState {
   try {
-    const raw = await appStateGet(ctx, "repo_update_state");
     if (!raw) return { ...EMPTY_REPO_UPDATE };
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     // Legacy persisted state (pre-simplification) carried
@@ -4563,6 +4626,10 @@ async function loadRepoUpdateState(ctx: Ctx): Promise<RepoUpdateState> {
   }
 }
 
+async function loadRepoUpdateState(ctx: Ctx): Promise<RepoUpdateState> {
+  return parseRepoUpdateState(await appStateGet(ctx, "repo_update_state"));
+}
+
 /**
  * CAS read-modify-write of repo_update_state: every writer
  * (check starter stamping "checking", result receipt, stamp
@@ -4571,22 +4638,28 @@ async function loadRepoUpdateState(ctx: Ctx): Promise<RepoUpdateState> {
  * an unconditional set let a slow starter overwrite a fast
  * check's result (stuck at checking) and a stamp refresh clobber
  * a concurrent verdict. mutate returns null to leave state as-is.
+ * Returns {state, committed}: committed is true only when the
+ * desired state actually landed (or already stood); a null
+ * verdict and CAS retry exhaustion are committed=false, so a
+ * caller reporting success must read committed — never a flag
+ * set inside the callback, which also fires on attempts whose
+ * CAS then loses. The loop itself is serverLogic.casMutate
+ * (behaviour-tested with injected effects); the parse reads the
+ * SAME raw value the CAS guards, never a second read.
  */
 async function mutateRepoUpdateState(
   ctx: Ctx,
   mutate: (prev: RepoUpdateState) => RepoUpdateState | null,
-): Promise<RepoUpdateState> {
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const raw = await appStateGet(ctx, "repo_update_state");
-    const prev = await loadRepoUpdateState(ctx);
-    const next = mutate(prev);
-    if (!next) return prev;
-    if (JSON.stringify(next) === JSON.stringify(prev)) return prev;
-    if (await appStateCasSet(ctx, "repo_update_state", raw, JSON.stringify(next))) {
-      return next;
-    }
-  }
-  return loadRepoUpdateState(ctx);
+): Promise<{ state: RepoUpdateState; committed: boolean }> {
+  return casMutate<RepoUpdateState>(
+    {
+      readRaw: () => appStateGet(ctx, "repo_update_state"),
+      parse: parseRepoUpdateState,
+      cas: (prevRaw, next) =>
+        appStateCasSet(ctx, "repo_update_state", prevRaw, JSON.stringify(next)),
+    },
+    mutate,
+  );
 }
 
 function shortVersion(v: string): string {
@@ -4622,7 +4695,7 @@ async function refreshRepoStateFromStamp(
     if (!stamp.ok || !stamp.commit) return state;
     // Recompute from the freshest persisted state under CAS: the
     // `state` argument may predate a concurrent check result.
-    return await mutateRepoUpdateState(ctx, (prev) => {
+    const { state: refreshed } = await mutateRepoUpdateState(ctx, (prev) => {
       const next: RepoUpdateState = {
         ...prev,
         schemeVersion: stamp.version || 1,
@@ -4649,6 +4722,7 @@ async function refreshRepoStateFromStamp(
       }
       return next;
     });
+    return refreshed;
   } catch {
     return state;
   }
@@ -5042,7 +5116,7 @@ export const Actions = {
 
 
   listWriteQueue: defineAction({
-    description: "写队列落盘预览（只读、仅用户）：列出全部未落盘操作（pending/flushing/failed，不含已完成；另含最近已取消的只读脚本/工具文件操作 cancelled 并注明只读不可落盘、不会重试）的类型、目标文件、摘要、入队时间（Asia/Shanghai）、状态、尝试次数与失败原因，供用户点「待落盘 N 项」弹窗查看将要落盘的内容再决定立即落盘。不返回 payloadJson/batchId/token（载荷可能含文件全文），不触发落盘、不唤醒 AI。",
+    description: "写队列落盘预览（只读、仅用户）：列出全部未落盘操作（pending/flushing/failed，不含已完成；另含最近已取消的操作 cancelled（只读脚本/工具文件操作注明只读不可落盘；被更新的夸奖开关或更新排队载荷取代的 superseded 注明已被取代；均不会重试，superseded/cancelledKind 字段显式标明取消原因））的类型、目标文件、摘要、入队时间（Asia/Shanghai）、状态、尝试次数与失败原因，供用户点「待落盘 N 项」弹窗查看将要落盘的内容再决定立即落盘。不返回 payloadJson/batchId/token（载荷可能含文件全文），不触发落盘、不唤醒 AI。",
     request: z.object({}),
     response: z.object({
       items: z.array(writeQueuePreviewItemOut),
@@ -5073,7 +5147,9 @@ export const Actions = {
         .orderBy(desc(schema.writeQueue.id))
         .limit(501);
       const { items: rows, capped } = cappedList(fetched, 500);
-      const items = [...rows].reverse().map(writeQueuePreviewItem);
+      const items = [...rows]
+        .reverse()
+        .map((row) => buildWriteQueuePreviewItem(row, fmtTimeFull));
       return { items, capped, writeQueue: await loadWriteQueueSummary(ctx), error: "" };
     },
   }),
@@ -5257,29 +5333,26 @@ export const Actions = {
       // except readonly script/tool ops, cancelled terminally first
       // so they are never retained for retry.
       if (args.ok === false && args.results.length === 0) {
-        await cancelReadonlyWriteOps(ctx, [...valid.values()]);
-        await db
-          .update(schema.writeQueue)
-          .set({
-            status: "failed",
+        // Shared transition: readonly ops cancel terminally, ops
+        // a newer payload queued behind cancel as
+        // superseded-by-queued (becoming failed would collide
+        // with the unique index), the rest fail-retain. The
+        // reported failed count is only rows that truly failed.
+        const outcome = await failFlushingWriteOps(
+          ctx,
+          [...valid.values()].map((row) => ({
+            row,
             error:
               args.summary.trim() ||
               "落盘脚本执行失败（未注明原因），已保留在队列重试。",
-            batchId: "",
-            token: "",
-            updatedAt: now,
-          })
-          .where(
-            and(
-              eq(schema.writeQueue.batchId, args.batchId),
-              eq(schema.writeQueue.token, args.token),
-              eq(schema.writeQueue.status, "flushing"),
-            ),
-          );
+            batchId: args.batchId,
+            token: args.token,
+          })),
+        );
         return {
           ok: true,
           done: 0,
-          failed: valid.size,
+          failed: outcome.failed,
           writeQueue: await loadWriteQueueSummary(ctx),
           error: "",
         };
@@ -5684,32 +5757,26 @@ export const Actions = {
               `opId=${op.id}（${op.kind}）${problem}，未置已落盘`,
             );
           }
-          const failedRows = await db
-            .update(schema.writeQueue)
-            .set({
-              // Readonly ops are cancelled terminally (never
-              // failed-retained for a retry that must not happen);
-              // everything else keeps the failed-retry semantics.
-              status: readonlyTargets.length > 0 ? "cancelled" : "failed",
+          // Shared transition: readonly ops cancel terminally,
+          // ops a newer payload queued behind cancel as
+          // superseded-by-queued (becoming failed would collide
+          // with the unique index), the rest fail-retain. Only a
+          // row that truly became failed counts as failed.
+          const outcome = await failFlushingWriteOps(ctx, [
+            {
+              row: op,
               error: problem
-                ? readonlyTargets.length > 0
-                  ? `${problem}，未置已落盘，已取消且不会重试。`
-                  : `${problem}，未置已落盘，已保留在队列重试。`
+                ? `${problem}，未置已落盘，已保留在队列重试。`
                 : result.error.trim() ||
                   "落盘失败（执行者未注明原因），已保留在队列，下次离开空间或点「立即落盘」重试。",
-              batchId: "",
-              token: "",
-              updatedAt: now,
-            })
-            .where(
-              and(
-                eq(schema.writeQueue.id, op.id),
-                eq(schema.writeQueue.status, "flushing"),
-                eq(schema.writeQueue.batchId, args.batchId),
-              ),
-            )
-            .returning({ id: schema.writeQueue.id });
-          if (failedRows.length > 0) failed += 1;
+              readonlyError: problem
+                ? `${problem}，未置已落盘，已取消且不会重试。`
+                : undefined,
+              batchId: args.batchId,
+              token: args.token,
+            },
+          ]);
+          failed += outcome.failed;
         }
       }
       // Missing opIds stay flushing (never silently done) until a
@@ -7564,7 +7631,7 @@ export const Actions = {
   }),
 
   listPendingPushes: defineAction({
-    description: "主代理领取待推送队列：列出勾选了「结论推送到主聊天」、已完成但尚未推送到主聊天的结论（pushText 为可直接原样推送的全文：结论摘要作开头+全部待决项原文（编号、冲突/过时内容、文件行号、每个选项）+sessionId，summary 为完整结构化回复）。唤醒任务环境没有 chat.send_message、任务自己推不了，推送必须由有发送能力的主代理执行：领取后把每条完整推送到主聊天，不得只推摘要、不得删减待决项，使用户看完即可回复编号决策；成功后调用 markPushed {id, ok:true}，失败调用 markPushed {id, ok:false, error:原因} 保留队列自动重试。处理完把待推送镜像 ~/workspace/memory-tools/pending-push.json 同步为剩余状态（只写 count 与 ids 与 updatedAt，不含结论原文）作双保险；服务端同时把镜像写入入写队列、离开空间/页面不在时统一落盘。每分钟静默钩子只读镜像、空静默零 AI、有才唤醒（待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底）。用户回复编号后主代理按 memory-management skill 执行并同步回空间会话。方案更新不在待推送队列里：旧版 kind=update-main-chat 条目已不可领取、不会自动派发到主聊天执行，更新由用户在空间「关于」复制更新提示词粘贴到主聊天。仅用户/主代理可见。",
+    description: "主代理领取待推送队列：列出勾选了「结论推送到主聊天」、已完成但尚未推送到主聊天的结论（pushText 为可直接原样推送的全文：结论摘要作开头+全部待决项原文（编号、冲突/过时内容、文件行号、每个选项）+sessionId，summary 为完整结构化回复）。唤醒任务环境没有 chat.send_message、任务自己推不了，推送必须由有发送能力的主代理执行：领取后把每条完整推送到主聊天，不得只推摘要、不得删减待决项，使用户看完即可回复编号决策；成功后调用 markPushed {id, attempts, ok:true}，失败调用 markPushed {id, attempts, ok:false, error:原因} 保留队列自动重试——attempts 必须回传本动作领取返回的 attempts（领取代次，必填），代次不一致的回执会被拒绝、须重新领取。处理完把待推送镜像 ~/workspace/memory-tools/pending-push.json 同步为剩余状态（只写 count、ids、setAt 与 updatedAt，setAt/updatedAt 写当前时间，不含结论原文）作双保险；服务端同时把镜像写入入写队列、离开空间/页面不在时统一落盘。每分钟静默钩子只读镜像、空静默零 AI、有才唤醒（待推送检查仅靠这个每分钟脚本钩子，无 AI 定时检查兜底）。用户回复编号后主代理按 memory-management skill 执行并同步回空间会话。方案更新不在待推送队列里：旧版 kind=update-main-chat 条目已不可领取、不会自动派发到主聊天执行，更新由用户在空间「关于」复制更新提示词粘贴到主聊天。仅用户/主代理可见。",
     request: z.object({}),
     response: z.object({
       pushes: z.array(
@@ -7647,16 +7714,18 @@ export const Actions = {
   }),
 
   markPushed: defineAction({
-    description: "主代理推送回执：把 listPendingPushes 领取的条目推送到主聊天后调用。ok=true 表示已真正推送成功，空间显示「已推送主聊天」与时间；ok=false 并传 error 原因，条目保留在队列（状态推送失败）等主代理下次检查自动重试，用户无需操作。不要在未真正发送时传 ok=true。回执后服务端把待推送镜像（~/workspace/memory-tools/pending-push.json，只含剩余条数与 id）写入入写队列、离开空间/页面不在时统一落盘，每分钟静默钩子据此空静默/有唤醒；主代理也应把镜像同步为剩余状态作双保险。",
+    description: "主代理推送回执：把 listPendingPushes 领取的条目推送到主聊天后调用，必须回传领取时返回的 attempts（领取代次，必填）：只有 status=claimed 且 attempts 与领取代次一致的回执才生效，领取过期被他人重新领取后旧回执一律拒绝（已推送的幂等回执也须同代）。ok=true 表示已真正推送成功，空间显示「已推送主聊天」与时间；ok=false 并传 error 原因，条目保留在队列（状态推送失败）等主代理下次检查自动重试，用户无需操作。不要在未真正发送时传 ok=true。回执后服务端把待推送镜像（~/workspace/memory-tools/pending-push.json，只含剩余条数、id 与 setAt）写入入写队列、离开空间/页面不在时统一落盘，每分钟静默钩子据此空静默/有唤醒；主代理也应把镜像同步为剩余状态作双保险（手工写镜像时 count、ids、setAt、updatedAt 一并写，setAt/updatedAt 写当前时间，不含结论原文）。",
     request: z.object({
       id: z.number().int().positive(),
       ok: z.boolean(),
       error: z.string().trim().max(500).default(""),
-      /** Claim generation from listPendingPushes (attempts): when
-       * provided, the receipt only lands for that exact claim — a
-       * stale claimer whose claim expired and was re-claimed cannot
-       * receipt over the new claim. */
-      attempts: z.number().int().min(0).optional(),
+      /** Claim generation from listPendingPushes (attempts),
+       * REQUIRED: the receipt only lands for that exact claim —
+       * a stale claimer whose claim expired and was re-claimed
+       * cannot receipt over the new claim, and a pushed row only
+       * receipts idempotently for the generation that pushed it
+       * (serverLogic.markPushedDecision). */
+      attempts: z.number().int().min(0),
     }),
     response: z.object({ ok: z.boolean(), status: z.string(), error: z.string() }),
     async handler(ctx, args) {
@@ -7667,22 +7736,32 @@ export const Actions = {
         .from(schema.pendingPushes)
         .where(eq(schema.pendingPushes.id, args.id));
       if (!row) return { ok: false, status: "", error: "待推送条目不存在（可能已被处理）。" };
-      if (row.status === "pushed") {
+      const decision = markPushedDecision(row, args.attempts);
+      if (decision === "already-pushed") {
         await enqueuePendingMirror(ctx);
         return { ok: true, status: "pushed", error: "" };
+      }
+      if (decision !== "transition") {
+        return {
+          ok: false,
+          status: row.status,
+          error:
+            decision === "reject-not-claimed"
+              ? "待推送条目尚未被领取（或领取已回执失效），本次回执未生效；请先用 listPendingPushes 领取，并回传领取返回的 attempts 再回执。"
+              : "待推送条目已被重新领取（attempts 代次不一致），本次回执未生效；请重新领取后再推送，并回传新的 attempts。",
+        };
       }
       const now = new Date();
       const status = args.ok ? ("pushed" as const) : ("failed" as const);
       const error = args.ok ? "" : args.error || "主代理推送失败（未注明原因）";
-      // Guarded transition: only from the exact claim/state read
-      // above. A concurrent receipt or re-claim (attempts moved)
-      // matches 0 rows and this receipt does not land twice.
+      // Guarded transition: only from the exact claim (status=
+      // claimed AND the receipt's attempts generation). A
+      // concurrent receipt or re-claim matches 0 rows and this
+      // receipt does not land twice.
       const transitioned = await db
         .update(schema.pendingPushes)
         .set({
           status,
-          attempts:
-            row.status === "claimed" ? row.attempts : row.attempts + 1,
           error,
           updatedAt: now,
           pushedAt: args.ok ? now : row.pushedAt,
@@ -7690,11 +7769,8 @@ export const Actions = {
         .where(
           and(
             eq(schema.pendingPushes.id, args.id),
-            eq(schema.pendingPushes.status, row.status),
-            eq(schema.pendingPushes.attempts, row.attempts),
-            ...(args.attempts !== undefined
-              ? [eq(schema.pendingPushes.attempts, args.attempts)]
-              : []),
+            eq(schema.pendingPushes.status, "claimed"),
+            eq(schema.pendingPushes.attempts, args.attempts),
           ),
         )
         .returning({ id: schema.pendingPushes.id });
@@ -7703,14 +7779,18 @@ export const Actions = {
           .select()
           .from(schema.pendingPushes)
           .where(eq(schema.pendingPushes.id, args.id));
-        if (current?.status === "pushed") {
+        // Idempotent only for the same generation that pushed.
+        if (
+          current &&
+          markPushedDecision(current, args.attempts) === "already-pushed"
+        ) {
           await enqueuePendingMirror(ctx);
           return { ok: true, status: "pushed", error: "" };
         }
         return {
           ok: false,
           status: current?.status ?? "",
-          error: "待推送条目已被重新领取或状态已变化，本次回执未生效；请重新领取后再推送。",
+          error: "待推送条目已被重新领取或状态已变化，本次回执未生效；请重新领取后再推送，并回传新的 attempts。",
         };
       }
       await db
@@ -8118,12 +8198,14 @@ export const Actions = {
           : args.updateAvailable
             ? "update-available"
             : "up-to-date";
-      let applied = false;
-      await mutateRepoUpdateState(ctx, (prev) => {
+      // ok is decided by committed alone: a null verdict (a newer
+      // check already owns the state) and CAS retry exhaustion
+      // both mean this result did NOT land, however many times
+      // the callback ran.
+      const { committed } = await mutateRepoUpdateState(ctx, (prev) => {
         if (!updateResultMayOverwrite(prev.checkRunId, args.runId)) {
           return null;
         }
-        applied = true;
         return {
           localVersion: args.localVersion,
           remoteVersion: args.remoteVersion,
@@ -8147,10 +8229,11 @@ export const Actions = {
                 : ""),
         };
       });
-      if (!applied) {
+      if (!committed) {
         return {
           ok: false,
-          error: "已有更新的检查结果落盘，本次旧检查回写未覆盖。",
+          error:
+            "本次检查回写未落盘（已有更新的检查结果，或并发写入冲突重试耗尽），未覆盖现有状态。",
         };
       }
       return { ok: true, error: "" };
