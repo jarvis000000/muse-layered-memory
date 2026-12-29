@@ -75,14 +75,19 @@ class RetentionSymlinkTest(HomeCase):
         self.assertTrue(victim.exists())
 
     def test_deep_json_config_does_not_enable(self):
+        # Present-but-unparseable config refuses the run (exit 2,
+        # deletes nothing) instead of silently falling back to
+        # default keep/maxAgeDays.
         (self.home / "workspace/memory-tools/retention-config.json"
          ).write_text(DEEP)
         proc = subprocess.run(
             [sys.executable, str(retention), "--home",
              str(self.home)], capture_output=True, text=True,
             timeout=30)
-        self.assertEqual(proc.returncode, 0, proc.stdout)
-        self.assertFalse(json.loads(proc.stdout)["enabled"])
+        self.assertEqual(proc.returncode, 2, proc.stdout)
+        out = json.loads(proc.stdout)
+        self.assertFalse(out["enabled"])
+        self.assertIn("error", out)
 
 
 class CollectLockHookTest(unittest.TestCase):

@@ -512,6 +512,23 @@ class BootstrapStampTest(unittest.TestCase):
             (scripts / f"{hook_id}.sh").write_text(
                 "#!/bin/sh\n", encoding="utf-8")
             (scripts / f"{hook_id}.sh").chmod(0o444)
+        # Bootstrap inventory additions: actual slug dir + tools
+        # copies, guard files, scheme topic files (praise-memory
+        # absent is the correct default).
+        slug_tools = home / "workspace/ts-spaces/memory-manager/tools"
+        slug_tools.mkdir(parents=True)
+        for tool in ("collect_memory_snapshot.py",
+                     "backup_retention.py", "apply_write_queue.py"):
+            (slug_tools / tool).write_text("# copy\n", encoding="utf-8")
+        guard = home / "workspace/side-chat-memory-guard"
+        guard.mkdir(parents=True)
+        (guard / "README.md").write_text("# guard\n", encoding="utf-8")
+        (guard / "authorized-hashes.txt").write_text(
+            "abc\n", encoding="utf-8")
+        for topic in ("memory-architecture.md",
+                      "side-chat-no-memory.md"):
+            (home / "memory/topics" / topic).write_text(
+                "# topic\n", encoding="utf-8")
         self.absent_repo = Path(self.tmp.name) / "no-clone"
 
     def tearDown(self):

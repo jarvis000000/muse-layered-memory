@@ -191,7 +191,7 @@ describe("simplified update model (source pins)", () => {
     // saveSnapshot files branch guard (backups already had it).
     expect(actions).toContain("old && !f.truncated && f.contentHash");
     // Incremental import: truncated file/backup content stays empty.
-    expect(actions).toContain('f.changed ? f.content : f.truncated ? ""');
+    expect(actions).toContain("f.changed\n            ? f.content\n            : f.truncated");
     // Backup backfill only when contentHash proves same bytes.
     expect(actions).toContain("oldBackups.get(b.name)?.contentHash === b.contentHash");
   });

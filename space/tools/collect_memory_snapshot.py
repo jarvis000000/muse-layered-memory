@@ -91,6 +91,25 @@ def loads_json_safe(raw):
             f"JSON nesting deeper than {MAX_JSON_DEPTH}") from None
 
 
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def _clean_surrogates(obj):
+    """Replace lone surrogates (JSON "\ud800" escapes in hook
+    logs / state files) with U+FFFD, recursively. One poisoned
+    hook-log line used to ride into the snapshot and crash the
+    final json.dump to stdout (UnicodeEncodeError), taking the
+    whole collect down; the row is evidence, not worth that."""
+    if isinstance(obj, str):
+        return _SURROGATE_RE.sub("\ufffd", obj)
+    if isinstance(obj, list):
+        return [_clean_surrogates(v) for v in obj]
+    if isinstance(obj, dict):
+        return {_clean_surrogates(k): _clean_surrogates(v)
+                for k, v in obj.items()}
+    return obj
+
+
 def _open_dir_fd(rel_dir=""):
     """Pinned fd for HOME/rel_dir, walking each component with
     O_NOFOLLOW so a symlinked directory component (or a swap
@@ -393,9 +412,9 @@ POLICY_EXTRA_EXACT = {
     "hooks/logs/memory-snapshot-daily.jsonl",
     "hooks/logs/memory-repo-update-check.jsonl",
     "workspace/memory-tools/pending-push.json",
-    "hooks/state/baseline-hashes.txt",
+    "hooks/state/side-chat-memory-daily-cleanup-baseline-hashes.txt",
     "hooks/state/candidates.json",
-    "hooks/state/last-scan-date",
+    "hooks/state/side-chat-memory-daily-cleanup-last-scan-date", "hooks/state/memory-architecture-audit-last-scan-date",
     ".hermes/memories/MEMORY.md",
     ".hermes/memories/USER.md",
     ".hermes/SOUL.md",
@@ -558,9 +577,9 @@ _DEFAULT_SCOPE_PATHS = (
     "hooks/logs/memory-pending-push-watch.jsonl",
     "hooks/logs/memory-snapshot-daily.jsonl",
     "hooks/logs/memory-repo-update-check.jsonl",
-    "hooks/state/baseline-hashes.txt",
+    "hooks/state/side-chat-memory-daily-cleanup-baseline-hashes.txt",
     "hooks/state/candidates.json",
-    "hooks/state/last-scan-date",
+    "hooks/state/side-chat-memory-daily-cleanup-last-scan-date", "hooks/state/memory-architecture-audit-last-scan-date",
     "workspace/memory-tools/pending-push.json",
     "workspace/cron.d/minutely/heartbeat*.md",
     "workspace/cron.d/minutely/memory-pending-push-check*.md",
@@ -930,9 +949,9 @@ EXTRA_CATEGORIES = [
       "hooks/logs/memory-snapshot-daily.jsonl",
       "hooks/logs/memory-repo-update-check.jsonl",
       "workspace/memory-tools/pending-push.json",
-      "hooks/state/baseline-hashes.txt",
+      "hooks/state/side-chat-memory-daily-cleanup-baseline-hashes.txt",
       "hooks/state/candidates.json",
-      "hooks/state/last-scan-date"]),
+      "hooks/state/side-chat-memory-daily-cleanup-last-scan-date", "hooks/state/memory-architecture-audit-last-scan-date"]),
     ("定时任务定义（记忆相关）", "记忆相关定时任务定义（调度器可能覆盖，修改前自动备份）",
      ["workspace/cron.d/minutely/heartbeat*.md",
       "workspace/cron.d/minutely/memory-pending-push-check*.md",
@@ -1548,12 +1567,17 @@ BACKUP_CONTENT_TOTAL = 1_000_000
 
 
 def _decode_backup_source(encoded):
-    """Decode a v2/v2t backup-source encoding (see
-    apply_write_queue.encode_backup_source). Full form returns
-    the exact rel; truncated form returns a stable
-    "v2hash:<sha256-prefix>" grouping token (never a real path,
-    so content stays metadata-only and sourcePath stays empty,
-    while retention still groups per source). Malformed -> ""."""
+    """Decode a v2/v2t backup-source encoding (producer:
+    apply_write_queue.encode_backup_source). Grammar: legacy
+    "<rel with /->__>" (only when unambiguous); v2 = "v2-" +
+    rel utf8 bytes with [A-Za-z0-9.-] literal, "_"->"__",
+    "/"->"_-", other bytes ->"_xHH"; v2t = "v2t-" + first 117
+    chars of the v2 body + "-h" + sha256(rel)[:24] (over-cap,
+    not invertible). Full form returns the exact rel; truncated
+    form returns a stable "v2hash:<sha256-prefix>" grouping
+    token (never a real path, so content stays metadata-only
+    and sourcePath stays empty, while retention still groups
+    per source). Malformed -> ""."""
     if encoded.startswith("v2t-"):
         m = re.fullmatch(r"v2t-.*-h([0-9a-f]{24})", encoded)
         return f"v2hash:{m.group(1)}" if m else ""
@@ -1576,7 +1600,11 @@ def _decode_backup_source(encoded):
             else:
                 return ""
         else:
-            out += ch.encode("utf8"); i += 1
+            try:
+                out += ch.encode("utf8")
+            except UnicodeEncodeError:
+                return ""
+            i += 1
     try:
         return out.decode("utf8")
     except UnicodeDecodeError:
@@ -1590,9 +1618,18 @@ def guess_source_name(name):
     MEMORY-backup.md -> MEMORY.md
     MEMORY-backup.md -> MEMORY.md
     """
-    # New: <rel__encoded>.<YYYYMMDD-HHMMSS-ffffff>.<kind>.bak
-    # Old: <rel__encoded>.<YYYYMMDD-HHMMSS>.<kind>.bak (still recognized)
-    m = re.match(r"^(.+)\.\d{8}-\d{6}(?:-\d{6}|-[\w]+)?\..+$", name)
+    # New: <source-encoded>.<YYYYMMDD-HHMMSS-ffffff>.<kind>.bak,
+    # collision retry adds "-<attempt>" after the microseconds
+    # (apply_write_queue.backup); parsers must accept it or the
+    # retried backup loses its source. Source encoding grammar
+    # (legacy/v2/v2t) is documented at encode_backup_source in
+    # apply_write_queue.py and _decode_backup_source above.
+    # Old: <source-encoded>.<YYYYMMDD-HHMMSS>.<kind>.bak (compatible)
+    if not isinstance(name, str):
+        return ""
+    m = re.match(
+        r"^(.+)\.\d{8}-\d{6}(?:-\d{6}(?:-\d+)?|-[\w]+)?\..+$",
+        name)
     if m and m.group(1).startswith(("v2-", "v2t-")):
         return _decode_backup_source(m.group(1)) or ""
     if m:
@@ -2419,7 +2456,7 @@ def collect_hook(defn):
             except ValueError:
                 continue
             if isinstance(row, dict):
-                rows.append(row)
+                rows.append(_clean_surrogates(row))
     except OSError:
         rows = []
 
@@ -2507,24 +2544,24 @@ def snapshot_fingerprint(files, backups, audit_ok=None,
             f.get("path", ""), f.get("contentHash", ""),
             f.get("sizeBytes", 0),
             "" if f.get("contentHash") else f.get("modifiedAt", "")
-        ).encode())
+        ).encode("utf8", errors="backslashreplace"))
     for b in sorted(backups, key=lambda b: b.get("name", "")):
         b_hash = b.get("contentHash") or (
             hashlib.sha256(
-                str(b.get("content", "")).encode()).hexdigest()
+                str(b.get("content", "")).encode("utf8", errors="backslashreplace")).hexdigest()
             if b.get("content") else "")
         h.update("backup\0{}\0{}\0{}\0{}\n".format(
             b.get("name", ""), b_hash,
             b.get("sizeBytes", 0),
-            "" if b_hash else b.get("modifiedAt", "")).encode())
+            "" if b_hash else b.get("modifiedAt", "")).encode("utf8", errors="backslashreplace"))
     status = {True: "ok", False: "not-ok"}.get(audit_ok, "unknown")
-    h.update(f"audit\0{status}\n".encode())
+    h.update(f"audit\0{status}\n".encode("utf8", errors="backslashreplace"))
     for warning in sorted(audit_warnings or []):
         h.update("audit-warning\0{}\n".format(
-            re.sub(r"\d+", "#", str(warning))).encode())
+            re.sub(r"\d+", "#", str(warning))).encode("utf8", errors="backslashreplace"))
     for reason in sorted(audit_degraded or []):
         h.update("audit-degraded\0{}\n".format(
-            re.sub(r"\d+", "#", str(reason))).encode())
+            re.sub(r"\d+", "#", str(reason))).encode("utf8", errors="backslashreplace"))
     return h.hexdigest()
 
 
@@ -2544,8 +2581,19 @@ def main(argv=None):
         # a planted multi-MB file must not be read whole. Routing
         # beyond the cap is lost, which the audit surfaces.
         memory_text = read_text("MEMORY.md", max_bytes=4_000_000)
+    except UnicodeDecodeError as e:
+        # Illegal UTF-8 in MEMORY.md: say so plainly and refuse,
+        # never a bare traceback and never a lossy-replace
+        # snapshot pretending the index was read.
+        print(f"~/MEMORY.md 不是合法 UTF-8（{e}），拒绝生成快照；"
+              "请修复编码后重试。".encode(
+                  "utf8", errors="backslashreplace").decode("utf8"),
+              file=sys.stderr)
+        return 1
     except OSError as e:
-        print(f"读不到 ~/MEMORY.md（{e}），拒绝生成空快照。", file=sys.stderr)
+        print(f"读不到 ~/MEMORY.md（{e}），拒绝生成空快照。".encode(
+            "utf8", errors="backslashreplace").decode("utf8"),
+            file=sys.stderr)
         return 1
     if not memory_text.strip():
         print("~/MEMORY.md 为空，拒绝生成空快照。", file=sys.stderr)
@@ -2592,7 +2640,10 @@ def main(argv=None):
         "backupDir": "~/" + BACKUP_DIR_REL + "/",
         "capturedAt": utc_now_iso(),
     }
-    json.dump(snapshot, sys.stdout, ensure_ascii=False)
+    # ensure_ascii=True: any remaining lone surrogate (e.g. a
+    # surrogateescape filename) is escaped, never a stdout
+    # UnicodeEncodeError after the whole collect ran.
+    json.dump(snapshot, sys.stdout, ensure_ascii=True)
     print()
     return 0
 

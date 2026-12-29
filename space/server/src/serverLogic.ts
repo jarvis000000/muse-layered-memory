@@ -703,21 +703,6 @@ export function snapshotRefusalReport(
 /* ---------------- boolean owner settings (evidence-card / praise) ---- */
 
 /**
- * Parse a boolean owner setting persisted in app_state as "1"/"0"
- * (legacy "true" also accepted). An absent value ("" — never set)
- * falls back to the setting's own default: evidence-card defaults
- * ON, praise-memory defaults OFF, so the default is a parameter,
- * never hard-coded here. Any other stored value reads as OFF.
- */
-export function parseBoolSettingEnabled(
-  raw: string,
-  defaultEnabled: boolean,
-): boolean {
-  if (raw === "") return defaultEnabled;
-  return raw === "1" || raw === "true";
-}
-
-/**
  * Receipt contract for boolean setting ops (evidence-card-setting /
  * praise-memory-setting): the ok=true note must prove the target
  * file and the exact state landed ("<file>" + "enabled=true|false"
@@ -2431,3 +2416,279 @@ export function auditChildEnv(
 /** Audit output cap: beyond this the run is an overflow failure,
  * never a pass and never a silent truncation. */
 export const AUDIT_OUTPUT_MAX_BYTES = 2 * 1024 * 1024;
+
+/* ---------------- snapshot integrity (round-5 audit) ------------- */
+
+/**
+ * A snapshot file may be treated as complete/editable only when it
+ * is not flagged truncated AND the carried content length equals
+ * the declared char count. Budget-omitted content used to ride in
+ * as content="" + truncated=false + full chars/hash (the stored
+ * copy was empty, so incremental backfill produced nothing), which
+ * the UI then offered as an editable empty file. Any mismatch is
+ * incomplete: callers mark it truncated (never editable) and the
+ * next incremental import re-transfers it (known hasContent=false).
+ */
+export function snapshotFileContentComplete(file: {
+  truncated: boolean;
+  chars: number;
+  content: string;
+}): boolean {
+  return !file.truncated && file.chars === file.content.length;
+}
+
+/** First duplicated key in a snapshot entry list, or null.
+ * Duplicate file paths / backup names are rejected outright:
+ * first-wins vs last-wins differed between the map-building
+ * import path and the list-scanning read paths. */
+export function duplicateSnapshotKey(
+  keys: readonly string[],
+): string | null {
+  const seen = new Set<string>();
+  for (const key of keys) {
+    if (seen.has(key)) return key;
+    seen.add(key);
+  }
+  return null;
+}
+
+/**
+ * Incremental-transfer verdict for one collected file. Content
+ * must cross the channel when the hash moved OR when the stored
+ * copy is incomplete (budget-omitted earlier) and the collect now
+ * carries the complete text — hash equality alone used to keep
+ * the empty stored copy forever. A collect entry whose declared
+ * chars disagree with its carried content (and whose content does
+ * not hash-verify as the complete text) is incomplete by
+ * definition: it is reported truncated, never as a complete file.
+ * When the content DOES hash-verify, chars is healed to the real
+ * length instead of truncating a provably complete file.
+ */
+export function collectedFileTransfer(input: {
+  knownHash: string | undefined;
+  knownHasContent: boolean;
+  contentHash: string;
+  chars: number;
+  content: string;
+  truncated: boolean;
+  contentHashMatchesContent: boolean;
+}): { changed: boolean; truncated: boolean; chars: number } {
+  let { chars, truncated } = input;
+  if (!truncated && chars !== input.content.length) {
+    if (input.contentHashMatchesContent) {
+      chars = input.content.length;
+    } else {
+      truncated = true;
+    }
+  }
+  const completeAvailable =
+    !truncated && chars === input.content.length;
+  const changed =
+    !input.contentHash ||
+    input.knownHash !== input.contentHash ||
+    (completeAvailable && input.knownHash !== undefined && !input.knownHasContent);
+  return { changed, truncated, chars };
+}
+
+/* ---------------- restriction scan cache completeness ------------ */
+
+/**
+ * Cache verdict for one file's restriction hits. Only a complete
+ * file (not truncated, chars == carried length, and a declared
+ * sha256 that matches the carried content when computed) may
+ * reuse or populate the scan cache: partial hits cached under the
+ * full contentHash used to be replayed as the complete result
+ * once the budget recovered. The key embeds completeness (and a
+ * version bump) so pre-fix partial rows can never match.
+ */
+export function restrictionScanCachePlan(file: {
+  truncated: boolean;
+  chars: number;
+  content: string;
+  contentHash: string;
+  carriedHash?: string;
+  fallbackHash: string;
+}): { complete: boolean; cacheKey: string | null } {
+  const complete =
+    snapshotFileContentComplete(file) &&
+    !(
+      /^[0-9a-f]{64}$/.test(file.contentHash) &&
+      file.carriedHash !== undefined &&
+      file.carriedHash !== file.contentHash
+    );
+  if (!complete) return { complete: false, cacheKey: null };
+  return {
+    complete: true,
+    cacheKey: `full-line-v3:complete:${file.contentHash || file.fallbackHash}`,
+  };
+}
+
+/* ---------------- write-queue flush backoff / batching ----------- */
+
+export interface FlushCandidateRow {
+  status: string;
+  attempts: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+/** Auto-retry backoff after a failed flush attempt: 2m, 4m, then
+ * the attempts cap (<3) stops auto-retry entirely. A just-failed
+ * op must never re-wake on the next 6-12s poll. */
+export function failedFlushBackoffMs(attempts: number): number {
+  if (attempts < 1) return 0;
+  return Math.min(2 * 60_000 * 2 ** (attempts - 1), 30 * 60_000);
+}
+
+/**
+ * Stranded-flush trigger: only an ELIGIBLE row may trigger.
+ * Pending rows are eligible once stranded (> strandedMs old);
+ * failed rows only after their failure backoff AND under the
+ * attempts cap. An attempts-exhausted failed row is never
+ * eligible, so it cannot permanently trigger an immediate flush
+ * of every fresh pending op (fresh ops keep batching until
+ * leave / their own stranded age). `force` (daily refresh)
+ * bypasses age/backoff but not the attempts cap.
+ */
+export function strandedFlushEligible(
+  rows: readonly FlushCandidateRow[],
+  nowMs: number,
+  strandedMs: number,
+  force = false,
+): boolean {
+  return rows.some((r) => {
+    if (r.status === "pending") {
+      return force || nowMs - r.createdAtMs > strandedMs;
+    }
+    if (r.status === "failed") {
+      if (r.attempts >= 3) return false;
+      return (
+        force ||
+        (nowMs - r.createdAtMs > strandedMs &&
+          nowMs - r.updatedAtMs >= failedFlushBackoffMs(r.attempts))
+      );
+    }
+    return false;
+  });
+}
+
+/**
+ * Leave-flush target verdict (multi-tab): a failed op inside its
+ * backoff is not retried just because another tab hid — repeated
+ * tab switching used to re-wake per switch. Pending ops always
+ * flush on leave; manual flush retries everything explicitly.
+ */
+export function leaveFlushIncludesFailed(
+  row: FlushCandidateRow,
+  nowMs: number,
+): boolean {
+  return (
+    row.status === "failed" &&
+    nowMs - row.updatedAtMs >= failedFlushBackoffMs(row.attempts)
+  );
+}
+
+/* ---------------- storeSnapshot side-effect freshness ------------ */
+
+/**
+ * Side effects of a stored snapshot (whitelist prune, meta,
+ * version bump, audit mirror, refresh-error clear) may run only
+ * while no NEWER snapshot stands: a slow store finishing after a
+ * newer one landed must not prune/overwrite/clear against its
+ * stale view. Equal capturedAt still applies (force re-import);
+ * an unparseable standing value does not block (it heals on the
+ * next store, and this store just CAS-won over it or it appeared
+ * after — either way it is not provably newer).
+ */
+export function snapshotSideEffectsFresh(
+  standingCapturedAt: string | null,
+  ownCapturedAt: string,
+): boolean {
+  if (!standingCapturedAt) return true;
+  return !isOlderCapturedAt(ownCapturedAt, standingCapturedAt);
+}
+
+/* ---------------- pending-push claim reporting ------------------- */
+
+/**
+ * Honest claim report: `capped` means claimable candidates
+ * exceeded the per-call cap (more remain for the next claim),
+ * regardless of how many this call won; a mirror-enqueue failure
+ * after claiming is reported in `error` WITHOUT discarding the
+ * claimed pushes (the claim already landed — swallowing it left
+ * entries claimed-but-undelivered until TTL expiry).
+ */
+export function pendingClaimReport(input: {
+  candidateCount: number;
+  cap: number;
+  mirrorError: string;
+}): { capped: boolean; error: string } {
+  return {
+    capped: input.candidateCount > input.cap,
+    error: input.mirrorError
+      ? `已领取待推送条目，但同步待推送镜像入队失败：${input.mirrorError}（领取结果有效，请照常推送并回执）`
+      : "",
+  };
+}
+
+/* ---------------- boolean desired-state parsing ------------------ */
+
+export interface BoolDesiredState {
+  enabled: boolean;
+  settingId: string | null;
+  present: boolean;
+  /** Stored value exists but is neither valid JSON desired state
+   * nor a legacy bare boolean: corrupt. Callers must surface an
+   * error and preserve the raw value — never migrate it to a
+   * default and sync that default to the home file. */
+  corrupt: boolean;
+}
+
+/**
+ * Parse a boolean setting's desired state: absent = default,
+ * legacy "1"/"0"/"true"/"false" = present without settingId,
+ * JSON {enabled:boolean, settingId?:string} = current shape.
+ * Anything else (garbage text, JSON with non-boolean enabled,
+ * non-string settingId, arrays/numbers) is corrupt, NOT a
+ * default: the old parser read garbage as OFF/ON and the read
+ * path then migrated + synced that invented value home.
+ */
+export function parseBoolDesiredState(
+  raw: string,
+  defaultEnabled: boolean,
+): BoolDesiredState {
+  if (!raw) {
+    return { enabled: defaultEnabled, settingId: null, present: false, corrupt: false };
+  }
+  if (raw === "1" || raw === "true") {
+    return { enabled: true, settingId: null, present: true, corrupt: false };
+  }
+  if (raw === "0" || raw === "false") {
+    return { enabled: false, settingId: null, present: true, corrupt: false };
+  }
+  try {
+    const v: unknown = JSON.parse(raw);
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      const o = v as Record<string, unknown>;
+      if (
+        typeof o.enabled === "boolean" &&
+        (o.settingId === undefined ||
+          o.settingId === null ||
+          typeof o.settingId === "string")
+      ) {
+        return {
+          enabled: o.enabled,
+          settingId:
+            typeof o.settingId === "string" && o.settingId
+              ? o.settingId
+              : null,
+          present: true,
+          corrupt: false,
+        };
+      }
+    }
+  } catch {
+    // fall through to corrupt
+  }
+  return { enabled: defaultEnabled, settingId: null, present: true, corrupt: true };
+}

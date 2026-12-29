@@ -29,15 +29,17 @@
  * proof the server is reachable again — a manual sync /
  * foreground refresh can advance the cached overview past the
  * merged version while backoff is running. seed() is called
- * with the cached version on every poll; when that version
- * differs from the merged one, the cache provably moved by
- * another path, so seed advances the merged version and
- * clears the backoff (the old seed only filled a null merged
- * version, leaving the global backoff with no reset until it
- * expired or a merge succeeded — up to MAX of stale page
- * after a successful manual refresh). Seeding the SAME
- * version is a no-op, so a failed merge's still-old cache
- * never resets its own backoff.
+ * with the cached version on every poll. A COMPLETE seed (no
+ * open file/backup whose content still needs merging) adopts
+ * the cached version as merged and clears backoff. An
+ * INCOMPLETE seed (a file/backup is open: the overview cache
+ * advancing proves nothing about that file's content) never
+ * advances merged — a partial merge (overview patched, open
+ * file read failed) used to be adopted by the next poll's seed
+ * and the retry was swallowed forever. Incomplete seed only
+ * clears backoff when the cache moved PAST the failed target
+ * (server provably reachable again); seeding the failed target
+ * itself changes nothing, so its backoff stands.
  */
 export const HOT_MERGE_BACKOFF_BASE_MS = 6_000;
 export const HOT_MERGE_BACKOFF_MAX_MS = 300_000;
@@ -110,14 +112,16 @@ export interface HotMergeTracker {
   /** Version last merged successfully (null = none yet). */
   mergedVersion(): string | null;
   /**
-   * Seed from the cached overview version (called every poll):
-   * a version newer than the merged one means another path
-   * (manual sync, foreground refresh) already advanced the
-   * cache — adopt it as merged and reset failure backoff.
-   * Seeding the merged version itself, or a stale older one,
-   * changes nothing (in particular it never resets backoff).
+   * Seed from the cached overview version (called every poll).
+   * complete=true (default): another path already advanced the
+   * whole cache — adopt as merged, reset backoff.
+   * complete=false: an open file/backup still needs its content
+   * merged, so the overview version alone proves nothing —
+   * never adopt; only clear backoff if the cache moved past
+   * the last failed target. Seeding the merged version itself,
+   * a stale older one, or the failed target changes nothing.
    */
-  seed(version: string): void;
+  seed(version: string, complete?: boolean): void;
   /**
    * Observe a polled version. Returns the version to merge now,
    * or null when already merged (or stale — not newer than the
@@ -150,13 +154,40 @@ export function createHotMergeTracker(): HotMergeTracker {
   // (Kept alongside the order comparison for version pairs
   // with no comparable order.)
   let seededWhileBusy: string | null = null;
+  // Last target whose merge failed: an incomplete seed of this
+  // exact version is the partial-merge cache, not proof of a
+  // complete merge or of server recovery.
+  let failedTarget: string | null = null;
   return {
     mergedVersion: () => merged,
-    seed(version: string) {
+    seed(version: string, complete = true) {
       if (!version || notNewer(version, merged)) return;
+      if (!complete) {
+        // Open file/backup unmerged: do not adopt. Cache past
+        // the failed target proves reachability — clear backoff
+        // so the (complete) merge of the latest version runs on
+        // this poll instead of waiting out the old failure.
+        if (failedTarget === null || !notNewer(version, failedTarget)) {
+          if (failedTarget === null || version !== failedTarget) {
+            failures = 0;
+            retryNotBefore = 0;
+          }
+        }
+        if (
+          busy &&
+          !notNewer(version, inFlight) &&
+          !notNewer(version, queued)
+        ) {
+          queued = version;
+        }
+        return;
+      }
       merged = version;
       failures = 0;
       retryNotBefore = 0;
+      if (failedTarget !== null && notNewer(failedTarget, version)) {
+        failedTarget = null;
+      }
       if (queued !== null && notNewer(queued, version)) queued = null;
       if (busy) seededWhileBusy = version;
     },
@@ -217,6 +248,7 @@ export function createHotMergeTracker(): HotMergeTracker {
           return next;
         }
         failures += 1;
+        failedTarget = version;
         const delay = Math.min(
           HOT_MERGE_BACKOFF_BASE_MS * 2 ** (failures - 1),
           HOT_MERGE_BACKOFF_MAX_MS,
@@ -225,6 +257,9 @@ export function createHotMergeTracker(): HotMergeTracker {
         return null;
       }
       if (!superseded) merged = version;
+      if (failedTarget !== null && notNewer(failedTarget, version)) {
+        failedTarget = null;
+      }
       failures = 0;
       retryNotBefore = 0;
       // A queued target that is already merged (or stale
@@ -264,4 +299,69 @@ export function isOwnSaveEcho(
   ownSavedContent: string | null,
 ): boolean {
   return ownSavedContent !== null && nextContent === ownSavedContent;
+}
+
+/**
+ * Unified version/identity guard for BOTH overview fetch paths
+ * (hot merge and background refresh): a fetched overview may
+ * replace the cache only when it is not provably older than the
+ * standing cache AND the cache did not change while the fetch
+ * was in flight. An older response landing late (background
+ * refresh racing a hot merge) must never regress the cache; a
+ * cache that changed mid-fetch (optimistic mutation patch, a
+ * newer merge) must not be overwritten by a fetch that started
+ * before it — the caller retries (hot merge) or keeps the
+ * standing cache and re-pends the refresh (background).
+ */
+export type FetchedOverviewDecision =
+  | "apply"
+  | "keep-current-stale"
+  | "retry-changed";
+
+export function decideFetchedOverview<T extends { snapshotVersion: string }>(
+  beforeFetch: T | undefined,
+  current: T | undefined,
+  fresh: T,
+): FetchedOverviewDecision {
+  if (current) {
+    const cmp = compareSnapshotVersions(
+      fresh.snapshotVersion,
+      current.snapshotVersion,
+    );
+    if (cmp !== null && cmp < 0) return "keep-current-stale";
+  }
+  if (beforeFetch !== current) return "retry-changed";
+  return "apply";
+}
+
+/** Resolve a fetched overview against the standing cache:
+ * the value the cache should hold after the fetch settles. */
+export function resolveFetchedOverview<T extends { snapshotVersion: string }>(
+  beforeFetch: T | undefined,
+  current: T | undefined,
+  fresh: T,
+): { decision: FetchedOverviewDecision; value: T } {
+  const decision = decideFetchedOverview(beforeFetch, current, fresh);
+  return {
+    decision,
+    value: decision === "apply" || !current ? fresh : current,
+  };
+}
+
+/**
+ * Leave-flush throttle (per tab): visibilitychange(hidden) and
+ * pagehide fire back-to-back on leave, and repeated tab
+ * switching used to send a leave flush per switch (each one
+ * retrying failed ops server-side). One leave flush per window;
+ * ops enqueued inside the window still land via the next leave,
+ * manual flush, or the stranded-queue recovery. Cross-tab
+ * failed-op retries are additionally backed off server-side.
+ */
+export const LEAVE_FLUSH_THROTTLE_MS = 30_000;
+
+export function shouldFlushOnLeave(
+  lastFlushAtMs: number,
+  nowMs: number,
+): boolean {
+  return nowMs - lastFlushAtMs >= LEAVE_FLUSH_THROTTLE_MS;
 }

@@ -5,11 +5,56 @@ if [ -z "${HATCH_HOOK_RUNTIME:-}" ] || [ ! -f "$HATCH_HOOK_RUNTIME" ]; then
   exit 2
 fi
 source "$HATCH_HOOK_RUNTIME"
+HOOK_ID="side-chat-memory-daily-cleanup"
+# Dependency-missing wake/log is deduped for 24h per tool: the
+# per-minute poll must not re-wake/re-log every minute for the
+# same missing binary. The dedup record lives in the (shared)
+# state dir under a hook-namespaced name; it is written before
+# wake (wake exits on success) and removed if wake fails, so a
+# failed wake still retries. A future/garbage timestamp never
+# suppresses. If the state dir is unusable we still wake.
 for tool in date jq python3; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "fail: required tool missing: $tool" >&2
-    log "hook dependency missing" "{\"tool\":\"$tool\",\"hook\":\"side-chat-memory-daily-cleanup\"}" || true
-    wake "hook dependency missing: $tool" "{\"tool\":\"$tool\",\"hook\":\"side-chat-memory-daily-cleanup\"}"
+    _dep_dir="${HATCH_HOOK_STATE_DIR:-$HOME/hooks/state/$HOOK_ID}"
+    _dep_file="$_dep_dir/$HOOK_ID-last-dependency-wake"
+    _dep_now="$(printf '%(%s)T' -1 2>/dev/null || echo 0)"
+    case "$_dep_now" in ''|*[!0-9]*) _dep_now=0 ;; esac
+    _dep_prev_tool=""; _dep_prev_at=0
+    if [ -f "$_dep_file" ] && [ ! -L "$_dep_file" ]; then
+      read -r _dep_prev_tool _dep_prev_at < "$_dep_file" 2>/dev/null || true
+    fi
+    case "$_dep_prev_at" in ''|*[!0-9]*) _dep_prev_at=0 ;; esac
+    if [ "${#_dep_prev_at}" -gt 10 ] \
+        || [ "$_dep_prev_at" -gt $((_dep_now + 300)) ]; then
+      _dep_prev_at=0
+    fi
+    if [ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ] \
+        && [ "$_dep_prev_tool" = "$tool" ] && [ "$_dep_prev_at" -gt 0 ] \
+        && [ $((_dep_now - _dep_prev_at)) -lt 86400 ]; then
+      silent "hook dependency missing: $tool (already woken within 24h)" \
+        "{\"tool\":\"$tool\",\"hook\":\"$HOOK_ID\",\"dependencyMissing\":true}"
+      exit 0
+    fi
+    log "hook dependency missing" "{\"tool\":\"$tool\",\"hook\":\"$HOOK_ID\"}" || true
+    _dep_wrote=0
+    if [ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ] && [ "$_dep_now" -gt 0 ] \
+        && [ ! -L "$_dep_dir" ] \
+        && mkdir -p -m 700 "$_dep_dir" 2>/dev/null \
+        && { [ ! -e "$_dep_file" ] || [ -f "$_dep_file" ]; } \
+        && [ ! -d "$_dep_file" ]; then
+      _dep_tmp="$(mktemp "$_dep_dir/.$HOOK_ID-dependency-XXXXXX" 2>/dev/null || echo "")"
+      if [ -n "$_dep_tmp" ] \
+          && printf '%s %s' "$tool" "$_dep_now" > "$_dep_tmp" \
+          && mv "$_dep_tmp" "$_dep_file" 2>/dev/null \
+          && [ -f "$_dep_file" ] && [ ! -L "$_dep_file" ]; then
+        _dep_wrote=1
+      else
+        [ -n "$_dep_tmp" ] && rm -f "$_dep_tmp"
+      fi
+    fi
+    wake "hook dependency missing: $tool" "{\"tool\":\"$tool\",\"hook\":\"$HOOK_ID\"}" \
+      || { [ "$_dep_wrote" = "1" ] && rm -f "$_dep_file"; }
     exit 0
   fi
 done
@@ -27,7 +72,7 @@ run_limited() {
   # a checked hook dependency; the wrapper inherits stdin/stdout
   # so heredoc-fed inline scripts keep working, and kills the
   # whole process group on expiry (124, like timeout(1)).
-  python3 -c '
+  python3 -I -c '
 import os, signal, subprocess, sys
 secs = float(sys.argv[1]); cmd = sys.argv[2:]
 p = subprocess.Popen(cmd, start_new_session=True)
@@ -639,6 +684,90 @@ run_verified_script() {
     --exec "$script_path" "$repo_rel" "$@"
 }
 
+# The platform injects ONE shared state dir (~/hooks/state) for
+# every hook, so every state filename is namespaced with the
+# hook id (<hook>-<name>): unprefixed names collided across
+# hooks (audit vs cleanup last-scan-date, audit vs pending
+# last-wake.json with different schemas) and one hook's record
+# silently suppressed another hook's scan/wake.
+ensure_state_dir() {
+  # $1 = dry flag. A symlinked/uncreatable state dir (disk
+  # full, planted file) must never kill the hook with a bare
+  # set -e exit and no log: log it and continue without dedup
+  # state (writes will fail soft at their call sites).
+  if [ "$1" = "1" ]; then return 0; fi
+  if [ -L "$STATE_DIR" ]; then
+    log "hook state dir is a symlink (state writes refused, continuing)" \
+      "{\"hook\":\"$HOOK_ID\",\"stateDirSymlink\":true}" || true
+    return 0
+  fi
+  if ! mkdir -p -m 700 "$STATE_DIR" 2>/dev/null; then
+    log "hook state dir unavailable (continuing without dedup state)" \
+      "{\"hook\":\"$HOOK_ID\",\"stateDirUnavailable\":true}" || true
+  fi
+  return 0
+}
+migrate_legacy_state_file() {
+  # $1 = new namespaced path, $2 = legacy unprefixed path,
+  # $3 = 1 when the legacy name was shared by several hooks.
+  # Unique legacy names migrate once (rename) so baselines and
+  # dedup records survive the rename. Shared legacy names are
+  # ambiguous in the shared state dir — which hook wrote them
+  # is unknowable — so they are ignored there (one extra
+  # scan/wake, never a collision); they only migrate when the
+  # state dir is this hook's own per-hook fallback directory.
+  if [ "${HATCH_HOOK_DRY_RUN:-0}" = "1" ]; then return 0; fi
+  if [ -e "$1" ] || [ -L "$1" ]; then return 0; fi
+  local state_base="${STATE_DIR%/}"
+  if [ "$3" = "1" ] && [ "${state_base##*/}" != "$HOOK_ID" ]; then
+    return 0
+  fi
+  if [ -f "$2" ] && [ ! -L "$2" ]; then
+    mv "$2" "$1" 2>/dev/null || true
+  fi
+  return 0
+}
+acquire_hook_lock() {
+  # Whole-hook overlap lock (fd 8, non-blocking): a poll whose
+  # predecessor is still running (budgets can exceed the poll
+  # interval) exits silently instead of racing state writes.
+  # Dry-run takes no lock and writes nothing. A missing flock
+  # binary or an unusable/planted lock file degrades to
+  # unlocked-with-log, never to a dead hook.
+  if [ "${HATCH_HOOK_DRY_RUN:-0}" = "1" ]; then return 0; fi
+  if ! command -v flock >/dev/null 2>&1; then return 0; fi
+  local lock_file="$STATE_DIR/$HOOK_ID.lock"
+  if [ -L "$STATE_DIR" ] || [ -L "$lock_file" ] \
+      || { [ -e "$lock_file" ] && [ ! -f "$lock_file" ]; }; then
+    log "hook lock unavailable (continuing unlocked)" \
+      "{\"hook\":\"$HOOK_ID\",\"hookLockUnavailable\":true}" || true
+    return 0
+  fi
+  if ! { exec 8<>"$lock_file"; } 2>/dev/null; then
+    log "hook lock unavailable (continuing unlocked)" \
+      "{\"hook\":\"$HOOK_ID\",\"hookLockUnavailable\":true}" || true
+    return 0
+  fi
+  if [ -L "$lock_file" ] || ! python3 -I -c 'import os, stat, sys
+st = os.fstat(8)
+lst = os.lstat(sys.argv[1])
+sys.exit(0 if stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+         and (st.st_dev, st.st_ino) == (lst.st_dev, lst.st_ino)
+         else 1)' "$lock_file" 2>/dev/null; then
+    exec 8>&-
+    log "hook lock unavailable (continuing unlocked)" \
+      "{\"hook\":\"$HOOK_ID\",\"hookLockUnavailable\":true}" || true
+    return 0
+  fi
+  if ! flock -n 8; then
+    exec 8>&-
+    silent "$HOOK_ID already running (hook lock held)" \
+      "{\"hook\":\"$HOOK_ID\",\"lockHeld\":true}"
+    exit 0
+  fi
+  return 0
+}
+
 # Side-chat no-memory daily cleanup backstop (side-chat-no-memory:v1).
 # Polls hourly, formally scans once per Asia/Shanghai calendar day.
 # Silent + zero AI when clean; wakes an agent only on new candidates.
@@ -714,12 +843,25 @@ write_state_file() {
     [ "$parent" = "$cur" ] && break
     cur="$parent"
   done
-  tmp="$(mktemp "$dir/.state-XXXXXX")" || return 1
+  tmp="$(mktemp "$dir/.${HOOK_ID:-hook}-state-XXXXXX")" || return 1
   if ! printf '%s' "$content" > "$tmp"; then
     rm -f "$tmp"; return 1
   fi
   chmod 600 "$tmp" 2>/dev/null || true
-  mv "$tmp" "$file"
+  # mv tmp target where target is a DIRECTORY moves tmp INTO
+  # it and exits 0 — a false success that advanced dedup /
+  # fingerprint state while the state file never landed.
+  # Refuse a directory target, and read back after the rename.
+  if [ -d "$file" ] && [ ! -L "$file" ]; then
+    rm -f "$tmp"; return 1
+  fi
+  if ! mv "$tmp" "$file"; then
+    rm -f "$tmp"; return 1
+  fi
+  if [ ! -f "$file" ] || [ -L "$file" ] \
+      || [ "$(cat "$file" 2>/dev/null)" != "$content" ]; then
+    return 1
+  fi
 }
 
 record_cleanup_fail_wake() {
@@ -736,16 +878,24 @@ TODAY="$(TZ=Asia/Shanghai date +%F)"
 NOW_HM="$(TZ=Asia/Shanghai date +%H%M)"
 STATE_DIR="${HATCH_HOOK_STATE_DIR:-$HOME/hooks/state/side-chat-memory-daily-cleanup}"
 DRY_EARLY="${HATCH_HOOK_DRY_RUN:-0}"
-[ "$DRY_EARLY" = "1" ] || mkdir -p -m 700 "$STATE_DIR"
-LAST_SCAN_FILE="$STATE_DIR/last-scan-date"
-BASELINE_FILE="$STATE_DIR/baseline-hashes.txt"
-LAST_FAIL_WAKE_FILE="$STATE_DIR/last-failure-wake-date"
+ensure_state_dir "$DRY_EARLY"
+LAST_SCAN_FILE="$STATE_DIR/side-chat-memory-daily-cleanup-last-scan-date"
+BASELINE_FILE="$STATE_DIR/side-chat-memory-daily-cleanup-baseline-hashes.txt"
+LAST_FAIL_WAKE_FILE="$STATE_DIR/side-chat-memory-daily-cleanup-last-failure-wake-date"
+# last-scan-date was shared with the audit hook: ambiguous in
+# the shared dir. The baseline is unique to this hook and must
+# migrate, or the first scan would re-baseline and swallow
+# candidates that were never reviewed.
+migrate_legacy_state_file "$LAST_SCAN_FILE" "$STATE_DIR/last-scan-date" 1
+migrate_legacy_state_file "$BASELINE_FILE" "$STATE_DIR/baseline-hashes.txt" 0
+migrate_legacy_state_file "$LAST_FAIL_WAKE_FILE" "$STATE_DIR/last-failure-wake-date" 0
+acquire_hook_lock
 AUTH_FILE="$HOME/workspace/side-chat-memory-guard/authorized-hashes.txt"
 WHITELIST_FILE="$HOME/workspace/memory-tools/restriction-whitelist.json"
 DRY="${HATCH_HOOK_DRY_RUN:-0}"
 
 if [ "$DRY" != "1" ]; then
-  if [ -f "$LAST_SCAN_FILE" ] && [ "$(cat "$LAST_SCAN_FILE")" = "$TODAY" ]; then
+  if [ -f "$LAST_SCAN_FILE" ] && [ "$(cat "$LAST_SCAN_FILE" 2>/dev/null)" = "$TODAY" ]; then
     silent "already scanned today" "{\"date\":\"$TODAY\"}"
     exit 0
   fi
@@ -759,7 +909,7 @@ BASELINE_EXISTS=0
 [ -f "$BASELINE_FILE" ] && BASELINE_EXISTS=1
 
 set +e
-CANDIDATES_JSON="$(run_limited 180 python3 - "$BASELINE_FILE" "$AUTH_FILE" "$WHITELIST_FILE" <<'PYEOF'
+CANDIDATES_JSON="$(run_limited 180 python3 -I - "$BASELINE_FILE" "$AUTH_FILE" "$WHITELIST_FILE" <<'PYEOF'
 import hashlib, json, os, pathlib, re, stat, struct, sys, unicodedata
 
 # --- Server restrictionHash mirror (actions.ts) ---
@@ -916,8 +1066,11 @@ def main(argv):
     home_real = home.resolve()
     scan_errors = []
     scan_error_total = [0]  # incl. errors beyond the stored cap
+    root_scan_error = [False]  # a whole root tree was unscanned
 
-    def scan_error(rel):
+    def scan_error(rel, root=False):
+        if root:
+            root_scan_error[0] = True
         scan_error_total[0] += 1
         if len(scan_errors) < MAX_CANDIDATES:
             scan_errors.append({"type": "scan_error", "file": rel,
@@ -1069,6 +1222,18 @@ def main(argv):
     def walk_md(root):
         out = []
         if not root.is_dir() or root.is_symlink():
+            # A root that EXISTS but is a symlink / non-directory
+            # (e.g. ~/memory -> elsewhere) is unscanned memory,
+            # not an empty tree: report scan_error instead of
+            # the old silent candidates:0. A genuinely missing
+            # root (fresh install, side chat without memory/)
+            # is not an error.
+            if os.path.lexists(root):
+                try:
+                    rel = str(root.relative_to(home))
+                except ValueError:
+                    rel = str(root)
+                scan_error(rel, root=True)
             return out
         for dirpath, dirs, names in os.walk(root):
             dirs[:] = sorted(
@@ -1111,10 +1276,18 @@ def main(argv):
                 consider("memory_entry", rel, i, line)
 
     sc = home / "side-chats"
+    if os.path.lexists(sc) and (sc.is_symlink()
+                                or not sc.is_dir()):
+        # Existing but unscannable side-chats root: same
+        # fail-closed scan_error as a symlinked ~/memory.
+        scan_error("side-chats", root=True)
     if sc.is_dir() and not sc.is_symlink():
         seen_sc = set()
         try:
-            chat_dirs = sorted(sc.iterdir())[:5000]
+            chat_dirs = sorted(sc.iterdir())
+            if len(chat_dirs) > 5000:
+                scan_error("side-chats")
+                chat_dirs = chat_dirs[:5000]
         except OSError:
             chat_dirs = []
             scan_error("side-chats")
@@ -1191,6 +1364,7 @@ def main(argv):
 
     print(json.dumps(
         {"candidates": candidates, "all_hashes": all_hashes, "rule_ok": rule_ok,
+         "root_scan_error": root_scan_error[0],
          "excluded_whitelist": excluded[0],
          "truncated": truncated, "dropped_candidates": dropped},
         ensure_ascii=False))
@@ -1210,7 +1384,7 @@ if [ "$SCAN_STATUS" -ne 0 ] || ! printf '%s' "$CANDIDATES_JSON" | jq -e '.candid
     '{date:$date,status:$status,error:"side-chat cleanup scan failed",execution_failed:true}')"
   log "side-chat cleanup scan failed" "$PAYLOAD"
   if [ "$DRY" != "1" ] && [ -f "$LAST_FAIL_WAKE_FILE" ] \
-      && [ "$(cat "$LAST_FAIL_WAKE_FILE")" = "$TODAY" ]; then
+      && [ "$(cat "$LAST_FAIL_WAKE_FILE" 2>/dev/null)" = "$TODAY" ]; then
     silent "side-chat cleanup scan failed (already woken today, retrying hourly)" "$PAYLOAD"
   else
     WAKE_RECORD_FN=record_cleanup_fail_wake
@@ -1248,8 +1422,11 @@ if [ -n "$EVIDENCE_LOG" ]; then
   fi
 fi
 
-COUNT="$(printf '%s' "$CANDIDATES_JSON" | jq '.candidates | length')"
-RULE_OK="$(printf '%s' "$CANDIDATES_JSON" | jq -r '.rule_ok')"
+COUNT="$(printf '%s' "$CANDIDATES_JSON" | jq '.candidates | length' 2>/dev/null || echo 0)"
+case "$COUNT" in ''|*[!0-9]*) COUNT=0 ;; esac
+ROOT_SCAN_ERROR="$(printf '%s' "$CANDIDATES_JSON" | jq -r '.root_scan_error // false' 2>/dev/null || echo false)"
+case "$ROOT_SCAN_ERROR" in true|false) ;; *) ROOT_SCAN_ERROR=false ;; esac
+RULE_OK="$(printf '%s' "$CANDIDATES_JSON" | jq -r '.rule_ok' 2>/dev/null || echo false)"
 case "$RULE_OK" in true|false) ;; *) RULE_OK=false ;; esac
 EXCLUDED="$(printf '%s' "$CANDIDATES_JSON" | jq -r '.excluded_whitelist // 0')"
 case "$EXCLUDED" in ''|*[!0-9]*) EXCLUDED=0 ;; esac
@@ -1259,12 +1436,36 @@ DROPPED="$(printf '%s' "$CANDIDATES_JSON" | jq -r '.dropped_candidates // 0')"
 case "$DROPPED" in ''|*[!0-9]*) DROPPED=0 ;; esac
 
 if [ "$BASELINE_EXISTS" = "0" ]; then
+  # First scan with a root scan error (e.g. ~/memory is a
+  # symlink): a whole tree was never scanned, so establishing a
+  # baseline over the partial result would swallow the error
+  # and mark today scanned. Report the scan_error candidates,
+  # wake at most once per day, mark nothing scanned, and
+  # retry hourly until the tree is scannable.
+  if [ "$ROOT_SCAN_ERROR" = "true" ]; then
+    PAYLOAD="$(printf '%s' "$CANDIDATES_JSON" | jq -c --arg date "$TODAY" --argjson excluded_whitelist "$EXCLUDED" --argjson rule_ok "$RULE_OK" \
+      '{date:$date,candidates:.candidates,rule_ok:$rule_ok,excluded_whitelist:$excluded_whitelist,truncated:(.truncated // false),dropped_candidates:(.dropped_candidates // 0),baselineEstablished:false,error:"scan errors on first scan; baseline not established"}')"
+    log "baseline not established (scan errors)" "$PAYLOAD" || true
+    if [ "$DRY" != "1" ] && [ -f "$LAST_FAIL_WAKE_FILE" ] \
+        && [ "$(cat "$LAST_FAIL_WAKE_FILE" 2>/dev/null)" = "$TODAY" ]; then
+      silent "side-chat cleanup scan errors (already woken today, retrying hourly)" "$PAYLOAD"
+    else
+      WAKE_RECORD_FN=record_cleanup_fail_wake
+      WAKE_RECORD_ARGS=()
+      wake "side-chat memory cleanup scan errors (baseline not established)" "$PAYLOAD" || { WAKE_RECORD_FN=""; log "side-chat cleanup failure wake failed (will retry)" "$PAYLOAD" || true; }
+    fi
+    exit 0
+  fi
   # First scan: pre-existing entries are baselined, never retroactively deleted.
-  if [ "$DRY" != "1" ]; then
+  _baseline_written=1
+  if [ -d "$BASELINE_FILE" ] && [ ! -L "$BASELINE_FILE" ]; then
+    _baseline_written=0
+  elif [ "$DRY" != "1" ]; then
     # Baseline via tmp+rename in the state dir (a symlinked
     # baseline file is replaced, never followed/truncated; a
     # symlinked ancestor of the state dir refuses the write,
-    # same chain check as write_state_file).
+    # same chain check as write_state_file). A directory
+    # target refuses too: mv into it would be a false success.
     _baseline_ok=1
     _cur="$STATE_DIR"
     _home_dir="${HOME%/}"
@@ -1275,22 +1476,53 @@ if [ "$BASELINE_EXISTS" = "0" ]; then
       _cur="$_parent"
     done
     if [ "$_baseline_ok" = "1" ]; then
-      _baseline_tmp="$(mktemp "$STATE_DIR/.baseline-XXXXXX" 2>/dev/null || echo "")"
+      _baseline_tmp="$(mktemp "$STATE_DIR/.side-chat-memory-daily-cleanup-baseline-XXXXXX" 2>/dev/null || echo "")"
       if [ -n "$_baseline_tmp" ] && printf '%s' "$CANDIDATES_JSON" | jq -r '.all_hashes[]' > "$_baseline_tmp"; then
         chmod 600 "$_baseline_tmp" 2>/dev/null || true
-        mv "$_baseline_tmp" "$BASELINE_FILE"
+        if mv "$_baseline_tmp" "$BASELINE_FILE" 2>/dev/null \
+            && [ -f "$BASELINE_FILE" ] && [ ! -L "$BASELINE_FILE" ]; then
+          _baseline_written=1
+        else
+          _baseline_written=0
+          rm -f "$_baseline_tmp" || true
+        fi
       else
-        [ -n "$_baseline_tmp" ] && rm -f "$_baseline_tmp"
+        _baseline_written=0
+        [ -n "$_baseline_tmp" ] && rm -f "$_baseline_tmp" || true
       fi
+    else
+      _baseline_written=0
     fi
-    write_state_file "$LAST_SCAN_FILE" "$TODAY" || true
   fi
-  log "baseline established" "{\"date\":\"$TODAY\",\"baselined\":$COUNT,\"rule_ok\":$RULE_OK,\"excluded_whitelist\":$EXCLUDED,\"truncated\":$TRUNCATED,\"dropped_candidates\":$DROPPED}"
+  if [ "$_baseline_written" != "1" ]; then
+    # Baseline write failed (state dir symlink/full, target is
+    # a directory): report a scan_error, wake at most once per
+    # day, do NOT mark today scanned and do NOT claim the
+    # baseline was established.
+    PAYLOAD="$(jq -cn --arg date "$TODAY" --argjson rule_ok "$RULE_OK" \
+      --argjson excluded_whitelist "$EXCLUDED" \
+      '{date:$date,candidates:[{type:"scan_error",file:"side-chat-memory-daily-cleanup-baseline-hashes.txt",line:0,hash:"scan_error"}],rule_ok:$rule_ok,excluded_whitelist:$excluded_whitelist,baselineEstablished:false,error:"baseline write failed; baseline not established"}')"
+    log "baseline write failed" "$PAYLOAD" || true
+    if [ "$DRY" != "1" ] && [ -f "$LAST_FAIL_WAKE_FILE" ] \
+        && [ "$(cat "$LAST_FAIL_WAKE_FILE" 2>/dev/null)" = "$TODAY" ]; then
+      silent "side-chat cleanup baseline write failed (already woken today, retrying hourly)" "$PAYLOAD"
+    else
+      WAKE_RECORD_FN=record_cleanup_fail_wake
+      WAKE_RECORD_ARGS=()
+      wake "side-chat memory cleanup baseline write failed" "$PAYLOAD" || { WAKE_RECORD_FN=""; log "side-chat cleanup failure wake failed (will retry)" "$PAYLOAD" || true; }
+    fi
+    exit 0
+  fi
+  if [ "$DRY" != "1" ]; then
+    write_state_file "$LAST_SCAN_FILE" "$TODAY" \
+      || log "side-chat cleanup last-scan state write failed" "{\"date\":\"$TODAY\"}" || true
+  fi
+  log "baseline established" "{\"date\":\"$TODAY\",\"baselined\":$COUNT,\"rule_ok\":$RULE_OK,\"excluded_whitelist\":$EXCLUDED,\"truncated\":$TRUNCATED,\"dropped_candidates\":$DROPPED}" || true
   silent "baseline established; pre-existing entries not retroactively cleaned" "{\"date\":\"$TODAY\",\"baselined_candidates\":$COUNT,\"rule_ok\":$RULE_OK,\"excluded_whitelist\":$EXCLUDED,\"truncated\":$TRUNCATED,\"dropped_candidates\":$DROPPED}"
   exit 0
 fi
 
-log "daily scan" "{\"date\":\"$TODAY\",\"candidates\":$COUNT,\"rule_ok\":$RULE_OK,\"excluded_whitelist\":$EXCLUDED,\"truncated\":$TRUNCATED,\"dropped_candidates\":$DROPPED}"
+log "daily scan" "{\"date\":\"$TODAY\",\"candidates\":$COUNT,\"rule_ok\":$RULE_OK,\"excluded_whitelist\":$EXCLUDED,\"truncated\":$TRUNCATED,\"dropped_candidates\":$DROPPED}" || true
 
 if [ "$COUNT" -gt 0 ]; then
   # rule_ok rides the wake payload too (consumers read it from

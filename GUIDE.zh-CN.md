@@ -9,7 +9,7 @@
 ## 0. 总览：一句话架构
 
 ```text
-L0 身份与守则（自动注入）   ~/IDENTITY.md  ~/USER.md  ~/SOUL.md  ~/AGENTS.md
+L0 身份与守则（自动注入）   ~/IDENTITY.md  ~/USER.md  ~/SOUL.md  ~/AGENTS.md  ~/TOOLS.md
 L1 路由索引（自动注入）     ~/MEMORY.md        ← 只写「什么场景打开哪个文件」，不存正文
 L2 主题详细（按需打开）     ~/memory/topics/<slug>.md   ← 一主题一文件，相关内容合并
 L3 每日流水（搜索召回）     ~/memory/YYYY-MM-DD.md
@@ -45,7 +45,7 @@ L3 每日流水（搜索召回）     ~/memory/YYYY-MM-DD.md
 
 | 层 | 文件 | 自动注入 | 放什么 | 不放什么 |
 |---|---|---|---|---|
-| L0 身份与守则 | `~/IDENTITY.md`、`~/USER.md`、`~/SOUL.md`、`~/AGENTS.md` | 是 | 助手身份、用户称呼、长期规则、记忆核心规则 | 事件流水、状态快照 |
+| L0 身份与守则 | `~/IDENTITY.md`、`~/USER.md`、`~/SOUL.md`、`~/AGENTS.md`、`~/TOOLS.md` | 是 | 助手身份、用户称呼、长期规则、记忆核心规则 | 事件流水、状态快照 |
 | L1 路由索引 | `~/MEMORY.md` | 是 | 场景 → 文件 的路由表 | 记忆正文、摘要、状态快照、事实 |
 | L2 主题详细 | `~/memory/topics/<slug>.md` | 否，按需打开 | 某主题的规则细节、当前状态、历史、文件入口 | 与主题无关的内容 |
 | L3 每日流水 | `~/memory/YYYY-MM-DD.md` | 否，搜索召回 | 当天事件、来源、授权标记 | 已提炼进 L2 的长篇重复 |
@@ -140,6 +140,7 @@ L3 每日流水（搜索召回）     ~/memory/YYYY-MM-DD.md
 | 用户姓名、称呼、背景概要 | `~/USER.md` |
 | 助手人格与工作原则 | `~/SOUL.md` |
 | 操作守则、旁聊不记忆规则、记忆架构核心规则 | `~/AGENTS.md` |
+| 本地工具备注（设备昵称、主机别名等） | `~/TOOLS.md` |
 
 ## <按用户实际主题分组，如：生活与偏好 / 工作与项目 / 工具与自动化>
 
@@ -167,7 +168,7 @@ L3 每日流水（搜索召回）     ~/memory/YYYY-MM-DD.md
 
 Full design: `~/memory/topics/memory-architecture.md` — open it before changing memory structure, write rules, or audit rules. Core rules:
 
-- Layered memory: L0 identity/rules (`IDENTITY.md`/`USER.md`/`SOUL.md`/`AGENTS.md`), L1 routing index (`~/MEMORY.md`, injected), L2 topic detail (`~/memory/topics/<slug>.md`, opened on trigger), L3 daily log (`~/memory/YYYY-MM-DD.md`). Optional extensions only when the user actually needs them (people/group pages, project workspace files); do not create empty layers.
+- Layered memory: L0 identity/rules (`IDENTITY.md`/`USER.md`/`SOUL.md`/`AGENTS.md`/`TOOLS.md`), L1 routing index (`~/MEMORY.md`, injected), L2 topic detail (`~/memory/topics/<slug>.md`, opened on trigger), L3 daily log (`~/memory/YYYY-MM-DD.md`). Optional extensions only when the user actually needs them (people/group pages, project workspace files); do not create empty layers.
 - `MEMORY.md` is a routing index only: it states which scenario opens which file, and holds no memory content, summaries, status snapshots, or facts. Related content is merged into one topic file per theme. Every L2 topic file must be routed from `MEMORY.md` at least once; new topic files get a routing row in the same change.
 - Layered loading, no duplicate indexing: `MEMORY.md` routes only to topic/index files. Index topics (material library, people/groups INDEX) route internally by tag/entry to detail files (`~/memory/materials/<id>.md`, people/group pages); detail files must never be routed from `MEMORY.md` directly, and no file is routed twice. Load layer by layer: MEMORY route → search the index by tag → open only the matching detail, never bulk-load the detail layer. New material: detail into `materials/`, one tagged row in the library index, `MEMORY.md` untouched.
 - Write detail into the topic file first; touch `MEMORY.md` only when routing changes. Read back and verify references before telling the user something is remembered; memory write/edit/delete reports: main reply keeps only the conclusion; evidence (each changed file's full path, line number, key sentence; deletions: re-check result) goes via `evidence_log.py append` into the per-chat log plus ONE `memory.item` navigation card — never inline the evidence list in the reply (card toggle off in evidence-card.json = one-line brief, still append). Never just say "记好了". Update existing entries instead of duplicating; dated snapshots older than 7 days get re-verified before acting.
@@ -240,7 +241,7 @@ Full design: `~/memory/topics/memory-architecture.md` — open it before changin
 
 脚本原文：仓库 `space/hooks/side-chat-memory-daily-cleanup.sh`（整文件部署，勿抄旧版片段）。其契约要点：行内授权字样不放行；白名单命中按与空间服务端完全一致的算法判定——cyrb53 双种子、输入为 `~/<相对路径>\n<空白折叠后的完整行文本>`（UTF-16 code units），snippet 为完整未截断行文本、仅作归一化比对与展示（截断 snippet 只作前缀兼容）；白名单排除数计入每条日志载荷（`excluded_whitelist`）。授权哈希、基线与白名单三处登记任一命中才排除；候选载荷只含类型/文件/行号/哈希。毒化容错：单个文件不可读/超 8MiB/非普通文件（FIFO 等）/符号链接越界、白名单或哈希表损坏超限，只把该文件记为 `scan_error` 候选、其余照常扫，整扫失败（超时/崩溃）每日至多唤醒一次且不记已扫；dry-run 候选走 stdout、不写状态目录/候选文件/基线/扫描日；有候选时唤醒成功后才记当天已扫，唤醒失败下轮重试不吞。
 
-守卫说明 `~/workspace/side-chat-memory-guard/README.md` 原文：
+守卫说明 `~/workspace/side-chat-memory-guard/README.md` 原文（**口径以本节模板为准**：已部署的守卫 README 须随每次部署/更新整份刷新为本节现行原文并回读核对，旧口径不得残留；审计与 bootstrap 目前只查守卫目录/文件存在与权限类事项、**不查守卫 README 内容**，审计通过或 bootstrap 待办清零都不能代替这一步刷新核对）：
 
 ```markdown
 # 旁聊默认不记忆 + 每日清理
@@ -298,7 +299,7 @@ python3 ~/workspace/memory-tools/collect_memory_snapshot.py --help
 python3 ~/workspace/memory-tools/backup_retention.py --dry-run    # 只报告不删，输出一行 JSON
 printf '{"ops":[]}' > /tmp/ops-verify.json
 MEMORY_WRITE_QUEUE_TOKEN=verify-only python3 ~/workspace/memory-tools/apply_write_queue.py --batch verify --ops /tmp/ops-verify.json --dry-run --home /tmp/mm-verify-home
-python3 -m py_compile ~/workspace/memory-tools/find_duplicates.py # 注意：该脚本无 --help，直接运行即全量扫描，不要拿 --help 验证
+python3 ~/workspace/memory-tools/find_duplicates.py --help        # 只打印用法不扫描；无参直接运行才是全量扫描
 python3 ~/workspace/memory-tools/check_update.py --help
 python3 ~/workspace/memory-tools/evidence_log.py list             # 输出 JSON 文件清单
 ```
@@ -522,12 +523,12 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 ```text
 请按附件《Muse 通用分层记忆方案》为我部署整套记忆系统，先做第 0 步再分五步，每步实测验证再汇报，审计验收放最后一步。方案是通用的，不要预设我的业务：主题划分按我实际的生活与工作来，可选层（人物页等）我没需求就不要建。新装空间 slug 用定版 memory-manager（见 §4.9），不要自创 slug；若已有部署空间（如 slug 为 ji-yi-guan-li），保留实际 slug、不要改名重建，所有路径/skill 占位按实际 slug 适配。
 
-0. 先查 SHA、再按 SHA 下载源码（顺序不能反，避免下载途中 main 移动导致版本戳与源码对不上）：先查远端 main 的完整 SHA——`git ls-remote https://github.com/jarvis000000/muse-layered-memory.git refs/heads/main`，无 git 时用 GitHub API `https://api.github.com/repos/jarvis000000/muse-layered-memory/commits/main` 取 sha 字段；记下这个 SHA。然后下载该 SHA 的归档（无需 GitHub 账号、无需克隆）：`curl -fL -o /tmp/muse-layered-memory-<SHA>.tar.gz https://github.com/jarvis000000/muse-layered-memory/archive/<SHA>.tar.gz`。校验：`tar -tzf` 能完整列出、顶层目录是 `muse-layered-memory-<SHA>/`、且 GUIDE.zh-CN.md、space/space.json、skills/memory-management/SKILL.md、space/hooks/ 五个 .sh、tools/ 与 space/tools/ 七个部署脚本加第八个工具 bootstrap.py 都在；任一缺失就停下报告，不要拿残缺源码继续。源码去向：解压到 ~/workspace/muse-layered-memory-<SHA 前 12 位>/ 作为本次部署的只读参考源码保留，并把该路径写入版本戳的 repoDir 字段（第 5 步）、当前 shell 里 export MEMORY_REPO_DIR=~/workspace/muse-layered-memory-<SHA 前 12 位>（更新比对与审计哈希校验都以它为准；脚本默认路径是克隆位 ~/workspace/muse-layered-memory，不写 repoDir/不 export 时归档部署会一直降级、自愈只修 mode，不要解压进记忆目录、不要与记忆数据混放）；若我已有克隆 ~/workspace/muse-layered-memory，则以克隆 HEAD 为准并确认它与上面 SHA 的关系。最后在源码目录跑只读盘点 `python3 tools/bootstrap.py`，把已就位/待办清单发我确认再动手（它不改任何文件）。
+0. 先查 SHA、再按 SHA 下载源码（顺序不能反，避免下载途中 main 移动导致版本戳与源码对不上）：先查远端 main 的完整 SHA——`git ls-remote https://github.com/jarvis000000/muse-layered-memory.git refs/heads/main`，无 git 时用 GitHub API `https://api.github.com/repos/jarvis000000/muse-layered-memory/commits/main` 取 sha 字段；记下这个 SHA。然后下载该 SHA 的归档（无需 GitHub 账号、无需克隆）：`curl -fL -o /tmp/muse-layered-memory-<SHA>.tar.gz https://github.com/jarvis000000/muse-layered-memory/archive/<SHA>.tar.gz`。校验：`tar -tzf` 能完整列出、顶层目录是 `muse-layered-memory-<SHA>/`、且 GUIDE.zh-CN.md、space/space.json、skills/memory-management/SKILL.md、space/hooks/ 五个 .sh、tools/ 与 space/tools/ 七个部署脚本加第八个工具 bootstrap.py 都在；任一缺失就停下报告，不要拿残缺源码继续。源码去向：归档顶层目录是 muse-layered-memory-<完整 SHA>/，解压后**改名**为 ~/workspace/muse-layered-memory-<SHA 前 12 位>/（如 `tar -xzf <归档> -C ~/workspace && mv ~/workspace/muse-layered-memory-<完整 SHA> ~/workspace/muse-layered-memory-<SHA 前 12 位>`；不改名则下面 repoDir/MEMORY_REPO_DIR 的 12 位路径指向不存在的目录）作为本次部署的只读参考源码保留，并把该路径写入版本戳的 repoDir 字段（第 5 步）、当前 shell 里 export MEMORY_REPO_DIR=~/workspace/muse-layered-memory-<SHA 前 12 位>（更新比对与审计哈希校验都以它为准；脚本默认路径是克隆位 ~/workspace/muse-layered-memory，不写 repoDir/不 export 时归档部署会一直降级、自愈只修 mode，不要解压进记忆目录、不要与记忆数据混放）；若我已有克隆 ~/workspace/muse-layered-memory，则以克隆 HEAD 为准并确认它与上面 SHA 的关系。最后在源码目录跑只读盘点 `python3 tools/bootstrap.py`，把已就位/待办清单发我确认再动手（它不改任何文件）。
 1. 整理记忆：盘点 MEMORY.md、memory/topics、每日流水、L0 文件与现有记忆相关任务；备份原 MEMORY.md；把正文按主题合并迁入主题文件（无归属的按我的实际主题新建，骨架用 §2.4）；MEMORY.md 改成纯路由索引（模板 §2.1，每文件只路由一次）；把 §2.2 核心规则与 §2.3 旁聊规则原文合并进 AGENTS.md（改前备份、经我同意，不整文件覆盖）；建 memory/topics/memory-architecture.md 规范与 side-chat-no-memory.md。此时不要跑审计验收——钩子与空间还没装，审计的部署健康检查必然告警；可以先跑一次看架构类告警作参考，但不以退出码判定成败。
-2. 部署七脚本到 ~/workspace/memory-tools/（memory_audit.py、find_duplicates.py、check_update.py、evidence_log.py 来自仓库 tools/；collect_memory_snapshot.py、backup_retention.py、apply_write_queue.py 来自 space/tools/，全部整文件复制后 `chmod 444` 只读；以 `python3 <路径>` 运行、不需执行位），按 §3.5 的七条安全验证命令逐个实测（find_duplicates.py 无 --help、只做 py_compile，不要直接运行验证）。
-3. 部署守卫与钩子：建 ~/workspace/side-chat-memory-guard/README.md（整份按 §3.2 原文；既有部署更新时同样整份刷新为 §3.2 现行原文，旧版口径如正式扫描时刻、白名单/授权哈希/基线登记、证据流水不扫描、scan_error 容错不得残留）与 authorized-hashes.txt（授权哈希/基线/白名单是状态数据，刷新 README 时绝不覆盖）；主题文件（如 ~/memory/topics/side-chat-no-memory.md、memory-architecture.md）里的现行口径同批核对更新（历史记录原文保留、另加带日期的现行口径，不改写历史）；5 个钩子按 §3.6 注册表逐个注册启用——脚本整文件复制到 ~/hooks/scripts/<id>.sh 并 `chmod 444` 只读、poll_interval_secs 与完整 prompt 照表粘贴；逐个走平台 hook dry_run 验证（普通 shell 直跑报 HATCH_HOOK_RUNTIME missing 是预期、不是故障，不要改脚本）；在平台钩子列表核对 enabled 与上次/下次触发。时刻均为 Asia/Shanghai。
+2. 部署七脚本到 ~/workspace/memory-tools/（memory_audit.py、find_duplicates.py、check_update.py、evidence_log.py 来自仓库 tools/；collect_memory_snapshot.py、backup_retention.py、apply_write_queue.py 来自 space/tools/，全部整文件复制后 `chmod 444` 只读；以 `python3 <路径>` 运行、不需执行位），按 §3.5 的七条安全验证命令逐个实测（find_duplicates.py 用 --help 验证、只打印用法不扫描，不要无参直接运行验证）。
+3. 部署守卫与钩子：建 ~/workspace/side-chat-memory-guard/README.md（整份按 §3.2 模板原文，口径以仓库模板为准；既有部署更新时同样整份刷新为 §3.2 现行原文并回读与模板逐字核对，旧版口径如正式扫描时刻、白名单/授权哈希/基线登记、证据流水不扫描、scan_error 容错不得残留；审计/bootstrap 不查守卫 README 内容，不能以审计通过代替刷新核对）与 authorized-hashes.txt（授权哈希/基线/白名单是状态数据，刷新 README 时绝不覆盖）；主题文件（如 ~/memory/topics/side-chat-no-memory.md、memory-architecture.md）里的现行口径同批核对更新（历史记录原文保留、另加带日期的现行口径，不改写历史）；5 个钩子按 §3.6 注册表逐个注册启用——脚本整文件复制到 ~/hooks/scripts/<id>.sh 并 `chmod 444` 只读、poll_interval_secs 与完整 prompt 照表粘贴；逐个走平台 hook dry_run 验证（普通 shell 直跑报 HATCH_HOOK_RUNTIME missing 是预期、不是故障，不要改脚本）；在平台钩子列表核对 enabled 与上次/下次触发。时刻均为 Asia/Shanghai。
 4. 创建「记忆管理」空间：新装 slug 定版 memory-manager（已有部署保留实际 slug），经平台空间构建流水线用 space/ 源码构建（不要在本机跑 bun run build 当部署，client 只能平台构建，见 §4.9），规格严格按 §4。建好后做首次手动同步快照，确认空间显示真实文件数（点击同步先比指纹：不一致导入脚本快照、缺失/失败当场重采，失败明示不静默）；把快照范围与密钥排除口径（§4.11/§4.12）向我说明，尤其密钥命名文件排除与「判定只看路径名不扫内容」这一条。
-5. 收尾与验收（顺序固定，审计最后）：空间建好、实际 slug 确定之后，才把 skill 装到 ~/workspace/custom-skills/memory-management/SKILL.md 并把其中 <your-space-slug> 占位替换为实际 slug（新装 memory-manager，既有部署如 ji-yi-guan-li 就填它；提前替换会与实际空间对不上；skill 里占位只有一处字面出现，替换后回读确认无占位残留、且填入的正是实际 slug）；原子写版本戳 ~/workspace/memory-tools/scheme-version.json，格式 {"version":1,"commit":"<第 0 步查到的 SHA>","deployedAt":"<当前带时区 ISO8601 时间，如 2026-12-29T10:00:00+08:00>","source":"archive","repoDir":"~/workspace/muse-layered-memory-<SHA 前 12 位>"}（repoDir 记归档解压目录，审计/采集/自愈钩子据此找参考源码；克隆部署可省略或写克隆路径）（克隆部署写 "clone"，commit 写克隆 HEAD）；再跑一次 `python3 tools/bootstrap.py` 对照待办清零；最后跑审计验收 `python3 ~/workspace/memory-tools/memory_audit.py` 要求退出码 0 已验证干净才算通过（无克隆部署降级退出码 2、告警 0、仅哈希比对跳过时不阻塞部署，但不算通过、如实报降级不报干净；退出 1 告警必须处理），并按 §6 清单逐项实测（getOverview 真实数据、落盘链一笔含 L0 文件工具兜底、关于卡片版本与版本戳一致）；把空间入口发我，请我亲自点击验证。证据规矩此后生效：记忆写入汇报给文件路径+行号+关键原句，经 evidence_log.py 入本对话流水并附导航卡片（见下）。
+5. 收尾与验收（顺序固定，审计最后）：空间建好、实际 slug 确定之后，才把 skill 装到 ~/workspace/custom-skills/memory-management/SKILL.md 并把其中 <your-space-slug> 占位替换为实际 slug（新装 memory-manager，既有部署如 ji-yi-guan-li 就填它；提前替换会与实际空间对不上；skill 里占位只有一处字面出现，替换后回读确认无占位残留、且填入的正是实际 slug）；原子写版本戳 ~/workspace/memory-tools/scheme-version.json，格式 {"version":1,"commit":"<第 0 步查到的 SHA>","deployedAt":"<当前带时区 ISO8601 时间，如 2026-12-29T10:00:00+08:00>","source":"archive","repoDir":"~/workspace/muse-layered-memory-<SHA 前 12 位>"}（repoDir 记归档解压目录，审计/采集/自愈钩子据此找参考源码；克隆部署可省略或写克隆路径）（克隆部署写 "clone"，commit 写克隆 HEAD）；再跑一次 `python3 tools/bootstrap.py` 对照待办清零（**清零只是 bootstrap 盘点项清零，不等于部署完整**：bootstrap 不盘点 ts-spaces 空间是否存在、守卫 README 内容、主题文件是否齐全、praise 状态文件是否被误预建，这些按 §6 完整验收清单另行逐项实测）；最后跑审计验收 `python3 ~/workspace/memory-tools/memory_audit.py` 要求退出码 0 已验证干净才算通过（无克隆部署降级退出码 2、告警 0、仅哈希比对跳过时不阻塞部署，但不算通过、如实报降级不报干净；退出 1 告警必须处理），并按 §6 清单逐项实测（getOverview 真实数据、落盘链一笔含 L0 文件工具兜底、关于卡片版本与版本戳一致）；把空间入口发我，请我亲自点击验证。证据规矩此后生效：记忆写入汇报给文件路径+行号+关键原句，经 evidence_log.py 入本对话流水并附导航卡片（见下）。
 ```
 
 建造空间时给建造者的补充数据要求：把真实文件清单（分组、路径、大小、修改时间）、5 个钩子的启用状态/脚本路径/上次自动触发/上次正式扫描与结果（读日志核实，Asia/Shanghai）写进建造要求，明确「以本机实时读取为准，不要编造」。
@@ -535,6 +536,13 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 ---
 
 ## 6. 验收清单
+
+完整验收以本清单为准：`bootstrap.py` 待办清零只是它盘点到的那部分（MEMORY.md、topics 目录、AGENTS.md 规则、skill、七脚本、钩子定义、快照、版本戳）清零，**不等于部署完整**——bootstrap 不盘点 ts-spaces 空间是否存在、守卫文件与守卫 README 内容、主题文件是否齐全、praise 状态文件是否被误预建；下面标「bootstrap 不盘点」的条目必须另行实测，不能以清零代替。
+
+- [ ] （bootstrap 不盘点）ts-spaces 空间真实存在：`~/workspace/ts-spaces/<实际 slug>/` 目录与其中的 `tools/` 三脚本副本（collect/backup_retention/apply）在位且与 `~/workspace/memory-tools/` 同版，空间经平台流水线构建、能打开（不只是源码在仓库里）。
+- [ ] （bootstrap 不盘点）守卫在位且口径现行：`~/workspace/side-chat-memory-guard/README.md` 已整份刷新为 §3.2 模板现行原文并回读核对（审计/bootstrap 不查其内容），`authorized-hashes.txt` 存在且未被刷新覆盖。
+- [ ] （bootstrap 不盘点）主题文件齐全：`~/memory/topics/memory-architecture.md` 与 `~/memory/topics/side-chat-no-memory.md` 存在、内容为现行口径且各在 MEMORY.md 路由一次（bootstrap 只查 topics 目录存在）。
+- [ ] （bootstrap 不盘点）praise 未误预建：`~/workspace/memory-tools/praise-memory.json` 不存在、`~/memory/topics/praise-memory.md` 与其路由未预建（详见下面夸奖记忆条）。
 
 - [ ] MEMORY.md 纯索引 <4000 字，审计脚本退出码 0 已验证干净才算通过（或无克隆降级退出码 2、告警 0、仅哈希比对跳过：不阻塞部署，但不算通过、明确不报干净），主题全部被路由。
 - [ ] AGENTS.md 含分层核心规则（逐层加载/不重复索引、证据规则、证据流水+导航卡片、先加载 skill 硬规则、夸奖记忆默认关规则 §1.9）与 side-chat-no-memory:v1 标记（`tools/bootstrap.py` 逐项盘点，缺项只报告、经同意备份后合并，不整文件覆盖）。
@@ -583,7 +591,7 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 
 1. **复核**：运行 `python3 ~/workspace/memory-tools/check_update.py` 确认本地与远端仍不同并记下三方值（版本戳 commit、克隆 HEAD（如有）、远端 SHA，三者分开报，见 §3.4 三方对账；三方全不同先按该条判定已部署文件实际对应的源码，不许只改戳凑一致）；已相同只报告已是最新并结束；无法判定（无网络/远端不可达）如实报告停手。缺版本戳先按 §5 第 0 步补写再比对。
 2. **备份本地改动**：动手前完整备份——克隆的未提交改动另存 patch/拷贝、本地独有提交记 SHA 并建备份分支或 bundle；将被覆盖的已部署文件（`~/workspace/memory-tools/` 七脚本、钩子脚本、skill、空间源码）先备份到备份目录并列明位置。备份失败停手报告，绝不直接丢弃本地改动。
-3. **拉取并引入新内容、保证本地修改不变**：有本地克隆就 `fetch` 后 merge 远端 main（不用 rebase 改写本地历史，绝不 `reset --hard`/`checkout` 硬盖、绝不 force push）；冲突逐个解，本地部署相关改动（部署配置、本地适配、slug 替换、三边契约一致性）保留本地版并逐项报告保留了什么、远端改动如何兼容。无本地克隆就按复核步已固定的远端 SHA 下载归档（`curl -fL -o /tmp/muse-layered-memory-<远端SHA>.tar.gz https://github.com/jarvis000000/muse-layered-memory/archive/<远端SHA>.tar.gz`，不要下载 `archive/main.tar.gz` 再事后查 SHA，竞态会让版本戳与源码对不上）到临时目录，`tar -tzf` 校验顶层目录 `muse-layered-memory-<远端SHA>/` 与关键文件齐全后增量部署，源码保留在 `~/workspace/muse-layered-memory-<SHA 前 12 位>/` 作参考并在第 6 步把版本戳 repoDir 更新为该路径（否则审计/自愈仍指旧归档目录）：被覆盖文件先备份、检测到的本地改动默认保留不覆盖并逐项报告。
+3. **拉取并引入新内容、保证本地修改不变**：有本地克隆就 `fetch` 后 merge 远端 main（不用 rebase 改写本地历史，绝不 `reset --hard`/`checkout` 硬盖、绝不 force push）；冲突逐个解，本地部署相关改动（部署配置、本地适配、slug 替换、三边契约一致性）保留本地版并逐项报告保留了什么、远端改动如何兼容。无本地克隆就按复核步已固定的远端 SHA 下载归档（`curl -fL -o /tmp/muse-layered-memory-<远端SHA>.tar.gz https://github.com/jarvis000000/muse-layered-memory/archive/<远端SHA>.tar.gz`，不要下载 `archive/main.tar.gz` 再事后查 SHA，竞态会让版本戳与源码对不上）到临时目录，`tar -tzf` 校验顶层目录 `muse-layered-memory-<远端SHA>/` 与关键文件齐全后增量部署，源码保留在 `~/workspace/muse-layered-memory-<SHA 前 12 位>/` 作参考（归档顶层是完整 SHA 目录名，解压后先改名为 12 位目录再部署/写 repoDir，不改名 12 位路径不存在）并在第 6 步把版本戳 repoDir 更新为该路径（否则审计/自愈仍指旧归档目录）：被覆盖文件先备份、检测到的本地改动默认保留不覆盖并逐项报告。
 4. **增量部署（只部署变更部分）**：工具脚本同步到 `~/workspace/memory-tools/`、钩子脚本同步到 `~/hooks/scripts/`（同步顺序固定：`chmod 644` 目标 → 复制仓库源码 → `chmod 444` 只读；ts-spaces 旧副本同批更新或删除，防遮蔽）并确认注册/启用状态不变（新钩子要注册启用 + dry-run）；skill 同步到 `~/workspace/custom-skills/memory-management/SKILL.md` 并保留本地 slug 替换；守卫说明 `~/workspace/side-chat-memory-guard/README.md` 整份刷新为 §3.2 现行原文（授权哈希/基线/白名单等状态文件不覆盖），主题文件中的现行守卫口径同批核对（历史原文保留、带日期更新现行口径）；空间源码同步到已部署空间副本（保留本地 slug/名称替换）并按平台方式重建/更新空间；`AGENTS.md` 规则变更只合并规则段、不整文件覆盖用户自己的规则。未变更的部分不重装、不重启。
 5. **不覆盖记忆数据**：部署只动代码/脚本/钩子/skill/指南，绝不覆盖 `~/MEMORY.md`、`~/memory/**`、L0 文件、备份目录、白名单/授权哈希/基线、盘点范围与证据开关等用户数据与状态；指南模板与用户实际文件冲突时以用户文件为准、只报告差异。
 6. **更新版本戳**：部署成功后原子写 `~/workspace/memory-tools/scheme-version.json`，格式固定 `{"version":1,"commit":"<远端SHA>","deployedAt":"<当前带时区 ISO8601 时间，如 2026-12-29T10:00:00+08:00>","source":"archive","repoDir":"~/workspace/muse-layered-memory-<远端SHA 前 12 位>"}`（克隆部署写 "clone"、repoDir 可省略或写克隆路径；source 只能是这两个字面值之一，不要把说明文字写进值里；归档部署必须带新 repoDir，否则审计/采集/自愈仍指旧归档目录）；旧格式版本戳就此迁移为规范格式。
@@ -601,7 +609,7 @@ Actions 清单（与 `space/server/src/actions.ts` 实际定义逐一核对，�
 - 依赖锁定：`space/bun.lock` 已随仓库提交（在 Muse 宿主机上 `cd space && bun install --lockfile-only` 生成）；换机/更新依赖后重新生成并同批提交。注意 lockfile 里 `@hatch/space-sdk` 一条记录的是宿主机绝对路径（见下），其余依赖版本由 lockfile 锁定。
 - `@hatch/space-sdk` 绝对路径依赖：`space/package.json` 里是 `file:/opt/hatch/skills/spaces/ts-runtime/dist/space-sdk.tgz`（无 semver；tarball 内实际版本 0.21.1，lockfile 记其 sha512，见 §4.9），只在 Muse 宿主机上存在，公开 CI 与他人机器上装不上。替换办法（二选一，不要把大文件擅自 vendor 进仓库前先确认体积与授权）：①vendored——把 tarball 放到仓库内如 `space/vendor/space-sdk.tgz`，依赖改相对路径 `file:./vendor/space-sdk.tgz`，并在 CI 恢复真实 install/typecheck/build；②相对路径指向本机 SDK 拷贝——把 tarball 拷到克隆旁固定位置，依赖改 `file:../space-sdk.tgz` 之类相对路径。改完重跑 `bun install --lockfile-only` 更新 lockfile。
 - 常用脚本（`space/package.json`，以其实际脚本为准）：类型检查统一用 `bun run typecheck`（在 `space/` 下跑；脚本内部是对 client 与 server 两套 tsconfig 跑 `bun x tsc --noEmit`，只查类型不产出）——不要裸跑 `tsc`/`bunx tsc` 或只查一套 tsconfig，口径与 workflow 的 typecheck 步骤一致（远端 CI 是否生效见下，以真实 run 为准）；`bun run test` = `bun test tests/`，只跑 `space/tests/*.test.ts` 的 TS 单测（pathPolicy 行为单测 import 服务端模块，actions/client/privileged 以源码钉子覆盖），不含 Python 测试——全量验证 = `bun run typecheck` + `bun run test`（或 `bun test tests/`）+ 仓库根 `python3 -m unittest discover -s space/tests`，只跑 `bun run test` 不等于跑完全部测试（§8 第 7 步同口径）。`build`/`build:client`/`build:server` 脚本定义虽在 package.json 里，但**不是部署命令**：client 只能由平台空间流水线构建发布（§4.9），本机跑 build 不上线、缺 SDK 还会失败，不要写进部署/更新步骤。
-- CI 现状：本地跟踪 `.github/workflows/ci.yml`，但远端 main 无 `.github/`（无该 workflow），远端 CI 未生效、无真实 run，不要宣称 CI 已运行（复核：`git ls-files .github/workflows/ci.yml` 看本地跟踪，远端分支与 Actions 页看远端文件/真实 run）；该 workflow（推送生效后）跑 Python unittest（`space/tests`，测试已随仓库跟踪、每次必跑，无测试文件即失败而非跳过）、shipped Python 工具语法检查、TS 单测；install/typecheck/build 在 SDK tarball 不可用的环境里容错跳过并打 warning（不是假绿），宿主机或 vendored 后自动真跑。注意：推送 `.github/workflows/` 下文件可能受 workflow 权限限制（token 无 workflow scope 时远端拒绝该文件），文件在仓库里不等于 CI 已在远端运行——推送后必须到远端 Actions 确认有真实 run 才能宣称 CI 生效；被拒时保留本地文件，改用有 workflow 权限的凭据或网页端提交，不要删文件假装没这回事。
+- CI 现状：本地跟踪 `.github/workflows/ci.yml`，但远端 main 无 `.github/`（无该 workflow），远端 CI 未生效、无真实 run，不要宣称 CI 已运行（复核：`git ls-files .github/workflows/ci.yml` 看本地跟踪，远端分支与 Actions 页看远端文件/真实 run）；该 workflow（推送生效后）跑 Python unittest（`space/tests`，测试已随仓库跟踪、每次必跑，无测试文件即失败而非跳过）、shipped Python 工具语法检查、TS 单测（bun 版本钉死与 `space/package.json` 的 `packageManager` 一致，现 1.3.10，升级两处同批改）；install/typecheck/build 在 SDK tarball 不可用的环境里容错跳过并打 warning（不是假绿），import `App.tsx`/react/`@hatch/*` 的 TS 测试文件（无 install 时连加载都做不到）同样按 import 扫描排除并逐个 warning 点名、其余只依赖 bun 内置模块与相对路径的 TS 测试照常必跑，宿主机或 vendored 后自动真跑全量。注意：推送 `.github/workflows/` 下文件可能受 workflow 权限限制（token 无 workflow scope 时远端拒绝该文件），文件在仓库里不等于 CI 已在远端运行——推送后必须到远端 Actions 确认有真实 run 才能宣称 CI 生效；被拒时保留本地文件，改用有 workflow 权限的凭据或网页端提交，不要删文件假装没这回事。
 - 构建产物不入仓：根 `.gitignore` 覆盖 `node_modules/`、`.bun-cache/`、`dist/`、`*.tsbuildinfo`、`*.tsbuildinfo.*`、`.tsbuildinfo.*`，新生成的 tsbuildinfo 不会被跟踪（本地生成文件，勿提交）；存量跟踪副本 `space/client/.tsbuildinfo.client` 与 `space/server/.tsbuildinfo.server` 已从仓库删除/取消跟踪（`git ls-files` 无 tsbuildinfo；本地 ignored 生成文件保留与否不影响仓库，勿重新提交）；`space/server/.generated/` 是构建生成物（可重建）已入 `.gitignore`，但存量文件仍被 git 跟踪，待构建流水线能在 CI 重建后再 `git rm --cached` 取消跟踪。
 - `space/client/src/App.tsx` 体量拆分评估（后置，不强拆）：单文件数千行，含面板/详情/备份/白名单/弹窗等全部视图与大量共享状态（导航栈、热合并、写队列补丁）。强拆需先抽共享 hooks 与类型、逐视图迁移并逐项回归移动端与热更新行为，风险与收益不成比例；结论是后置——待下一次大改 UI 时按视图分文件（panel/detail/backup/whitelist/dialog）顺带拆，本轮只做小改（flush 去重、只读口径文案）。
 

@@ -338,9 +338,9 @@ EXTRA_EXACT = [
     "workspace/system/system_prompt.md",
     "assets/onboarding_tour/memory_import.md",
     "workspace/memory-tools/pending-push.json",
-    "hooks/state/baseline-hashes.txt",
+    "hooks/state/side-chat-memory-daily-cleanup-baseline-hashes.txt",
     "hooks/state/candidates.json",
-    "hooks/state/last-scan-date",
+    "hooks/state/side-chat-memory-daily-cleanup-last-scan-date", "hooks/state/memory-architecture-audit-last-scan-date",
     ".hermes/memories/MEMORY.md",
     ".hermes/memories/USER.md",
     ".hermes/SOUL.md",
@@ -479,10 +479,17 @@ def sha256_hex(data: bytes) -> str:
 
 
 def is_backup_name(name) -> bool:
+    # Lone-surrogate / surrogateescape names (payload "\ud800",
+    # illegal-UTF-8 directory entries) are not backup names;
+    # strict-encoding them here used to crash the caller.
+    if not isinstance(name, str) or not name:
+        return False
+    try:
+        encoded_len = len(name.encode("utf8"))
+    except UnicodeEncodeError:
+        return False
     return (
-        isinstance(name, str)
-        and bool(name)
-        and len(name.encode("utf8")) <= 255
+        encoded_len <= 255
         and "/" not in name
         and "\\" not in name
         and ".." not in name
@@ -502,11 +509,25 @@ def encode_backup_source(rel: str) -> str:
     a__b/c.md and a/b__c.md no longer collide into one guessed
     source (retention grouping / backup-content gating used to
    串源). Encodings over the cap truncate to
-    "v2t-<prefix>-h<sha256(rel)[:24]>": the full name always
-    fits the 255-byte filename limit (a long rel used to make
-    backup() fail ENAMETOOLONG and abort the whole op), the
-    hash keeps retention grouping per-source, and guessers
-    return a v2hash token instead of a wrong path."""
+    "v2t-<first 117 chars of the v2 body>-h<sha256(rel utf8)
+    [:24]>": the full name always fits the 255-byte filename
+    limit (a long rel used to make backup() fail ENAMETOOLONG
+    and abort the whole op), the hash keeps retention grouping
+    per-source, and guessers return a v2hash token instead of a
+    wrong path.
+
+    Full backup name grammar (every parser — collector,
+    retention, TS guessSourceName — must accept all of it):
+      <encoded-source>.<YYYYMMDD-HHMMSS-ffffff>[-<attempt>]
+        .<kind>.bak
+    where the optional -<attempt> (1..9) is the collision-retry
+    suffix backup() appends to the stamp. Legacy/v2 encoded
+    sources decode back to the exact rel; v2t does not."""
+    try:
+        rel_bytes = rel.encode("utf8")
+    except UnicodeEncodeError:
+        raise ValueError(
+            "备份源路径含孤立代理字符，无法编码备份名") from None
     legacy = rel.replace("/", "__")
     if "__" not in rel and not rel.startswith(("v2-", "v2t-")) \
             and len(legacy.encode("utf8")) <= 160 \
@@ -514,7 +535,7 @@ def encode_backup_source(rel: str) -> str:
             and ".." not in legacy:
         return legacy
     out = []
-    for byte in rel.encode("utf8"):
+    for byte in rel_bytes:
         ch = chr(byte)
         if ch.isascii() and (ch.isalnum() or ch in ".-"):
             out.append(ch)
@@ -527,7 +548,7 @@ def encode_backup_source(rel: str) -> str:
     encoded = "v2-" + "".join(out)
     if len(encoded) <= 170:
         return encoded
-    digest = hashlib.sha256(rel.encode("utf8")).hexdigest()[:24]
+    digest = hashlib.sha256(rel_bytes).hexdigest()[:24]
     return f"v2t-{encoded[3:120]}-h{digest}"
 
 
@@ -553,6 +574,17 @@ def encode_backup_source(rel: str) -> str:
 SUBORDINATE_LINE_RE = re.compile(
     r"\s+(quote|claim|sources?|原文|来源)\s*[:：]", re.I)
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+# Work budget for the already-deleted adjacency proof, per
+# delete-lines OP (all stages share it). Re-framing every
+# adjacent pair for every distinct target is O(targets x lines)
+# sha256 computations under the global batch lock (measured
+# 200 targets x 20000 lines = 6.8s); the proof instead searches
+# outward from each item's expected adjacency position (recorded
+# line minus deletions before it) and stops after this many
+# examined pairs in total. Exhausting the budget without proof
+# is a conflict (rescan), never a multi-second lock hold. The
+# exact-afterHash retry path needs no adjacency proof at all.
+DELETE_LINES_ADJACENCY_BUDGET = 200_000
 
 
 def alt_base_hashes(raw) -> list:
@@ -576,7 +608,11 @@ def delete_lines_context_hash(prev_line, target_text, next_line) -> str:
         if part is None:
             framed += b"-1:"
         else:
-            raw = str(part).encode("utf8")
+            # backslashreplace: a lone-surrogate part hashes to a
+            # non-matching digest (conflict) instead of crashing
+            # the batch; valid text is byte-identical either way.
+            raw = str(part).encode(
+                "utf8", errors="backslashreplace")
             framed += str(len(raw)).encode("ascii") + b":" + raw
     return sha256_hex(framed)
 
@@ -762,9 +798,10 @@ DEFAULT_INVENTORY_SCOPE = [
     {"id": "hooks/logs/memory-pending-push-watch.jsonl", "path": "hooks/logs/memory-pending-push-watch.jsonl", "kind": "file", "label": "钩子定义与状态", "readonly": False},
     {"id": "hooks/logs/memory-snapshot-daily.jsonl", "path": "hooks/logs/memory-snapshot-daily.jsonl", "kind": "file", "label": "钩子定义与状态", "readonly": False},
     {"id": "hooks/logs/memory-repo-update-check.jsonl", "path": "hooks/logs/memory-repo-update-check.jsonl", "kind": "file", "label": "钩子定义与状态", "readonly": False},
-    {"id": "hooks/state/baseline-hashes.txt", "path": "hooks/state/baseline-hashes.txt", "kind": "file", "label": "钩子定义与状态", "readonly": False},
+    {"id": "hooks/state/side-chat-memory-daily-cleanup-baseline-hashes.txt", "path": "hooks/state/side-chat-memory-daily-cleanup-baseline-hashes.txt", "kind": "file", "label": "钩子定义与状态", "readonly": False},
     {"id": "hooks/state/candidates.json", "path": "hooks/state/candidates.json", "kind": "file", "label": "钩子定义与状态", "readonly": False},
-    {"id": "hooks/state/last-scan-date", "path": "hooks/state/last-scan-date", "kind": "file", "label": "钩子定义与状态", "readonly": False},
+    {"id": "hooks/state/side-chat-memory-daily-cleanup-last-scan-date", "path": "hooks/state/side-chat-memory-daily-cleanup-last-scan-date", "kind": "file", "label": "钩子定义与状态", "readonly": False},
+    {"id": "hooks/state/memory-architecture-audit-last-scan-date", "path": "hooks/state/memory-architecture-audit-last-scan-date", "kind": "file", "label": "钩子定义与状态", "readonly": False},
     {"id": "workspace/memory-tools/pending-push.json", "path": "workspace/memory-tools/pending-push.json", "kind": "file", "label": "钩子定义与状态", "readonly": False},
     {"id": "workspace/cron.d/minutely/heartbeat*.md", "path": "workspace/cron.d/minutely/heartbeat*.md", "kind": "pattern", "label": "定时任务定义（记忆相关）", "readonly": False},
     {"id": "workspace/cron.d/minutely/memory-pending-push-check*.md", "path": "workspace/cron.d/minutely/memory-pending-push-check*.md", "kind": "pattern", "label": "定时任务定义（记忆相关）", "readonly": False},
@@ -1768,7 +1805,7 @@ class Applier:
             backup_note = f"（旧白名单备份 backups/{backup_name}）"
         self.atomic_write(
             target,
-            (json.dumps(payload, ensure_ascii=False, indent=2)
+            (json.dumps(payload, ensure_ascii=True, indent=2)
              + "\n").encode(),
             expected_hash=sha256_hex(old_bytes)
             if old_bytes is not None else None,
@@ -1863,7 +1900,7 @@ class Applier:
                     f"ids={len(ids)}（no-op，未写入）")
         self.atomic_write(
             target,
-            (json.dumps(payload, ensure_ascii=False, indent=2)
+            (json.dumps(payload, ensure_ascii=True, indent=2)
              + "\n").encode(),
             expected_hash=sha256_hex(old_bytes)
             if old_bytes is not None else None,
@@ -1908,7 +1945,7 @@ class Applier:
                 allow_missing=True)
         self.atomic_write(
             target,
-            (json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+            (json.dumps(payload, ensure_ascii=True, indent=2) + "\n")
             .encode(),
             expected_hash=sha256_hex(old_bytes)
             if old_bytes is not None else None,
@@ -2318,6 +2355,118 @@ class Applier:
                     code="conflict")
         return stages
 
+    def _adjacency_proof(self, lines, wanted):
+        """True iff every (target, contextHash) in wanted has an
+        adjacent (prev, next) pair in lines re-framing to its
+        hash. wanted maps (target, hash) -> expected pair
+        position (index of the prev line; -1 = file start) or
+        None. Positions are examined outward from the expected
+        one; total examined positions across the whole op are
+        capped by DELETE_LINES_ADJACENCY_BUDGET (shared via
+        self._adjacency_budget, reset by op_delete_lines), each
+        wanted entry getting a fair share of what remains so one
+        unprovable entry cannot starve the rest. Returns False
+        when proof is absent OR the budget runs out first — the
+        caller conflicts either way, which is the safe outcome;
+        the exact-afterHash retry never reaches here."""
+        budget = getattr(self, "_adjacency_budget",
+                         DELETE_LINES_ADJACENCY_BUDGET)
+
+        def frame(part):
+            if part is None:
+                return b"-1:"
+            raw = part.encode("utf8", errors="backslashreplace")
+            return str(len(raw)).encode("ascii") + b":" + raw
+
+        # Pre-framed line bytes once: the inner loop is then one
+        # sha256 over three ready byte strings, no re-encoding.
+        framed_lines = [frame(line) for line in lines]
+        framed_none = b"-1:"
+        n = len(lines)
+        # Pair position pos names prev=lines[pos] (pos=-1: None,
+        # next=lines[0]); next is lines[pos+1] or None at the end.
+        entries = list(wanted.items())
+        try:
+            for idx, ((target, context_hash), expected) \
+                    in enumerate(entries):
+                remaining_entries = len(entries) - idx
+                share = max(1, budget // remaining_entries) \
+                    if budget > 0 else 0
+                if share <= 0:
+                    return False
+                target_framed = frame(target)
+                tried = set()
+                found = False
+                examined = 0
+
+                def check(pos):
+                    """Examine pair at pos; True when it proves."""
+                    nonlocal examined
+                    if pos < -1 or pos > n - 1:
+                        return False
+                    prev_line = lines[pos] if pos >= 0 else None
+                    next_line = lines[pos + 1] \
+                        if pos + 1 < n else None
+                    pair = (prev_line, next_line)
+                    examined += 1
+                    if pair in tried:
+                        return False
+                    tried.add(pair)
+                    prev_framed = framed_lines[pos] \
+                        if pos >= 0 else framed_none
+                    next_framed = framed_lines[pos + 1] \
+                        if pos + 1 < n else framed_none
+                    digest = hashlib.sha256(
+                        prev_framed + target_framed
+                        + next_framed).hexdigest()
+                    return digest == context_hash
+
+                # Degenerate empty-file pair (None, None) is not a
+                # positional pair above when lines == [""].
+                if lines in ([], [""]):
+                    examined += 1
+                    digest = hashlib.sha256(
+                        framed_none + target_framed
+                        + framed_none).hexdigest()
+                    found = digest == context_hash
+                if not found:
+                    if expected is None:
+                        positions = range(-1, n)
+                        for pos in positions:
+                            if examined >= share:
+                                break
+                            if check(pos):
+                                found = True
+                                break
+                    else:
+                        center = min(max(expected, -1), n - 1) \
+                            if n else -1
+                        radius = 0
+                        while examined < share:
+                            if radius == 0:
+                                candidates = (center,)
+                            else:
+                                candidates = (center + radius,
+                                              center - radius)
+                            in_bounds = False
+                            for pos in candidates:
+                                if -1 <= pos <= n - 1:
+                                    in_bounds = True
+                                    if examined >= share:
+                                        break
+                                    if check(pos):
+                                        found = True
+                                        break
+                            if found or not in_bounds:
+                                break
+                            radius += 1
+                budget -= examined
+                if not found:
+                    return False
+            return True
+        finally:
+            self._adjacency_budget = max(0, budget)
+
     def _plan_delete_lines_stage(self, plan, stage):
         """Verify one stage against the plan's simulated content and
         advance it. Returns (deleted, already_deleted). Raises
@@ -2325,13 +2474,20 @@ class Applier:
 
         Complexity: indexes are built once per stage — stripped
         text -> indices, long-line prefix -> indices, next
-        non-subordinate index per line (reverse scan), context
-        hashes cached per (prev idx, target, next idx) and
-        candidate lists per (target, contextHash) with a BIT for
-        nearest-unused assignment, subordinate ranges merged as
-        intervals. The previous per-item full scans (occurrence
-        search, deleted-adjacency re-framing, subordinate walks)
-        were O(items x lines) and wedged large batches."""
+        non-subordinate index per line (reverse scan). Candidate
+        lists are built in ONE pass per distinct target (pool
+        occurrences hashed once, grouped by contextHash), not
+        one pool scan per (target, contextHash) item — the old
+        shape was O(items x pool) when many items shared a text.
+        A BIT per candidate list gives nearest-unused assignment
+        in O(log n) per item; subordinate ranges merge as
+        intervals. The already-deleted adjacency proof is the
+        one inherently targets x pairs search (a contextHash
+        cannot be inverted to its prev/next lines), so it runs
+        proximity-first from each item's expected position under
+        a per-op work budget (DELETE_LINES_ADJACENCY_BUDGET);
+        budget exhaustion without proof conflicts instead of
+        holding the global lock for seconds."""
         rel = plan["rel"]
         text = plan["text"]
         lines = text.split("\n")
@@ -2345,10 +2501,12 @@ class Applier:
             if not SUBORDINATE_LINE_RE.match(lines[i]):
                 nxt = i
         # Stripped-text index + long-line prefix index, O(lines).
+        # Stripped forms are kept: re-stripping per pool filter
+        # repeated the work for every distinct long target.
+        stripped_lines = [line.strip() for line in lines]
         by_text = {}
         by_prefix = {}
-        for i, line in enumerate(lines):
-            stripped = line.strip()
+        for i, stripped in enumerate(stripped_lines):
             by_text.setdefault(stripped, []).append(i)
             if len(stripped) >= 2000:
                 by_prefix.setdefault(stripped[:2000], []).append(i)
@@ -2370,8 +2528,9 @@ class Applier:
             if cached is not None:
                 return cached
             if len(target) >= 2000:
+                # startswith, not a [:len] slice copy per line.
                 pool = [i for i in by_prefix.get(target[:2000], [])
-                        if lines[i].strip()[:len(target)] == target]
+                        if stripped_lines[i].startswith(target)]
             else:
                 pool = list(by_text.get(target, []))
             _pool_cache[target] = pool
@@ -2412,39 +2571,37 @@ class Applier:
             # success no-op; a second identical line elsewhere
             # (different context) is never deleted on retry.
             # Batched: distinct (target, hash) pairs only, occurrence
-            # hashes from the text index, adjacency hashes grouped
-            # by target over deduped adjacent pairs with early exit.
-            wanted = {(it["text"], it["contextHash"])
-                      for it in items}
+            # hashes from the text index. The adjacency proof then
+            # searches outward from each item's expected pair
+            # position (recorded line, shifted up by the deletions
+            # before it in this stage) under a shared per-op work
+            # budget — see DELETE_LINES_ADJACENCY_BUDGET. A genuine
+            # already-deleted file has each pair at/near its
+            # expected position, so proof is near-linear in
+            # practice; an unprovable one conflicts after bounded
+            # work instead of O(targets x lines) hashing under the
+            # global lock.
+            sorted_item_lines = sorted(
+                it["line"] for it in items if it["line"])
+            wanted = {}  # (target, hash) -> expected pair position
+            for it in items:
+                key = (it["text"], it["contextHash"])
+                if key in wanted and wanted[key] is not None:
+                    continue
+                if it["line"]:
+                    before = bisect.bisect_left(
+                        sorted_item_lines, it["line"])
+                    wanted[key] = it["line"] - 2 - before
+                else:
+                    wanted.setdefault(key, None)
             present = set()
             for target in {target for target, _ in wanted}:
                 for i in pool_for(target):
                     present.add((target, context_hash_at(i, target)))
-            if wanted & present:
+            if set(wanted) & present:
                 already = False
             else:
-                pairs = {(None, lines[0] if lines else None)}
-                pairs.update(zip(lines, lines[1:]))
-                if lines:
-                    pairs.add((lines[-1], None))
-                if lines in ([], [""]):
-                    pairs.add((None, None))
-                needed = {}
-                for target, context_hash in wanted:
-                    needed.setdefault(target, set()).add(context_hash)
-                already = True
-                for target, hashes in needed.items():
-                    remaining = set(hashes)
-                    for prev_line, next_line in pairs:
-                        digest = delete_lines_context_hash(
-                            prev_line, target, next_line)
-                        if digest in remaining:
-                            remaining.discard(digest)
-                            if not remaining:
-                                break
-                    if remaining:
-                        already = False
-                        break
+                already = self._adjacency_proof(lines, wanted)
             if already:
                 return 0, len(items)
             raise OpError(
@@ -2454,18 +2611,35 @@ class Applier:
         # Pristine base: locate each occurrence by text + context
         # hash (nearest recorded line breaks ties), never by text
         # alone, so duplicate identical lines delete the intended
-        # occurrence only. Candidate lists are built once per
-        # (target, contextHash); a BIT over each list finds the
-        # nearest unused candidate in O(log n) per item.
+        # occurrence only. Candidate lists are built in one pass
+        # per distinct target — each pool occurrence hashed once
+        # and grouped by contextHash (only hashes some item wants
+        # are kept). The old per-(target, contextHash) pool scan
+        # was O(items x pool): 200 items sharing one text in a
+        # 20000-occurrence file re-scanned the pool 200 times.
+        # A BIT over each list finds the nearest unused candidate
+        # in O(log n) per item.
+        wanted_hashes = {}
+        for it in items:
+            wanted_hashes.setdefault(it["text"], set()).add(
+                it["contextHash"])
+        grouped_cache = {}
         candidate_cache = {}
 
         def candidates_for(target, context_hash):
             key = (target, context_hash)
             entry = candidate_cache.get(key)
             if entry is None:
-                cands = [i for i in pool_for(target)
-                         if context_hash_at(i, target)
-                         == context_hash]
+                grouped = grouped_cache.get(target)
+                if grouped is None:
+                    grouped = {}
+                    want = wanted_hashes.get(target, set())
+                    for i in pool_for(target):
+                        digest = context_hash_at(i, target)
+                        if digest in want:
+                            grouped.setdefault(digest, []).append(i)
+                    grouped_cache[target] = grouped
+                cands = grouped.get(context_hash, [])
                 # BIT of unused flags (1 = unused).
                 bit = [0] * (len(cands) + 1)
                 for j in range(1, len(cands) + 1):
@@ -2564,6 +2738,10 @@ class Applier:
         plan["text"] = new_text
         return len(items), 0
     def op_delete_lines(self, p):
+        # One adjacency-proof work budget for the whole op, so
+        # many stages cannot each spend the full cap under the
+        # global lock.
+        self._adjacency_budget = DELETE_LINES_ADJACENCY_BUDGET
         stages = self._delete_lines_stages(p)
         # Plan every file/stage in memory first: any conflict
         # rejects the whole op before a single backup or write, so
@@ -2751,7 +2929,7 @@ class Applier:
                 .isoformat().replace("+00:00", "Z")
         self.atomic_write(
             abs_path,
-            (json.dumps(raw, ensure_ascii=False, indent=2) + "\n")
+            (json.dumps(raw, ensure_ascii=True, indent=2) + "\n")
             .encode(),
             expected_hash=sha256_hex(old_bytes))
         back = loads_json_safe(self.read_target(
@@ -3249,7 +3427,7 @@ def main(argv=None):
                           "audit": {"ran": False, "ok": None,
                                     "degraded": False,
                                     "warnings": []}},
-                         ensure_ascii=False))
+                         ensure_ascii=True))
         return 2
     try:
         if args.ops:
@@ -3297,7 +3475,7 @@ def main(argv=None):
                           "audit": {"ran": False, "ok": None,
                                     "degraded": False,
                                     "warnings": []}},
-                         ensure_ascii=False))
+                         ensure_ascii=True))
         return 2
     home = Path(args.home).expanduser() if args.home else Path.home()
     try:
@@ -3308,7 +3486,7 @@ def main(argv=None):
                           "audit": {"ran": False, "ok": None,
                                     "degraded": False,
                                     "warnings": []}},
-                         ensure_ascii=False))
+                         ensure_ascii=True))
         return 2
     try:
         return _run_batch(args, home, ops)
@@ -3349,7 +3527,12 @@ def _run_batch(args, home, ops):
         "results": results,
         "audit": audit,
     }
-    print(json.dumps(receipt, ensure_ascii=False))
+    # ensure_ascii=True is load-bearing: an opId/note/error with a
+    # lone surrogate (JSON "\ud800") printed with ensure_ascii=
+    # False raised UnicodeEncodeError AFTER ops had landed, so no
+    # receipt was emitted and the queue wedged retrying landed
+    # work. Escaped output round-trips the exact opId.
+    print(json.dumps(receipt, ensure_ascii=True))
     return 0 if receipt["ok"] else 1
 
 

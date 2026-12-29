@@ -17,6 +17,8 @@
  * still governs.
  */
 
+import { parseBoolDesiredState } from "./serverLogic";
+
 export const PRAISE_MEMORY_FILE =
   "~/workspace/memory-tools/praise-memory.json";
 
@@ -83,35 +85,18 @@ export interface PraiseDesiredState {
   /** False only when app_state has no value at all (default OFF,
    * never toggled — nothing to land). */
   present: boolean;
+  /** Stored value is neither valid JSON desired state nor a
+   * legacy bare boolean. Corrupt: surface an error, preserve the
+   * raw value, never migrate/sync an invented default. */
+  corrupt?: boolean;
 }
 
 /** Parse the app_state desired value: JSON {enabled, settingId},
- * legacy "1"/"0"/"true"/"false", absent/garbage = default OFF. */
+ * legacy "1"/"0"/"true"/"false", absent = default OFF, anything
+ * else = corrupt (NOT default OFF — garbage used to be migrated
+ * to OFF on read and synced home over the real state). */
 export function parsePraiseDesiredState(raw: string): PraiseDesiredState {
-  if (!raw) return { enabled: false, settingId: null, present: false };
-  try {
-    const v: unknown = JSON.parse(raw);
-    if (v && typeof v === "object" && !Array.isArray(v)) {
-      const o = v as Record<string, unknown>;
-      if (typeof o.enabled === "boolean") {
-        return {
-          enabled: o.enabled,
-          settingId:
-            typeof o.settingId === "string" && o.settingId
-              ? o.settingId
-              : null,
-          present: true,
-        };
-      }
-    }
-  } catch {
-    // legacy bare value below
-  }
-  return {
-    enabled: raw === "1" || raw === "true",
-    settingId: null,
-    present: true,
-  };
+  return parseBoolDesiredState(raw, false);
 }
 
 export function serializePraiseDesiredState(
@@ -272,49 +257,6 @@ export function supersededPraiseRowIds(
     .map((r) => r.id);
 }
 
-export interface MigrateLegacyPraiseDeps {
-  mintSettingId: () => string;
-  persist: (enabled: boolean, settingId: string) => Promise<void>;
-  enqueue: (enabled: boolean, settingId: string) => Promise<unknown>;
-  markEnqueueFailed: () => Promise<void>;
-  clearEnqueueFailed: () => Promise<void>;
-  maybeAutoFlush: () => Promise<void>;
-}
-
-/**
- * Legacy bare "1"/"0" auto-migration: persist JSON desired state
- * with a fresh settingId, then enqueue the same-state sync. If
- * enqueue throws AFTER persist succeeded, the enqueue-failed
- * marker is written before rethrowing — otherwise the next read
- * sees a settingId-bearing desired state, skips migration, and
- * reports unconfirmed instead of enqueue-failed. A persist
- * failure writes no marker (desired is still legacy).
- */
-export async function runMigrateLegacyPraise(
-  deps: MigrateLegacyPraiseDeps,
-  legacy: PraiseDesiredState,
-): Promise<PraiseDesiredState> {
-  const settingId = deps.mintSettingId();
-  await deps.persist(legacy.enabled, settingId);
-  try {
-    await deps.enqueue(legacy.enabled, settingId);
-  } catch (e) {
-    try {
-      await deps.markEnqueueFailed();
-    } catch {
-      // best-effort; original error still propagates
-    }
-    throw e;
-  }
-  try {
-    await deps.clearEnqueueFailed();
-  } catch {
-    // queue status governs display from here
-  }
-  await deps.maybeAutoFlush();
-  return { enabled: legacy.enabled, settingId, present: true };
-}
-
 export interface GetPraiseMemorySettingDeps<Q> {
   owner: boolean;
   emptyWriteQueue: Q;
@@ -325,12 +267,6 @@ export interface GetPraiseMemorySettingDeps<Q> {
     desired: PraiseDesiredState,
   ) => Promise<PraisePendingStatus>;
   loadWriteQueue: () => Promise<Q>;
-  /** Auto-migrate legacy bare "1"/"0" desired state: persist JSON
-   * {enabled, settingId} + enqueue same-state sync, return new
-   * desired. Without it legacy users sit at unconfirmed forever. */
-  migrateLegacy?: (
-    desired: PraiseDesiredState,
-  ) => Promise<PraiseDesiredState>;
 }
 
 /** getPraiseMemorySetting: owner-only; non-owner reads nothing. */
@@ -346,15 +282,23 @@ export async function runGetPraiseMemorySetting<Q>(
       "只有用户能查看夸奖记忆开关。",
     );
   }
-  let desired = await deps.loadDesired();
-  if (desired.present && !desired.settingId && deps.migrateLegacy) {
-    try {
-      desired = await deps.migrateLegacy(desired);
-    } catch {
-      // Migration failed: keep legacy desired (unconfirmed + retry
-      // button in UI), never claim landed.
-    }
+  const desired = await deps.loadDesired();
+  if (desired.corrupt) {
+    // Corrupt desired state: report it, preserve the raw value,
+    // and produce NO write side effect (no migration, no sync of
+    // an invented default). An explicit toggle/retry (set) is the
+    // only repair path.
+    return result(
+      false,
+      desired.enabled,
+      "unconfirmed",
+      await deps.loadWriteQueue(),
+      "夸奖记忆开关的期望状态已损坏（无法解析），已保留原值未覆盖；请重新切换开关修复。",
+    );
   }
+  // Legacy bare values read as unconfirmed; reads never migrate
+  // (no write side effects on a read path) — the UI retry-sync
+  // (explicit set of the same value) performs the migration.
   return result(
     true,
     desired.enabled,

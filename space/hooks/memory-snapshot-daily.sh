@@ -5,11 +5,56 @@ if [ -z "${HATCH_HOOK_RUNTIME:-}" ] || [ ! -f "$HATCH_HOOK_RUNTIME" ]; then
   exit 2
 fi
 source "$HATCH_HOOK_RUNTIME"
+HOOK_ID="memory-snapshot-daily"
+# Dependency-missing wake/log is deduped for 24h per tool: the
+# per-minute poll must not re-wake/re-log every minute for the
+# same missing binary. The dedup record lives in the (shared)
+# state dir under a hook-namespaced name; it is written before
+# wake (wake exits on success) and removed if wake fails, so a
+# failed wake still retries. A future/garbage timestamp never
+# suppresses. If the state dir is unusable we still wake.
 for tool in date jq python3 flock; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "fail: required tool missing: $tool" >&2
-    log "hook dependency missing" "{\"tool\":\"$tool\",\"hook\":\"memory-snapshot-daily\"}" || true
-    wake "hook dependency missing: $tool" "{\"tool\":\"$tool\",\"hook\":\"memory-snapshot-daily\"}"
+    _dep_dir="${HATCH_HOOK_STATE_DIR:-$HOME/hooks/state/$HOOK_ID}"
+    _dep_file="$_dep_dir/$HOOK_ID-last-dependency-wake"
+    _dep_now="$(printf '%(%s)T' -1 2>/dev/null || echo 0)"
+    case "$_dep_now" in ''|*[!0-9]*) _dep_now=0 ;; esac
+    _dep_prev_tool=""; _dep_prev_at=0
+    if [ -f "$_dep_file" ] && [ ! -L "$_dep_file" ]; then
+      read -r _dep_prev_tool _dep_prev_at < "$_dep_file" 2>/dev/null || true
+    fi
+    case "$_dep_prev_at" in ''|*[!0-9]*) _dep_prev_at=0 ;; esac
+    if [ "${#_dep_prev_at}" -gt 10 ] \
+        || [ "$_dep_prev_at" -gt $((_dep_now + 300)) ]; then
+      _dep_prev_at=0
+    fi
+    if [ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ] \
+        && [ "$_dep_prev_tool" = "$tool" ] && [ "$_dep_prev_at" -gt 0 ] \
+        && [ $((_dep_now - _dep_prev_at)) -lt 86400 ]; then
+      silent "hook dependency missing: $tool (already woken within 24h)" \
+        "{\"tool\":\"$tool\",\"hook\":\"$HOOK_ID\",\"dependencyMissing\":true}"
+      exit 0
+    fi
+    log "hook dependency missing" "{\"tool\":\"$tool\",\"hook\":\"$HOOK_ID\"}" || true
+    _dep_wrote=0
+    if [ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ] && [ "$_dep_now" -gt 0 ] \
+        && [ ! -L "$_dep_dir" ] \
+        && mkdir -p -m 700 "$_dep_dir" 2>/dev/null \
+        && { [ ! -e "$_dep_file" ] || [ -f "$_dep_file" ]; } \
+        && [ ! -d "$_dep_file" ]; then
+      _dep_tmp="$(mktemp "$_dep_dir/.$HOOK_ID-dependency-XXXXXX" 2>/dev/null || echo "")"
+      if [ -n "$_dep_tmp" ] \
+          && printf '%s %s' "$tool" "$_dep_now" > "$_dep_tmp" \
+          && mv "$_dep_tmp" "$_dep_file" 2>/dev/null \
+          && [ -f "$_dep_file" ] && [ ! -L "$_dep_file" ]; then
+        _dep_wrote=1
+      else
+        [ -n "$_dep_tmp" ] && rm -f "$_dep_tmp"
+      fi
+    fi
+    wake "hook dependency missing: $tool" "{\"tool\":\"$tool\",\"hook\":\"$HOOK_ID\"}" \
+      || { [ "$_dep_wrote" = "1" ] && rm -f "$_dep_file"; }
     exit 0
   fi
 done
@@ -29,7 +74,7 @@ run_limited() {
   # a checked hook dependency; the wrapper inherits stdin/stdout
   # so heredoc-fed inline scripts keep working, and kills the
   # whole process group on expiry (124, like timeout(1)).
-  python3 -c '
+  python3 -I -c '
 import os, signal, subprocess, sys
 secs = float(sys.argv[1]); cmd = sys.argv[2:]
 p = subprocess.Popen(cmd, start_new_session=True)
@@ -641,6 +686,90 @@ run_verified_script() {
     --exec "$script_path" "$repo_rel" "$@"
 }
 
+# The platform injects ONE shared state dir (~/hooks/state) for
+# every hook, so every state filename is namespaced with the
+# hook id (<hook>-<name>): unprefixed names collided across
+# hooks (audit vs cleanup last-scan-date, audit vs pending
+# last-wake.json with different schemas) and one hook's record
+# silently suppressed another hook's scan/wake.
+ensure_state_dir() {
+  # $1 = dry flag. A symlinked/uncreatable state dir (disk
+  # full, planted file) must never kill the hook with a bare
+  # set -e exit and no log: log it and continue without dedup
+  # state (writes will fail soft at their call sites).
+  if [ "$1" = "1" ]; then return 0; fi
+  if [ -L "$STATE_DIR" ]; then
+    log "hook state dir is a symlink (state writes refused, continuing)" \
+      "{\"hook\":\"$HOOK_ID\",\"stateDirSymlink\":true}" || true
+    return 0
+  fi
+  if ! mkdir -p -m 700 "$STATE_DIR" 2>/dev/null; then
+    log "hook state dir unavailable (continuing without dedup state)" \
+      "{\"hook\":\"$HOOK_ID\",\"stateDirUnavailable\":true}" || true
+  fi
+  return 0
+}
+migrate_legacy_state_file() {
+  # $1 = new namespaced path, $2 = legacy unprefixed path,
+  # $3 = 1 when the legacy name was shared by several hooks.
+  # Unique legacy names migrate once (rename) so baselines and
+  # dedup records survive the rename. Shared legacy names are
+  # ambiguous in the shared state dir — which hook wrote them
+  # is unknowable — so they are ignored there (one extra
+  # scan/wake, never a collision); they only migrate when the
+  # state dir is this hook's own per-hook fallback directory.
+  if [ "${HATCH_HOOK_DRY_RUN:-0}" = "1" ]; then return 0; fi
+  if [ -e "$1" ] || [ -L "$1" ]; then return 0; fi
+  local state_base="${STATE_DIR%/}"
+  if [ "$3" = "1" ] && [ "${state_base##*/}" != "$HOOK_ID" ]; then
+    return 0
+  fi
+  if [ -f "$2" ] && [ ! -L "$2" ]; then
+    mv "$2" "$1" 2>/dev/null || true
+  fi
+  return 0
+}
+acquire_hook_lock() {
+  # Whole-hook overlap lock (fd 8, non-blocking): a poll whose
+  # predecessor is still running (budgets can exceed the poll
+  # interval) exits silently instead of racing state writes.
+  # Dry-run takes no lock and writes nothing. A missing flock
+  # binary or an unusable/planted lock file degrades to
+  # unlocked-with-log, never to a dead hook.
+  if [ "${HATCH_HOOK_DRY_RUN:-0}" = "1" ]; then return 0; fi
+  if ! command -v flock >/dev/null 2>&1; then return 0; fi
+  local lock_file="$STATE_DIR/$HOOK_ID.lock"
+  if [ -L "$STATE_DIR" ] || [ -L "$lock_file" ] \
+      || { [ -e "$lock_file" ] && [ ! -f "$lock_file" ]; }; then
+    log "hook lock unavailable (continuing unlocked)" \
+      "{\"hook\":\"$HOOK_ID\",\"hookLockUnavailable\":true}" || true
+    return 0
+  fi
+  if ! { exec 8<>"$lock_file"; } 2>/dev/null; then
+    log "hook lock unavailable (continuing unlocked)" \
+      "{\"hook\":\"$HOOK_ID\",\"hookLockUnavailable\":true}" || true
+    return 0
+  fi
+  if [ -L "$lock_file" ] || ! python3 -I -c 'import os, stat, sys
+st = os.fstat(8)
+lst = os.lstat(sys.argv[1])
+sys.exit(0 if stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+         and (st.st_dev, st.st_ino) == (lst.st_dev, lst.st_ino)
+         else 1)' "$lock_file" 2>/dev/null; then
+    exec 8>&-
+    log "hook lock unavailable (continuing unlocked)" \
+      "{\"hook\":\"$HOOK_ID\",\"hookLockUnavailable\":true}" || true
+    return 0
+  fi
+  if ! flock -n 8; then
+    exec 8>&-
+    silent "$HOOK_ID already running (hook lock held)" \
+      "{\"hook\":\"$HOOK_ID\",\"lockHeld\":true}"
+    exit 0
+  fi
+  return 0
+}
+
 # Safe state-file write: tmp in same dir + rename. A symlinked
 # state file is replaced itself, never followed/truncated; a
 # any symlinked ancestor of the state dir is refused.
@@ -658,12 +787,25 @@ write_state_file() {
     [ "$parent" = "$cur" ] && break
     cur="$parent"
   done
-  tmp="$(mktemp "$dir/.state-XXXXXX")" || return 1
+  tmp="$(mktemp "$dir/.${HOOK_ID:-hook}-state-XXXXXX")" || return 1
   if ! printf '%s' "$content" > "$tmp"; then
     rm -f "$tmp"; return 1
   fi
   chmod 600 "$tmp" 2>/dev/null || true
-  mv "$tmp" "$file"
+  # mv tmp target where target is a DIRECTORY moves tmp INTO
+  # it and exits 0 — a false success that advanced dedup /
+  # fingerprint state while the state file never landed.
+  # Refuse a directory target, and read back after the rename.
+  if [ -d "$file" ] && [ ! -L "$file" ]; then
+    rm -f "$tmp"; return 1
+  fi
+  if ! mv "$tmp" "$file"; then
+    rm -f "$tmp"; return 1
+  fi
+  if [ ! -f "$file" ] || [ -L "$file" ] \
+      || [ "$(cat "$file" 2>/dev/null)" != "$content" ]; then
+    return 1
+  fi
 }
 
 # Space slug: fresh installs are memory-manager (repo space.json);
@@ -736,8 +878,8 @@ TMP_ERR=""
 # (This was once two _hook_exit_trap definitions, the second
 # silently overriding the first; keep exactly one.)
 _hook_exit_trap() {
-  [ -n "$TMP_SNAP" ] && rm -f "$TMP_SNAP"
-  [ -n "$TMP_ERR" ] && rm -f "$TMP_ERR"
+  [ -n "$TMP_SNAP" ] && rm -f "$TMP_SNAP" || true
+  [ -n "$TMP_ERR" ] && rm -f "$TMP_ERR" || true
   if [ -n "$WAKE_RECORD_FN" ]; then
     "$WAKE_RECORD_FN" "${WAKE_RECORD_ARGS[@]}" || true
   fi
@@ -749,15 +891,18 @@ record_snapshot_wake() {
 TODAY="$(TZ=Asia/Shanghai date +%F)"
 NOW_HM="$(TZ=Asia/Shanghai date +%H%M)"
 STATE_DIR="${HATCH_HOOK_STATE_DIR:-$HOME/hooks/state/memory-snapshot-daily}"
-[ "${HATCH_HOOK_DRY_RUN:-0}" = "1" ] || mkdir -p -m 700 "$STATE_DIR"
-LAST_RUN_FILE="$STATE_DIR/last-maintenance-date"
-LAST_WAKE_FILE="$STATE_DIR/last-wake-date"
 DRY="${HATCH_HOOK_DRY_RUN:-0}"
+ensure_state_dir "$DRY"
+LAST_RUN_FILE="$STATE_DIR/memory-snapshot-daily-last-maintenance-date"
+LAST_WAKE_FILE="$STATE_DIR/memory-snapshot-daily-last-wake-date"
+migrate_legacy_state_file "$LAST_RUN_FILE" "$STATE_DIR/last-maintenance-date" 0
+migrate_legacy_state_file "$LAST_WAKE_FILE" "$STATE_DIR/last-wake-date" 0
+acquire_hook_lock
 
 # Maintenance gate: retention + log rotation once per Shanghai day,
 # first poll after 02:20. Collection itself runs every poll (hourly).
 MAINTENANCE=0
-if [ "$NOW_HM" -ge 0220 ] && { [ ! -f "$LAST_RUN_FILE" ] || [ "$(cat "$LAST_RUN_FILE")" != "$TODAY" ]; }; then
+if [ "$NOW_HM" -ge 0220 ] && { [ ! -f "$LAST_RUN_FILE" ] || [ "$(cat "$LAST_RUN_FILE" 2>/dev/null)" != "$TODAY" ]; }; then
   MAINTENANCE=1
 fi
 [ "$DRY" = "1" ] && MAINTENANCE=1
@@ -773,7 +918,14 @@ COLLECTOR="$MEMORY_TOOLS/collect_memory_snapshot.py"
 RETENTION="$MEMORY_TOOLS/backup_retention.py"
 [ -f "$RETENTION" ] || RETENTION="$TS_TOOLS/backup_retention.py"
 SNAPSHOT="$HOME/workspace/memory-tools/memory-snapshot.json"
-mkdir -p -m 700 "$HOME/workspace/memory-tools"
+# A memory-tools dir that cannot be created (disk full,
+# planted file) is a collect error reported at the end —
+# never a bare set -e exit with no log/wake, and maintenance
+# below still runs.
+TOOLS_ERROR=""
+if ! mkdir -p -m 700 "$HOME/workspace/memory-tools" 2>/dev/null; then
+  TOOLS_ERROR="memory-tools dir unavailable, snapshot not collected this poll"
+fi
 
 # Report collected step errors: log always, wake at most once per
 # day; last-wake record is armed before wake (EXIT trap, wake
@@ -781,13 +933,13 @@ mkdir -p -m 700 "$HOME/workspace/memory-tools"
 # Returns normally; the caller decides the final silent/wake event.
 report_failure() {
   local msg="$1" payload="$2"
-  log "snapshot collect failed" "$payload"
+  log "snapshot collect failed" "$payload" || true
   if [ "$DRY" = "1" ]; then
     wake "snapshot collect failed" "$payload" \
       || log "daily snapshot wake failed" "$payload" || true
     return 0
   fi
-  if [ -f "$LAST_WAKE_FILE" ] && [ "$(cat "$LAST_WAKE_FILE")" = "$TODAY" ]; then
+  if [ -f "$LAST_WAKE_FILE" ] && [ "$(cat "$LAST_WAKE_FILE" 2>/dev/null)" = "$TODAY" ]; then
     silent "daily snapshot failed (already woken today, retrying hourly)" "$payload"
     return 0
   fi
@@ -803,10 +955,10 @@ report_failure() {
 # so an older collect never renames over a newer one. Wait (this
 # is the hourly backstop — it must land), but bounded. Any collect
 # error is recorded and maintenance below still runs.
-COLLECT_ERROR=""
+COLLECT_ERROR="$TOOLS_ERROR"
 FILES_COUNT=0
 LOCK_HELD=0
-if [ "$DRY" != "1" ]; then
+if [ "$DRY" != "1" ] && [ -z "$COLLECT_ERROR" ]; then
   # Lock open must never block or truncate: a planted FIFO at
   # .collect.lock made append-open (>>) hang forever before the
   # flock timeout ever applied. Refuse symlink/non-regular lock
@@ -821,7 +973,7 @@ if [ "$DRY" != "1" ]; then
   elif ! { exec 9<>"$HOME/workspace/memory-tools/.collect.lock"; } 2>/dev/null; then
     COLLECT_ERROR="collect lock cannot be opened, snapshot not collected this poll"
   elif [ -L "$HOME/workspace/memory-tools/.collect.lock" ] \
-      || ! python3 -c 'import os, stat, sys
+      || ! python3 -I -c 'import os, stat, sys
 st = os.fstat(9)
 lst = os.lstat(sys.argv[1])
 sys.exit(0 if stat.S_ISREG(st.st_mode) and st.st_nlink == 1
@@ -837,14 +989,20 @@ sys.exit(0 if stat.S_ISREG(st.st_mode) and st.st_nlink == 1
   fi
 fi
 if [ -z "$COLLECT_ERROR" ]; then
-  TMP_SNAP="$(mktemp "$HOME/workspace/memory-tools/.memory-snapshot.json.tmp-XXXXXX")"
-  TMP_ERR="$(mktemp "$HOME/workspace/memory-tools/.collector-err-XXXXXX")"
+  TMP_SNAP="$(mktemp "$HOME/workspace/memory-tools/.memory-snapshot.json.tmp-XXXXXX" 2>/dev/null || echo "")"
+  TMP_ERR="$(mktemp "$HOME/workspace/memory-tools/.collector-err-XXXXXX" 2>/dev/null || echo "")"
+  if [ -z "$TMP_SNAP" ] || [ -z "$TMP_ERR" ]; then
+    COLLECT_ERROR="snapshot temp file creation failed (disk full or memory-tools unwritable), snapshot not collected this poll"
+    [ -n "$TMP_SNAP" ] && rm -f "$TMP_SNAP" || true
+    [ -n "$TMP_ERR" ] && rm -f "$TMP_ERR" || true
+    TMP_SNAP=""; TMP_ERR=""
+  else
   # EXIT trap (armed at top) removes the tmp files and records
   # any armed wake suppression; do not replace it here.
   set +e
   run_verified_script 300 "$COLLECTOR" space/tools/collect_memory_snapshot.py > "$TMP_SNAP" 2> "$TMP_ERR"
   COLLECT_STATUS=$?
-  COLLECT_ERR="$(cat "$TMP_ERR")"
+  COLLECT_ERR="$(cat "$TMP_ERR" 2>/dev/null || echo "")"
   set -e
   if [ "$COLLECT_STATUS" -ne 0 ]; then
     COLLECT_ERROR="collector exit $COLLECT_STATUS: $(printf '%s' "$COLLECT_ERR" | head -c 300)"
@@ -856,15 +1014,32 @@ if [ -z "$COLLECT_ERROR" ]; then
       COLLECT_ERROR="collector produced empty/invalid snapshot (files=$FILES_COUNT), not overwriting previous snapshot"
       FILES_COUNT=0
     elif [ "$DRY" != "1" ]; then
-      chmod 600 "$TMP_SNAP"
-      mv "$TMP_SNAP" "$SNAPSHOT"
+      # mv tmp snapshot where the snapshot path is a DIRECTORY
+      # moves tmp INTO it and exits 0 — a false success over a
+      # snapshot that never landed. Refuse the directory
+      # target and check chmod/rename/readback; failures are
+      # collect errors, never set -e exits.
+      if [ -d "$SNAPSHOT" ] && [ ! -L "$SNAPSHOT" ]; then
+        COLLECT_ERROR="snapshot path is a directory, snapshot not collected this poll"
+        FILES_COUNT=0
+      elif ! chmod 600 "$TMP_SNAP" 2>/dev/null; then
+        COLLECT_ERROR="snapshot chmod failed, snapshot not collected this poll"
+        FILES_COUNT=0
+      elif ! mv "$TMP_SNAP" "$SNAPSHOT" 2>/dev/null; then
+        COLLECT_ERROR="snapshot rename failed, snapshot not collected this poll"
+        FILES_COUNT=0
+      elif [ ! -f "$SNAPSHOT" ] || [ -L "$SNAPSHOT" ]; then
+        COLLECT_ERROR="snapshot did not land as a regular file"
+        FILES_COUNT=0
+      fi
     fi
   fi
-  rm -f "$TMP_SNAP" "$TMP_ERR"
+  rm -f "$TMP_SNAP" "$TMP_ERR" || true
   TMP_SNAP=""
   TMP_ERR=""
+  fi
 fi
-[ "$LOCK_HELD" = "1" ] && exec 9>&-
+{ [ "$LOCK_HELD" = "1" ] && exec 9>&-; } || true
 
 BACKUPS_DELETED=0
 BACKUPS_WOULD_DELETE=0
@@ -925,7 +1100,7 @@ for log_id in side-chat-memory-daily-cleanup memory-architecture-audit memory-pe
     break
   fi
   set +e
-  ROTATE_OUT="$(run_limited 20 python3 - "$LOG_FILE" "$DRY" <<'PYEOF' 2>&1
+  ROTATE_OUT="$(run_limited 20 python3 -I - "$LOG_FILE" "$DRY" <<'PYEOF' 2>&1
 import os, stat, sys, tempfile
 path, dry = sys.argv[1], sys.argv[2] == "1"
 MAX_BYTES = 1024 * 1024
@@ -1014,7 +1189,10 @@ fi
 # maintenance error retries next poll (rotation/retention are
 # idempotent), even if the collect itself succeeded.
 if [ "$DRY" != "1" ] && [ "$MAINTENANCE" = "1" ] && [ -z "$MAINT_ERROR" ]; then
-  write_state_file "$LAST_RUN_FILE" "$TODAY" || true
+  if ! write_state_file "$LAST_RUN_FILE" "$TODAY"; then
+    log "snapshot maintenance state write failed (maintenance will retry next poll)" \
+      "{\"date\":\"$TODAY\",\"stateWriteFailed\":true}" || true
+  fi
 fi
 ERROR_ALL="$COLLECT_ERROR"
 [ -n "$MAINT_ERROR" ] && ERROR_ALL="${ERROR_ALL:+$ERROR_ALL; }$MAINT_ERROR"
@@ -1036,5 +1214,5 @@ if [ -n "$ERROR_ALL" ]; then
   report_failure "$ERROR_ALL" "$PAYLOAD"
   exit 0
 fi
-log "snapshot collected" "$PAYLOAD"
+log "snapshot collected" "$PAYLOAD" || true
 silent "snapshot collected" "$PAYLOAD"

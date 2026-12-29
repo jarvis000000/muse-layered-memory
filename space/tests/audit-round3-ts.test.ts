@@ -361,7 +361,7 @@ describe("serializer / superseded-setting behaviour (was wiring pins)", () => {
     expect(PRIVILEGED).toContain("join(home, realRel)");
     expect(APP).toContain("backupRestoreProblem(backup, read)");
     expect(APP).toContain("isOwnSaveEcho(next, ownSaveRef.current)");
-    expect(APP).toContain("shouldApplyFetchedOverview(before, current)");
+    expect(APP).toContain("resolveFetchedOverview(before, current, fresh)");
     expect(ACTIONS).toContain("settleEnqueuedSummary(");
     expect(ACTIONS).toContain("DONE_DEDUPE_EXEMPT_KINDS.has(kind)");
   });

@@ -52,7 +52,9 @@ Subcommands (all print one JSON object):
 Writes are atomic (tmp + rename + fsync, preserving the original
 file's permission bits; new files are 600) under a per-file flock so
 concurrent appends cannot interleave; a file over 200KB drops its
-oldest sections. Cleanup also removes stale per-file lock files
+oldest sections. A single append whose own section cannot fit in
+200KB is refused outright (nothing written, split the append) —
+it is never silently truncated while "count" reports every line. Cleanup also removes stale per-file lock files
 (.evidence-<prefix>.lock) whose evidence file is gone or whose mtime
 is older than the expiry window — a lock held by a live append is
 never touched (non-blocking flock probe first). Home override for tests: --home or
@@ -163,6 +165,16 @@ def chat_prefix(chat_id):
     return cleaned[:8]
 
 
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def _clean_surrogates(text):
+    """Lone surrogates (argv surrogateescape / JSON escapes)
+    become U+FFFD: encoding them strict crashed the append and
+    then the error receipt print."""
+    return _SURROGATE_RE.sub("\ufffd", str(text or ""))
+
+
 def section_title(request, now=None):
     """'YYYY-MM-DD HH:MM <first sentence, first 20 chars>'."""
     text = str(request or "").strip()
@@ -174,7 +186,9 @@ def section_title(request, now=None):
 
 def header_for(chat_title=None, existing=""):
     """Top heading: chat title wins, else keep existing, else default."""
-    title = re.sub(r"\s+", " ", str(chat_title or "")[:500]).strip().lstrip("#").strip()[:200]
+    title = re.sub(r"\s+", " ",
+                   _clean_surrogates(chat_title)[:500]
+                   ).strip().lstrip("#").strip()[:200]
     if title:
         return f"# 记忆证据 · {title}\n\n"
     m = _HEADER_RE.match(existing or "")
@@ -378,7 +392,8 @@ def append_evidence(home, chat_id, request, evidence, now=None,
     total_chars = 0
     for item in items:
         line = re.sub(r"\s*\n\s*", " ",
-                      str(item)[:MAX_EVIDENCE_LINE_CHARS + 1]).strip()
+                      _clean_surrogates(item)
+                      [:MAX_EVIDENCE_LINE_CHARS + 1]).strip()
         if len(line) > MAX_EVIDENCE_LINE_CHARS:
             raise ValueError(
                 f"单条 --evidence 超过上限"
@@ -393,8 +408,21 @@ def append_evidence(home, chat_id, request, evidence, now=None,
         lines.append(line if line.startswith("- ") else f"- {line}")
     if not lines:
         raise ValueError("至少需要一条 --evidence")
-    title = section_title(str(request or "")[:1000], now)
+    title = section_title(
+        _clean_surrogates(request)[:1000], now)
     section = f"## {title}\n" + "\n".join(lines)
+    # The new section alone must fit the file cap (plus a header
+    # allowance): _render byte-truncates a single oversized
+    # section at a line boundary, which silently dropped the
+    # tail of a 1000-line append while count reported all 1000.
+    # Refuse instead, before creating anything, so the caller
+    # splits the append and every counted line really lands.
+    section_bytes = len(section.encode("utf8")) + 2
+    if section_bytes + 1024 > MAX_BYTES:
+        raise ValueError(
+            f"单次 --evidence 节过大（{section_bytes} 字节，"
+            f"文件上限 {MAX_BYTES} 字节），拒绝追加以免静默截断；"
+            "请拆成多次 append")
     mem_dir = _mem_dir(home, create=True)
     path = mem_dir / f"evidence-{prefix}.md"
     lock_path = mem_dir / f".evidence-{prefix}.lock"
@@ -442,9 +470,14 @@ def append_evidence(home, chat_id, request, evidence, now=None,
                     os.close(efd)
         finally:
             os.close(dir_fd)
+        header = header_for(chat_title, existing)
+        if len(header.encode("utf8")) + section_bytes > MAX_BYTES:
+            raise ValueError(
+                "单次 --evidence 节加文件头超过上限"
+                f"（{MAX_BYTES} 字节），拒绝追加以免静默截断；"
+                "请拆成多次 append")
         _atomic_write(path, _render(
-            [section] + _sections(existing),
-            header_for(chat_title, existing)))
+            [section] + _sections(existing), header))
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
@@ -853,9 +886,9 @@ def main(argv=None):
             result = list_evidence(home)
     except (ValueError, OSError) as e:
         print(json.dumps({"ok": False, "error": str(e)},
-                         ensure_ascii=False))
+                         ensure_ascii=True))
         return 1
-    print(json.dumps(result, ensure_ascii=False))
+    print(json.dumps(result, ensure_ascii=True))
     return 0
 
 

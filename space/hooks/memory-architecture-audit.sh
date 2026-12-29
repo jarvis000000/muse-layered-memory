@@ -5,11 +5,56 @@ if [ -z "${HATCH_HOOK_RUNTIME:-}" ] || [ ! -f "$HATCH_HOOK_RUNTIME" ]; then
   exit 2
 fi
 source "$HATCH_HOOK_RUNTIME"
+HOOK_ID="memory-architecture-audit"
+# Dependency-missing wake/log is deduped for 24h per tool: the
+# per-minute poll must not re-wake/re-log every minute for the
+# same missing binary. The dedup record lives in the (shared)
+# state dir under a hook-namespaced name; it is written before
+# wake (wake exits on success) and removed if wake fails, so a
+# failed wake still retries. A future/garbage timestamp never
+# suppresses. If the state dir is unusable we still wake.
 for tool in date jq python3; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "fail: required tool missing: $tool" >&2
-    log "hook dependency missing" "{\"tool\":\"$tool\",\"hook\":\"memory-architecture-audit\"}" || true
-    wake "hook dependency missing: $tool" "{\"tool\":\"$tool\",\"hook\":\"memory-architecture-audit\"}"
+    _dep_dir="${HATCH_HOOK_STATE_DIR:-$HOME/hooks/state/$HOOK_ID}"
+    _dep_file="$_dep_dir/$HOOK_ID-last-dependency-wake"
+    _dep_now="$(printf '%(%s)T' -1 2>/dev/null || echo 0)"
+    case "$_dep_now" in ''|*[!0-9]*) _dep_now=0 ;; esac
+    _dep_prev_tool=""; _dep_prev_at=0
+    if [ -f "$_dep_file" ] && [ ! -L "$_dep_file" ]; then
+      read -r _dep_prev_tool _dep_prev_at < "$_dep_file" 2>/dev/null || true
+    fi
+    case "$_dep_prev_at" in ''|*[!0-9]*) _dep_prev_at=0 ;; esac
+    if [ "${#_dep_prev_at}" -gt 10 ] \
+        || [ "$_dep_prev_at" -gt $((_dep_now + 300)) ]; then
+      _dep_prev_at=0
+    fi
+    if [ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ] \
+        && [ "$_dep_prev_tool" = "$tool" ] && [ "$_dep_prev_at" -gt 0 ] \
+        && [ $((_dep_now - _dep_prev_at)) -lt 86400 ]; then
+      silent "hook dependency missing: $tool (already woken within 24h)" \
+        "{\"tool\":\"$tool\",\"hook\":\"$HOOK_ID\",\"dependencyMissing\":true}"
+      exit 0
+    fi
+    log "hook dependency missing" "{\"tool\":\"$tool\",\"hook\":\"$HOOK_ID\"}" || true
+    _dep_wrote=0
+    if [ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ] && [ "$_dep_now" -gt 0 ] \
+        && [ ! -L "$_dep_dir" ] \
+        && mkdir -p -m 700 "$_dep_dir" 2>/dev/null \
+        && { [ ! -e "$_dep_file" ] || [ -f "$_dep_file" ]; } \
+        && [ ! -d "$_dep_file" ]; then
+      _dep_tmp="$(mktemp "$_dep_dir/.$HOOK_ID-dependency-XXXXXX" 2>/dev/null || echo "")"
+      if [ -n "$_dep_tmp" ] \
+          && printf '%s %s' "$tool" "$_dep_now" > "$_dep_tmp" \
+          && mv "$_dep_tmp" "$_dep_file" 2>/dev/null \
+          && [ -f "$_dep_file" ] && [ ! -L "$_dep_file" ]; then
+        _dep_wrote=1
+      else
+        [ -n "$_dep_tmp" ] && rm -f "$_dep_tmp"
+      fi
+    fi
+    wake "hook dependency missing: $tool" "{\"tool\":\"$tool\",\"hook\":\"$HOOK_ID\"}" \
+      || { [ "$_dep_wrote" = "1" ] && rm -f "$_dep_file"; }
     exit 0
   fi
 done
@@ -27,7 +72,7 @@ run_limited() {
   # a checked hook dependency; the wrapper inherits stdin/stdout
   # so heredoc-fed inline scripts keep working, and kills the
   # whole process group on expiry (124, like timeout(1)).
-  python3 -c '
+  python3 -I -c '
 import os, signal, subprocess, sys
 secs = float(sys.argv[1]); cmd = sys.argv[2:]
 p = subprocess.Popen(cmd, start_new_session=True)
@@ -639,6 +684,90 @@ run_verified_script() {
     --exec "$script_path" "$repo_rel" "$@"
 }
 
+# The platform injects ONE shared state dir (~/hooks/state) for
+# every hook, so every state filename is namespaced with the
+# hook id (<hook>-<name>): unprefixed names collided across
+# hooks (audit vs cleanup last-scan-date, audit vs pending
+# last-wake.json with different schemas) and one hook's record
+# silently suppressed another hook's scan/wake.
+ensure_state_dir() {
+  # $1 = dry flag. A symlinked/uncreatable state dir (disk
+  # full, planted file) must never kill the hook with a bare
+  # set -e exit and no log: log it and continue without dedup
+  # state (writes will fail soft at their call sites).
+  if [ "$1" = "1" ]; then return 0; fi
+  if [ -L "$STATE_DIR" ]; then
+    log "hook state dir is a symlink (state writes refused, continuing)" \
+      "{\"hook\":\"$HOOK_ID\",\"stateDirSymlink\":true}" || true
+    return 0
+  fi
+  if ! mkdir -p -m 700 "$STATE_DIR" 2>/dev/null; then
+    log "hook state dir unavailable (continuing without dedup state)" \
+      "{\"hook\":\"$HOOK_ID\",\"stateDirUnavailable\":true}" || true
+  fi
+  return 0
+}
+migrate_legacy_state_file() {
+  # $1 = new namespaced path, $2 = legacy unprefixed path,
+  # $3 = 1 when the legacy name was shared by several hooks.
+  # Unique legacy names migrate once (rename) so baselines and
+  # dedup records survive the rename. Shared legacy names are
+  # ambiguous in the shared state dir — which hook wrote them
+  # is unknowable — so they are ignored there (one extra
+  # scan/wake, never a collision); they only migrate when the
+  # state dir is this hook's own per-hook fallback directory.
+  if [ "${HATCH_HOOK_DRY_RUN:-0}" = "1" ]; then return 0; fi
+  if [ -e "$1" ] || [ -L "$1" ]; then return 0; fi
+  local state_base="${STATE_DIR%/}"
+  if [ "$3" = "1" ] && [ "${state_base##*/}" != "$HOOK_ID" ]; then
+    return 0
+  fi
+  if [ -f "$2" ] && [ ! -L "$2" ]; then
+    mv "$2" "$1" 2>/dev/null || true
+  fi
+  return 0
+}
+acquire_hook_lock() {
+  # Whole-hook overlap lock (fd 8, non-blocking): a poll whose
+  # predecessor is still running (budgets can exceed the poll
+  # interval) exits silently instead of racing state writes.
+  # Dry-run takes no lock and writes nothing. A missing flock
+  # binary or an unusable/planted lock file degrades to
+  # unlocked-with-log, never to a dead hook.
+  if [ "${HATCH_HOOK_DRY_RUN:-0}" = "1" ]; then return 0; fi
+  if ! command -v flock >/dev/null 2>&1; then return 0; fi
+  local lock_file="$STATE_DIR/$HOOK_ID.lock"
+  if [ -L "$STATE_DIR" ] || [ -L "$lock_file" ] \
+      || { [ -e "$lock_file" ] && [ ! -f "$lock_file" ]; }; then
+    log "hook lock unavailable (continuing unlocked)" \
+      "{\"hook\":\"$HOOK_ID\",\"hookLockUnavailable\":true}" || true
+    return 0
+  fi
+  if ! { exec 8<>"$lock_file"; } 2>/dev/null; then
+    log "hook lock unavailable (continuing unlocked)" \
+      "{\"hook\":\"$HOOK_ID\",\"hookLockUnavailable\":true}" || true
+    return 0
+  fi
+  if [ -L "$lock_file" ] || ! python3 -I -c 'import os, stat, sys
+st = os.fstat(8)
+lst = os.lstat(sys.argv[1])
+sys.exit(0 if stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+         and (st.st_dev, st.st_ino) == (lst.st_dev, lst.st_ino)
+         else 1)' "$lock_file" 2>/dev/null; then
+    exec 8>&-
+    log "hook lock unavailable (continuing unlocked)" \
+      "{\"hook\":\"$HOOK_ID\",\"hookLockUnavailable\":true}" || true
+    return 0
+  fi
+  if ! flock -n 8; then
+    exec 8>&-
+    silent "$HOOK_ID already running (hook lock held)" \
+      "{\"hook\":\"$HOOK_ID\",\"lockHeld\":true}"
+    exit 0
+  fi
+  return 0
+}
+
 # Memory architecture daily audit. Polls hourly, formally scans once
 # per Asia/Shanghai calendar day after 01:10. Script-only, zero AI
 # when clean; wakes an agent only on new/changed warnings (same
@@ -694,12 +823,25 @@ write_state_file() {
     [ "$parent" = "$cur" ] && break
     cur="$parent"
   done
-  tmp="$(mktemp "$dir/.state-XXXXXX")" || return 1
+  tmp="$(mktemp "$dir/.${HOOK_ID:-hook}-state-XXXXXX")" || return 1
   if ! printf '%s' "$content" > "$tmp"; then
     rm -f "$tmp"; return 1
   fi
   chmod 600 "$tmp" 2>/dev/null || true
-  mv "$tmp" "$file"
+  # mv tmp target where target is a DIRECTORY moves tmp INTO
+  # it and exits 0 — a false success that advanced dedup /
+  # fingerprint state while the state file never landed.
+  # Refuse a directory target, and read back after the rename.
+  if [ -d "$file" ] && [ ! -L "$file" ]; then
+    rm -f "$tmp"; return 1
+  fi
+  if ! mv "$tmp" "$file"; then
+    rm -f "$tmp"; return 1
+  fi
+  if [ ! -f "$file" ] || [ -L "$file" ] \
+      || [ "$(cat "$file" 2>/dev/null)" != "$content" ]; then
+    return 1
+  fi
 }
 
 record_audit_failure_wake() {
@@ -717,12 +859,17 @@ TODAY="$(TZ=Asia/Shanghai date +%F)"
 NOW_HM="$(TZ=Asia/Shanghai date +%H%M)"
 STATE_DIR="${HATCH_HOOK_STATE_DIR:-$HOME/hooks/state/memory-architecture-audit}"
 DRY="${HATCH_HOOK_DRY_RUN:-0}"
-[ "$DRY" = "1" ] || mkdir -p -m 700 "$STATE_DIR"
-LAST_SCAN_FILE="$STATE_DIR/last-scan-date"
-LAST_WAKE_FILE="$STATE_DIR/last-wake.json"
+ensure_state_dir "$DRY"
+LAST_SCAN_FILE="$STATE_DIR/memory-architecture-audit-last-scan-date"
+LAST_WAKE_FILE="$STATE_DIR/memory-architecture-audit-last-wake.json"
+# Both legacy names were shared with other hooks: ambiguous in
+# the shared state dir, migrate only from a per-hook dir.
+migrate_legacy_state_file "$LAST_SCAN_FILE" "$STATE_DIR/last-scan-date" 1
+migrate_legacy_state_file "$LAST_WAKE_FILE" "$STATE_DIR/last-wake.json" 1
+acquire_hook_lock
 
 if [ "$DRY" != "1" ]; then
-  if [ -f "$LAST_SCAN_FILE" ] && [ "$(cat "$LAST_SCAN_FILE")" = "$TODAY" ]; then
+  if [ -f "$LAST_SCAN_FILE" ] && [ "$(cat "$LAST_SCAN_FILE" 2>/dev/null)" = "$TODAY" ]; then
     silent "already scanned today" "{\"date\":\"$TODAY\"}"
     exit 0
   fi
@@ -750,12 +897,12 @@ else
   fi
 fi
 
-WARNINGS_JSON="$(printf '%s\n' "$OUTPUT" | python3 -c '
+WARNINGS_JSON="$(printf '%s\n' "$OUTPUT" | python3 -I -c '
 import json, sys
 lines = [l.strip()[2:] for l in sys.stdin if l.strip().startswith("- ")]
 print(json.dumps(lines, ensure_ascii=False))
 ')"
-COUNT="$(printf '%s' "$WARNINGS_JSON" | jq 'length')"
+COUNT="$(printf '%s' "$WARNINGS_JSON" | jq 'length' 2>/dev/null || echo 0)"
 case "$COUNT" in ''|*[!0-9]*) COUNT=0 ;; esac
 
 IS_DEGRADED=0
@@ -796,7 +943,7 @@ if [ "$IS_FAILURE" = "1" ]; then
   PAYLOAD="$(jq -cn --arg date "$TODAY" --argjson status "$STATUS" \
     --arg error "错误: 审计执行失败（exit $STATUS）：$TAIL" \
     '{date:$date,status:$status,error:$error,execution_failed:true}')"
-  log "daily audit execution failed" "$PAYLOAD"
+  log "daily audit execution failed" "$PAYLOAD" || true
   PREV_FAIL_DATE=""
   if [ -f "$LAST_WAKE_FILE" ]; then
     PREV_FAIL_DATE="$(jq -r 'if .execution_failed then (.date // "") else "" end' "$LAST_WAKE_FILE" 2>/dev/null || echo "")"
@@ -822,7 +969,7 @@ if [ "$IS_DEGRADED" = "1" ]; then
   if [ "$DRY" != "1" ]; then
     write_state_file "$LAST_SCAN_FILE" "$TODAY" || true
   fi
-  log "daily audit degraded" "{\"date\":\"$TODAY\",\"status\":\"degraded\",\"degraded\":true,\"warnings\":0}"
+  log "daily audit degraded" "{\"date\":\"$TODAY\",\"status\":\"degraded\",\"degraded\":true,\"warnings\":0}" || true
   silent "memory architecture audit degraded" "{\"date\":\"$TODAY\",\"warnings\":0,\"degraded\":true,\"status\":\"degraded\"}"
   exit 0
 fi
@@ -831,16 +978,16 @@ if [ "$STATUS" -eq 0 ]; then
   if [ "$DRY" != "1" ]; then
     write_state_file "$LAST_SCAN_FILE" "$TODAY" || true
   fi
-  log "daily audit clean" "{\"date\":\"$TODAY\",\"status\":\"ok\"}"
+  log "daily audit clean" "{\"date\":\"$TODAY\",\"status\":\"ok\"}" || true
   silent "memory architecture audit clean" "{\"date\":\"$TODAY\",\"warnings\":0}"
   exit 0
 fi
 
-HASH="$(printf '%s' "$WARNINGS_JSON" | python3 -c '
+HASH="$(printf '%s' "$WARNINGS_JSON" | python3 -I -c '
 import hashlib, sys
 print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())
 ')"
-log "daily audit warnings" "{\"date\":\"$TODAY\",\"warnings\":$COUNT,\"hash\":\"$HASH\"}"
+log "daily audit warnings" "{\"date\":\"$TODAY\",\"warnings\":$COUNT,\"hash\":\"$HASH\"}" || true
 
 # Wake on new/changed warnings; repeat at most every 7 days if unchanged.
 SHOULD_WAKE=1
@@ -848,7 +995,7 @@ if [ -f "$LAST_WAKE_FILE" ]; then
   PREV_HASH="$(jq -r '.hash // ""' "$LAST_WAKE_FILE" 2>/dev/null || echo "")"
   PREV_DATE="$(jq -r '.date // ""' "$LAST_WAKE_FILE" 2>/dev/null || echo "")"
   if [ "$PREV_HASH" = "$HASH" ] && [ -n "$PREV_DATE" ]; then
-    DAYS="$(python3 -c "
+    DAYS="$(python3 -I -c "
 import sys
 from datetime import date
 try:
@@ -857,7 +1004,9 @@ except ValueError:
     print(999)
 " "$TODAY" "$PREV_DATE")"
     case "$DAYS" in ''|*[!0-9-]*) DAYS=999 ;; esac
-    if [ "$DAYS" -lt 7 ]; then
+    # A future last-wake date (corrupt/planted) yields negative
+    # DAYS and would suppress warnings indefinitely: invalid.
+    if [ "$DAYS" -ge 0 ] && [ "$DAYS" -lt 7 ]; then
       SHOULD_WAKE=0
     fi
   fi

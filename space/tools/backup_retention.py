@@ -28,7 +28,11 @@ Floors are validated, never silently clamped: keep >= 1 and
 maxAgeDays >= 1 (CLI and config alike; booleans are not numbers) —
 an invalid value refuses the run with a JSON error and deletes
 nothing, instead of a keep=0/maxAgeDays=0 quietly sweeping every
-non-newest backup. --dir, when given, must resolve inside
+non-newest backup. A retention-config.json that is present but
+unparseable / not a JSON object / oversize / a link likewise
+refuses the run: falling back to the default keep/maxAgeDays
+would delete on parameters the owner never confirmed. Only an
+absent config means "defaults, disabled". --dir, when given, must resolve inside
 ~/workspace/memory-tools/backups/ (the backup directory itself or a
 subdirectory); pointing retention at any other directory is refused
 so a stray flag can never delete files elsewhere.
@@ -54,8 +58,18 @@ NAME_RE = re.compile(r"^\.?[\w][\w.-]*$")
 
 
 def is_backup_name(name):
-    return (isinstance(name, str) and bool(name)
-            and len(name.encode("utf8")) <= 255 and ".." not in name
+    # A name with illegal UTF-8 bytes arrives via scandir as
+    # surrogateescape code points; encoding it strict raised
+    # UnicodeEncodeError and crashed the whole retention run.
+    # Such a name is simply not a backup name: skip it, never
+    # delete it, never crash on it.
+    if not isinstance(name, str) or not name:
+        return False
+    try:
+        encoded_len = len(name.encode("utf8"))
+    except UnicodeEncodeError:
+        return False
+    return (encoded_len <= 255 and ".." not in name
             and "/" not in name and "\\" not in name
             and not any(ord(c) < 32 or ord(c) == 127 for c in name)
             and bool(NAME_RE.match(name)))
@@ -63,11 +77,24 @@ def is_backup_name(name):
 
 def _decode_backup_source(encoded):
     """Decode a v2/v2t backup-source encoding (see
-    apply_write_queue.encode_backup_source). Full form returns
-    the exact rel; truncated form returns a stable
-    "v2hash:<sha256-prefix>" grouping token (never a real path,
-    so content stays metadata-only and sourcePath stays empty,
-    while retention still groups per source). Malformed -> ""."""
+    apply_write_queue.encode_backup_source for the producer).
+    Grammar (the contract every parser, TS included, must
+    implement to read Python-produced backup names):
+      legacy: <rel with "/"->"__">, only when rel has no "__",
+        no "v2-"/"v2t-" prefix, and the result is a plain
+        backup-name-safe string (<=160 utf8 bytes).
+      v2: "v2-" + escaped rel utf8 bytes, where [A-Za-z0-9.-]
+        stay literal, "_"->"__", "/"->"_-", and every other
+        byte -> "_xHH" (lowercase hex). Decoding is the exact
+        inverse and returns the original rel.
+      v2t: "v2t-" + first 117 chars of the v2 body + "-h" +
+        sha256(rel utf8)[:24], used when the v2 form would
+        exceed 170 chars. Not invertible by design.
+    Full form returns the exact rel; truncated form returns a
+    stable "v2hash:<sha256-prefix>" grouping token (never a
+    real path, so content stays metadata-only and sourcePath
+    stays empty, while retention still groups per source).
+    Malformed -> ""."""
     if encoded.startswith("v2t-"):
         m = re.fullmatch(r"v2t-.*-h([0-9a-f]{24})", encoded)
         return f"v2hash:{m.group(1)}" if m else ""
@@ -90,7 +117,11 @@ def _decode_backup_source(encoded):
             else:
                 return ""
         else:
-            out += ch.encode("utf8"); i += 1
+            try:
+                out += ch.encode("utf8")
+            except UnicodeEncodeError:
+                return ""  # surrogateescape byte: malformed
+            i += 1
     try:
         return out.decode("utf8")
     except UnicodeDecodeError:
@@ -99,9 +130,15 @@ def _decode_backup_source(encoded):
 
 def guess_source_name(name):
     """Mirror of guess_source_name in collect_memory_snapshot.py."""
-    # New: <rel__encoded>.<YYYYMMDD-HHMMSS-ffffff>.<kind>.bak
-    # Old: <rel__encoded>.<YYYYMMDD-HHMMSS>.<kind>.bak (compatible)
-    m = re.match(r"^(.+)\.\d{8}-\d{6}(?:-\d{6}|-[\w]+)?\..+$", name)
+    # New: <source-encoded>.<YYYYMMDD-HHMMSS-ffffff>.<kind>.bak
+    # Collision retry (apply_write_queue.backup): the stamp gains
+    # a "-<attempt>" suffix, YYYYMMDD-HHMMSS-ffffff-1 — parsers
+    # must accept it or a retried backup groups as unknown.
+    # Old: <source-encoded>.<YYYYMMDD-HHMMSS>.<kind>.bak (compatible)
+    if not isinstance(name, str):
+        return ""
+    m = re.match(
+        r"^(.+)\.\d{8}-\d{6}(?:-\d{6}(?:-\d+)?|-[\w]+)?\..+$", name)
     if m and m.group(1).startswith(("v2-", "v2t-")):
         return _decode_backup_source(m.group(1)) or ""
     if m:
@@ -211,43 +248,84 @@ def main():
                  "error": "--dir 必须在备份目录 "
                           "~/workspace/memory-tools/backups/ 内，"
                           f"拒绝在 {args.dir} 上运行保留清理"},
-                ensure_ascii=False))
+                ensure_ascii=True))
             return 2
     dir_rel = "workspace/memory-tools/backups" + (
         "/" + sub_rel if sub_rel else "")
+
+    def refuse(msg):
+        print(json.dumps(
+            {"kept": 0, "deleted": 0, "deletedNames": [],
+             "dryRun": True, "enabled": False, "error": msg},
+            ensure_ascii=True))
+        return 2
+
     # Opt-in resolution: CLI --enable > env > config file > disabled.
+    # A present-but-corrupt config refuses the run (same stance as
+    # an illegal keep type below): silently falling back to the
+    # default keep=5/maxAgeDays=30 while env/CLI enabled deletion
+    # deleted backups on parameters nobody confirmed. Only a
+    # genuinely absent config (or absent memory-tools dir) means
+    # defaults.
     config = {}
     try:
         # Fd-pinned bounded config read: symlink/hardlink/
         # oversize/deep-JSON config must not steer deletion.
-        _dir_fd = _open_dir_fd(home, "workspace/memory-tools")
         try:
-            _cfd = os.open("retention-config.json", os.O_RDONLY
-                           | getattr(os, "O_NOFOLLOW", 0)
-                           | getattr(os, "O_NONBLOCK", 0),
-                           dir_fd=_dir_fd)
-        finally:
-            os.close(_dir_fd)
-        try:
-            _lst = os.fstat(_cfd)
-            if stat.S_ISREG(_lst.st_mode) and _lst.st_nlink == 1 \
-                    and _lst.st_size <= 65536:
-                _chunks, _total = [], 0
-                while _total <= 65536:
-                    _chunk = os.read(_cfd, 65537 - _total)
-                    if not _chunk:
-                        break
-                    _chunks.append(_chunk)
-                    _total += len(_chunk)
-                _raw = b"".join(_chunks)
-                if len(_raw) <= 65536:
+            _dir_fd = _open_dir_fd(home, "workspace/memory-tools")
+        except FileNotFoundError:
+            _dir_fd = None
+        if _dir_fd is not None:
+            try:
+                _cfd = os.open("retention-config.json", os.O_RDONLY
+                               | getattr(os, "O_NOFOLLOW", 0)
+                               | getattr(os, "O_NONBLOCK", 0),
+                               dir_fd=_dir_fd)
+            except FileNotFoundError:
+                _cfd = None
+            finally:
+                os.close(_dir_fd)
+            if _cfd is not None:
+                try:
+                    _lst = os.fstat(_cfd)
+                    if not stat.S_ISREG(_lst.st_mode) \
+                            or _lst.st_nlink != 1 \
+                            or _lst.st_size > 65536:
+                        return refuse(
+                            "retention-config.json 不合法"
+                            "（链接/非普通文件/超过 65536 字节），"
+                            "拒绝运行（未删除任何备份）")
+                    _chunks, _total = [], 0
+                    while _total <= 65536:
+                        _chunk = os.read(_cfd, 65537 - _total)
+                        if not _chunk:
+                            break
+                        _chunks.append(_chunk)
+                        _total += len(_chunk)
+                    _raw = b"".join(_chunks)
+                    if len(_raw) > 65536:
+                        return refuse(
+                            "retention-config.json 超过 65536 "
+                            "字节，拒绝运行（未删除任何备份）")
                     loaded = loads_json_safe(_raw)
-                    if isinstance(loaded, dict):
-                        config = loaded
-        finally:
-            os.close(_cfd)
-    except (OSError, ValueError):
-        config = {}
+                    if not isinstance(loaded, dict):
+                        return refuse(
+                            "retention-config.json 须为 JSON 对象，"
+                            f"收到 {type(loaded).__name__}，拒绝运行"
+                            "（未删除任何备份）")
+                    config = loaded
+                finally:
+                    os.close(_cfd)
+    except (OSError, ValueError) as e:
+        return refuse(
+            f"retention-config.json 解析失败（{e}），拒绝运行"
+            "（未删除任何备份；修复或删除该配置后再跑）")
+    if "enabled" in config \
+            and not isinstance(config.get("enabled"), bool):
+        return refuse(
+            "retention-config.json enabled 须为布尔值，收到 "
+            f"{config.get('enabled')!r}，拒绝运行"
+            "（未删除任何备份）")
     enabled = bool(args.enable
                    or os.environ.get("MEMORY_RETENTION_ENABLED") == "1"
                    or config.get("enabled") is True)
@@ -256,12 +334,6 @@ def main():
     # keep=0 to 1 or treating maxAgeDays=0 as "everything is old"
     # would delete backups the owner never agreed to lose. Absent
     # values keep the documented defaults (keep 5, maxAgeDays 30).
-    def refuse(msg):
-        print(json.dumps(
-            {"kept": 0, "deleted": 0, "deletedNames": [],
-             "dryRun": True, "enabled": False, "error": msg},
-            ensure_ascii=False))
-        return 2
     if args.keep is not None:
         keep = args.keep
     elif "keep" in config:
@@ -306,7 +378,7 @@ def main():
              "dryRun": True, "enabled": False,
              "error": f"备份目录不合法（符号链接组件/非目录），"
                       f"拒绝运行保留清理：{e}"},
-            ensure_ascii=False))
+            ensure_ascii=True))
         return 2
     try:
         names = []
@@ -323,7 +395,7 @@ def main():
                          "error": "备份目录条目超过 50000，"
                                   "无法证明每源最新一份受保护，"
                                   "拒绝运行保留清理"},
-                        ensure_ascii=False))
+                        ensure_ascii=True))
                     return 2
         groups = {}
         for name in names:
@@ -398,8 +470,9 @@ def main():
                             os.unlink(qname, dir_fd=dir_fd)
                             os.fsync(dir_fd)
                         except OSError as e:
-                            print(f"删除备份失败 {name}: {e}",
-                                  file=sys.stderr)
+                            sys.stderr.buffer.write(
+                                f"删除备份失败 {name}: {e}\n".encode(
+                                    "utf8", errors="backslashreplace"))
                             return 1
                     deleted.append(name)
                 else:
@@ -414,7 +487,7 @@ def main():
                       "deletedNames": _names[:500],
                       "deletedNamesTruncated": len(_names) > 500,
                       "dryRun": effective_dry_run, "enabled": enabled},
-                     ensure_ascii=False))
+                     ensure_ascii=True))
     return 0
 
 

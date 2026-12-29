@@ -746,7 +746,7 @@ def main(argv=None):
         result["inconclusive"] = True
         result["status"] = "inconclusive"
         result["error"] = f"unexpected failure: {exc}"
-    print(json.dumps(result, ensure_ascii=False))
+    print(json.dumps(result, ensure_ascii=True))
     return 0
 
 

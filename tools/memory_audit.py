@@ -281,20 +281,32 @@ def loads_json_safe(raw, **kwargs):
 
 
 def _list_names_capped(directory, suffix, cap):
-    """Sorted entry names with suffix, scanning at most cap+1
-    matching entries (glob+sort of a planted huge directory
-    would materialize/sort unbounded names before slicing)."""
+    """(sorted names with suffix, truncated): scanning at most
+    cap+1 matching entries and a bounded number of total
+    entries (glob+sort of a planted huge directory would
+    materialize/sort unbounded names before slicing).
+    Truncation is REPORTED to the caller, never silent: an
+    audit over a truncated scan must not read as complete
+    (entries past the cap were never examined)."""
     names = []
+    truncated = False
+    # Total-entry bound too: a directory of a million
+    # non-matching names must not be scanned whole either.
+    scan_cap = max(cap * 10, 10000)
     try:
         with os.scandir(directory) as it:
-            for entry in it:
+            for scanned, entry in enumerate(it, 1):
+                if scanned > scan_cap:
+                    truncated = True
+                    break
                 if entry.name.endswith(suffix):
                     names.append(entry.name)
                     if len(names) > cap:
+                        truncated = True
                         break
     except OSError:
-        return []
-    return sorted(names)[:cap]
+        return [], truncated
+    return sorted(names)[:cap], truncated
 
 
 def sha256_file(path):
@@ -664,8 +676,8 @@ _SCOPE_DEFAULT_PATHS = frozenset(
         "config/skills.yaml", "config/home.yaml",
         "config/workspace-state.json", "user/voice_lifecycle.json",
         ".hermes/pending/memory/*.json",
-        "hooks/state/baseline-hashes.txt",
-        "hooks/state/candidates.json", "hooks/state/last-scan-date",
+        "hooks/state/side-chat-memory-daily-cleanup-baseline-hashes.txt",
+        "hooks/state/candidates.json", "hooks/state/side-chat-memory-daily-cleanup-last-scan-date", "hooks/state/memory-architecture-audit-last-scan-date",
         "workspace/memory-tools/pending-push.json",
         "workspace/cron.d/minutely/heartbeat*.md",
         "workspace/cron.d/minutely/memory-pending-push-check*.md",
@@ -985,10 +997,20 @@ def audit(home, repo_dir, now=None):
     if not mem_path.is_file() or mem_path.is_symlink():
         return [f"MEMORY.md missing or symlink: {mem_path}"], notes
     try:
-        mem = read_bounded(mem_path, 4_000_000).decode(
-            "utf8", errors="replace")
+        mem_raw = read_bounded(mem_path, 4_000_000)
     except (OSError, ValueError) as e:
         return [f"MEMORY.md unreadable/oversize: {e}"], notes
+    try:
+        mem = mem_raw.decode("utf8")
+    except UnicodeDecodeError as e:
+        # Illegal UTF-8 must be reported, not silently replaced
+        # (a lossy index can hide routing) and not a traceback.
+        # Continue on the replaced text so deployment checks
+        # still run; the warning alone fails the audit.
+        warnings.append(
+            f"MEMORY.md is not valid UTF-8 ({e}); fix the "
+            "encoding — routing checks ran on lossy text")
+        mem = mem_raw.decode("utf8", errors="replace")
     lines = mem.splitlines()
     total = len(mem)
     notes.append(f"MEMORY.md: {total} chars, {len(lines)} lines "
@@ -1010,10 +1032,23 @@ def audit(home, repo_dir, now=None):
         if not (topics_dir / name).exists():
             warnings.append(f"broken reference: ~/memory/topics/{name} "
                             "does not exist")
-    topic_files = _list_names_capped(topics_dir, ".md", 10000) \
-        if topics_dir.is_dir() and not topics_dir.is_symlink() else []
+    if topics_dir.is_dir() and not topics_dir.is_symlink():
+        topic_files, topics_truncated = _list_names_capped(
+            topics_dir, ".md", 10000)
+    else:
+        topic_files, topics_truncated = [], False
+    if topics_truncated:
+        warnings.append(
+            "memory/topics/ scan truncated at cap (10000 .md "
+            "files / scan bound); topic routing audit is "
+            "incomplete — entries past the cap were not examined")
+    # One Counter over the refs already extracted above, instead
+    # of mem.count(name) per topic file (O(topics x index size)
+    # rescans of the whole MEMORY.md).
+    from collections import Counter as _Counter
+    ref_counts = _Counter(refs)
     for name in topic_files:
-        count = mem.count(name)
+        count = ref_counts.get(name, 0)
         notes.append(f"topic {name}: routed {count}x in MEMORY.md")
         if count < 1:
             warnings.append(f"unrouted topic: {name} not in MEMORY.md "
@@ -1197,7 +1232,8 @@ def audit(home, repo_dir, now=None):
             warnings.append(
                 f"hook definition prompt missing: "
                 f"~/hooks/definitions/{hook_id}.json")
-        elif hashlib.sha256(prompt.encode("utf8")).hexdigest() \
+        elif hashlib.sha256(prompt.encode(
+                "utf8", errors="backslashreplace")).hexdigest() \
                 not in HOOK_PROMPT_SHA256[hook_id]:
             warnings.append(
                 f"hook definition prompt drift: "
@@ -1235,7 +1271,14 @@ def audit(home, repo_dir, now=None):
     if scripts_dir.is_dir() and not scripts_dir.is_symlink():
         known = {f"{h}.sh" for h in HOOK_IDS} \
             | {f"{h}-2.sh" for h in HOOK_IDS}
-        for name in _list_names_capped(scripts_dir, ".sh", 1000):
+        script_names, scripts_truncated = _list_names_capped(
+            scripts_dir, ".sh", 1000)
+        if scripts_truncated:
+            warnings.append(
+                "hooks/scripts/ scan truncated at cap (1000 .sh "
+                "files / scan bound); unknown-script audit is "
+                "incomplete")
+        for name in script_names:
             if name in known:
                 continue
             if name.startswith(("memory-", "side-chat-memory")):
@@ -1692,9 +1735,15 @@ def audit(home, repo_dir, now=None):
                         f"({e}); whitelist wipe check incomplete")
                 backup_dir = tools_dir / "backups"
                 try:
+                    _bak_names, _bak_truncated = \
+                        _list_names_capped(backup_dir, ".bak", 1000)
+                    if _bak_truncated:
+                        warnings.append(
+                            "backups/ scan truncated at cap (1000 "
+                            ".bak files / scan bound); whitelist "
+                            "wipe-evidence check is incomplete")
                     for bak_name in [
-                            n for n in _list_names_capped(
-                                backup_dir, ".bak", 1000)
+                            n for n in _bak_names
                             if "restriction-whitelist" in n][:200]:
                         bak = backup_dir / bak_name
                         try:
@@ -1884,8 +1933,21 @@ def main(argv=None):
     warnings, notes = audit(home, repo)
     if stamp_warning:
         notes.insert(0, stamp_warning)
+
+    def emit(text=""):
+        # Safe output: a note/warning carrying a lone surrogate
+        # (surrogateescape filename, "\ud800" in a definition)
+        # must not crash print() and swallow the whole verdict.
+        data = (str(text) + "\n").encode(
+            "utf8", errors="backslashreplace")
+        buffer = getattr(sys.stdout, "buffer", None)
+        if buffer is not None:
+            buffer.write(data)
+        else:  # redirected StringIO in tests
+            sys.stdout.write(data.decode("utf8"))
+
     for note in notes:
-        print(note)
+        emit(note)
     # Execution-integrity handshake: when the collector/applier
     # passes a per-run nonce, echo its sha256 so the caller can
     # prove this protocol-speaking audit ran for this invocation
@@ -1894,12 +1956,12 @@ def main(argv=None):
     _token = os.environ.get("MEMORY_AUDIT_INTEGRITY_TOKEN", "")
     def _emit_token():
         if re.fullmatch(r"[0-9a-f]{32}", _token or ""):
-            print("AUDIT-INTEGRITY: " + hashlib.sha256(
+            emit("AUDIT-INTEGRITY: " + hashlib.sha256(
                 _token.encode()).hexdigest())
     if warnings:
-        print("\nWARNINGS:")
+        emit("\nWARNINGS:")
         for w in warnings:
-            print(" -", w)
+            emit(" - " + str(w))
         _emit_token()
         return 1
     if any(note.startswith("WARNING:") for note in notes):
@@ -1910,13 +1972,13 @@ def main(argv=None):
         # failure) so every consumer — collector, apply receipt,
         # audit hook, privileged channel — records degraded
         # instead of audit-clean.
-        print("\nDEGRADED: no warnings, but verification was "
+        emit("\nDEGRADED: no warnings, but verification was "
               "incomplete (see WARNING notes above); deployment "
               "health is NOT fully verified (degraded, "
               "not a health pass)")
         _emit_token()
         return 2
-    print("\nOK: memory structure conforms to architecture v3 "
+    emit("\nOK: memory structure conforms to architecture v3 "
           "(index-only MEMORY.md) and deployment health checks pass")
     _emit_token()
     return 0

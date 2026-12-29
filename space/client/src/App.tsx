@@ -24,9 +24,12 @@ import {
   praisePollReset,
 } from "./praisePoll";
 import {
+  compareSnapshotVersions,
   createHotMergeTracker,
   isOwnSaveEcho,
-  shouldApplyFetchedOverview,
+  resolveFetchedOverview,
+  shouldFlushOnLeave,
+  type HotMergeTracker,
 } from "./hotMerge";
 import { backupRestoreProblem } from "./restoreGuard";
 import {
@@ -799,6 +802,139 @@ export function patchOverviewFromRunsPoll(
   };
 }
 
+
+/** Hot-merge orchestration (integration-tested with injected
+ * deps): fetch overview + open file/backup FIRST, apply only
+ * when the whole pair succeeds and no cache changed under the
+ * fetch. Partial failure (overview ok, file read failed) must
+ * not patch the overview cache — the next poll's seed would
+ * adopt that version as merged and swallow the retry. Cache
+ * changing mid-fetch retries the pair bounded times, then
+ * settles as failure (backoff + poll retry), never as success
+ * without applying. The fetched-overview guard is the same
+ * resolveFetchedOverview the background-refresh queryFn uses,
+ * so a stale response can never regress the cache on either
+ * path. */
+export interface HotMergeDeps<
+  O extends {
+    snapshotVersion: string;
+    files: Array<{ path: string }>;
+    backups: Array<{ name: string }>;
+  },
+  F extends { error: string },
+  B extends { error: string },
+> {
+  tracker: HotMergeTracker;
+  getOverview: () => Promise<O>;
+  readFile: (path: string) => Promise<F>;
+  readBackup: (name: string) => Promise<B>;
+  getOverviewCache: () => O | undefined;
+  setOverviewCache: (overview: O) => void;
+  getFileCache: (path: string) => unknown;
+  setFileCache: (path: string, file: F) => void;
+  getBackupCache: (name: string) => unknown;
+  setBackupCache: (name: string, backup: B) => void;
+  getView: () => View;
+}
+
+export async function runHotMergeSnapshot<
+  O extends {
+    snapshotVersion: string;
+    files: Array<{ path: string }>;
+    backups: Array<{ name: string }>;
+  },
+  F extends { error: string },
+  B extends { error: string },
+>(deps: HotMergeDeps<O, F, B>, targetVersion: string): Promise<void> {
+  let version: string | null = targetVersion;
+  while (version) {
+    let ok = false;
+    try {
+      let mergedPair = false;
+      for (let attempt = 0; attempt < 3 && !mergedPair; attempt++) {
+        const beforeOverview = deps.getOverviewCache();
+        const fresh = await deps.getOverview();
+        const currentOverview = deps.getOverviewCache();
+        const resolved = resolveFetchedOverview(
+          beforeOverview,
+          currentOverview,
+          fresh,
+        );
+        if (resolved.decision === "retry-changed") continue;
+        const overview = resolved.value;
+        const cmp = compareSnapshotVersions(
+          overview.snapshotVersion,
+          version,
+        );
+        if (cmp !== null && cmp < 0) {
+          throw new Error("fetched overview older than merge target");
+        }
+        const view = deps.getView();
+        let applyFile: { path: string; file: F; before: unknown } | null =
+          null;
+        let applyBackup: { name: string; backup: B; before: unknown } | null =
+          null;
+        if (
+          view.type === "file" &&
+          overview.files.some((f) => f.path === view.path)
+        ) {
+          const before = deps.getFileCache(view.path);
+          const file = await deps.readFile(view.path);
+          if (file.error) throw new Error(file.error);
+          applyFile = { path: view.path, file, before };
+        } else if (
+          view.type === "backup" &&
+          overview.backups.some((b) => b.name === view.name)
+        ) {
+          const before = deps.getBackupCache(view.name);
+          const backup = await deps.readBackup(view.name);
+          if (backup.error) throw new Error(backup.error);
+          applyBackup = { name: view.name, backup, before };
+        }
+        // Nothing may have moved while the pair was fetched:
+        // overview cache, open-file/backup cache, or the view
+        // itself. Any change retries the whole pair instead of
+        // applying over it or settling success unapplied.
+        const viewNow = deps.getView();
+        const viewSame =
+          viewNow.type === view.type &&
+          (view.type !== "file" ||
+            (viewNow.type === "file" && viewNow.path === view.path)) &&
+          (view.type !== "backup" ||
+            (viewNow.type === "backup" && viewNow.name === view.name));
+        if (
+          !viewSame ||
+          deps.getOverviewCache() !== currentOverview ||
+          (applyFile &&
+            deps.getFileCache(applyFile.path) !== applyFile.before) ||
+          (applyBackup &&
+            deps.getBackupCache(applyBackup.name) !== applyBackup.before)
+        ) {
+          continue;
+        }
+        if (resolved.decision === "apply") {
+          deps.setOverviewCache(overview);
+        }
+        if (applyFile) deps.setFileCache(applyFile.path, applyFile.file);
+        if (applyBackup) {
+          deps.setBackupCache(applyBackup.name, applyBackup.backup);
+        }
+        mergedPair = true;
+      }
+      if (!mergedPair) {
+        throw new Error("hot merge cache kept changing");
+      }
+      ok = true;
+    } catch {
+      // Version stays unmerged (tracker.settle ok=false): a
+      // later poll re-offers the same target and retries,
+      // exponentially backed off on persistent failure.
+      ok = false;
+    }
+    version = deps.tracker.settle(version, ok);
+  }
+}
+
 /** Full overview data is fetched only when leaving a page
     (navigation / closing the dialog) or on explicit 同步快照 — never
     under the page the user is currently reading. Changes noticed
@@ -1157,9 +1293,22 @@ export function App() {
   const queryClient = useQueryClient();
   const overview = useQuery({
     queryKey: ["overview"],
-    queryFn: () => {
+    queryFn: async () => {
       lastOverviewFetchAt = Date.now();
-      return api.getOverview({});
+      // Background-refresh path shares the hot-merge version
+      // guard: a response older than the standing cache, or
+      // fetched across a cache change, never overwrites it.
+      const before = queryClient.getQueryData<Overview>(["overview"]);
+      const fresh = await api.getOverview({});
+      const current = queryClient.getQueryData<Overview>(["overview"]);
+      const resolved = resolveFetchedOverview(before, current, fresh);
+      if (resolved.decision === "retry-changed") {
+        // Keep the standing cache; re-pend so the next
+        // page-leave/foreground retries the refresh.
+        markOverviewRefreshPending();
+        lastOverviewFetchAt = 0;
+      }
+      return resolved.value;
     },
     // Hot update only: never refetch the whole overview on focus /
     // reconnect / interval. Mutations patch in place; navigation and
@@ -1199,61 +1348,27 @@ export function App() {
   // preview refresh vs editing-conflict prompt from the patched cache.
   const hotMergeSnapshot = useCallback(
     async (targetVersion: string) => {
-      let version: string | null = targetVersion;
-      while (version) {
-        let ok = false;
-        try {
-          // Re-fetch while the cache keeps changing under us
-          // (optimistic mutation patches): applying a fetch that
-          // started before such a patch would overwrite it with
-          // stale data. Bounded; the last fetch applies anyway
-          // (server snapshot includes queued optimistic edits).
-          let fresh: Overview;
-          for (let attempt = 0; ; attempt++) {
-            const before = queryClient.getQueryData<Overview>(["overview"]);
-            fresh = await api.getOverview({});
-            const current = queryClient.getQueryData<Overview>(["overview"]);
-            if (attempt >= 2 || shouldApplyFetchedOverview(before, current)) {
-              break;
-            }
-          }
-          patchOverview(queryClient, () => fresh);
-          const current = viewRef.current;
-          if (current.type === "file") {
-            const beforeFile = queryClient.getQueryData(["file", current.path]);
-            const file = await api.readFile({ path: current.path });
-            if (!file.error) {
-              const currentFile = queryClient.getQueryData(["file", current.path]);
-              if (shouldApplyFetchedOverview(beforeFile, currentFile)) {
-                queryClient.setQueryData(["file", current.path], file);
-              }
-            } else if (fresh.files.some((f) => f.path === current.path)) {
-              // Overview merged but the open file did not: keep the
-              // version unmerged so the next poll retries the pair
-              // instead of leaving the file view stale forever.
-              throw new Error(file.error);
-            }
-          } else if (current.type === "backup") {
-            const beforeBackup = queryClient.getQueryData(["backup", current.name]);
-            const backup = await api.readBackup({ name: current.name });
-            if (!backup.error) {
-              const currentBackup = queryClient.getQueryData(["backup", current.name]);
-              if (shouldApplyFetchedOverview(beforeBackup, currentBackup)) {
-                queryClient.setQueryData(["backup", current.name], backup);
-              }
-            } else if (fresh.backups.some((b) => b.name === current.name)) {
-              throw new Error(backup.error);
-            }
-          }
-          ok = true;
-        } catch {
-          // Version stays unmerged (tracker.settle ok=false):
-          // a later poll re-offers the same target and retries,
-          // exponentially backed off on persistent failure.
-          ok = false;
-        }
-        version = hotMergeTracker.current.settle(version, ok);
-      }
+      await runHotMergeSnapshot(
+        {
+          tracker: hotMergeTracker.current,
+          getOverview: () => api.getOverview({}),
+          readFile: (path) => api.readFile({ path }),
+          readBackup: (name) => api.readBackup({ name }),
+          getOverviewCache: () =>
+            queryClient.getQueryData<Overview>(["overview"]),
+          setOverviewCache: (overview) =>
+            patchOverview(queryClient, () => overview),
+          getFileCache: (path) => queryClient.getQueryData(["file", path]),
+          setFileCache: (path, file) =>
+            queryClient.setQueryData(["file", path], file),
+          getBackupCache: (name) =>
+            queryClient.getQueryData(["backup", name]),
+          setBackupCache: (name, backup) =>
+            queryClient.setQueryData(["backup", name], backup),
+          getView: () => viewRef.current,
+        },
+        targetVersion,
+      );
     },
     [queryClient],
   );
@@ -1271,7 +1386,13 @@ export function App() {
     if (patched !== cached) {
       patchOverview(queryClient, (old) => patchOverviewFromRunsPoll(old, polled));
     }
-    hotMergeTracker.current.seed(cached.snapshotVersion);
+    // Seed completeness: with a file/backup open, the overview
+    // cache version alone does not prove that content merged —
+    // an incomplete seed must not adopt a partial merge.
+    hotMergeTracker.current.seed(
+      cached.snapshotVersion,
+      viewRef.current.type !== "file" && viewRef.current.type !== "backup",
+    );
     const mergeTarget = hotMergeTracker.current.observe(
       polled.snapshotVersion,
     );
@@ -1294,10 +1415,12 @@ export function App() {
   const lastFlushOnLeaveRef = useRef(0);
   useEffect(() => {
     const flushOnLeave = () => {
-      // visibilitychange(hidden) and pagehide usually fire back-to-back
-      // on leave; send at most one flush per second.
+      // visibilitychange(hidden) and pagehide fire back-to-back
+      // on leave, and repeated tab switching must not send a
+      // leave flush per switch: one per throttle window (ops
+      // inside the window land via next leave/manual/stranded).
       const now = Date.now();
-      if (now - lastFlushOnLeaveRef.current < 1000) return;
+      if (!shouldFlushOnLeave(lastFlushOnLeaveRef.current, now)) return;
       lastFlushOnLeaveRef.current = now;
       try {
         void fetch("./actions", {
@@ -3363,9 +3486,10 @@ function InventoryScopeManager() {
   const queue = scope?.writeQueue;
   const scopeStatus = scope?.pendingStatus ?? "";
   const scopeRetryable =
-    scopeStatus === "failed" ||
-    scopeStatus === "enqueue-failed" ||
-    scopeStatus === "unconfirmed";
+    scope?.ok !== false &&
+    (scopeStatus === "failed" ||
+      scopeStatus === "enqueue-failed" ||
+      scopeStatus === "unconfirmed");
   const scopeStatusText =
     scopeStatus === "pending"
       ? "期望范围待落盘（落盘后下次采集生效）"
@@ -3629,7 +3753,9 @@ function InventoryScopeManager() {
       <div className="mt-3 flex flex-wrap gap-1.5">
         <button
           type="button"
-          disabled={!dirty || save.isPending || query.isPending}
+          disabled={
+            (!dirty && scope?.ok !== false) || save.isPending || query.isPending
+          }
           onClick={requestSave}
           aria-label="保存盘点范围"
           className={`${BTN_PRIMARY} flex-1 sm:flex-none disabled:opacity-50`}
@@ -5257,8 +5383,13 @@ function AboutPanel({
   const evidenceEnabled =
     evidenceQuery.data?.desiredEnabled ?? evidenceQuery.data?.enabled ?? true;
   const evidenceStatus = evidenceQuery.data?.pendingStatus ?? "";
+  // Corrupt desired state (ok=false + unconfirmed + error) is
+  // repairable by an explicit toggle/retry; only a genuine read
+  // failure / non-owner response is unknown-and-disabled.
   const evidenceUnknown =
-    evidenceQuery.isError || evidenceQuery.data?.ok === false;
+    evidenceQuery.isError ||
+    (evidenceQuery.data?.ok === false &&
+      evidenceQuery.data?.pendingStatus !== "unconfirmed");
   const evidenceChip = evidenceQuery.isPending
     ? "正在读取…"
     : evidenceUnknown
@@ -5337,7 +5468,9 @@ function AboutPanel({
   const praiseStatus = praiseQuery.data?.pendingStatus ?? "";
   // Read failure / ok=false: state is unknown, never 已生效.
   const praiseUnknown =
-    praiseQuery.isError || praiseQuery.data?.ok === false;
+    praiseQuery.isError ||
+    (praiseQuery.data?.ok === false &&
+      praiseQuery.data?.pendingStatus !== "unconfirmed");
   const praiseChip = praiseQuery.isPending
     ? "正在读取…"
     : praiseUnknown

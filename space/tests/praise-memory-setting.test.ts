@@ -20,7 +20,7 @@ import { join } from "node:path";
 import {
   WRITE_OP_KIND_LABELS,
   boolSettingReceiptNoteOk,
-  parseBoolSettingEnabled,
+  parseBoolDesiredState,
   pickWriteQueueLastError,
   writeQueuePreviewTarget,
 } from "../server/src/serverLogic";
@@ -37,7 +37,6 @@ import {
   PRAISE_SUPERSEDED_ERROR,
   praiseReconciliation,
   runGetPraiseMemorySetting,
-  runMigrateLegacyPraise,
   runSetPraiseMemorySetting,
   serializePraiseDesiredState,
   supersededPraiseRowIds,
@@ -53,18 +52,18 @@ const SCHEMA = readFileSync(
 );
 const APP = readFileSync(join(import.meta.dir, "../client/src/App.tsx"), "utf8");
 
-describe("parseBoolSettingEnabled (behaviour)", () => {
-  test("absent value falls back to each setting's own default", () => {
-    // Praise-memory: default OFF. Evidence-card: default ON.
-    expect(parseBoolSettingEnabled("", false)).toBe(false);
-    expect(parseBoolSettingEnabled("", true)).toBe(true);
+describe("parseBoolDesiredState (behaviour)", () => {
+  test("absent falls back to each setting's own default", () => {
+    expect(parseBoolDesiredState("", false)).toMatchObject({ enabled: false, present: false, corrupt: false });
+    expect(parseBoolDesiredState("", true)).toMatchObject({ enabled: true, present: false, corrupt: false });
   });
-  test("stored 1/true is on, 0 and anything else is off", () => {
-    expect(parseBoolSettingEnabled("1", false)).toBe(true);
-    expect(parseBoolSettingEnabled("true", false)).toBe(true);
-    expect(parseBoolSettingEnabled("0", true)).toBe(false);
-    expect(parseBoolSettingEnabled("false", true)).toBe(false);
-    expect(parseBoolSettingEnabled("garbage", true)).toBe(false);
+  test("legacy bare values parse; garbage is corrupt, never a default", () => {
+    expect(parseBoolDesiredState("1", false).enabled).toBe(true);
+    expect(parseBoolDesiredState("true", false).enabled).toBe(true);
+    expect(parseBoolDesiredState("0", true).enabled).toBe(false);
+    expect(parseBoolDesiredState("false", true).enabled).toBe(false);
+    expect(parseBoolDesiredState("garbage", true).corrupt).toBe(true);
+    expect(parseBoolDesiredState("garbage", false).corrupt).toBe(true);
   });
 });
 
@@ -155,13 +154,14 @@ describe("praise-memory wiring (source pinned)", () => {
     // Reconciliation rows come from loadSettingQueueRows (active
     // rows + latest done proof, payloads read for settingId
     // proof — the done proof can no longer be crowded out of a
-    // newest-50 window); stale marker cleared on done proof.
+    // newest-50 window); reads never clear the stale marker
+    // (done proof overrides it in reconciliation).
     expect(load).toContain(
       'loadSettingQueueRows(ctx, "praise-memory-setting")',
     );
     expect(ACTIONS).toContain("payloadJson: schema.writeQueue.payloadJson");
     expect(load).toContain("praiseReconciliation(desired, rows, marker)");
-    expect(load).toContain("PRAISE_MEMORY_ENQUEUE_FAILED_KEY, \"0\"");
+    expect(load).not.toContain("appStateSet");
     const enqueue = ACTIONS.slice(
       ACTIONS.indexOf("async function enqueuePraiseMemorySetting"),
       ACTIONS.indexOf("/* ---------------- 盘点范围管理"),
@@ -323,23 +323,31 @@ describe("runGetPraiseMemorySetting (behaviour)", () => {
       pendingStatus: "pending",
     });
   });
-  test("legacy bare value auto-migrates on read", async () => {
-    const migrated: string[] = [];
+  test("legacy bare value reads unconfirmed, never migrates on read", async () => {
     const r = await runGetPraiseMemorySetting({
       owner: true,
       emptyWriteQueue: empty,
       loadDesired: async () => parsePraiseDesiredState("1"),
-      migrateLegacy: async (legacy) => {
-        migrated.push(String(legacy.enabled));
-        return { enabled: legacy.enabled, settingId: "mig-1", present: true };
-      },
       loadPendingStatus: async (desired) =>
-        praiseReconciliation(desired,
-          [{ status: "pending", payloadJson: JSON.stringify({ enabled: true, settingId: "mig-1" }) }], false),
+        praiseReconciliation(desired, [], false),
       loadWriteQueue: async () => empty,
     });
-    expect(migrated).toEqual(["true"]);
-    expect(r).toMatchObject({ ok: true, enabled: true, pendingStatus: "pending" });
+    expect(r).toMatchObject({ ok: true, enabled: true, pendingStatus: "unconfirmed" });
+  });
+  test("corrupt desired state errors, preserves raw, no sync", async () => {
+    const r = await runGetPraiseMemorySetting({
+      owner: true,
+      emptyWriteQueue: empty,
+      loadDesired: async () => parsePraiseDesiredState("garbage"),
+      loadPendingStatus: async () => {
+        throw new Error("must not reconcile corrupt state");
+      },
+      loadWriteQueue: async () => empty,
+    });
+    expect(r.ok).toBe(false);
+    expect(r.pendingStatus).toBe("unconfirmed");
+    expect(r.error).toContain("已损坏");
+    expect(r.error).toContain("已保留原值未覆盖");
   });
 });
 
@@ -502,14 +510,18 @@ describe("praiseReconciliation (behaviour)", () => {
     expect(praiseReconciliation(parsePraiseDesiredState(""), [row("done", false, "s1")], false)).toBe("");
     expect(praiseReconciliation(parsePraiseDesiredState(""), [row("done", true, "s1")], false)).toBe("unconfirmed");
   });
-  test("desired state round-trips; garbage is default OFF present", () => {
+  test("desired state round-trips; garbage is corrupt, not default OFF", () => {
     expect(parsePraiseDesiredState(serializePraiseDesiredState(true, "abc"))).toEqual({
-      enabled: true, settingId: "abc", present: true,
+      enabled: true, settingId: "abc", present: true, corrupt: false,
     });
     expect(parsePraiseDesiredState("garbage")).toEqual({
-      enabled: false, settingId: null, present: true,
+      enabled: false, settingId: null, present: true, corrupt: true,
     });
-    expect(parsePraiseDesiredState('{"enabled":"yes","settingId":"x"}').settingId).toBeNull();
+    expect(parsePraiseDesiredState('{"enabled":"yes","settingId":"x"}').corrupt).toBe(true);
+    expect(parsePraiseDesiredState('{"enabled":true,"settingId":42}').corrupt).toBe(true);
+    expect(parsePraiseDesiredState("1")).toEqual({
+      enabled: true, settingId: null, present: true, corrupt: false,
+    });
   });
 });
 
@@ -555,58 +567,6 @@ describe("supersededPraiseRowIds (behaviour)", () => {
         { id: 3, status: "failed", error: "real failure" },
       ]),
     ).toBe("real failure");
-  });
-});
-
-describe("runMigrateLegacyPraise (behaviour)", () => {
-  function deps(events: string[], over: Record<string, unknown> = {}) {
-    return {
-      mintSettingId: () => "mig-1",
-      persist: async (enabled: boolean, settingId: string) => {
-        events.push(`persist:${enabled}:${settingId}`);
-      },
-      enqueue: async (enabled: boolean, settingId: string) => {
-        events.push(`enqueue:${enabled}:${settingId}`);
-      },
-      markEnqueueFailed: async () => { events.push("mark"); },
-      clearEnqueueFailed: async () => { events.push("clear"); },
-      maybeAutoFlush: async () => { events.push("flush"); },
-      ...over,
-    };
-  }
-  const legacy = { enabled: true, settingId: null, present: true };
-  test("success: persist -> enqueue -> clear -> flush", async () => {
-    const events: string[] = [];
-    await expect(runMigrateLegacyPraise(deps(events), legacy)).resolves.toEqual({
-      enabled: true, settingId: "mig-1", present: true,
-    });
-    expect(events).toEqual(["persist:true:mig-1", "enqueue:true:mig-1", "clear", "flush"]);
-  });
-  test("enqueue throws after persist: marker written, error propagates", async () => {
-    const events: string[] = [];
-    await expect(
-      runMigrateLegacyPraise(
-        deps(events, {
-          enqueue: async () => { events.push("enqueue"); throw new Error("queue down"); },
-        }),
-        legacy,
-      ),
-    ).rejects.toThrow("queue down");
-    // Marker preserves enqueue-failed semantics for the next read
-    // (desired now carries a settingId, migration will not rerun).
-    expect(events).toEqual(["persist:true:mig-1", "enqueue", "mark"]);
-  });
-  test("persist throws: no marker, nothing enqueued", async () => {
-    const events: string[] = [];
-    await expect(
-      runMigrateLegacyPraise(
-        deps(events, {
-          persist: async () => { throw new Error("db down"); },
-        }),
-        legacy,
-      ),
-    ).rejects.toThrow("db down");
-    expect(events).toEqual([]);
   });
 });
 

@@ -5,11 +5,56 @@ if [ -z "${HATCH_HOOK_RUNTIME:-}" ] || [ ! -f "$HATCH_HOOK_RUNTIME" ]; then
   exit 2
 fi
 source "$HATCH_HOOK_RUNTIME"
+HOOK_ID="memory-repo-update-check"
+# Dependency-missing wake/log is deduped for 24h per tool: the
+# per-minute poll must not re-wake/re-log every minute for the
+# same missing binary. The dedup record lives in the (shared)
+# state dir under a hook-namespaced name; it is written before
+# wake (wake exits on success) and removed if wake fails, so a
+# failed wake still retries. A future/garbage timestamp never
+# suppresses. If the state dir is unusable we still wake.
 for tool in date jq python3; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "fail: required tool missing: $tool" >&2
-    log "hook dependency missing" "{\"tool\":\"$tool\",\"hook\":\"memory-repo-update-check\"}" || true
-    wake "hook dependency missing: $tool" "{\"tool\":\"$tool\",\"hook\":\"memory-repo-update-check\"}"
+    _dep_dir="${HATCH_HOOK_STATE_DIR:-$HOME/hooks/state/$HOOK_ID}"
+    _dep_file="$_dep_dir/$HOOK_ID-last-dependency-wake"
+    _dep_now="$(printf '%(%s)T' -1 2>/dev/null || echo 0)"
+    case "$_dep_now" in ''|*[!0-9]*) _dep_now=0 ;; esac
+    _dep_prev_tool=""; _dep_prev_at=0
+    if [ -f "$_dep_file" ] && [ ! -L "$_dep_file" ]; then
+      read -r _dep_prev_tool _dep_prev_at < "$_dep_file" 2>/dev/null || true
+    fi
+    case "$_dep_prev_at" in ''|*[!0-9]*) _dep_prev_at=0 ;; esac
+    if [ "${#_dep_prev_at}" -gt 10 ] \
+        || [ "$_dep_prev_at" -gt $((_dep_now + 300)) ]; then
+      _dep_prev_at=0
+    fi
+    if [ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ] \
+        && [ "$_dep_prev_tool" = "$tool" ] && [ "$_dep_prev_at" -gt 0 ] \
+        && [ $((_dep_now - _dep_prev_at)) -lt 86400 ]; then
+      silent "hook dependency missing: $tool (already woken within 24h)" \
+        "{\"tool\":\"$tool\",\"hook\":\"$HOOK_ID\",\"dependencyMissing\":true}"
+      exit 0
+    fi
+    log "hook dependency missing" "{\"tool\":\"$tool\",\"hook\":\"$HOOK_ID\"}" || true
+    _dep_wrote=0
+    if [ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ] && [ "$_dep_now" -gt 0 ] \
+        && [ ! -L "$_dep_dir" ] \
+        && mkdir -p -m 700 "$_dep_dir" 2>/dev/null \
+        && { [ ! -e "$_dep_file" ] || [ -f "$_dep_file" ]; } \
+        && [ ! -d "$_dep_file" ]; then
+      _dep_tmp="$(mktemp "$_dep_dir/.$HOOK_ID-dependency-XXXXXX" 2>/dev/null || echo "")"
+      if [ -n "$_dep_tmp" ] \
+          && printf '%s %s' "$tool" "$_dep_now" > "$_dep_tmp" \
+          && mv "$_dep_tmp" "$_dep_file" 2>/dev/null \
+          && [ -f "$_dep_file" ] && [ ! -L "$_dep_file" ]; then
+        _dep_wrote=1
+      else
+        [ -n "$_dep_tmp" ] && rm -f "$_dep_tmp"
+      fi
+    fi
+    wake "hook dependency missing: $tool" "{\"tool\":\"$tool\",\"hook\":\"$HOOK_ID\"}" \
+      || { [ "$_dep_wrote" = "1" ] && rm -f "$_dep_file"; }
     exit 0
   fi
 done
@@ -27,7 +72,7 @@ run_limited() {
   # a checked hook dependency; the wrapper inherits stdin/stdout
   # so heredoc-fed inline scripts keep working, and kills the
   # whole process group on expiry (124, like timeout(1)).
-  python3 -c '
+  python3 -I -c '
 import os, signal, subprocess, sys
 secs = float(sys.argv[1]); cmd = sys.argv[2:]
 p = subprocess.Popen(cmd, start_new_session=True)
@@ -639,6 +684,90 @@ run_verified_script() {
     --exec "$script_path" "$repo_rel" "$@"
 }
 
+# The platform injects ONE shared state dir (~/hooks/state) for
+# every hook, so every state filename is namespaced with the
+# hook id (<hook>-<name>): unprefixed names collided across
+# hooks (audit vs cleanup last-scan-date, audit vs pending
+# last-wake.json with different schemas) and one hook's record
+# silently suppressed another hook's scan/wake.
+ensure_state_dir() {
+  # $1 = dry flag. A symlinked/uncreatable state dir (disk
+  # full, planted file) must never kill the hook with a bare
+  # set -e exit and no log: log it and continue without dedup
+  # state (writes will fail soft at their call sites).
+  if [ "$1" = "1" ]; then return 0; fi
+  if [ -L "$STATE_DIR" ]; then
+    log "hook state dir is a symlink (state writes refused, continuing)" \
+      "{\"hook\":\"$HOOK_ID\",\"stateDirSymlink\":true}" || true
+    return 0
+  fi
+  if ! mkdir -p -m 700 "$STATE_DIR" 2>/dev/null; then
+    log "hook state dir unavailable (continuing without dedup state)" \
+      "{\"hook\":\"$HOOK_ID\",\"stateDirUnavailable\":true}" || true
+  fi
+  return 0
+}
+migrate_legacy_state_file() {
+  # $1 = new namespaced path, $2 = legacy unprefixed path,
+  # $3 = 1 when the legacy name was shared by several hooks.
+  # Unique legacy names migrate once (rename) so baselines and
+  # dedup records survive the rename. Shared legacy names are
+  # ambiguous in the shared state dir — which hook wrote them
+  # is unknowable — so they are ignored there (one extra
+  # scan/wake, never a collision); they only migrate when the
+  # state dir is this hook's own per-hook fallback directory.
+  if [ "${HATCH_HOOK_DRY_RUN:-0}" = "1" ]; then return 0; fi
+  if [ -e "$1" ] || [ -L "$1" ]; then return 0; fi
+  local state_base="${STATE_DIR%/}"
+  if [ "$3" = "1" ] && [ "${state_base##*/}" != "$HOOK_ID" ]; then
+    return 0
+  fi
+  if [ -f "$2" ] && [ ! -L "$2" ]; then
+    mv "$2" "$1" 2>/dev/null || true
+  fi
+  return 0
+}
+acquire_hook_lock() {
+  # Whole-hook overlap lock (fd 8, non-blocking): a poll whose
+  # predecessor is still running (budgets can exceed the poll
+  # interval) exits silently instead of racing state writes.
+  # Dry-run takes no lock and writes nothing. A missing flock
+  # binary or an unusable/planted lock file degrades to
+  # unlocked-with-log, never to a dead hook.
+  if [ "${HATCH_HOOK_DRY_RUN:-0}" = "1" ]; then return 0; fi
+  if ! command -v flock >/dev/null 2>&1; then return 0; fi
+  local lock_file="$STATE_DIR/$HOOK_ID.lock"
+  if [ -L "$STATE_DIR" ] || [ -L "$lock_file" ] \
+      || { [ -e "$lock_file" ] && [ ! -f "$lock_file" ]; }; then
+    log "hook lock unavailable (continuing unlocked)" \
+      "{\"hook\":\"$HOOK_ID\",\"hookLockUnavailable\":true}" || true
+    return 0
+  fi
+  if ! { exec 8<>"$lock_file"; } 2>/dev/null; then
+    log "hook lock unavailable (continuing unlocked)" \
+      "{\"hook\":\"$HOOK_ID\",\"hookLockUnavailable\":true}" || true
+    return 0
+  fi
+  if [ -L "$lock_file" ] || ! python3 -I -c 'import os, stat, sys
+st = os.fstat(8)
+lst = os.lstat(sys.argv[1])
+sys.exit(0 if stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+         and (st.st_dev, st.st_ino) == (lst.st_dev, lst.st_ino)
+         else 1)' "$lock_file" 2>/dev/null; then
+    exec 8>&-
+    log "hook lock unavailable (continuing unlocked)" \
+      "{\"hook\":\"$HOOK_ID\",\"hookLockUnavailable\":true}" || true
+    return 0
+  fi
+  if ! flock -n 8; then
+    exec 8>&-
+    silent "$HOOK_ID already running (hook lock held)" \
+      "{\"hook\":\"$HOOK_ID\",\"lockHeld\":true}"
+    exit 0
+  fi
+  return 0
+}
+
 # Daily check whether the muse-layered-memory scheme has a new
 # version (tools/check_update.py, deployed to
 # ~/workspace/memory-tools/). Simplified model: only "local differs
@@ -662,10 +791,12 @@ run_verified_script() {
 # on success), disarmed on wake failure so it retries next poll.
 
 STATE_DIR="${HATCH_HOOK_STATE_DIR:-$HOME/hooks/state/memory-repo-update-check}"
-STATE="$STATE_DIR/state.json"
+STATE="$STATE_DIR/memory-repo-update-check-state.json"
 TODAY="$(TZ=Asia/Shanghai date +%F)"
 DRY="${HATCH_HOOK_DRY_RUN:-0}"
-[ "$DRY" = "1" ] || mkdir -p -m 700 "$STATE_DIR"
+ensure_state_dir "$DRY"
+migrate_legacy_state_file "$STATE" "$STATE_DIR/state.json" 0
+acquire_hook_lock
 LAST_DATE=""
 NOTIFIED=""
 MISSING_SCRIPT_NOTIFIED=0
@@ -720,7 +851,7 @@ write_state() {
     cur="$parent"
   done
   local tmp
-  tmp="$(mktemp "$STATE_DIR/.state-XXXXXX")" || return 1
+  tmp="$(mktemp "$STATE_DIR/.${HOOK_ID:-hook}-state-XXXXXX")" || return 1
   if jq -n --arg date "$1" --arg notified "$2" \
        --argjson missing "$3" --argjson stamp_notified "$4" \
        --arg result "$5" \
@@ -728,7 +859,18 @@ write_state() {
          missing_script_notified:($missing == 1),
          stamp_missing_notified:($stamp_notified == 1),
          last_result:$result}' > "$tmp"; then
-    mv "$tmp" "$STATE"
+    # mv into a directory target is a false success (tmp lands
+    # inside it): refuse, then read back after the rename.
+    if [ -d "$STATE" ] && [ ! -L "$STATE" ]; then
+      rm -f "$tmp"; return 1
+    fi
+    if ! mv "$tmp" "$STATE"; then
+      rm -f "$tmp"; return 1
+    fi
+    if [ ! -f "$STATE" ] || [ -L "$STATE" ] \
+        || ! jq -e . "$STATE" >/dev/null 2>&1; then
+      return 1
+    fi
   else
     rm -f "$tmp"
     return 1
@@ -757,7 +899,7 @@ if [ ! -f "$CHECK" ] || [ -n "$CHECK_UNVERIFIED" ]; then
   [ -n "$CHECK_UNVERIFIED" ] && CHECK_ERROR="check_update.py unverified (not executed): $(printf '%s' "$CHECK_UNVERIFIED" | tail -n 1 | head -c 300)"
   PAYLOAD="$(jq -cn --arg date "$TODAY" --arg error "$CHECK_ERROR" \
     '{date:$date,error:$error,mode:"unknown",status:"inconclusive",clone_exists:false,needs_clone:false,needs_deploy_stamp:false,inconclusive:true}')"
-  log "daily repo update check" "$PAYLOAD"
+  log "daily repo update check" "$PAYLOAD" || true
   if [ "$MISSING_SCRIPT_NOTIFIED" = "1" ] && [ "$DRY" != "1" ]; then
     # Already reminded once; stay silent (but record today so the
     # hourly poll does not re-log all day).
@@ -802,7 +944,7 @@ PAYLOAD="$(jq -cn --arg date "$TODAY" --arg local "$LOCAL" --arg remote "$REMOTE
     diverged:$diverged,clone_exists:$clone_exists,needs_clone:$needs_clone,
     needs_deploy_stamp:$needs_deploy_stamp,
     inconclusive:$inconclusive,error:$error}')"
-log "daily repo update check" "$PAYLOAD"
+log "daily repo update check" "$PAYLOAD" || true
 
 # Missing deploy stamp (archive mode, no clone to fall back on):
 # explicit wake once ever until a stamp appears — not daily, and

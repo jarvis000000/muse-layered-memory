@@ -18,7 +18,7 @@ A personal agent's memory rots in two directions: everything dumped into one gia
 
 ## Feature map
 
-Everything below is implemented and tested in this repo (Python + TypeScript contract tests, hook shell tests); details live in the guides.
+Everything below is implemented in this repo; the core contracts (path policy, write queue, update/stamp, hook shell behavior) carry Python + TypeScript tests, while deployment steps, platform interactions and UI feel are verified by the guide §6 acceptance checklist on a real host, not by CI. Details live in the guides.
 
 ### Memory model
 
@@ -41,7 +41,7 @@ Everything below is implemented and tested in this repo (Python + TypeScript con
 | Restriction whitelist | Space UI to review restriction-wording hits, whitelist lines, delete lines; sync is content-addressed and idempotent, anti-wipe guard rejects empty-export overwrites while user-initiated deletions (force/all) pass |
 | Architecture audit | `memory_audit.py`: index purity, routing completeness, deployed-vs-repo drift (repo→deployed direction), hook definitions enabled/parseable, snapshot freshness, directory permissions; honest in no-clone mode (missing pieces fail; no clone = explicit DEGRADED exit 2, zero warnings, only the hash check skipped — does not block deployment, but is not a pass and never false-clean) |
 | Duplicate detection | `find_duplicates.py` script-first candidates (exact + high-similarity); AI only confirms merges |
-| Bootstrap inventory | `tools/bootstrap.py` read-only done/to-do inventory before deployment; show the list and get owner confirmation before changing anything |
+| Bootstrap inventory | `tools/bootstrap.py` read-only done/to-do inventory before deployment; show the list and get owner confirmation before changing anything. Empty to-dos only clear bootstrap's own inventory — not a complete deployment (space existence, guard README, topic files, praise pre-creation are checked per guide §6) |
 | Hook registry | Guide §3.6 tables all five hooks: id, interval, timeout, formal time, full wake prompt, platform `dry_run` (plain-shell `HATCH_HOOK_RUNTIME missing` is expected); deploy/update replaces script + prompt together and reads back the platform definitions |
 
 Five hooks, all Asia/Shanghai (stored UTC, displayed Asia/Shanghai): side-chat cleanup (hourly poll, formal after 00:30), architecture audit (hourly, after 01:10), pending-push watch (every minute), snapshot collect + maintenance (hourly collect; backup retention/log rotation daily after 02:20), repo update check (hourly, first poll each day).
@@ -135,7 +135,7 @@ Hand [GUIDE.zh-CN.md](GUIDE.zh-CN.md) (or [GUIDE.en.md](GUIDE.en.md)) to your Mu
 
 > **Warning: creating the space alone is not a deployment.** Nothing self-installs. A space-only install looks complete but is not: wake-Muse references a skill that does not exist, task cards have no hooks behind them, snapshot collection never runs. Deployment is complete only when the skill is installed, all five hooks are registered/enabled/dry-run verified, the seven tools run, the audit passes (or, in the ordinary no-clone deployment, reports degraded/验证不完整 (exit 2, zero warnings, only the hash check skipped) — never counted as a pass or reported clean, but not a deployment blocker), the first manual sync shows real file counts, the write-queue chain lands a real edit (including an L0 file via the file-tool fallback) with a valid receipt, the About card matches the clone HEAD or deploy-stamp commit, and the rules are in `AGENTS.md` (guide §6 acceptance checklist).
 
-Space specifics: fresh installs use canonical slug `memory-manager`; existing deployments keep their actual slug (e.g. `ji-yi-guan-li`) and adapt hard-coded Python/TS paths at deploy time, hooks resolve via `$MEMORY_SPACE_SLUG`/detection (guide §4.9); the client is built only by the Muse platform pipeline (local `bun run build` ships nothing); `@hatch/space-sdk` comes from the host tarball (actual version 0.21.1, host-only). Typecheck: `bun run typecheck` under `space/`.
+Space specifics: fresh installs use canonical slug `memory-manager`; existing deployments keep their actual slug (e.g. `ji-yi-guan-li`); running code resolves it via `$MEMORY_SPACE_SLUG` > canonical `memory-manager` when present > single `ts-spaces/*` candidate > canonical fallback, so deployment only substitutes the skill's `<your-space-slug>` placeholder — never edit the repo's hard-coded canonical paths to match (that reads as drift; guide §4.9); the client is built only by the Muse platform pipeline (local `bun run build` ships nothing); `@hatch/space-sdk` comes from the host tarball (actual version 0.21.1, host-only). Typecheck: `bun run typecheck` under `space/`.
 
 ## Security boundaries
 
@@ -143,7 +143,7 @@ Space specifics: fresh installs use canonical slug `memory-manager`; existing de
 - Config/hook/cron files are metadata-only in snapshots; snapshot file is chmod 600, private dirs 700.
 - Write-queue token travels via environment, never argv; ops file is mktemp 600; tokens are purpose-bound (kind whitelist + run/session).
 - The space sandbox holds no repo credentials; updates run in the main chat after user confirmation.
-- CI current status: `.github/workflows/ci.yml` is tracked locally, but remote main has no `.github/` at all (no such workflow), so remote CI is not live and has no real run — never claim CI is running (re-verify with `git ls-files .github/workflows/ci.yml` locally and the remote branch/Actions tab); pushing workflow files may need workflow-scoped permission, and CI counts as live only once a real Actions run is seen after pushing. tsbuildinfo (`*.tsbuildinfo`, `*.tsbuildinfo.*`, `.tsbuildinfo.*`) is gitignored and the legacy tracked copies (`space/client/.tsbuildinfo.client`, `space/server/.tsbuildinfo.server`) have been deleted from the repo / untracked (`git ls-files` shows no tsbuildinfo; never re-commit locally generated ignored copies).
+- CI current status: `.github/workflows/ci.yml` is tracked locally, but remote main has no `.github/` at all (no such workflow), so remote CI is not live and has no real run — never claim CI is running (re-verify with `git ls-files .github/workflows/ci.yml` locally and the remote branch/Actions tab); pushing workflow files may need workflow-scoped permission, and CI counts as live only once a real Actions run is seen after pushing. When live without the host SDK tarball, install/typecheck/build and the TS tests importing `App.tsx`/react/`@hatch/*` are skipped with warnings (bun pinned to `packageManager`, 1.3.10); the rest of the TS suite still runs (guide, Build reproducibility). tsbuildinfo (`*.tsbuildinfo`, `*.tsbuildinfo.*`, `.tsbuildinfo.*`) is gitignored and the legacy tracked copies (`space/client/.tsbuildinfo.client`, `space/server/.tsbuildinfo.server`) have been deleted from the repo / untracked (`git ls-files` shows no tsbuildinfo; never re-commit locally generated ignored copies).
 
 ## Docs
 
@@ -151,10 +151,12 @@ Space specifics: fresh installs use canonical slug `memory-manager`; existing de
 |---|---|
 | [GUIDE.zh-CN.md](GUIDE.zh-CN.md) | Full spec (Chinese): architecture, templates, guard scripts & hook registry, space spec, build instructions, acceptance checklist, pitfalls, update runbook |
 | [GUIDE.en.md](GUIDE.en.md) | English deployment guide |
+| [优化调整记忆空间需知.md](优化调整记忆空间需知.md) | Maintenance & token-saving rules: batching, layered tests, when to rebuild the space |
 | [skills/memory-management/SKILL.md](skills/memory-management/SKILL.md) | Companion skill: tiered reading, organize/audit flows, evidence rule, deployment checklist |
 | `space/` | Desensitized space source (placeholders for personal examples; Asia/Shanghai display / UTC storage) |
 | `tools/` | bootstrap, check_update, evidence_log, find_duplicates, memory_audit |
 | `space/tools/`, `space/hooks/` | Collector, apply-write-queue, backup retention; the five hook scripts |
+| `docs/images/` | README screenshots/diagrams. `screenshot-dialog.svg`, `screenshot-edit.svg`, `screenshot-main.svg`, `space-layout.svg` are currently unreferenced legacy diagrams kept in the archive for reference — not used by the scheme or deployment |
 
 ## License
 
@@ -182,7 +184,7 @@ This project acknowledges and thanks the [LINUX DO](https://linux.do/) community
 
 ### 特色功能全表
 
-以下均为本仓库已实现并有测试覆盖的功能（Python + TypeScript 契约测试、钩子 shell 测试）；细节见指南。
+以下均为本仓库已实现的功能；核心契约（路径策略、写队列、更新/版本戳、钩子 shell 行为）有 Python + TypeScript 测试覆盖，部署步骤、平台交互与界面手感靠指南 §6 验收清单在真实宿主机上实测、CI 覆盖不到。细节见指南。
 
 #### 记忆模型
 
@@ -205,7 +207,7 @@ This project acknowledges and thanks the [LINUX DO](https://linux.do/) community
 | 限制文案白名单 | 空间界面审查命中、加白名单、删行；同步内容寻址幂等，防清空守卫拒空导出覆盖，用户主动删除（force/all）放行 |
 | 架构审计 | `memory_audit.py`：索引纯度、路由完整、部署 drift（repo→deployed 方向）、钩子定义可解析且启用、快照新鲜度、目录权限；无克隆模式诚实判定，缺件必报；无克隆为明确降级（DEGRADED，退出码 2、告警 0、仅哈希比对跳过），不阻塞部署但不算通过、不假干净 |
 | 重复检测 | `find_duplicates.py` 脚本先出候选（精确+高相似），AI 只确认合并 |
-| Bootstrap 盘点 | `tools/bootstrap.py` 只读盘点已就位/待办，动手前先发清单经用户确认 |
+| Bootstrap 盘点 | `tools/bootstrap.py` 只读盘点已就位/待办，动手前先发清单经用户确认；待办清零只是 bootstrap 盘点项清零、不等于部署完整（空间存在、守卫 README、主题文件、praise 误预建按指南 §6 另查） |
 | 钩子注册表 | 指南 §3.6 全表：5 钩子 id/间隔/超时/正式时刻/完整 prompt/平台 dry_run（shell 直跑报 `HATCH_HOOK_RUNTIME missing` 是预期） |
 
 5 个钩子全部 Asia/Shanghai（UTC 存储、Asia/Shanghai 展示）：旁聊清理（每小时轮询、00:30 后正式扫）、架构审计（每小时、01:10 后）、待推送检查（每分钟）、快照采集与维护（每小时采集；备份保留/日志轮转 02:20 后每日一次）、仓库更新检查（每小时、每天首次轮询，只比对不同）。
@@ -297,7 +299,7 @@ L3 每日流水（搜索召回）     ~/memory/YYYY-MM-DD.md
 
 > **注意：只建空间不算部署完成。** 没有任何自安装机制。只装空间看起来像装完了，其实没有：唤醒整理引用的 skill 不存在、定时任务卡后面没有钩子、快照采集不会自己跑。skill 装好、5 钩子注册启用并 dry-run 验证、七脚本可运行、审计通过（无克隆的普通部署为降级/验证不完整、退出码 2、告警 0、仅哈希比对跳过，不算通过、不报干净，但不阻塞部署）、首次手动同步显示真实文件数、落盘链真实落一笔（含 L0 走文件工具兜底）且回执合法、关于卡片与克隆 HEAD 或版本戳一致、规则写进 `AGENTS.md`，才算部署完成（指南 §6 验收清单）。
 
-空间须知：新装 slug 定版 `memory-manager`；既有部署保留实际 slug（如 `ji-yi-guan-li`），Python/TS 硬编码路径部署时按实际 slug 适配，钩子经 `$MEMORY_SPACE_SLUG`/自动检测解析（指南 §4.9）；client 只能由 Muse 平台流水线构建（本机 `bun run build` 上不了线）；`@hatch/space-sdk` 来自宿主机 tarball（实际版本 0.21.1）。类型检查在 `space/` 下跑 `bun run typecheck`。
+空间须知：新装 slug 定版 `memory-manager`；既有部署保留实际 slug（如 `ji-yi-guan-li`），运行代码经 `$MEMORY_SPACE_SLUG` > 定版 `memory-manager`（存在时）> 唯一 `ts-spaces/*` 候选 > 定版回落解析，部署只替换 skill 的 `<your-space-slug>` 占位，不要改仓库硬编码的定版路径去凑实际 slug（照改会被审计判 drift；指南 §4.9）；client 只能由 Muse 平台流水线构建（本机 `bun run build` 上不了线）；`@hatch/space-sdk` 来自宿主机 tarball（实际版本 0.21.1）。类型检查在 `space/` 下跑 `bun run typecheck`。
 
 ### 安全边界
 
@@ -305,7 +307,7 @@ L3 每日流水（搜索召回）     ~/memory/YYYY-MM-DD.md
 - config/钩子/cron 文件快照只带元数据；快照文件 chmod 600、私有目录 700。
 - 写队列 token 走环境变量不进 argv；ops 文件 mktemp 600；token 用途绑定（kind 白名单+run/session）。
 - 空间沙箱不持有仓库凭据；更新在主聊天经用户确认后执行。
-- CI 现状：本地跟踪 `.github/workflows/ci.yml`，但远端 main 无 `.github/`（无该 workflow），远端 CI 未生效、无真实 run，不要宣称 CI 已运行（复核：`git ls-files .github/workflows/ci.yml` 核对本地跟踪、远端分支/Actions 看远端）；推送 workflow 可能需要 workflow 权限，推送后远端 Actions 有真实 run 才算生效。tsbuildinfo（`*.tsbuildinfo`、`*.tsbuildinfo.*`、`.tsbuildinfo.*`）已 gitignore，存量跟踪副本（`space/client/.tsbuildinfo.client`、`space/server/.tsbuildinfo.server`）已从仓库删除/取消跟踪（`git ls-files` 无 tsbuildinfo；本地 ignored 生成文件勿重新提交）。
+- CI 现状：本地跟踪 `.github/workflows/ci.yml`，但远端 main 无 `.github/`（无该 workflow），远端 CI 未生效、无真实 run，不要宣称 CI 已运行（复核：`git ls-files .github/workflows/ci.yml` 核对本地跟踪、远端分支/Actions 看远端）；推送 workflow 可能需要 workflow 权限，推送后远端 Actions 有真实 run 才算生效。生效后若环境无宿主机 SDK tarball，install/typecheck/build 与 import `App.tsx`/react/`@hatch/*` 的 TS 测试跳过并打 warning（bun 钉 `packageManager` 的 1.3.10），其余 TS 测试照常跑（指南「构建可复现与工程化」）。tsbuildinfo（`*.tsbuildinfo`、`*.tsbuildinfo.*`、`.tsbuildinfo.*`）已 gitignore，存量跟踪副本（`space/client/.tsbuildinfo.client`、`space/server/.tsbuildinfo.server`）已从仓库删除/取消跟踪（`git ls-files` 无 tsbuildinfo；本地 ignored 生成文件勿重新提交）。
 
 ### 文档索引
 
@@ -313,10 +315,12 @@ L3 每日流水（搜索召回）     ~/memory/YYYY-MM-DD.md
 |---|---|
 | [GUIDE.zh-CN.md](GUIDE.zh-CN.md) | 中文完整方案：架构、模板、守卫脚本与钩子注册表、空间规格、建造指令、验收清单、已知坑、更新 runbook |
 | [GUIDE.en.md](GUIDE.en.md) | 英文部署指南 |
+| [优化调整记忆空间需知.md](优化调整记忆空间需知.md) | 维护与省 token 规范：攒批、一轮、只验一次 |
 | [skills/memory-management/SKILL.md](skills/memory-management/SKILL.md) | 配套 skill：分级读取、整理/审计流程、证据规则、部署清单 |
 | `space/` | 记忆管理空间脱敏源码（个人示例占位；Asia/Shanghai 展示/UTC 存储） |
 | `tools/` | bootstrap、check_update、evidence_log、find_duplicates、memory_audit |
 | `space/tools/`、`space/hooks/` | 采集器、落盘脚本、备份保留；五钩子脚本 |
+| `docs/images/` | README 截图/示意图；其中 `screenshot-dialog.svg`、`screenshot-edit.svg`、`screenshot-main.svg`、`space-layout.svg` 为当前未被引用的旧示意图，随归档保留备查，方案与部署都不依赖 |
 
 ### 许可证
 

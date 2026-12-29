@@ -33,14 +33,16 @@ point; the scheme itself lives in the files below, always open them first.
   `memory-manager`. An existing deployment keeps its actual slug —
   e.g. `ji-yi-guan-li` — never rename/recreate it to match; the
   placeholder resolves to that actual slug, and deployed paths are
-  `~/workspace/ts-spaces/<actual-slug>/tools/...`. The canonical slug
-  is still hard-coded in Python/TS running code (52 occurrences at
-  last count; recount, don't hard-code), so under a different actual
-  slug deployment adapts those paths or snapshot fallback/inventory/
-  audit point at nothing. Hook scripts resolve the slug via
-  `$MEMORY_SPACE_SLUG` > `ts-spaces/memory-manager` > single
-  candidate > canonical. Substitute the placeholder only after the
-  space exists and its actual slug is confirmed. Guide §4.9.)
+  `~/workspace/ts-spaces/<actual-slug>/tools/...`. Running code
+  resolves the actual slug itself (`$MEMORY_SPACE_SLUG` > canonical
+  `memory-manager` when present > single `ts-spaces/*` candidate >
+  canonical fallback; inventory/readonly checks accept any
+  `ts-spaces/<slug>/tools/`), so deployment substitutes only this
+  skill placeholder — never edit the repo's hard-coded canonical
+  paths to match a different actual slug (edited deployed copies
+  read as drift against the repo). Substitute the placeholder only
+  after the space exists and its actual slug is confirmed.
+  Guide §4.9.)
 - Reuse guide / GitHub: `jarvis000000/muse-layered-memory`.
 
 ## Organize memory (整理记忆)
@@ -156,13 +158,21 @@ named authorization. This skill covers the memory scheme only.
 Deployment order (guide §5): look up remote main SHA first, then
 download that SHA's archive
 (`https://github.com/jarvis000000/muse-layered-memory/archive/<SHA>.tar.gz`,
-verify top-level dir + key files, keep source at
-`~/workspace/muse-layered-memory-<SHA first 12>/`) — never download
+verify top-level dir + key files, rename the extracted
+`muse-layered-memory-<full SHA>/` to
+`~/workspace/muse-layered-memory-<SHA first 12>/` and keep the
+source there — without the rename the 12-char repoDir path does
+not exist) — never download
 `archive/main.tar.gz` and look the SHA up afterwards (race desyncs
 stamp and source). Then the read-only inventory
 `python3 tools/bootstrap.py` (prints what is in place and the to-do
 list; modifies nothing) — show that list to the owner and get
-confirmation before changing anything — then organize memory, seven tools, hooks, space
+confirmation before changing anything (empty bootstrap to-dos only
+clear bootstrap's own inventory — it does not inventory ts-spaces
+space existence, guard README content, topic-file completeness, or
+a wrongly pre-created praise state file, so they never equal a
+complete deployment; guide §6 is the full bar) — then organize
+memory, seven tools, hooks, space
 (platform pipeline only, canonical slug `memory-manager` for fresh installs, actual slug for existing deployments — local
 `bun run build` ships nothing, the client is platform-built;
 `@hatch/space-sdk` is the host tarball
@@ -289,7 +299,7 @@ hook in the platform hook list (enabled, last/next trigger).
 
 **Deployed-script direction is fixed repo→deployed.** Hook/tool scripts
 are only ever synced from repo source to `~/hooks/scripts/` and
-`~/workspace/memory-tools/` (plus the ts-spaces space copy, slug-adapted).
+`~/workspace/memory-tools/` (plus the ts-spaces space copy at the actual slug; content is never slug-edited).
 Never restore or write back a script from space snapshot content, a
 ts-spaces space copy, or a backup — an old snapshot carrying old script
 text is display-only, and writing it back over the deployed copy is the
@@ -342,7 +352,11 @@ open and on sync, not only at flush.
   `~/workspace/side-chat-memory-guard/authorized-hashes.txt` created
   (state data: authorized hashes/baseline/whitelist are never
   overwritten by the README refresh; cleanup reports carry counts
-  and locations only, never cleaned content). Topic files carrying
+  and locations only, never cleaned content). The repo guide §3.2
+  template is the authority for its wording: refresh it on every
+  deploy/update and read it back against the template — audit and
+  bootstrap do not check guard README content, so neither passing
+  substitutes for the refresh. Topic files carrying
   current guard wording are updated in the same change (historical
   records verbatim, current wording as a dated entry).
 - `~/AGENTS.md` carries the layered-memory core rules (index-only
@@ -362,9 +376,11 @@ open and on sync, not only at flush.
   above — the skill's only literal placeholder occurrence, so a
   wholesale substitution cannot corrupt this explanatory sentence)
   is substituted with the actual slug only after the space exists;
-  Python/TS hard-coded paths are
-  slug-adapted at deploy time, hook paths resolve via
-  `$MEMORY_SPACE_SLUG`/detection. Fresh installs do not invent a slug.
+  running code resolves the slug via `$MEMORY_SPACE_SLUG` >
+  canonical `memory-manager` when present > single candidate >
+  canonical fallback, so the repo's hard-coded canonical paths are
+  never edited at deploy time (that reads as drift). Fresh installs
+  do not invent a slug.
 - Credential exclusion is the exact per-segment filename test
   (`.ssh`/`.aws`/`.gnupg`/`.netrc` segments, or segment matching
   `(\.env($|\.)|^\.envrc($|\.)|credentials?|secret|token|password|passwd|\.(pem|key|p12|pfx|keystore|jks)($|\.)|^id_(rsa|ed25519|ecdsa|dsa)($|[._-])|^\.netrc($|\.)|(^|[-_.])keys?($|[-_.]))`
@@ -389,8 +405,8 @@ open and on sync, not only at flush.
   safe commands in guide §3.5/EN §3 (`--help` where supported,
   `backup_retention.py --dry-run`, `apply_write_queue.py --dry-run`
   with a verify-only env token and empty ops, `evidence_log.py list`,
-  `find_duplicates.py` py_compile only — it has no --help and running
-  it starts a full scan); `check_update.py` prints one JSON line with
+  `find_duplicates.py --help` — usage only, no scan; running it
+  with no args starts a full scan); `check_update.py` prints one JSON line with
   a truthful verdict. Audit acceptance runs last, after skill/stamp/
   bootstrap re-check.
 - Snapshot: FIRST manual sync after building the space updates the

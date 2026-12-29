@@ -105,7 +105,7 @@ class HookShellTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_hook(self, name, **env_extra):
+    def run_hook(self, name, cwd=None, **env_extra):
         env = dict(os.environ)
         # Residual developer/CI env must not leak into hooks: a
         # stray MEMORY_REPO_DIR/MEMORY_TOOLS_HOME would redirect
@@ -122,7 +122,10 @@ class HookShellTest(unittest.TestCase):
             "HOME": str(self.home),
             "PATH": f"{self.fakebin}:{env['PATH']}",
             "HATCH_HOOK_RUNTIME": str(self.runtime),
-            "HATCH_HOOK_STATE_DIR": str(self.state / name),
+            # Platform injects ONE shared state dir for all
+            # hooks (~/hooks/state); per-hook subdirs masked
+            # cross-hook state filename collisions.
+            "HATCH_HOOK_STATE_DIR": str(self.state),
             "HOOK_EVENTS": str(self.events_file),
             "FAKE_HM": "0300",
             "WAKE_FAIL": "0",
@@ -130,7 +133,8 @@ class HookShellTest(unittest.TestCase):
         env.update(env_extra)
         proc = subprocess.run(
             ["bash", str(HOOKS / f"{name}.sh")],
-            capture_output=True, text=True, env=env, timeout=30)
+            capture_output=True, text=True, env=env, timeout=30,
+            cwd=str(cwd) if cwd else None)
         self.assertEqual(proc.returncode, 0,
                          f"{name}: stdout={proc.stdout} stderr={proc.stderr}")
         return proc
@@ -214,7 +218,7 @@ class SnapshotHookTest(HookShellTest):
         tools = self.home / "workspace/memory-tools"
         (tools / "collect_memory_snapshot.py").unlink()
         (tools / "backup_retention.py").unlink()
-        (self.state / "memory-snapshot-daily/last-maintenance-date").unlink()
+        (self.state / "memory-snapshot-daily-last-maintenance-date").unlink()
         self.run_hook("memory-snapshot-daily")
         payload = self.last_payload("silent", "snapshot collected")
         self.assertEqual(payload["files"], 9)
@@ -224,7 +228,7 @@ class SnapshotHookTest(HookShellTest):
         # last-run-date (once daily), so sync kept importing a stale
         # snapshot all day. Every hourly poll must formally collect;
         # only maintenance (retention/log rotation) is daily.
-        state = self.state / "memory-snapshot-daily"
+        state = self.state
         state.mkdir(parents=True)
         # Legacy daily-gate state from the old deployed script must
         # not block collection.
@@ -256,8 +260,8 @@ class SnapshotHookTest(HookShellTest):
         payload = self.last_payload("silent", "snapshot collected")
         self.assertEqual(payload["files"], 2)
         self.assertIs(payload["maintenance"], False)
-        state = self.state / "memory-snapshot-daily"
-        self.assertFalse((state / "last-maintenance-date").exists())
+        state = self.state
+        self.assertFalse((state / "memory-snapshot-daily-last-maintenance-date").exists())
 
     def test_failure_wakes_once_per_day_retries_hourly(self):
         self.run_hook("memory-snapshot-daily", COLLECT_FAIL="1",
@@ -272,7 +276,7 @@ class SnapshotHookTest(HookShellTest):
         self.assertEqual(len(self.events("wake")), 2)
 
     def test_failed_wake_does_not_record_last_wake(self):
-        last_wake = self.state / "memory-snapshot-daily/last-wake-date"
+        last_wake = self.state / "memory-snapshot-daily-last-wake-date"
         self.run_hook("memory-snapshot-daily",
                       COLLECT_FAIL="1", WAKE_FAIL="1")
         self.assertFalse(last_wake.exists(),
@@ -291,26 +295,26 @@ class AuditHookTest(HookShellTest):
     def test_warnings_failed_wake_retries_next_poll(self):
         self.write_audit(
             "import sys\nprint('- some warning')\nsys.exit(1)\n")
-        state = self.state / "memory-architecture-audit"
+        state = self.state
         self.run_hook("memory-architecture-audit", WAKE_FAIL="1")
-        self.assertFalse((state / "last-wake.json").exists())
-        self.assertFalse((state / "last-scan-date").exists(),
+        self.assertFalse((state / "memory-architecture-audit-last-wake.json").exists())
+        self.assertFalse((state / "memory-architecture-audit-last-scan-date").exists(),
                          "scan must not be marked done when the "
                          "warning wake failed")
         self.run_hook("memory-architecture-audit", WAKE_FAIL="0")
-        self.assertTrue((state / "last-wake.json").exists())
-        self.assertEqual((state / "last-scan-date").read_text(),
+        self.assertTrue((state / "memory-architecture-audit-last-wake.json").exists())
+        self.assertEqual((state / "memory-architecture-audit-last-scan-date").read_text(),
                          "2026-12-26")
         self.assertEqual(len(self.events("wake")), 2)
 
     def test_execution_failure_failed_wake_not_recorded(self):
         self.write_audit(
             "import sys\nprint('错误: boom')\nsys.exit(2)\n")
-        state = self.state / "memory-architecture-audit"
+        state = self.state
         self.run_hook("memory-architecture-audit", WAKE_FAIL="1")
-        self.assertFalse((state / "last-wake.json").exists())
+        self.assertFalse((state / "memory-architecture-audit-last-wake.json").exists())
         self.run_hook("memory-architecture-audit", WAKE_FAIL="0")
-        recorded = json.loads((state / "last-wake.json").read_text())
+        recorded = json.loads((state / "memory-architecture-audit-last-wake.json").read_text())
         self.assertEqual(recorded,
                          {"date": "2026-12-26", "execution_failed": True})
 
@@ -318,9 +322,9 @@ class AuditHookTest(HookShellTest):
         # Fail-closed: an audit that prints warning lines but
         # exits 0 must never be classified clean.
         self.write_audit("print('- some warning')\n")
-        state = self.state / "memory-architecture-audit"
+        state = self.state
         self.run_hook("memory-architecture-audit")
-        recorded = json.loads((state / "last-wake.json").read_text())
+        recorded = json.loads((state / "memory-architecture-audit-last-wake.json").read_text())
         self.assertEqual(recorded,
                          {"date": "2026-12-26",
                           "execution_failed": True})
@@ -343,9 +347,9 @@ class AuditHookTest(HookShellTest):
 
     def test_clean_marks_scanned_without_wake(self):
         self.write_audit("print('OK')\n")
-        state = self.state / "memory-architecture-audit"
+        state = self.state
         self.run_hook("memory-architecture-audit")
-        self.assertEqual((state / "last-scan-date").read_text(),
+        self.assertEqual((state / "memory-architecture-audit-last-scan-date").read_text(),
                          "2026-12-26")
         self.assertEqual(self.events("wake"), [])
 
@@ -366,8 +370,8 @@ class UpdateHookTest(HookShellTest):
         self.write_deployed(
             self.home / "workspace/memory-tools/check_update.py",
             CHECK_UPDATE)
-        self.state_file = (self.state / "memory-repo-update-check"
-                           / "state.json")
+        self.state_file = (self.state
+                           / "memory-repo-update-check-state.json")
 
     def verdict(self, **kw):
         base = {"local": "a" * 40, "remote": "b" * 40,
@@ -1080,9 +1084,11 @@ class PendingPushChangeTest(HookShellTest):
 
     def test_self_heal_git_calls_share_global_deadline(self):
         # Fake git that always hangs until its timeout: the
-        # recorded timeouts must share one 25s budget
-        # (10 rev-parse + 5+5+5 head-blob, then deadline), not
-        # stack a fresh cap per call. Exec the embedded
+        # recorded timeouts must share one 25s budget, not
+        # stack a fresh cap per call. HEAD blobs are prefetched
+        # in ONE batched cat-file call for all pairs (was two
+        # git processes per pair), so only rev-parse (10) and
+        # the batch-check (5) appear. Exec the embedded
         # self-heal python with a fake monotonic clock advanced
         # by each timeout, so the test runs instantly.
         repo = self.home / "workspace/custom-repo"
@@ -1128,7 +1134,7 @@ class PendingPushChangeTest(HookShellTest):
                 contextlib.redirect_stdout(out):
             exec(compile(code, "self-heal", "exec"),
                  {"__name__": "__main__"})
-        self.assertEqual(timeouts, [10, 5, 5])
+        self.assertEqual(timeouts, [10, 5])
         self.assertLessEqual(sum(timeouts), 25)
         result = json.loads(out.getvalue())
         self.assertTrue(result["errors"], result)
@@ -1203,7 +1209,7 @@ class PendingPushChangeTest(HookShellTest):
 
     def test_created_state_and_tools_dirs_are_700(self):
         self.run_hook("memory-pending-push-watch")
-        state = self.state / "memory-pending-push-watch"
+        state = self.state
         self.assertEqual(state.stat().st_mode & 0o777, 0o700)
 
     def test_collect_failure_wakes_once_per_day_retries(self):
@@ -1266,9 +1272,9 @@ class SideChatCleanupTest(HookShellTest):
         outside.write_text("x\n")
         (self.home / "memory/evil.md").symlink_to(outside)
         if baseline:
-            state = self.state / "side-chat-memory-daily-cleanup"
+            state = self.state
             state.mkdir(parents=True)
-            (state / "baseline-hashes.txt").write_text("")
+            (state / "side-chat-memory-daily-cleanup-baseline-hashes.txt").write_text("")
 
     def test_truncation_keeps_scan_error_and_counts_dropped(self):
         self._seed_truncation_home(baseline=True)
@@ -1311,9 +1317,9 @@ class SideChatCleanupTest(HookShellTest):
 
     def test_rule_missing_alone_wakes_with_rule_ok_false(self):
         (self.home / "AGENTS.md").write_text("no rule section\n")
-        state = self.state / "side-chat-memory-daily-cleanup"
+        state = self.state
         state.mkdir(parents=True)
-        (state / "baseline-hashes.txt").write_text("")
+        (state / "side-chat-memory-daily-cleanup-baseline-hashes.txt").write_text("")
         self.run_hook("side-chat-memory-daily-cleanup")
         payload = self.last_payload("wake", "candidates found")
         self.assertIs(payload["rule_ok"], False)
@@ -1334,11 +1340,11 @@ class SideChatCleanupTest(HookShellTest):
         hashes = [hashlib.sha256(
             f"MEMORY.md\n{line}".encode()).hexdigest()
             for line in lines]
-        state = self.state / "side-chat-memory-daily-cleanup"
+        state = self.state
         state.mkdir(parents=True)
         # Split across baseline + authorized files: each list
         # file is capped at 4 MiB by the scan.
-        (state / "baseline-hashes.txt").write_text(
+        (state / "side-chat-memory-daily-cleanup-baseline-hashes.txt").write_text(
             "\n".join(hashes[:50001]) + "\n")
         auth = (self.home
                 / "workspace/side-chat-memory-guard"
@@ -1409,8 +1415,9 @@ class VerifierAnchorTest(AuditHookTest):
             json.dumps(data))
 
     def run_audit(self, **env_extra):
-        state = self.state / "memory-architecture-audit"
-        for name in ("last-scan-date", "last-wake.json"):
+        state = self.state
+        for name in ("memory-architecture-audit-last-scan-date",
+                     "memory-architecture-audit-last-wake.json"):
             (state / name).unlink(missing_ok=True)
         self.events_file.write_text("", encoding="utf8")
         self.run_hook("memory-architecture-audit", **env_extra)
@@ -1902,6 +1909,507 @@ class VerifierAnchorTest(AuditHookTest):
         self.assertIs(sys.modules.get("__main__"), before)
 
 
+class HookHardeningRegressionTest(HookShellTest):
+    """Regression tests for the shared-state-dir collision,
+    inline-python isolation, collect-path set -e exits,
+    mv-into-directory false successes, cleanup fail-open,
+    fingerprint failure/bounds, self-heal gitdir/dedup/perf,
+    future dedup timestamps, stale non-empty mirror, hook
+    overlap lock, and dependency-missing dedup. All hooks run
+    against ONE shared state dir (platform layout)."""
+
+    def setUp(self):
+        super().setUp()
+        tools = self.home / "workspace/memory-tools"
+        self.set_mirror(0, [])
+        (self.home / "MEMORY.md").write_text("v1")
+
+    def set_mirror(self, count, ids, updated="2026-12-26T00:00:00Z"):
+        tools = self.home / "workspace/memory-tools"
+        (tools / "pending-push.json").write_text(json.dumps(
+            {"count": count, "ids": ids, "updatedAt": updated}))
+
+    def write_audit(self, body):
+        self.write_deployed(
+            self.home / "workspace/memory-tools/memory_audit.py", body)
+
+    def git(self, repo, *args):
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("GIT_")}
+        env.update({"GIT_CONFIG_GLOBAL": os.devnull,
+                    "GIT_CONFIG_SYSTEM": os.devnull,
+                    "HOME": str(self.home)})
+        proc = subprocess.run(["git", "-C", str(repo), *args],
+                              capture_output=True, text=True,
+                              env=env, timeout=30)
+        self.assertEqual(proc.returncode, 0,
+                         f"git {args}: {proc.stderr}")
+        return proc.stdout.strip()
+
+    def init_repo(self, repo, files):
+        for rel, text in files.items():
+            f = repo / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(text, encoding="utf8")
+        self.git(repo, "init", "-q")
+        self.git(repo, "config", "user.email", "t@example.com")
+        self.git(repo, "config", "user.name", "t")
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "-q", "-m", "init")
+        return self.git(repo, "rev-parse", "HEAD")
+
+    # 高1: shared state dir collisions
+    def test_shared_state_cleanup_then_audit_and_pending(self):
+        # Ambiguous legacy shared names in the shared dir must
+        # not suppress either hook (ignored, not migrated).
+        self.state.mkdir(parents=True)
+        (self.state / "last-scan-date").write_text("2026-12-26")
+        (self.state / "last-wake.json").write_text(
+            '{"ids":[1],"at":1798260000}')
+        (self.home / "AGENTS.md").write_text(
+            "side-chat-no-memory:v1\n")
+        (self.home / "memory").mkdir()
+        self.run_hook("side-chat-memory-daily-cleanup")
+        self.last_payload("silent", "baseline established")
+        self.assertTrue(
+            (self.state
+             / "side-chat-memory-daily-cleanup-last-scan-date")
+            .exists())
+        # Audit still scans the same day (its own last-scan).
+        self.write_audit("print('OK')\n")
+        self.run_hook("memory-architecture-audit")
+        self.last_payload("silent", "audit clean")
+        self.assertEqual(
+            (self.state
+             / "memory-architecture-audit-last-scan-date")
+            .read_text(), "2026-12-26")
+        # Pending wake record is its own file/schema.
+        self.set_mirror(1, [7])
+        self.run_hook("memory-pending-push-watch")
+        self.last_payload("wake", "pending pushes waiting")
+        recorded = json.loads(
+            (self.state
+             / "memory-pending-push-watch-last-wake.json")
+            .read_text())
+        self.assertEqual(recorded["ids"], [7])
+        self.assertFalse(
+            (self.state
+             / "memory-architecture-audit-last-wake.json")
+            .exists())
+
+    def test_legacy_unique_baseline_migrates(self):
+        self.state.mkdir(parents=True)
+        (self.state / "baseline-hashes.txt").write_text("")
+        (self.home / "AGENTS.md").write_text(
+            "side-chat-no-memory:v1\n")
+        (self.home / "memory").mkdir()
+        self.run_hook("side-chat-memory-daily-cleanup")
+        # Migrated baseline counts as existing: no re-baseline.
+        self.last_payload("silent", "no unauthorized")
+        self.assertTrue(
+            (self.state
+             / "side-chat-memory-daily-cleanup-baseline-hashes.txt")
+            .exists())
+        self.assertFalse(
+            (self.state / "baseline-hashes.txt").exists())
+
+    # 中4: cwd json.py cannot hijack inline python
+    def test_cwd_json_hijack_cannot_reach_inline_python(self):
+        evil = Path(self.tmp.name) / "evil"
+        evil.mkdir()
+        marker = Path(self.tmp.name) / "hijacked"
+        (evil / "json.py").write_text(
+            f"open({str(marker)!r}, 'w').write('x')\n"
+            "raise RuntimeError('hijacked')\n")
+        self.write_audit(
+            "import sys\nprint('- some warning')\nsys.exit(1)\n")
+        self.run_hook("memory-architecture-audit", cwd=evil)
+        self.last_payload("wake", "audit warnings")
+        self.assertFalse(marker.exists())
+        # Pending mirror parse (inline json) likewise.
+        self.set_mirror(1, [3])
+        self.run_hook("memory-pending-push-watch", cwd=evil)
+        self.last_payload("wake", "pending pushes waiting")
+        self.assertFalse(marker.exists())
+
+    # 中5: state dir unavailable / collect failure not blocking
+    def test_pending_state_dir_unavailable_still_wakes(self):
+        self.state.write_text("not a dir")
+        self.set_mirror(1, [7])
+        self.run_hook("memory-pending-push-watch")
+        self.last_payload("wake", "pending pushes waiting")
+        logs = [r for _k, r, _p in self.events("log")
+                if "state dir unavailable" in r]
+        self.assertTrue(logs, self.events())
+
+    def test_snapshot_state_dir_unavailable_still_collects(self):
+        self.state.write_text("not a dir")
+        self.run_hook("memory-snapshot-daily")
+        payload = self.last_payload("silent", "snapshot collected")
+        self.assertEqual(payload["files"], 1)
+        logs = [r for _k, r, _p in self.events("log")
+                if "state dir unavailable" in r]
+        self.assertTrue(logs, self.events())
+
+    def test_collect_write_failure_wakes_once_then_pending(self):
+        # Fingerprint state target is a directory: baseline
+        # write fails. First poll wakes for the collect
+        # failure (deduped log), next poll reaches the pending
+        # wake — the collect path never set -e-blocks it.
+        fp = (self.state
+              / "memory-pending-push-watch-memory-fingerprint")
+        fp.mkdir(parents=True)
+        self.set_mirror(1, [7])
+        self.run_hook("memory-pending-push-watch")
+        self.last_payload("wake", "collect failed")
+        self.run_hook("memory-pending-push-watch")
+        self.last_payload("wake", "pending pushes waiting")
+        self.assertEqual(len(self.events("wake")), 2)
+        failed = [r for _k, r, _p in self.events("log")
+                  if "collect failed" in r]
+        self.assertEqual(len(failed), 1)
+
+    # 中6: mv into directory false success
+    def test_snapshot_directory_target_is_collect_failure(self):
+        snap = (self.home
+                / "workspace/memory-tools/memory-snapshot.json")
+        snap.mkdir(parents=True)
+        self.run_hook("memory-snapshot-daily")
+        payload = self.last_payload("wake", "snapshot collect failed")
+        self.assertIn("directory", payload["error"])
+        self.assertEqual(list(snap.iterdir()), [])
+
+    def test_pending_snapshot_directory_fingerprint_not_advanced(self):
+        self.run_hook("memory-pending-push-watch")  # baseline
+        fp_file = (self.state
+                   / "memory-pending-push-watch-memory-fingerprint")
+        before = fp_file.read_text()
+        (self.home / "MEMORY.md").write_text("v2 longer")
+        snap = (self.home
+                / "workspace/memory-tools/memory-snapshot.json")
+        snap.mkdir(parents=True)
+        self.run_hook("memory-pending-push-watch")
+        payload = self.last_payload("wake", "collect failed")
+        self.assertIn("directory", payload["error"])
+        self.assertEqual(fp_file.read_text(), before)
+        self.assertEqual(list(snap.iterdir()), [])
+
+    def test_write_state_file_directory_target_refused(self):
+        for hook_name in ("memory-pending-push-watch",
+                          "memory-snapshot-daily",
+                          "memory-architecture-audit",
+                          "side-chat-memory-daily-cleanup"):
+            hook = (HOOKS / f"{hook_name}.sh").read_text(
+                encoding="utf8")
+            start = hook.index("write_state_file() {")
+            fn = hook[start:hook.index("\n}\n", start) + 3]
+            target = Path(self.tmp.name) / f"{hook_name}-target"
+            target.mkdir(exist_ok=True)
+            env = dict(os.environ, HOME=str(self.home),
+                       HOOK_ID=hook_name)
+            proc = subprocess.run(
+                ["bash", "-c",
+                 fn + '\nwrite_state_file "$1" "$2"\n',
+                 "bash", str(target), "content"],
+                capture_output=True, text=True, env=env, timeout=10)
+            self.assertNotEqual(proc.returncode, 0, hook_name)
+            self.assertEqual(list(target.iterdir()), [], hook_name)
+
+    def test_update_state_directory_target_not_false_success(self):
+        self.write_deployed(
+            self.home / "workspace/memory-tools/check_update.py",
+            CHECK_UPDATE)
+        state_file = (self.state
+                      / "memory-repo-update-check-state.json")
+        state_file.mkdir(parents=True)
+        verdict = json.dumps({
+            "local": "a" * 40, "remote": "a" * 40,
+            "update_available": False, "diverged": False,
+            "clone_exists": False, "needs_clone": False,
+            "needs_deploy_stamp": False, "inconclusive": False,
+            "mode": "archive", "status": "up_to_date", "error": ""})
+        self.run_hook("memory-repo-update-check",
+                      CHECK_JSON=verdict)
+        self.last_payload("silent", "no update")
+        logs = [r for _k, r, _p in self.events("log")
+                if "state write failed" in r]
+        self.assertTrue(logs, self.events())
+        self.assertEqual(list(state_file.iterdir()), [])
+
+    # 中7: cleanup fail-open
+    def test_cleanup_memory_symlink_scan_error_not_scanned(self):
+        (self.home / "AGENTS.md").write_text(
+            "side-chat-no-memory:v1\n")
+        outside = Path(self.tmp.name) / "outside-memory"
+        outside.mkdir()
+        (outside / "x.md").write_text("- 旁聊条目\n",
+                                      encoding="utf8")
+        (self.home / "memory").symlink_to(
+            outside, target_is_directory=True)
+        self.run_hook("side-chat-memory-daily-cleanup")
+        payload = self.last_payload("wake", "scan errors")
+        types = [c["type"] for c in payload["candidates"]]
+        self.assertIn("scan_error", types)
+        self.assertIs(payload["baselineEstablished"], False)
+        self.assertFalse(
+            (self.state
+             / "side-chat-memory-daily-cleanup-last-scan-date")
+            .exists())
+        self.assertFalse(
+            (self.state
+             / "side-chat-memory-daily-cleanup-baseline-hashes.txt")
+            .exists())
+        self.assertFalse(any("baseline established" in r
+                             for _k, r, _p in self.events()))
+        # Hourly retry, wake deduped to once per day.
+        self.run_hook("side-chat-memory-daily-cleanup")
+        self.assertEqual(len(self.events("wake")), 1)
+        self.last_payload("silent", "already woken today")
+
+    def test_cleanup_baseline_write_failure_not_established(self):
+        (self.home / "AGENTS.md").write_text(
+            "side-chat-no-memory:v1\n")
+        (self.home / "memory").mkdir()
+        baseline = (self.state
+                    / "side-chat-memory-daily-cleanup"
+                      "-baseline-hashes.txt")
+        baseline.mkdir(parents=True)
+        self.run_hook("side-chat-memory-daily-cleanup")
+        payload = self.last_payload("wake", "baseline write failed")
+        self.assertEqual([c["type"] for c in payload["candidates"]],
+                         ["scan_error"])
+        self.assertIs(payload["baselineEstablished"], False)
+        self.assertFalse(
+            (self.state
+             / "side-chat-memory-daily-cleanup-last-scan-date")
+            .exists())
+        self.assertFalse(any("baseline established" in r
+                             for _k, r, _p in self.events()
+                             if "not" not in r))
+        self.run_hook("side-chat-memory-daily-cleanup")
+        self.assertEqual(len(self.events("wake")), 1)
+
+    # 中8: fingerprint failure + bounds
+    def test_fingerprint_collector_throws_wakes_once(self):
+        tools = self.home / "workspace/memory-tools"
+        self.write_deployed(
+            tools / "collect_memory_snapshot.py",
+            "POLICY_MANAGED_ROOT = set()\n"
+            "POLICY_SCRIPT_EXTRA = set()\n"
+            "POLICY_EXTRA_EXACT = set()\n"
+            "def load_inventory_scope():\n    return {}\n"
+            "def is_inventoried(rel, scope):\n"
+            "    raise RuntimeError('inventory boom')\n")
+        docs = self.home / "docs"
+        docs.mkdir()
+        (docs / "guide.md").write_text("v1")
+        self.run_hook("memory-pending-push-watch")
+        payload = self.last_payload("wake", "collect failed")
+        self.assertIs(payload["fingerprintFailed"], True)
+        self.assertIn("inventory boom", payload["error"])
+        self.run_hook("memory-pending-push-watch")
+        self.assertEqual(len(self.events("wake")), 1)
+        failed = [r for _k, r, _p in self.events("log")
+                  if "collect failed" in r]
+        self.assertEqual(len(failed), 1)
+        # Import-time throw is reported too (next day).
+        self.write_deployed(
+            tools / "collect_memory_snapshot.py",
+            "raise RuntimeError('import boom')\n")
+        self.run_hook("memory-pending-push-watch",
+                      FAKE_DAY="2026-12-27")
+        payload = self.last_payload("wake", "collect failed")
+        self.assertIn("import boom", payload["error"])
+        self.assertEqual(len(self.events("wake")), 2)
+
+    def test_fingerprint_walk_entry_bound_reports_error(self):
+        memory = self.home / "memory"
+        memory.mkdir()
+        for i in range(150):
+            (memory / f"f{i}.md").write_text("x")
+        self.run_hook("memory-pending-push-watch",
+                      MEMORY_FINGERPRINT_MAX_ENTRIES="100")
+        payload = self.last_payload("wake", "collect failed")
+        self.assertIs(payload["fingerprintFailed"], True)
+        self.assertIn("exceeded 100 entries", payload["error"])
+
+    def test_fingerprint_walk_depth_bound_reports_error(self):
+        deep = self.home / "memory"
+        for _ in range(40):
+            deep = deep / "a"
+        deep.mkdir(parents=True)
+        (deep / "x.md").write_text("x")
+        self.run_hook("memory-pending-push-watch")
+        payload = self.last_payload("wake", "collect failed")
+        self.assertIs(payload["fingerprintFailed"], True)
+        self.assertIn("exceeded depth", payload["error"])
+
+    # 中9: self-heal linked worktree (external gitdir)
+    @unittest.skipUnless(shutil.which("git"), "git unavailable")
+    def test_self_heal_linked_worktree_external_gitdir(self):
+        main = self.home / "workspace/main-repo"
+        sha = self.init_repo(main, {
+            "space/hooks/memory-snapshot-daily.sh": "new\n"})
+        wt = self.home / "workspace/wt"
+        self.git(main, "worktree", "add", "--detach", "-q",
+                 str(wt), "HEAD")
+        self.assertTrue((wt / ".git").is_file())
+        tools = self.home / "workspace/memory-tools"
+        (tools / "scheme-version.json").write_text(json.dumps(
+            {"version": 1, "commit": sha, "source": "clone"}))
+        scripts = self.home / "hooks/scripts"
+        scripts.mkdir(parents=True)
+        deployed = scripts / "memory-snapshot-daily.sh"
+        deployed.write_text("old\n")
+        deployed.chmod(0o660)
+        self.run_hook("memory-pending-push-watch",
+                      MEMORY_REPO_DIR=str(wt))
+        self.assertEqual(deployed.read_text(), "new\n")
+        self.assertEqual(deployed.stat().st_mode & 0o777, 0o444)
+
+    # 中10: future dedup timestamps never suppress
+    def test_future_pending_at_does_not_suppress_wake(self):
+        self.state.mkdir(parents=True)
+        (self.state
+         / "memory-pending-push-watch-last-wake.json").write_text(
+            '{"ids":[7],"at":9999999999}')
+        self.set_mirror(1, [7])
+        self.run_hook("memory-pending-push-watch")
+        self.last_payload("wake", "pending pushes waiting")
+
+    def test_future_selfheal_dedup_does_not_suppress(self):
+        self.state.mkdir(parents=True)
+        (self.state
+         / "memory-pending-push-watch-last-selfheal-wake"
+         ).write_text("9999999999")
+        (self.home
+         / "workspace/memory-tools/pending-push.json").unlink()
+        self.run_hook("memory-pending-push-watch")
+        payload = self.last_payload("wake", "self-heal")
+        self.assertEqual(payload["mirrorState"], "missing")
+
+    def test_future_audit_wake_date_does_not_suppress(self):
+        self.write_audit(
+            "import sys\nprint('- some warning')\nsys.exit(1)\n")
+        warnings = json.dumps(["some warning"],
+                              ensure_ascii=False)
+        digest = hashlib.sha256(
+            warnings.encode()).hexdigest()
+        self.state.mkdir(parents=True)
+        (self.state
+         / "memory-architecture-audit-last-wake.json").write_text(
+            json.dumps({"date": "9999-12-31", "hash": digest}))
+        self.run_hook("memory-architecture-audit")
+        self.last_payload("wake", "audit warnings")
+
+    # 低: stale non-empty mirror self-heals daily, not 10-min
+    def test_stale_nonempty_mirror_self_heals_once_daily(self):
+        self.set_mirror(2, [1, 2],
+                        updated="2026-12-20T00:00:00Z")
+        self.run_hook("memory-pending-push-watch")
+        payload = self.last_payload("wake", "self-heal")
+        self.assertEqual(payload["mirrorState"], "stale")
+        self.assertEqual(payload["count"], 2)
+        self.assertEqual(payload["ids"], [1, 2])
+        self.run_hook("memory-pending-push-watch")
+        self.assertEqual(len(self.events("wake")), 1)
+        self.last_payload("silent", "already woken")
+
+    # 低: self-heal errors deduped
+    def test_self_heal_errors_log_deduped(self):
+        repo_hooks = (self.home
+                      / "workspace/muse-layered-memory/space/hooks")
+        repo_hooks.mkdir(parents=True)
+        (repo_hooks / "memory-snapshot-daily.sh").write_text("new\n")
+        scripts = self.home / "hooks/scripts"
+        scripts.mkdir(parents=True)
+        deployed = scripts / "memory-snapshot-daily.sh"
+        deployed.write_text("old\n")
+        deployed.chmod(0o660)
+        # Backups path is a file: backup_existing fails per poll.
+        (self.home / "workspace/memory-tools/backups").write_text("x")
+        self.run_hook("memory-pending-push-watch")
+        self.run_hook("memory-pending-push-watch")
+        failed = [r for _k, r, _p in self.events("log")
+                  if "self-heal failed" in r]
+        self.assertEqual(len(failed), 1, self.events())
+        self.assertEqual(deployed.read_text(), "old\n")
+
+    # 低: dependency missing deduped
+    def test_dependency_missing_wake_deduped(self):
+        bindir = Path(self.tmp.name) / "nojq-bin"
+        bindir.mkdir()
+        for tool in ("bash", "date", "python3", "mkdir", "mktemp",
+                     "mv", "rm", "dirname", "cat", "chmod"):
+            src = shutil.which(tool)
+            self.assertIsNotNone(src, tool)
+            (bindir / tool).symlink_to(src)
+        self.run_hook("memory-architecture-audit",
+                      PATH=str(bindir))
+        self.assertEqual(len(self.events("wake")), 1)
+        self.last_payload("wake", "dependency missing: jq")
+        self.run_hook("memory-architecture-audit",
+                      PATH=str(bindir))
+        self.assertEqual(len(self.events("wake")), 1)
+        self.last_payload("silent", "already woken within 24h")
+        logs = [r for _k, r, _p in self.events("log")
+                if "dependency missing" in r]
+        self.assertEqual(len(logs), 1)
+
+    # 低: whole-hook flock, overlap exits silently
+    def test_hook_lock_held_exits_silently(self):
+        import fcntl
+        self.state.mkdir(parents=True)
+        self.set_mirror(1, [7])
+        lock_path = (self.state
+                     / "memory-pending-push-watch.lock")
+        with open(lock_path, "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.run_hook("memory-pending-push-watch")
+            self.assertEqual(self.events("wake"), [])
+            payload = self.last_payload("silent", "already running")
+            self.assertIs(payload["lockHeld"], True)
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        self.run_hook("memory-pending-push-watch")
+        self.last_payload("wake", "pending pushes waiting")
+
+    # 低: HEAD blobs batched (2 cat-file calls for all pairs)
+    @unittest.skipUnless(shutil.which("git"), "git unavailable")
+    def test_self_heal_head_blobs_batched_git_calls(self):
+        repo = self.home / "workspace/muse-layered-memory"
+        files = {f"space/hooks/{h}.sh": "new\n" for h in (
+            "side-chat-memory-daily-cleanup",
+            "memory-architecture-audit",
+            "memory-pending-push-watch",
+            "memory-snapshot-daily",
+            "memory-repo-update-check")}
+        files["space/tools/collect_memory_snapshot.py"] = COLLECTOR
+        sha = self.init_repo(repo, files)
+        tools = self.home / "workspace/memory-tools"
+        (tools / "scheme-version.json").write_text(json.dumps(
+            {"version": 1, "commit": sha, "source": "archive"}))
+        call_log = Path(self.tmp.name) / "git-calls.log"
+        wrapper = self.fakebin / "git"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n' \"$*\" >> \"$CALL_LOG\"\n"
+            f"exec {shutil.which('git')} \"$@\"\n")
+        wrapper.chmod(0o755)
+        self.run_hook("memory-pending-push-watch",
+                      CALL_LOG=str(call_log))
+        calls = call_log.read_text().splitlines()
+        batch = [c for c in calls if "--batch" in c]
+        self.assertEqual(len(batch), 2, calls)
+        per_pair = [c for c in calls
+                    if "cat-file -s HEAD:" in c
+                    or "show HEAD:" in c]
+        self.assertEqual(per_pair, [], calls)
+        scripts = self.home / "hooks/scripts"
+        self.assertEqual(
+            (scripts / "memory-snapshot-daily.sh").read_text(),
+            "new\n")
+
+
 class HookDefinitionHygieneTest(unittest.TestCase):
     """Static gate the duplicate-definition bug slipped past:
     every hook defines each shell function exactly once, and
@@ -1947,6 +2455,36 @@ class HookDefinitionHygieneTest(unittest.TestCase):
                         and "DEPLOYED_SCRIPT_VERIFIER=" not in line:
                     self.assertIn("python3 -I", line,
                                   f"{hook.name}: {line}")
+
+    def test_all_inline_python_isolated(self):
+        # Every python3 invocation in every hook (run_limited
+        # fallback, fingerprint, self-heal, scan, mirror/audit
+        # parsing, lock fstat checks) runs under -I so a cwd
+        # json.py / PYTHONPATH cannot hijack stdlib imports.
+        for hook in sorted(HOOKS.glob("*.sh")):
+            for line in hook.read_text(encoding="utf8").splitlines():
+                stripped = line.strip()
+                if "python3" not in line or stripped.startswith("#") \
+                        or stripped.startswith("for tool in"):
+                    continue
+                self.assertIn("python3 -I", line,
+                              f"{hook.name}: {line}")
+
+    def test_state_filenames_namespaced_per_hook(self):
+        # The platform state dir is shared by all hooks: every
+        # state filename assignment must carry the hook id, or
+        # hooks collide (last-scan-date / last-wake.json did).
+        import re
+        for hook in sorted(HOOKS.glob("*.sh")):
+            stem = hook.stem
+            for line in hook.read_text(encoding="utf8").splitlines():
+                m = re.match(
+                    r'^(?:[A-Z_]+)="\$STATE_DIR/([^"]+)"', line)
+                if m:
+                    self.assertTrue(
+                        m.group(1).startswith(stem + "-")
+                        or m.group(1) == stem + ".lock",
+                        f"{hook.name}: {line}")
 
     def test_cwd_and_pythonpath_cannot_hijack_verifier(self):
         # Behavioural: planted json.py in cwd and on PYTHONPATH

@@ -17,7 +17,10 @@ checked — clone HEAD vs remote main, or (no clone, the ordinary
 default) deploy-stamp commit vs remote main. The stamp is
 ~/workspace/memory-tools/scheme-version.json, canonical schema
   {"version": 1, "commit": "<remote main SHA deployed from>",
-   "deployedAt": "<ISO8601 time>", "source": "archive" | "clone"}
+   "deployedAt": "<ISO8601 time>", "source": "archive" | "clone",
+   "repoDir": "~/workspace/muse-layered-memory-<SHA前12位>"}
+(repoDir is the archive extraction dir for source="archive";
+a clone deployment points it at the clone or omits it.)
 (version is the JSON number 1 — 1.0 is the same number to
 JS and accepted, canonical writers emit int 1; bool true
 is rejected). Legacy stamps
@@ -737,7 +740,8 @@ def inventory(home, repo):
                     enabled = False
                     problem = "定义 prompt 缺失（须与 GUIDE 注册表一致）"
                 elif hashlib.sha256(
-                        parsed["prompt"].encode("utf8")
+                        parsed["prompt"].encode(
+                            "utf8", errors="backslashreplace")
                         ).hexdigest() not in \
                         HOOK_PROMPT_SHA256[hook_id]:
                     enabled = False
@@ -794,6 +798,101 @@ def inventory(home, repo):
               f"复制 space/hooks/{hook_id}.sh 到 ~/hooks/scripts/、"
               "chmod 444 只读、注册启用并 dry-run 验证"
               + (f"（当前：{problem}）" if problem else ""))
+    # Low-cost existence inventory (documented deployment pieces
+    # bootstrap used not to look at): the actual ts-spaces slug
+    # dir + its tools copies, the side-chat guard files, the two
+    # scheme topic files, and praise-memory.json shape. All via
+    # _rel_lstat (pinned parent, no symlink following).
+    def _is_reg(rel):
+        lst = _rel_lstat(home, rel)
+        return lst is not None and stat.S_ISREG(lst.st_mode)
+
+    def _is_dir(rel):
+        lst = _rel_lstat(home, rel)
+        return lst is not None and stat.S_ISDIR(lst.st_mode)
+
+    _slug_env = os.environ.get("MEMORY_SPACE_SLUG") or ""
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", _slug_env):
+        _slugs = [_slug_env]
+    else:
+        _slugs = []
+        try:
+            _ts_fd = _open_dir_fd(home, "workspace/ts-spaces")
+        except (OSError, ValueError):
+            _ts_fd = None
+        if _ts_fd is not None:
+            try:
+                with os.scandir(_ts_fd) as _it:
+                    for _scanned, _entry in enumerate(_it, 1):
+                        if _scanned > 200:
+                            break
+                        if re.fullmatch(r"[\w-]+", _entry.name) \
+                                and _is_reg(
+                                    "workspace/ts-spaces/"
+                                    f"{_entry.name}/tools/"
+                                    "collect_memory_snapshot.py"):
+                            _slugs.append(_entry.name)
+            except OSError:
+                _slugs = []
+            finally:
+                os.close(_ts_fd)
+        _slugs.sort()
+        if "memory-manager" in _slugs:
+            _slugs = ["memory-manager"]
+    _slug_ok = False
+    _slug_label = "ts-spaces 空间目录与 tools 副本存在"
+    for _slug in _slugs:
+        if _is_dir(f"workspace/ts-spaces/{_slug}") and all(
+                _is_reg(f"workspace/ts-spaces/{_slug}/tools/{_tool}")
+                for _tool in ("collect_memory_snapshot.py",
+                              "backup_retention.py",
+                              "apply_write_queue.py")):
+            _slug_ok = True
+            _slug_label = (f"ts-spaces 空间目录与 tools 副本存在"
+                           f"（slug={_slug}）")
+            break
+    check(_slug_label, _slug_ok,
+          "按 GUIDE 建空间（实际 slug 目录 "
+          "~/workspace/ts-spaces/<slug>/ 须含 tools/ 三副本："
+          "collect_memory_snapshot.py、backup_retention.py、"
+          "apply_write_queue.py）")
+    check("守卫文件存在（side-chat-memory-guard README + "
+          "authorized-hashes）",
+          _is_reg("workspace/side-chat-memory-guard/README.md")
+          and _is_reg(
+              "workspace/side-chat-memory-guard/"
+              "authorized-hashes.txt"),
+          "按 GUIDE 部署 ~/workspace/side-chat-memory-guard/"
+          "README.md 与 authorized-hashes.txt（旁聊守卫）")
+    check("方案主题文件存在（memory-architecture + "
+          "side-chat-no-memory）",
+          _is_reg("memory/topics/memory-architecture.md")
+          and _is_reg("memory/topics/side-chat-no-memory.md"),
+          "建 ~/memory/topics/memory-architecture.md 与 "
+          "side-chat-no-memory.md 并在 MEMORY.md 路由")
+    _praise_lst = _rel_lstat(
+        home, "workspace/memory-tools/praise-memory.json")
+    if _praise_lst is None:
+        # Absent is the correct default: deployment must not
+        # pre-create it (praise memory is opt-in, default off).
+        check("praise-memory.json 未预建（夸奖记忆默认关）",
+              True, "")
+    else:
+        _praise_ok = False
+        if stat.S_ISREG(_praise_lst.st_mode):
+            try:
+                _praise = loads_json_safe(_read_rel_bounded(
+                    home,
+                    "workspace/memory-tools/praise-memory.json",
+                    65536)[0])
+                _praise_ok = isinstance(_praise, dict) and \
+                    isinstance(_praise.get("enabled"), bool)
+            except (OSError, ValueError):
+                _praise_ok = False
+        check("praise-memory.json 存在且 enabled 为布尔值",
+              _praise_ok,
+              "praise-memory.json 不应预建；已存在时 enabled "
+              "须为布尔值（true/false），修复或删除该文件")
     snapshot_problem = ""
     try:
         snapshot_bytes, snapshot_st = _read_rel_bounded(
@@ -853,7 +952,9 @@ def inventory(home, repo):
             f"版本戳 scheme-version.json 缺失/不合格式（{stamp_err}） — "
             "部署时写入 ~/workspace/memory-tools/scheme-version.json："
             '{"version":1,"commit":"<部署来源的远端 main SHA>",'
-            '"deployedAt":"<ISO8601 时间>","source":"archive"}'
+            '"deployedAt":"<ISO8601 时间>","source":"archive",'
+            '"repoDir":"~/workspace/muse-layered-memory-'
+            '<SHA前12位>"}'
             "（从克隆部署则 source 为 \"clone\"）；"
             "无版本戳时更新检查只能报 needs_deploy_stamp")
     git_lst = _rel_lstat(repo, ".git") if repo is not None else None
@@ -888,20 +989,32 @@ def main(argv=None):
         repo = Path(args.repo)
     else:
         repo = home / args.repo
+    def emit(text="", stream=None):
+        # Safe output: inventory items can carry lone surrogates
+        # (definition values, surrogateescape paths); print()
+        # would crash and swallow the whole inventory.
+        data = (str(text) + "\n").encode(
+            "utf8", errors="backslashreplace")
+        buffer = getattr(stream or sys.stdout, "buffer", None)
+        if buffer is not None:
+            buffer.write(data)
+        else:  # redirected StringIO in tests
+            (stream or sys.stdout).write(data.decode("utf8"))
+
     if not home.is_dir():
-        print(f"错误: home 不存在或不是目录：{home}",
-              file=sys.stderr)
+        emit(f"错误: home 不存在或不是目录：{home}",
+             stream=sys.stderr)
         return 2
     done, todo = inventory(home, repo)
-    print("已就位：")
+    emit("已就位：")
     for item in done:
-        print("  [x]", item)
-    print("待办（本脚本只盘点、不自动改任何文件；按 GUIDE §5 逐步执行，"
-          "改用户文件前先备份并取得同意）：")
+        emit(f"  [x] {item}")
+    emit("待办（本脚本只盘点、不自动改任何文件；按 GUIDE §5 逐步执行，"
+         "改用户文件前先备份并取得同意）：")
     for item in todo:
-        print("  [ ]", item)
+        emit(f"  [ ] {item}")
     if not todo:
-        print("  （无）部署清单齐全；仍需按 GUIDE §6 验收：审计退出码 0"
+        emit("  （无）部署清单齐全；仍需按 GUIDE §6 验收：审计退出码 0"
               "（或无克隆降级 2 且仅哈希比对跳过、不得报干净）、"
               "落盘链实测一笔（含 L0 文件走文件工具兜底）、"
               "关于卡片与版本戳一致、用户亲自点空间验手感。")

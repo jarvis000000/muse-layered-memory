@@ -12,7 +12,20 @@ import os
 import pathlib
 import re
 import stat
+import sys
 from collections import defaultdict
+
+
+def _emit(text=""):
+    """Safe output: a surrogateescape filename in a candidate
+    line must not crash print() mid-report."""
+    data = (str(text) + "\n").encode(
+        "utf8", errors="backslashreplace")
+    buffer = getattr(sys.stdout, "buffer", None)
+    if buffer is not None:
+        buffer.write(data)
+    else:  # redirected StringIO in tests
+        sys.stdout.write(data.decode("utf8"))
 
 MAX_FILES = 5000
 MAX_FILE_BYTES = 2_000_000
@@ -120,32 +133,39 @@ def collect_rows(home, files):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__)
+    # --help/-h is supported and exits before any scan (argparse
+    # default); the epilog says so explicitly because deployment
+    # guides long claimed this script had no --help and warned
+    # never to verify it that way.
+    ap = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="--help 只打印本说明、不扫描任何文件；"
+               "无参数运行才做全量重复候选扫描。")
     ap.add_argument("--home", default="",
                     help="home override (tests)")
     args = ap.parse_args(argv)
     home = pathlib.Path(args.home).expanduser() if args.home \
         else pathlib.Path.home()
     if not home.is_dir():
-        print(f"错误: home 不存在或不是目录：{home}")
+        _emit(f"错误: home 不存在或不是目录：{home}")
         return 2
     rows = collect_rows(home, collect_files(home))
 
     exact = defaultdict(list)
     for r in rows:
         exact[hashlib.md5(r[3].encode()).hexdigest()].append(r)
-    print("## 逐字/归一化完全重复")
+    _emit("## 逐字/归一化完全重复")
     n = 0
     for v in exact.values():
         if len(v) > 1 and len({x[0] for x in v}) > 1:
             n += 1
             if n <= 80:
                 for x in v[:20]:
-                    print(f"- {x[0]}:{x[1]} {x[2][:90]}")
-                print()
-    print(f"完全重复组: {n} (显示前80组)\n")
+                    _emit(f"- {x[0]}:{x[1]} {x[2][:90]}")
+                _emit()
+    _emit(f"完全重复组: {n} (显示前80组)\n")
 
-    print("## 高相似候选 (Jaccard>=0.75, 跨文件)")
+    _emit("## 高相似候选 (Jaccard>=0.75, 跨文件)")
     # 快速版(2026-12-26): gram 集合预计算 + 高频 gram 截断(df>20 不建索引)
     # + 长度比预过滤, 避免旧版逐对重算 grams 的 O(n^2) 卡顿
     # Bounded gram index: cap total gram entries up front (rows
@@ -198,9 +218,9 @@ def main(argv=None):
                 if len(cand) > 10000:
                     cand = sorted(cand, reverse=True)[:80]
     for sim, a, b in sorted(cand, reverse=True)[:80]:
-        print(f"- [{sim:.2f}] {a[0]}:{a[1]} {a[2][:70]}")
-        print(f"       {b[0]}:{b[1]} {b[2][:70]}")
-    print(f"高相似候选: {cand_total} (显示前80)")
+        _emit(f"- [{sim:.2f}] {a[0]}:{a[1]} {a[2][:70]}")
+        _emit(f"       {b[0]}:{b[1]} {b[2][:70]}")
+    _emit(f"高相似候选: {cand_total} (显示前80)")
     return 0
 
 

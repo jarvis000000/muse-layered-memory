@@ -1,5 +1,5 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, asc, count, desc, eq, gt, inArray, lt, ne, notExists, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, inArray, lt, ne, notExists, or, sql } from "drizzle-orm";
 import { Contracts } from "@space/privileged";
 import {
   DEFAULT_INVENTORY_SCOPE,
@@ -13,6 +13,7 @@ import {
   normalizeManagedPath,
   readonlyWriteError,
   readonlyWriteTargets,
+  parseInventoryScopeState,
   partitionSnapshotEntries,
   validateInventoryScopeEdit,
   type CustomScopeEntry,
@@ -25,6 +26,14 @@ import {
   WRITE_OP_FLUSH_TIMEOUT_ERROR,
   boolSettingReceiptNoteOk,
   buildWriteQueuePreviewItem,
+  duplicateSnapshotKey,
+  leaveFlushIncludesFailed,
+  parseBoolDesiredState,
+  pendingClaimReport,
+  restrictionScanCachePlan,
+  snapshotFileContentComplete,
+  snapshotSideEffectsFresh,
+  strandedFlushEligible,
   cappedList,
   casMutate,
   createKeyedSerializer,
@@ -43,7 +52,6 @@ import {
   flushingFailureCrossVerdict,
   mergeFlushingFailureSiblingPayload,
   parseAuditStateMirror,
-  parseBoolSettingEnabled,
   parseCapturedAtMs,
   pickWriteQueueLastError,
   planAuditMirrorCasWrite,
@@ -75,7 +83,6 @@ import {
   PRAISE_SUPERSEDED_ERROR,
   praiseReconciliation,
   runGetPraiseMemorySetting,
-  runMigrateLegacyPraise,
   runSetPraiseMemorySetting,
   serializePraiseDesiredState,
   supersededPraiseRowIds,
@@ -511,6 +518,14 @@ async function loadEffectiveScopeEntries(
   ctx: Ctx,
 ): Promise<EffectiveScopeEntry[]> {
   const state = await loadInventoryScopeState(ctx);
+  if (state.corrupt) {
+    // Corrupt desired scope is not an empty scope: refusing
+    // here keeps import/read validation from filtering custom
+    // files against an invented empty list.
+    throw new Error(
+      "盘点范围期望状态已损坏（无法解析），已保留原值未覆盖；请在「盘点范围」重新保存修复。",
+    );
+  }
   const entries = effectiveInventoryScope(state.added, state.removedDefaults);
   const now = Date.now();
   const addedKeys = new Set(state.added.map((e) => `${e.kind}:${e.path}`));
@@ -540,6 +555,11 @@ async function loadWritableScopeEntries(
   ctx: Ctx,
 ): Promise<EffectiveScopeEntry[]> {
   const state = await loadInventoryScopeState(ctx);
+  if (state.corrupt) {
+    throw new Error(
+      "盘点范围期望状态已损坏（无法解析），已保留原值未覆盖；请在「盘点范围」重新保存修复。",
+    );
+  }
   return effectiveInventoryScope(state.added, state.removedDefaults);
 }
 
@@ -553,6 +573,9 @@ async function removedDefaultWriteError(
   path: string,
 ): Promise<string> {
   const state = await loadInventoryScopeState(ctx);
+  if (state.corrupt) {
+    return "盘点范围期望状态已损坏（无法解析），已保留原值未覆盖；请先在「盘点范围」重新保存修复再编辑。";
+  }
   return isRemovedDefaultPath(path, state.removedDefaults)
     ? `该文件已从盘点范围移除（默认范围删除），不再采集也不可在空间编辑：${path}；如需编辑，先在「盘点范围」恢复该默认条目。`
     : "";
@@ -637,6 +660,20 @@ function validateSnapshotData(
       error: `快照 capturedAt 不可解析或在未来（${parsed.data.capturedAt.slice(0, 80)}）`,
     };
   }
+  // Duplicate paths/names are rejected, never first/last-wins:
+  // import maps and read-path scans disagreed on which copy
+  // stood, so the same snapshot could display one file and
+  // edit another.
+  const dupFile = duplicateSnapshotKey(parsed.data.files.map((f) => f.path));
+  if (dupFile) {
+    return { ok: false, error: `快照含重复文件路径：${dupFile}` };
+  }
+  const dupBackup = duplicateSnapshotKey(
+    parsed.data.backups.map((b) => b.name),
+  );
+  if (dupBackup) {
+    return { ok: false, error: `快照含重复备份名：${dupBackup}` };
+  }
   const part = partitionSnapshotEntries(
     parsed.data.files,
     parsed.data.backups,
@@ -649,6 +686,20 @@ function validateSnapshotData(
   parsed.data.backups = part.backups;
   for (const f of parsed.data.files) {
     if (isReadonlyScriptPath(f.path)) f.readonly = true;
+    // Completeness invariant: a non-truncated file whose carried
+    // content length disagrees with its declared chars is
+    // incomplete (budget-omitted empty content with full
+    // chars/hash was offered as an editable empty file). Mark
+    // truncated — never editable — and the next incremental
+    // import re-transfers it (known hasContent=false).
+    if (!snapshotFileContentComplete(f)) f.truncated = true;
+  }
+  for (const b of parsed.data.backups) {
+    // Same invariant for backups: non-empty backup with no
+    // carried content is incomplete, never restorable-as-empty.
+    if (!b.truncated && b.sizeBytes > 0 && b.content.length === 0) {
+      b.truncated = true;
+    }
   }
   return {
     ok: true,
@@ -1468,7 +1519,23 @@ async function failFlushingWriteOps(
             .orderBy(desc(schema.writeQueue.id));
           const sameKey = siblings.find((x) => x.dedupeKey === row.dedupeKey);
           hasSameKeySibling = !!sameKey;
-          if (!sameKey) guardFragments.push(queuedSiblingGuardSql(null));
+          // Absence guard for EVERY related key with no sibling
+          // seen — same-key AND cross-kind. Previously only the
+          // same key was guarded: a cross-kind sibling queued
+          // between repair and cancellation was cancelled-over
+          // unrepaired (its base never landed). A guard miss
+          // re-reads and re-repairs the new sibling.
+          const seenKeys = new Set(siblings.map((x) => x.dedupeKey));
+          for (const key of relatedKeys) {
+            if (!seenKeys.has(key)) {
+              guardFragments.push(
+                queuedSiblingGuardSql(
+                  null,
+                  key === row.dedupeKey ? undefined : key,
+                ),
+              );
+            }
+          }
           let casMissed = false;
           for (const sibling of siblings) {
             const merged = mergeFlushingFailureSiblingPayload({
@@ -2484,6 +2551,7 @@ async function cancelSupersededSettingOps(
 async function flushWriteQueue(
   ctx: Ctx,
   reason: "leave" | "manual" | "auto" | "auto-retry",
+  opts: { forceStranded?: boolean } = {},
 ): Promise<{
   ok: boolean;
   flushed: number;
@@ -2537,19 +2605,45 @@ async function flushWriteQueue(
       error: "",
     };
   }
-  // Auto-flush (nobody in the space) only lands fresh pending ops:
-  // failed ops (e.g. save conflicts) must not retry in a loop right
-  // after their receipt — they retry on leave/manual, or on open when
-  // stranded (auto-retry, capped attempts).
+  // Target selection by reason (serverLogic planners):
+  // - auto (nobody in space): fresh pending only;
+  // - auto-retry (stranded recovery): only individually eligible
+  //   rows — stranded pending, or failed past its failure
+  //   backoff under the attempts cap. A just-failed op never
+  //   re-wakes on the next poll, an attempts-exhausted failed
+  //   row never triggers, and fresh pending keeps batching
+  //   instead of riding an exhausted row's trigger;
+  // - leave: pending plus failed past backoff (repeated tab
+  //   switching must not retry failed ops per switch);
+  // - manual: everything, explicit owner retry.
+  const nowMs = Date.now();
+  const candidate = (r: WriteOpRow) => ({
+    status: r.status,
+    attempts: r.attempts,
+    createdAtMs: r.createdAt.getTime(),
+    updatedAtMs: r.updatedAt.getTime(),
+  });
   const targets = rows
-    .filter(
-      (r) =>
-        r.status === "pending" ||
-        (r.status === "failed" &&
-          (reason === "leave" ||
-            reason === "manual" ||
-            (reason === "auto-retry" && r.attempts < 3))),
-    )
+    .filter((r) => {
+      if (reason === "manual") {
+        return r.status === "pending" || r.status === "failed";
+      }
+      if (reason === "leave") {
+        return (
+          r.status === "pending" ||
+          leaveFlushIncludesFailed(candidate(r), nowMs)
+        );
+      }
+      if (reason === "auto-retry") {
+        return strandedFlushEligible(
+          [candidate(r)],
+          nowMs,
+          WRITE_QUEUE_STRANDED_MS,
+          !!opts.forceStranded,
+        );
+      }
+      return r.status === "pending";
+    })
     // One batch never exceeds the apply/receipt cap; the rest
     // stay queued oldest-first for the next flush instead of
     // wedging the whole queue on an oversized batch.
@@ -2734,25 +2828,68 @@ async function maybeFlushStrandedWriteQueue(
   try {
     await expireStaleWriteOps(ctx);
     const db = ctx.db<typeof schema>();
-    // Oldest waiting + flushing existence, queried directly: an
-    // all-statuses 500-row window hid stranded ops behind done
-    // history and the recovery flush never fired.
-    const [oldestWaiting] = await db
-      .select({ createdAt: schema.writeQueue.createdAt })
+    // Candidate waiting rows only (SQL pre-filter mirroring the
+    // planner's eligibility shape; the planner below decides
+    // exactly, incl. per-attempt backoff): an all-statuses
+    // window hid stranded ops behind done history, and an
+    // unfiltered waiting scan grows with the queue.
+    const strandedCutoff = new Date(Date.now() - WRITE_QUEUE_STRANDED_MS);
+    const waiting = await db
+      .select({
+        status: schema.writeQueue.status,
+        attempts: schema.writeQueue.attempts,
+        createdAt: schema.writeQueue.createdAt,
+        updatedAt: schema.writeQueue.updatedAt,
+      })
       .from(schema.writeQueue)
-      .where(inArray(schema.writeQueue.status, ["pending", "failed"]))
+      .where(
+        force
+          ? or(
+              eq(schema.writeQueue.status, "pending"),
+              and(
+                eq(schema.writeQueue.status, "failed"),
+                lt(schema.writeQueue.attempts, 3),
+              ),
+            )
+          : or(
+              and(
+                eq(schema.writeQueue.status, "pending"),
+                lt(schema.writeQueue.createdAt, strandedCutoff),
+              ),
+              and(
+                eq(schema.writeQueue.status, "failed"),
+                lt(schema.writeQueue.attempts, 3),
+                lt(schema.writeQueue.createdAt, strandedCutoff),
+                lt(schema.writeQueue.updatedAt, strandedCutoff),
+              ),
+            ),
+      )
       .orderBy(asc(schema.writeQueue.createdAt))
-      .limit(1);
-    if (!oldestWaiting) return;
+      .limit(2000);
+    if (waiting.length === 0) return;
     const [flushing] = await db
       .select({ id: schema.writeQueue.id })
       .from(schema.writeQueue)
       .where(eq(schema.writeQueue.status, "flushing"))
       .limit(1);
     if (flushing) return;
-    const oldest = oldestWaiting.createdAt.getTime();
-    if (!force && Date.now() - oldest <= WRITE_QUEUE_STRANDED_MS) return;
-    await flushWriteQueue(ctx, "auto-retry");
+    // Eligibility, not merely oldest age: a just-failed row
+    // (backoff) or an attempts-exhausted failed row must not
+    // trigger a wake — the latter used to permanently flush
+    // every fresh pending op immediately, defeating batching.
+    const eligible = strandedFlushEligible(
+      waiting.map((r) => ({
+        status: r.status,
+        attempts: r.attempts,
+        createdAtMs: r.createdAt.getTime(),
+        updatedAtMs: r.updatedAt.getTime(),
+      })),
+      Date.now(),
+      WRITE_QUEUE_STRANDED_MS,
+      force,
+    );
+    if (!eligible) return;
+    await flushWriteQueue(ctx, "auto-retry", { forceStranded: force });
   } catch {
     // Queue stays pending; next poll/leave/manual flush retries.
   }
@@ -3027,8 +3164,14 @@ async function storeSnapshot(
   // snapshot store landed first, re-apply the queued ops on top of the
   // incoming snapshot and write against the fresh row instead of
   // clobbering it blindly.
-  let storedOk = false;
-  for (let attempt = 0; attempt < 2 && !storedOk; attempt++) {
+  // Pristine incoming snapshot: the overlay mutates its target,
+  // so each CAS attempt must overlay a FRESH clone. Re-overlaying
+  // the same object on retry applied delete-lines twice (the
+  // second pass matched the next identical line and deleted it
+  // too) and compounded every other optimistic edit.
+  const pristine = JSON.parse(JSON.stringify(parsed)) as Snapshot;
+  let storedCandidate: Snapshot | null = null;
+  for (let attempt = 0; attempt < 2 && !storedCandidate; attempt++) {
     const row = await loadSnapshotRow(ctx);
     // Rollback guard, judged against the FRESHEST row on every
     // attempt (not the caller's import-start read): a strictly
@@ -3048,50 +3191,82 @@ async function storeSnapshot(
         existingTotalFiles: refusal.totalFiles,
       };
     }
-    await applyPendingWriteOpsToSnapshot(ctx, parsed);
-    storedOk = await casWriteSnapshot(
-      ctx,
-      row ? row.stateJson : null,
-      parsed,
-    );
+    const candidate = JSON.parse(JSON.stringify(pristine)) as Snapshot;
+    await applyPendingWriteOpsToSnapshot(ctx, candidate);
+    if (
+      await casWriteSnapshot(ctx, row ? row.stateJson : null, candidate)
+    ) {
+      storedCandidate = candidate;
+    }
   }
-  if (!storedOk) {
+  if (!storedCandidate) {
     throw new Error("快照写入冲突：并发写入后重试仍未成功，请重新同步。");
   }
+  const stored = storedCandidate;
+  // Freshness guard for every side effect below: a newer
+  // snapshot may land while this store's side effects run, and
+  // the older store must not prune the whitelist, overwrite
+  // meta, bump/mirror, or clear the newer refresh error against
+  // its stale view. Re-checked before each effect (and inside
+  // the prune, before its deletes).
+  const sideEffectsFresh = async (): Promise<boolean> => {
+    const [standing] = await db
+      .select({ capturedAt: schema.memorySnapshot.capturedAt })
+      .from(schema.memorySnapshot)
+      .where(eq(schema.memorySnapshot.id, 1));
+    return snapshotSideEffectsFresh(
+      standing?.capturedAt ?? null,
+      stored.capturedAt,
+    );
+  };
   // Snapshot is CAS-stored from here: side-effect failures
   // (whitelist prune, meta, version bump, mirror enqueue) must
   // not report the store as failed — callers would retry/reject
   // a snapshot that stands. Each is best-effort; the next
   // store/open re-runs them.
-  const prune = await pruneStaleWhitelist(ctx, parsed).catch(() => ({
-    pruned: 0,
-    migrated: 0,
-    syncOk: false,
-    syncError: "",
-  }));
-  const summary = `MEMORY.md ${parsed.memoryChars} 字 · 盘点文件 ${parsed.files.length} 个 · 分类 ${parsed.groupOrder.length} 类 · 主题 ${parsed.topicCount} · 每日流水 ${parsed.dailyCount} · 人物 ${parsed.peopleCount} · 记忆备份 ${parsed.backups.length} 个 · 审计${parsed.auditWarnings.length > 0 ? `告警 ${parsed.auditWarnings.length}${parsed.auditDegradedReasons.length > 0 ? "，验证不完整（降级）" : ""}` : parsed.auditOk === true && parsed.auditDegradedReasons.length === 0 ? "干净告警 0" : parsed.auditDegradedReasons.length > 0 ? "验证不完整（降级），告警 0" : parsed.auditOk === false ? "未通过，告警 0" : "未知"} · ${parsed.hooks.map((h) => `${h.name}上次正式扫描 ${h.lastFormalAt || "无"}`).join("；")}${prune.pruned > 0 ? ` · 已清理失效白名单 ${prune.pruned} 条（白名单同步已入写队列，离开空间时统一落盘）` : ""} · 快照采集于 ${fmtCapturedAt(parsed.capturedAt)}（Asia/Shanghai）`;
-  await db
-    .insert(schema.meta)
-    .values({ id: 1, snapshot: summary, refreshedAt: parsed.capturedAt })
-    .onConflictDoUpdate({ target: schema.meta.id, set: { snapshot: summary, refreshedAt: parsed.capturedAt } })
-    .catch(() => undefined);
-  await bumpSnapshotVersion(ctx, parsed.capturedAt).catch(() => undefined);
+  const prune = (await sideEffectsFresh().catch(() => false))
+    ? await pruneStaleWhitelist(ctx, stored, {
+        stillFresh: sideEffectsFresh,
+      }).catch(() => ({
+        pruned: 0,
+        migrated: 0,
+        syncOk: false,
+        syncError: "",
+      }))
+    : { pruned: 0, migrated: 0, syncOk: false, syncError: "" };
+  const summary = `MEMORY.md ${stored.memoryChars} 字 · 盘点文件 ${stored.files.length} 个 · 分类 ${stored.groupOrder.length} 类 · 主题 ${stored.topicCount} · 每日流水 ${stored.dailyCount} · 人物 ${stored.peopleCount} · 记忆备份 ${stored.backups.length} 个 · 审计${stored.auditWarnings.length > 0 ? `告警 ${stored.auditWarnings.length}${stored.auditDegradedReasons.length > 0 ? "，验证不完整（降级）" : ""}` : stored.auditOk === true && stored.auditDegradedReasons.length === 0 ? "干净告警 0" : stored.auditDegradedReasons.length > 0 ? "验证不完整（降级），告警 0" : stored.auditOk === false ? "未通过，告警 0" : "未知"} · ${stored.hooks.map((h) => `${h.name}上次正式扫描 ${h.lastFormalAt || "无"}`).join("；")}${prune.pruned > 0 ? ` · 已清理失效白名单 ${prune.pruned} 条（白名单同步已入写队列，离开空间时统一落盘）` : ""} · 快照采集于 ${fmtCapturedAt(stored.capturedAt)}（Asia/Shanghai）`;
+  if (await sideEffectsFresh().catch(() => false)) {
+    await db
+      .insert(schema.meta)
+      .values({ id: 1, snapshot: summary, refreshedAt: stored.capturedAt })
+      .onConflictDoUpdate({ target: schema.meta.id, set: { snapshot: summary, refreshedAt: stored.capturedAt } })
+      .catch(() => undefined);
+  }
+  if (await sideEffectsFresh().catch(() => false)) {
+    await bumpSnapshotVersion(ctx, stored.capturedAt).catch(() => undefined);
+  }
   // Mirror the audit slice into app_state so the lightweight getRuns
   // poll can patch the header badge without parsing the full snapshot:
   // a fixed warning must disappear as soon as the newest collect
   // lands, not linger as stale-snapshot residue.
-  await writeAuditMirrorCas(ctx, {
-    auditOk: parsed.auditOk, auditWarnings: parsed.auditWarnings, auditDegradedReasons: parsed.auditDegradedReasons,
-    capturedAt: parsed.capturedAt,
-  }).catch(() => undefined);
-  await setRefreshError(ctx, "").catch(() => undefined);
-  await enqueuePendingMirror(ctx).catch(() => undefined);
+  if (await sideEffectsFresh().catch(() => false)) {
+    await writeAuditMirrorCas(ctx, {
+      auditOk: stored.auditOk, auditWarnings: stored.auditWarnings, auditDegradedReasons: stored.auditDegradedReasons,
+      capturedAt: stored.capturedAt,
+    }).catch(() => undefined);
+  }
+  if (await sideEffectsFresh().catch(() => false)) {
+    await setRefreshError(ctx, "").catch(() => undefined);
+  }
+  if (await sideEffectsFresh().catch(() => false)) {
+    await enqueuePendingMirror(ctx).catch(() => undefined);
+  }
   return {
     summary,
     prunedWhitelist: prune.pruned,
     stored: true,
-    existingCapturedAt: parsed.capturedAt,
-    existingTotalFiles: parsed.files.length,
+    existingCapturedAt: stored.capturedAt,
+    existingTotalFiles: stored.files.length,
   };
 }
 
@@ -3128,7 +3303,15 @@ async function importCollectedSnapshot(
       knownHashes: (stored?.files ?? [])
         .filter((f) => f.contentHash)
         .slice(0, 2000)
-        .map((f) => ({ path: f.path, hash: f.contentHash })),
+        .map((f) => ({
+          path: f.path,
+          hash: f.contentHash,
+          // Completeness of the stored copy: hash equality alone
+          // must not suppress re-transfer when the stored content
+          // is budget-omitted/empty (backfill would produce an
+          // empty "complete" file).
+          hasContent: snapshotFileContentComplete(f),
+        })),
       knownBackups: (stored?.backups ?? []).slice(0, 1000).map((b) => ({
         name: b.name,
         hash: b.contentHash ?? "",
@@ -3199,7 +3382,18 @@ async function importCollectedSnapshot(
       // CAS lost twice: the concurrent writer's snapshot + mirror
       // stand; the next open/sync re-refreshes from the newest collect.
     };
-    if (fingerprintUpToDate(result.fingerprint, stored?.fingerprint, !!opts.force) && stored) {
+    // A changed entry (incl. re-transfer of a stored-incomplete
+    // file whose hash never moved) defeats the fingerprint
+    // verdict: fingerprint equality describes the collect, not
+    // the completeness of what we already store.
+    const hasChangedEntries =
+      result.files.some((f) => f.changed) ||
+      result.backups.some((b) => b.changed);
+    if (
+      !hasChangedEntries &&
+      fingerprintUpToDate(result.fingerprint, stored?.fingerprint, !!opts.force) &&
+      stored
+    ) {
       await refreshAuditMirror();
       return { ok: true, unchanged: true, upToDate: true, changedFiles: 0, totalFiles: stored.files.length, capturedAt: result.capturedAt, summary: "当前已是最新（指纹一致），无需同步。", error: "" };
     }
@@ -3231,7 +3425,22 @@ async function importCollectedSnapshot(
           // omitted) never backfills the previously stored full text:
           // the narrowing exists so that content stops riding into the
           // space, and an unchanged hash must not resurrect it.
-          content: f.changed ? f.content : f.truncated ? "" : (oldFiles.get(f.path)?.content ?? ""),
+          content: f.changed
+            ? f.content
+            : f.truncated
+              ? ""
+              : (() => {
+                  const old = oldFiles.get(f.path);
+                  // Backfill only a provably complete stored copy
+                  // of the same bytes; an incomplete stored copy
+                  // stays empty and validateSnapshotData marks
+                  // the candidate truncated (never editable).
+                  return old &&
+                    snapshotFileContentComplete(old) &&
+                    old.contentHash === f.contentHash
+                    ? old.content
+                    : "";
+                })(),
         };
       }),
       groupOrder: result.groupOrder,
@@ -4059,6 +4268,7 @@ async function enqueueWhitelistSyncInner(
 async function pruneStaleWhitelist(
   ctx: Ctx,
   snapshot: Snapshot | null,
+  opts: { stillFresh?: () => Promise<boolean> } = {},
 ): Promise<{ pruned: number; migrated: number; syncOk: boolean; syncError: string }> {
   if (!snapshot) return { pruned: 0, migrated: 0, syncOk: true, syncError: "" };
   const db = ctx.db<typeof schema>();
@@ -4237,6 +4447,12 @@ async function pruneStaleWhitelist(
     if (verdict === "prune-stale") stale.push(r);
   }
 
+  // Freshness re-check immediately before the destructive
+  // section: a newer snapshot landing during the (long) scan
+  // above invalidates this prune's verdicts.
+  if (opts.stillFresh && !(await opts.stillFresh().catch(() => false))) {
+    return { pruned: 0, migrated: 0, syncOk: false, syncError: "" };
+  }
   let migrated = 0;
   if (migrations.length > 0) {
     const existingHashes = new Set(rows.map((r) => r.hash));
@@ -4463,37 +4679,15 @@ interface EvidenceDesiredState {
   enabled: boolean;
   settingId: string | null;
   present: boolean;
+  corrupt: boolean;
 }
 
 /** Desired state persisted as ONE JSON value {enabled,settingId}
  * (absent = ON default, never toggled; legacy bare "1"/"0" has no
- * settingId and is unconfirmed until migrated on read — same
- * reconciliation contract as praise). */
+ * settingId and reads unconfirmed — reads never migrate).
+ * Garbage is corrupt, never an invented OFF/ON to sync home. */
 function parseEvidenceDesiredState(raw: string): EvidenceDesiredState {
-  if (!raw) return { enabled: true, settingId: null, present: false };
-  try {
-    const v: unknown = JSON.parse(raw);
-    if (v && typeof v === "object" && !Array.isArray(v)) {
-      const o = v as Record<string, unknown>;
-      if (typeof o.enabled === "boolean") {
-        return {
-          enabled: o.enabled,
-          settingId:
-            typeof o.settingId === "string" && o.settingId
-              ? o.settingId
-              : null,
-          present: true,
-        };
-      }
-    }
-  } catch {
-    // legacy bare value below
-  }
-  return {
-    enabled: parseBoolSettingEnabled(raw, true),
-    settingId: null,
-    present: true,
-  };
+  return parseBoolDesiredState(raw, true);
 }
 
 async function loadEvidenceDesiredState(
@@ -4551,29 +4745,14 @@ async function loadEvidencePendingStatus(
   ctx: Ctx,
   desired: EvidenceDesiredState,
 ): Promise<SettingPendingStatus> {
+  // Read path: NO write side effects. Superseded-row cancel
+  // happens pre-dispatch in flushWriteQueue; a stale
+  // enqueue-failed marker is already overridden by done proof
+  // in reconciliation, so reads never clear it.
   const rows = await loadSettingQueueRows(ctx, "evidence-card-setting");
   const marker =
     (await appStateGet(ctx, EVIDENCE_CARD_ENQUEUE_FAILED_KEY)) === "1";
-  const status = settingReconciliation(desired, rows, marker);
-  if (desired.settingId) {
-    // Same superseded-row cancel as praise: an old-settingId
-    // failed row must never retry the old value back.
-    try {
-      await cancelSupersededSettingOps(
-        ctx,
-        undefined,
-        "evidence-card-setting",
-      );
-    } catch { /* next flush/read retries the cancel */ }
-  }
-  if (status === "" && marker) {
-    try {
-      await appStateSet(ctx, EVIDENCE_CARD_ENQUEUE_FAILED_KEY, "0");
-    } catch {
-      // display already correct from the done proof
-    }
-  }
-  return status;
+  return settingReconciliation(desired, rows, marker);
 }
 
 async function enqueueEvidenceCardSetting(
@@ -4653,34 +4832,11 @@ async function loadPraisePendingStatus(
   ctx: Ctx,
   desired: PraiseDesiredState,
 ): Promise<PraisePendingStatus> {
+  // Read path: NO write side effects (see evidence twin).
   const rows = await loadSettingQueueRows(ctx, "praise-memory-setting");
   const marker =
     (await appStateGet(ctx, PRAISE_MEMORY_ENQUEUE_FAILED_KEY)) === "1";
-  const status = praiseReconciliation(desired, rows, marker);
-  if (desired.settingId) {
-    // Cancel superseded active rows for OLD settingIds whenever
-    // the desired settingId is known — not only on done proof —
-    // so a later flush/retry cannot write the old value back.
-    // (flushWriteQueue does the same pre-dispatch.) Best-effort:
-    // display is already correct from reconciliation.
-    try {
-      await cancelSupersededSettingOps(
-        ctx,
-        undefined,
-        "praise-memory-setting",
-      );
-    } catch { /* next flush/read retries the cancel */ }
-  }
-  if (status === "" && marker) {
-    // Done proof supersedes the stale marker; clear best-effort
-    // (a failed clear only re-derives "" next read, same proof).
-    try {
-      await appStateSet(ctx, PRAISE_MEMORY_ENQUEUE_FAILED_KEY, "0");
-    } catch {
-      // display already correct from the done proof
-    }
-  }
-  return status;
+  return praiseReconciliation(desired, rows, marker);
 }
 
 async function enqueuePraiseMemorySetting(
@@ -4748,6 +4904,8 @@ interface InventoryScopeState {
       RETIRED_CUSTOM_WINDOW_MS (not synced to the collector). */
   retiredCustom: RetiredCustomEntry[];
   updatedAt: string;
+  /** Raw desired state malformed: lists are NOT authoritative. */
+  corrupt: boolean;
 }
 
 const EMPTY_INVENTORY_SCOPE: InventoryScopeState = {
@@ -4756,46 +4914,18 @@ const EMPTY_INVENTORY_SCOPE: InventoryScopeState = {
   settingId: "",
   retiredCustom: [],
   updatedAt: "",
+  corrupt: false,
 };
 const INVENTORY_SCOPE_ENQUEUE_FAILED_KEY = "inventory_scope_enqueue_failed";
 
 async function loadInventoryScopeState(
   ctx: Ctx,
 ): Promise<InventoryScopeState> {
-  try {
-    const raw = await appStateGet(ctx, INVENTORY_SCOPE_STATE_KEY);
-    if (!raw) return { ...EMPTY_INVENTORY_SCOPE };
-    const parsed = JSON.parse(raw) as Partial<InventoryScopeState>;
-    return {
-      added: Array.isArray(parsed.added)
-        ? parsed.added.filter(
-            (e): e is CustomScopeEntry =>
-              !!e &&
-              typeof e.path === "string" &&
-              (e.kind === "file" || e.kind === "dir"),
-          )
-        : [],
-      removedDefaults: Array.isArray(parsed.removedDefaults)
-        ? parsed.removedDefaults.filter(
-            (x): x is string => typeof x === "string",
-          )
-        : [],
-      retiredCustom: Array.isArray(parsed.retiredCustom)
-        ? parsed.retiredCustom.filter(
-            (e): e is RetiredCustomEntry =>
-              !!e &&
-              typeof e.path === "string" &&
-              (e.kind === "file" || e.kind === "dir") &&
-              typeof e.removedAtMs === "number",
-          )
-        : [],
-      settingId:
-        typeof parsed.settingId === "string" ? parsed.settingId : "",
-      updatedAt: String(parsed.updatedAt ?? ""),
-    };
-  } catch {
-    return { ...EMPTY_INVENTORY_SCOPE };
-  }
+  const raw = await appStateGet(ctx, INVENTORY_SCOPE_STATE_KEY);
+  // Strict parse (pathPolicy.parseInventoryScopeState): corrupt
+  // JSON/shape reads as corrupt, never as an authoritative
+  // empty scope that a retry-sync would overwrite home with.
+  return parseInventoryScopeState(raw);
 }
 
 const inventoryScopeOut = z.object({
@@ -4829,6 +4959,7 @@ async function loadInventoryPendingStatus(
   ctx: Ctx,
   state: InventoryScopeState,
 ): Promise<SettingPendingStatus> {
+  // Read path: NO write side effects (see evidence twin).
   const rows = await loadSettingQueueRows(ctx, "inventory-scope-setting");
   const marker =
     (await appStateGet(ctx, INVENTORY_SCOPE_ENQUEUE_FAILED_KEY)) === "1";
@@ -4836,28 +4967,11 @@ async function loadInventoryPendingStatus(
     !!state.updatedAt ||
     state.added.length > 0 ||
     state.removedDefaults.length > 0;
-  const status = settingReconciliation(
+  return settingReconciliation(
     { settingId: state.settingId || null, present },
     rows,
     marker,
   );
-  if (state.settingId) {
-    try {
-      await cancelSupersededSettingOps(
-        ctx,
-        undefined,
-        "inventory-scope-setting",
-      );
-    } catch { /* next flush/read retries the cancel */ }
-  }
-  if (status === "" && marker) {
-    try {
-      await appStateSet(ctx, INVENTORY_SCOPE_ENQUEUE_FAILED_KEY, "0");
-    } catch {
-      // display already correct from the done proof
-    }
-  }
-  return status;
 }
 
 async function inventoryScopeResponse(
@@ -4887,7 +5001,9 @@ async function inventoryScopeResponse(
     };
   }
   const removed = new Set(state.removedDefaults);
-  const pendingStatus = await loadInventoryPendingStatus(ctx, state);
+  const pendingStatus = state.corrupt
+    ? ("unconfirmed" as const)
+    : await loadInventoryPendingStatus(ctx, state);
   return {
     ok: extra.ok,
     defaults: DEFAULT_INVENTORY_SCOPE.map((e) => ({
@@ -7940,13 +8056,25 @@ export const Actions = {
         if (!args.includeScripts && f.group.startsWith("脚本与守卫")) continue;
         scannedFiles += 1;
         if (f.truncated) truncatedFiles += 1;
-        // full-line-v2: pre-fix cache rows may hold hits truncated at
-        // 2000 chars (hash/snippet of a cut line), which broke long-line
-        // whitelist matching; versioning the key forces one rescan.
-        const cacheKey = `full-line-v2:${f.contentHash || restrictionHash(f.path, f.content)}`;
+        // Cache completeness (restrictionScanCachePlan): only a
+        // complete file may reuse/populate the cache. Partial
+        // (truncated / chars beyond carried content / hash
+        // mismatch) hits used to be cached under the full
+        // contentHash and replayed as complete once the budget
+        // recovered. Partial files rescan fresh and leave no
+        // cache row behind.
+        const carriedHash = /^[0-9a-f]{64}$/.test(f.contentHash)
+          ? await sha256Hex(f.content)
+          : undefined;
+        const cachePlan = restrictionScanCachePlan({
+          ...f,
+          carriedHash,
+          fallbackHash: restrictionHash(f.path, f.content),
+        });
+        const cacheKey = cachePlan.cacheKey;
         let fileHits: CachedHit[] | null = null;
         const cached = cacheByPath.get(f.path);
-        if (cached && cached.contentHash === cacheKey) {
+        if (cacheKey && cached && cached.contentHash === cacheKey) {
           try {
             const parsedCache: unknown = JSON.parse(cached.hitsJson);
             if (Array.isArray(parsedCache)) fileHits = parsedCache as CachedHit[];
@@ -7961,13 +8089,21 @@ export const Actions = {
         } else {
           rescannedFiles += 1;
           fileHits = scanOneFile(f);
-          await db
-            .insert(schema.restrictionScanCache)
-            .values({ path: f.path, contentHash: cacheKey, hitsJson: JSON.stringify(fileHits), scannedAt: new Date() })
-            .onConflictDoUpdate({
-              target: schema.restrictionScanCache.path,
-              set: { contentHash: cacheKey, hitsJson: JSON.stringify(fileHits), scannedAt: new Date() },
-            });
+          if (cacheKey) {
+            await db
+              .insert(schema.restrictionScanCache)
+              .values({ path: f.path, contentHash: cacheKey, hitsJson: JSON.stringify(fileHits), scannedAt: new Date() })
+              .onConflictDoUpdate({
+                target: schema.restrictionScanCache.path,
+                set: { contentHash: cacheKey, hitsJson: JSON.stringify(fileHits), scannedAt: new Date() },
+              });
+          } else if (cached) {
+            // Drop any stale row for a now-partial file so it can
+            // never be replayed as complete later.
+            await db
+              .delete(schema.restrictionScanCache)
+              .where(eq(schema.restrictionScanCache.path, f.path));
+          }
         }
         for (const hit of fileHits) {
           if (whitelist.has(hit.hash)) {
@@ -8568,12 +8704,26 @@ export const Actions = {
       // missing/corrupt/stale-mirror self-heal entry, and the
       // server cannot see the mirror file — a same-state landed
       // dedupe here would never rewrite a broken mirror.
-      await enqueuePendingMirror(ctx, { forceResync: true });
-      // Land the mirror now when nobody is in the space (the
-      // claimer is the main agent, not the page): without this
-      // the self-heal mirror stranded in the queue and the
-      // hook kept waking on the stale/broken file.
-      await maybeAutoFlushWriteQueue(ctx);
+      // Mirror enqueue failure must not swallow the claim that
+      // already landed above: report it in `error` alongside
+      // the claimed pushes (pendingClaimReport), never throw
+      // past them leaving entries claimed-but-undelivered.
+      let mirrorError = "";
+      try {
+        await enqueuePendingMirror(ctx, { forceResync: true });
+        // Land the mirror now when nobody is in the space (the
+        // claimer is the main agent, not the page): without this
+        // the self-heal mirror stranded in the queue and the
+        // hook kept waking on the stale/broken file.
+        await maybeAutoFlushWriteQueue(ctx);
+      } catch (e) {
+        mirrorError = e instanceof Error ? e.message : String(e);
+      }
+      const claimReport = pendingClaimReport({
+        candidateCount: candidates.length,
+        cap: 100,
+        mirrorError,
+      });
       return {
         pushes: claimed.map((p) => ({
           id: p.id,
@@ -8589,8 +8739,8 @@ export const Actions = {
           error: p.error,
           createdAt: fmtTimeFull(p.createdAt),
         })),
-        capped: candidates.length > claimed.length && candidates.length > 100,
-        error: "",
+        capped: claimReport.capped,
+        error: claimReport.error,
       };
     },
   }),
@@ -8695,7 +8845,7 @@ export const Actions = {
   }),
 
   getEvidenceCardSetting: defineAction({
-    description: "读取「记忆证据卡片开关」期望状态与落盘对账：desiredEnabled/enabled 是空间 app_state 里的期望状态（true 默认=汇报附导航卡片，false=一行简版证据），pendingFlush/pendingStatus 是期望 settingId 与写队列 evidence-card-setting op 的对账（pending/flushing/failed/enqueue-failed/unconfirmed）；只有 done op 的 settingId 与期望一致才显示已生效（从未切换的默认开除外），旧版裸 1/0 期望状态读取时自动迁移（补 settingId 并入队同步）。仅用户可见。",
+    description: "读取「记忆证据卡片开关」期望状态与落盘对账：desiredEnabled/enabled 是空间 app_state 里的期望状态（true 默认=汇报附导航卡片，false=一行简版证据），pendingFlush/pendingStatus 是期望 settingId 与写队列 evidence-card-setting op 的对账（pending/flushing/failed/enqueue-failed/unconfirmed）；只有 done op 的 settingId 与期望一致才显示已生效（从未切换的默认开除外），旧版裸 1/0 期望状态读取为未确认（读取不迁移，点重试同步才补 settingId 并入队）；损坏的期望状态报错并保留原值、不覆盖不同步。仅用户可见。",
     request: z.object({}),
     response: z.object({
       ok: z.boolean(),
@@ -8715,28 +8865,21 @@ export const Actions = {
         if (!isOwner(ctx)) {
           return { ok: false, enabled: true, desiredEnabled: true, pendingFlush: false, pendingStatus: "" as const, writeQueue: EMPTY_WRITE_QUEUE, error: "只有用户能查看证据卡片开关。" };
         }
-        let desired = await loadEvidenceDesiredState(ctx);
-        if (desired.present && !desired.settingId) {
-          // Legacy bare "1"/"0": migrate to {enabled,settingId} +
-          // enqueue same-state sync so landed becomes provable.
-          const settingId = crypto.randomUUID();
-          // Same side-effect contract as praise migration:
-          // persist failure writes NO enqueue-failed marker and
-          // desired stays legacy (unconfirmed) — the marker
-          // means "desired persisted but enqueue failed".
-          let persisted = false;
-          try {
-            await appStateSet(ctx, EVIDENCE_CARD_STATE_KEY, JSON.stringify({ enabled: desired.enabled, settingId }));
-            persisted = true;
-            desired = { ...desired, settingId };
-            await enqueueEvidenceCardSetting(ctx, desired.enabled, settingId);
-            await appStateSet(ctx, EVIDENCE_CARD_ENQUEUE_FAILED_KEY, "0").catch(() => undefined);
-            await maybeAutoFlushWriteQueue(ctx);
-          } catch {
-            if (persisted) {
-              await appStateSet(ctx, EVIDENCE_CARD_ENQUEUE_FAILED_KEY, "1").catch(() => undefined);
-            }
-          }
+        // Read path: no migration, no write side effects.
+        // Legacy bare values read unconfirmed (UI retry-sync =
+        // explicit set migrates); corrupt values error with the
+        // raw state preserved, never synced as a default.
+        const desired = await loadEvidenceDesiredState(ctx);
+        if (desired.corrupt) {
+          return {
+            ok: false,
+            enabled: desired.enabled,
+            desiredEnabled: desired.enabled,
+            pendingFlush: true,
+            pendingStatus: "unconfirmed" as const,
+            writeQueue: await loadWriteQueueSummary(ctx),
+            error: "记忆证据卡片开关的期望状态已损坏（无法解析），已保留原值未覆盖；请重新切换开关修复。",
+          };
         }
         const pendingStatus = await loadEvidencePendingStatus(ctx, desired);
         return {
@@ -8776,7 +8919,7 @@ export const Actions = {
           return { ok: false, enabled: true, desiredEnabled: true, pendingFlush: false, pendingStatus: "" as const, writeQueue: EMPTY_WRITE_QUEUE, error: "只有用户能修改证据卡片开关。" };
         }
         const settingId = crypto.randomUUID();
-        const desired: EvidenceDesiredState = { enabled: args.enabled, settingId, present: true };
+        const desired: EvidenceDesiredState = { enabled: args.enabled, settingId, present: true, corrupt: false };
         await appStateSet(ctx, EVIDENCE_CARD_STATE_KEY, JSON.stringify({ enabled: args.enabled, settingId }));
         try {
           await enqueueEvidenceCardSetting(ctx, args.enabled, settingId);
@@ -8809,7 +8952,7 @@ export const Actions = {
   }),
 
   getPraiseMemorySetting: defineAction({
-    description: "读取「夸奖记忆开关」期望状态与落盘对账：desiredEnabled/enabled 是空间 app_state 里的期望状态（true=明确夸奖时记录被夸内容，false 默认=不记录），pendingFlush/pendingStatus 是期望 settingId 与写队列 praise-memory-setting op 的对账（pending/flushing/failed/enqueue-failed/unconfirmed）；pendingFlush=true 时期望未证明落盘到本机 ~/workspace/memory-tools/praise-memory.json、未生效，Muse 仍按旧文件执行，界面按 pendingStatus 区分显示待落盘/落盘失败/入队失败/未确认（失败/入队失败/未确认提供重试同步，待落盘/落盘中只轮询与刷新）；旧版裸 1/0 期望状态会在读取时自动迁移（补 settingId 并入队同步，属写副作用）；只有 done op 的 settingId 与期望一致才显示已生效（从未切换的默认关除外）。仅用户可见。",
+    description: "读取「夸奖记忆开关」期望状态与落盘对账：desiredEnabled/enabled 是空间 app_state 里的期望状态（true=明确夸奖时记录被夸内容，false 默认=不记录），pendingFlush/pendingStatus 是期望 settingId 与写队列 praise-memory-setting op 的对账（pending/flushing/failed/enqueue-failed/unconfirmed）；pendingFlush=true 时期望未证明落盘到本机 ~/workspace/memory-tools/praise-memory.json、未生效，Muse 仍按旧文件执行，界面按 pendingStatus 区分显示待落盘/落盘失败/入队失败/未确认（失败/入队失败/未确认提供重试同步，待落盘/落盘中只轮询与刷新）；旧版裸 1/0 期望状态读取为未确认（读取不迁移、无写副作用，点重试同步才补 settingId 并入队）；损坏的期望状态报错并保留原值、不覆盖不同步；只有 done op 的 settingId 与期望一致才显示已生效（从未切换的默认关除外）。仅用户可见。",
     request: z.object({}),
     response: z.object({
       ok: z.boolean(),
@@ -8834,26 +8977,6 @@ export const Actions = {
           loadDesired: () => loadPraiseDesiredState(ctx),
           loadPendingStatus: (desired) => loadPraisePendingStatus(ctx, desired),
           loadWriteQueue: () => loadWriteQueueSummary(ctx),
-          migrateLegacy: (legacy) =>
-            runMigrateLegacyPraise(
-              {
-                mintSettingId: () => crypto.randomUUID(),
-                persist: (enabled, settingId) =>
-                  appStateSet(
-                    ctx,
-                    PRAISE_MEMORY_STATE_KEY,
-                    serializePraiseDesiredState(enabled, settingId),
-                  ),
-                enqueue: (enabled, settingId) =>
-                  enqueuePraiseMemorySetting(ctx, enabled, settingId),
-                markEnqueueFailed: () =>
-                  appStateSet(ctx, PRAISE_MEMORY_ENQUEUE_FAILED_KEY, "1"),
-                clearEnqueueFailed: () =>
-                  appStateSet(ctx, PRAISE_MEMORY_ENQUEUE_FAILED_KEY, "0"),
-                maybeAutoFlush: () => maybeAutoFlushWriteQueue(ctx),
-              },
-              legacy,
-            ),
         });
       });
     },
@@ -8926,33 +9049,17 @@ export const Actions = {
             error: "只有用户能查看盘点范围。",
           });
         }
-        let state = await loadInventoryScopeState(ctx);
-        const present =
-          !!state.updatedAt ||
-          state.added.length > 0 ||
-          state.removedDefaults.length > 0;
-        if (present && !state.settingId) {
-          // Legacy desired state without settingId: migrate + enqueue
-          // same-state sync so landed becomes provable (read has a
-          // write side effect, like praise/evidence migration).
-          const migrated = { ...state, settingId: crypto.randomUUID() };
-          // Same contract as praise/evidence: persist failure
-          // writes no marker and the returned state keeps the
-          // legacy (settingId-less) desired; only a persisted
-          // desired whose enqueue failed earns the marker.
-          let persisted = false;
-          try {
-            await appStateSet(ctx, INVENTORY_SCOPE_STATE_KEY, JSON.stringify(migrated));
-            persisted = true;
-            state = migrated;
-            await enqueueInventoryScopeSetting(ctx, state);
-            await appStateSet(ctx, INVENTORY_SCOPE_ENQUEUE_FAILED_KEY, "0").catch(() => undefined);
-            await maybeAutoFlushWriteQueue(ctx);
-          } catch {
-            if (persisted) {
-              await appStateSet(ctx, INVENTORY_SCOPE_ENQUEUE_FAILED_KEY, "1").catch(() => undefined);
-            }
-          }
+        // Read path: no migration, no write side effects.
+        // Legacy settingId-less state reads unconfirmed (UI
+        // retry-sync = explicit set migrates); corrupt state
+        // errors with the raw value preserved — the empty lists
+        // in the response are NOT authoritative.
+        const state = await loadInventoryScopeState(ctx);
+        if (state.corrupt) {
+          return inventoryScopeResponse(ctx, state, {
+            ok: false,
+            error: "盘点范围期望状态已损坏（无法解析），已保留原值未覆盖；请重新保存盘点范围修复。",
+          });
         }
         return inventoryScopeResponse(ctx, state, { ok: true });
       });
@@ -9014,6 +9121,7 @@ export const Actions = {
           settingId: crypto.randomUUID(),
           retiredCustom,
           updatedAt: `${fmtTimeFull(new Date())}（Asia/Shanghai）`,
+          corrupt: false,
         };
         await appStateSet(
           ctx,

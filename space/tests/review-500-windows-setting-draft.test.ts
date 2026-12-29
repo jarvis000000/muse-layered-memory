@@ -226,19 +226,27 @@ describe("setting serialization + side effects pins", () => {
       expect(ACTIONS.split(`keyedSerializer.run("${key}"`).length - 1).toBe(2);
     }
   });
-  test("legacy migration: marker only when persist succeeded", () => {
-    expect(ACTIONS).toContain("let persisted = false;");
-    expect(ACTIONS).toContain("if (persisted) {");
-    // The old unconditional marker+settingId pattern is gone.
-    expect(ACTIONS).not.toContain(
-      'await appStateSet(ctx, EVIDENCE_CARD_ENQUEUE_FAILED_KEY, "1").catch(() => undefined);\n            desired = { ...desired, settingId };',
-    );
+  test("setting reads never migrate or write (legacy/corrupt)", () => {
+    // Read paths produce no write side effects: no legacy
+    // migration on get, corrupt desired state errors with the
+    // raw value preserved instead of syncing an invented default.
+    expect(ACTIONS).not.toContain("migrateLegacy");
+    expect(ACTIONS).not.toContain("let persisted = false;");
+    expect(ACTIONS).toContain("desired.corrupt");
+    expect(ACTIONS).toContain("state.corrupt");
+    expect(ACTIONS).toContain("已保留原值未覆盖");
   });
   test("superseded sweep covers all setting kinds", () => {
+    // Pre-dispatch in flushWriteQueue (all kinds), never on the
+    // read path (load*PendingStatus is side-effect free).
     expect(ACTIONS).toContain("cancelSupersededSettingOps(ctx, beforeCancel)");
-    expect(ACTIONS).toContain('"evidence-card-setting",\n      );');
-    expect(ACTIONS).toContain('"inventory-scope-setting",\n      );');
     expect(ACTIONS).not.toContain("cancelSupersededPraiseOps");
+    const loadStatus = ACTIONS.slice(
+      ACTIONS.indexOf("async function loadEvidencePendingStatus"),
+      ACTIONS.indexOf("async function enqueueEvidenceCardSetting"),
+    );
+    expect(loadStatus).not.toContain("cancelSupersededSettingOps");
+    expect(loadStatus).not.toContain("appStateSet");
   });
 });
 

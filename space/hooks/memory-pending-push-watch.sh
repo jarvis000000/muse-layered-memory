@@ -5,11 +5,56 @@ if [ -z "${HATCH_HOOK_RUNTIME:-}" ] || [ ! -f "$HATCH_HOOK_RUNTIME" ]; then
   exit 2
 fi
 source "$HATCH_HOOK_RUNTIME"
+HOOK_ID="memory-pending-push-watch"
+# Dependency-missing wake/log is deduped for 24h per tool: the
+# per-minute poll must not re-wake/re-log every minute for the
+# same missing binary. The dedup record lives in the (shared)
+# state dir under a hook-namespaced name; it is written before
+# wake (wake exits on success) and removed if wake fails, so a
+# failed wake still retries. A future/garbage timestamp never
+# suppresses. If the state dir is unusable we still wake.
 for tool in date jq python3 flock; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "fail: required tool missing: $tool" >&2
-    log "hook dependency missing" "{\"tool\":\"$tool\",\"hook\":\"memory-pending-push-watch\"}" || true
-    wake "hook dependency missing: $tool" "{\"tool\":\"$tool\",\"hook\":\"memory-pending-push-watch\"}"
+    _dep_dir="${HATCH_HOOK_STATE_DIR:-$HOME/hooks/state/$HOOK_ID}"
+    _dep_file="$_dep_dir/$HOOK_ID-last-dependency-wake"
+    _dep_now="$(printf '%(%s)T' -1 2>/dev/null || echo 0)"
+    case "$_dep_now" in ''|*[!0-9]*) _dep_now=0 ;; esac
+    _dep_prev_tool=""; _dep_prev_at=0
+    if [ -f "$_dep_file" ] && [ ! -L "$_dep_file" ]; then
+      read -r _dep_prev_tool _dep_prev_at < "$_dep_file" 2>/dev/null || true
+    fi
+    case "$_dep_prev_at" in ''|*[!0-9]*) _dep_prev_at=0 ;; esac
+    if [ "${#_dep_prev_at}" -gt 10 ] \
+        || [ "$_dep_prev_at" -gt $((_dep_now + 300)) ]; then
+      _dep_prev_at=0
+    fi
+    if [ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ] \
+        && [ "$_dep_prev_tool" = "$tool" ] && [ "$_dep_prev_at" -gt 0 ] \
+        && [ $((_dep_now - _dep_prev_at)) -lt 86400 ]; then
+      silent "hook dependency missing: $tool (already woken within 24h)" \
+        "{\"tool\":\"$tool\",\"hook\":\"$HOOK_ID\",\"dependencyMissing\":true}"
+      exit 0
+    fi
+    log "hook dependency missing" "{\"tool\":\"$tool\",\"hook\":\"$HOOK_ID\"}" || true
+    _dep_wrote=0
+    if [ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ] && [ "$_dep_now" -gt 0 ] \
+        && [ ! -L "$_dep_dir" ] \
+        && mkdir -p -m 700 "$_dep_dir" 2>/dev/null \
+        && { [ ! -e "$_dep_file" ] || [ -f "$_dep_file" ]; } \
+        && [ ! -d "$_dep_file" ]; then
+      _dep_tmp="$(mktemp "$_dep_dir/.$HOOK_ID-dependency-XXXXXX" 2>/dev/null || echo "")"
+      if [ -n "$_dep_tmp" ] \
+          && printf '%s %s' "$tool" "$_dep_now" > "$_dep_tmp" \
+          && mv "$_dep_tmp" "$_dep_file" 2>/dev/null \
+          && [ -f "$_dep_file" ] && [ ! -L "$_dep_file" ]; then
+        _dep_wrote=1
+      else
+        [ -n "$_dep_tmp" ] && rm -f "$_dep_tmp"
+      fi
+    fi
+    wake "hook dependency missing: $tool" "{\"tool\":\"$tool\",\"hook\":\"$HOOK_ID\"}" \
+      || { [ "$_dep_wrote" = "1" ] && rm -f "$_dep_file"; }
     exit 0
   fi
 done
@@ -28,7 +73,7 @@ run_limited() {
   # a checked hook dependency; the wrapper inherits stdin/stdout
   # so heredoc-fed inline scripts keep working, and kills the
   # whole process group on expiry (124, like timeout(1)).
-  python3 -c '
+  python3 -I -c '
 import os, signal, subprocess, sys
 secs = float(sys.argv[1]); cmd = sys.argv[2:]
 p = subprocess.Popen(cmd, start_new_session=True)
@@ -640,6 +685,90 @@ run_verified_script() {
     --exec "$script_path" "$repo_rel" "$@"
 }
 
+# The platform injects ONE shared state dir (~/hooks/state) for
+# every hook, so every state filename is namespaced with the
+# hook id (<hook>-<name>): unprefixed names collided across
+# hooks (audit vs cleanup last-scan-date, audit vs pending
+# last-wake.json with different schemas) and one hook's record
+# silently suppressed another hook's scan/wake.
+ensure_state_dir() {
+  # $1 = dry flag. A symlinked/uncreatable state dir (disk
+  # full, planted file) must never kill the hook with a bare
+  # set -e exit and no log: log it and continue without dedup
+  # state (writes will fail soft at their call sites).
+  if [ "$1" = "1" ]; then return 0; fi
+  if [ -L "$STATE_DIR" ]; then
+    log "hook state dir is a symlink (state writes refused, continuing)" \
+      "{\"hook\":\"$HOOK_ID\",\"stateDirSymlink\":true}" || true
+    return 0
+  fi
+  if ! mkdir -p -m 700 "$STATE_DIR" 2>/dev/null; then
+    log "hook state dir unavailable (continuing without dedup state)" \
+      "{\"hook\":\"$HOOK_ID\",\"stateDirUnavailable\":true}" || true
+  fi
+  return 0
+}
+migrate_legacy_state_file() {
+  # $1 = new namespaced path, $2 = legacy unprefixed path,
+  # $3 = 1 when the legacy name was shared by several hooks.
+  # Unique legacy names migrate once (rename) so baselines and
+  # dedup records survive the rename. Shared legacy names are
+  # ambiguous in the shared state dir — which hook wrote them
+  # is unknowable — so they are ignored there (one extra
+  # scan/wake, never a collision); they only migrate when the
+  # state dir is this hook's own per-hook fallback directory.
+  if [ "${HATCH_HOOK_DRY_RUN:-0}" = "1" ]; then return 0; fi
+  if [ -e "$1" ] || [ -L "$1" ]; then return 0; fi
+  local state_base="${STATE_DIR%/}"
+  if [ "$3" = "1" ] && [ "${state_base##*/}" != "$HOOK_ID" ]; then
+    return 0
+  fi
+  if [ -f "$2" ] && [ ! -L "$2" ]; then
+    mv "$2" "$1" 2>/dev/null || true
+  fi
+  return 0
+}
+acquire_hook_lock() {
+  # Whole-hook overlap lock (fd 8, non-blocking): a poll whose
+  # predecessor is still running (budgets can exceed the poll
+  # interval) exits silently instead of racing state writes.
+  # Dry-run takes no lock and writes nothing. A missing flock
+  # binary or an unusable/planted lock file degrades to
+  # unlocked-with-log, never to a dead hook.
+  if [ "${HATCH_HOOK_DRY_RUN:-0}" = "1" ]; then return 0; fi
+  if ! command -v flock >/dev/null 2>&1; then return 0; fi
+  local lock_file="$STATE_DIR/$HOOK_ID.lock"
+  if [ -L "$STATE_DIR" ] || [ -L "$lock_file" ] \
+      || { [ -e "$lock_file" ] && [ ! -f "$lock_file" ]; }; then
+    log "hook lock unavailable (continuing unlocked)" \
+      "{\"hook\":\"$HOOK_ID\",\"hookLockUnavailable\":true}" || true
+    return 0
+  fi
+  if ! { exec 8<>"$lock_file"; } 2>/dev/null; then
+    log "hook lock unavailable (continuing unlocked)" \
+      "{\"hook\":\"$HOOK_ID\",\"hookLockUnavailable\":true}" || true
+    return 0
+  fi
+  if [ -L "$lock_file" ] || ! python3 -I -c 'import os, stat, sys
+st = os.fstat(8)
+lst = os.lstat(sys.argv[1])
+sys.exit(0 if stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+         and (st.st_dev, st.st_ino) == (lst.st_dev, lst.st_ino)
+         else 1)' "$lock_file" 2>/dev/null; then
+    exec 8>&-
+    log "hook lock unavailable (continuing unlocked)" \
+      "{\"hook\":\"$HOOK_ID\",\"hookLockUnavailable\":true}" || true
+    return 0
+  fi
+  if ! flock -n 8; then
+    exec 8>&-
+    silent "$HOOK_ID already running (hook lock held)" \
+      "{\"hook\":\"$HOOK_ID\",\"lockHeld\":true}"
+    exit 0
+  fi
+  return 0
+}
+
 # Safe state-file write: tmp in same dir + rename. A symlinked
 # state file is replaced itself, never followed/truncated; a
 # any symlinked ancestor of the state dir is refused.
@@ -657,12 +786,25 @@ write_state_file() {
     [ "$parent" = "$cur" ] && break
     cur="$parent"
   done
-  tmp="$(mktemp "$dir/.state-XXXXXX")" || return 1
+  tmp="$(mktemp "$dir/.${HOOK_ID:-hook}-state-XXXXXX")" || return 1
   if ! printf '%s' "$content" > "$tmp"; then
     rm -f "$tmp"; return 1
   fi
   chmod 600 "$tmp" 2>/dev/null || true
-  mv "$tmp" "$file"
+  # mv tmp target where target is a DIRECTORY moves tmp INTO
+  # it and exits 0 — a false success that advanced dedup /
+  # fingerprint state while the state file never landed.
+  # Refuse a directory target, and read back after the rename.
+  if [ -d "$file" ] && [ ! -L "$file" ]; then
+    rm -f "$tmp"; return 1
+  fi
+  if ! mv "$tmp" "$file"; then
+    rm -f "$tmp"; return 1
+  fi
+  if [ ! -f "$file" ] || [ -L "$file" ] \
+      || [ "$(cat "$file" 2>/dev/null)" != "$content" ]; then
+    return 1
+  fi
 }
 
 # Space slug: fresh installs are memory-manager (repo space.json);
@@ -763,33 +905,51 @@ record_pending_wake() {
 }
 MIRROR="$HOME/workspace/memory-tools/pending-push.json"
 STATE_DIR="${HATCH_HOOK_STATE_DIR:-$HOME/hooks/state/memory-pending-push-watch}"
-[ "${HATCH_HOOK_DRY_RUN:-0}" = "1" ] || mkdir -p -m 700 "$STATE_DIR"
-LAST_WAKE_FILE="$STATE_DIR/last-wake.json"
-LAST_SELFHEAL_FILE="$STATE_DIR/last-selfheal-wake"
-LAST_SELFHEAL_SKIP_FILE="$STATE_DIR/last-selfheal-skip"
-FINGERPRINT_FILE="$STATE_DIR/memory-fingerprint"
-LAST_COLLECT_WAKE_FILE="$STATE_DIR/last-collect-wake"
-LAST_COLLECT_LOG_FILE="$STATE_DIR/last-collect-log"
 DRY="${HATCH_HOOK_DRY_RUN:-0}"
 export DRY
+ensure_state_dir "$DRY"
+LAST_WAKE_FILE="$STATE_DIR/memory-pending-push-watch-last-wake.json"
+LAST_SELFHEAL_FILE="$STATE_DIR/memory-pending-push-watch-last-selfheal-wake"
+LAST_SELFHEAL_SKIP_FILE="$STATE_DIR/memory-pending-push-watch-last-selfheal-skip"
+LAST_SELFHEAL_ERROR_FILE="$STATE_DIR/memory-pending-push-watch-last-selfheal-error"
+FINGERPRINT_FILE="$STATE_DIR/memory-pending-push-watch-memory-fingerprint"
+LAST_COLLECT_WAKE_FILE="$STATE_DIR/memory-pending-push-watch-last-collect-wake"
+LAST_COLLECT_LOG_FILE="$STATE_DIR/memory-pending-push-watch-last-collect-log"
+# last-wake.json was shared with the audit hook (different
+# schema): ambiguous in the shared dir, migrate only from a
+# per-hook dir. The rest were unique to this hook.
+migrate_legacy_state_file "$LAST_WAKE_FILE" "$STATE_DIR/last-wake.json" 1
+migrate_legacy_state_file "$LAST_SELFHEAL_FILE" "$STATE_DIR/last-selfheal-wake" 0
+migrate_legacy_state_file "$LAST_SELFHEAL_SKIP_FILE" "$STATE_DIR/last-selfheal-skip" 0
+migrate_legacy_state_file "$FINGERPRINT_FILE" "$STATE_DIR/memory-fingerprint" 0
+migrate_legacy_state_file "$LAST_COLLECT_WAKE_FILE" "$STATE_DIR/last-collect-wake" 0
+migrate_legacy_state_file "$LAST_COLLECT_LOG_FILE" "$STATE_DIR/last-collect-log" 0
+acquire_hook_lock
 NOW_EPOCH="$(date +%s)"
 case "$NOW_EPOCH" in ''|*[!0-9]*) NOW_EPOCH=0 ;; esac
 
 # Wake at most once per day to re-sync a missing/corrupt/stale mirror.
 self_heal() {
-  local state="$1"
+  local state="$1" count="${2:-0}" ids="${3:-[]}"
   local payload
-  payload="$(jq -cn --arg mirrorState "$state" '{count:0,ids:[],mirrorState:$mirrorState,selfHeal:true}')"
+  payload="$(jq -cn --arg mirrorState "$state" --argjson count "$count" \
+    --argjson ids "$ids" \
+    '{count:$count,ids:$ids,mirrorState:$mirrorState,selfHeal:true}')"
   if [ "$DRY" != "1" ] && [ -f "$LAST_SELFHEAL_FILE" ]; then
     local prev
     prev="$(cat "$LAST_SELFHEAL_FILE" 2>/dev/null || echo 0)"
     case "$prev" in ''|*[!0-9]*) prev=0 ;; esac
-    if [ $((NOW_EPOCH - prev)) -lt 86400 ]; then
+    # A future dedup timestamp (corrupt/planted, e.g.
+    # 9999999999) is invalid, never an indefinite suppression.
+    if [ "${#prev}" -gt 10 ] || [ "$prev" -gt $((NOW_EPOCH + 300)) ]; then
+      prev=0
+    fi
+    if [ "$prev" -gt 0 ] && [ $((NOW_EPOCH - prev)) -lt 86400 ]; then
       silent "pending-push mirror $state (self-heal already woken within 24h)" "$payload"
       exit 0
     fi
   fi
-  log "pending-push mirror self-heal" "$payload"
+  log "pending-push mirror self-heal" "$payload" || true
   # Arm the 24h suppression record before wake (EXIT trap); a
   # failed wake disarms and retries next minute.
   WAKE_RECORD_FN=record_selfheal_wake
@@ -799,7 +959,7 @@ self_heal() {
 }
 
 memory_fingerprint() {
-  run_limited 15 python3 - "$HOME" "$SPACE_SLUG" <<'PYEOF'
+  run_limited 15 python3 -I - "$HOME" "$SPACE_SLUG" <<'PYEOF'
 import contextlib, hashlib, importlib.util, io, os, re, sys
 home = sys.argv[1]
 space_slug = sys.argv[2] if len(sys.argv) > 2 else "memory-manager"
@@ -829,6 +989,25 @@ trees = [("memory", None), ("docs", None), ("dreams", None),
          (f"workspace/ts-spaces/{space_slug}/tools", 1),
          ("config", 1), ("user", 1), ("assets/onboarding_tour", 1),
          (".hermes", 3)]
+# Walk bounds: an unbounded tree (deep nesting, huge entry
+# count, owner scope pointing at a giant tree) must report a
+# fingerprint error, never silently time out / truncate and
+# miss changes. Caps are operator-tunable within sane ranges.
+def _env_cap(name, default, lo, hi):
+    try:
+        return max(lo, min(hi, int(os.environ.get(name, default))))
+    except (TypeError, ValueError):
+        return default
+MAX_WALK_DEPTH = _env_cap("MEMORY_FINGERPRINT_MAX_DEPTH", 32, 1, 512)
+MAX_WALK_ENTRIES = _env_cap(
+    "MEMORY_FINGERPRINT_MAX_ENTRIES", 50000, 100, 1000000)
+_visited = [0]
+def _visit(n=1):
+    _visited[0] += n
+    if _visited[0] > MAX_WALK_ENTRIES:
+        raise RuntimeError(
+            f"fingerprint walk exceeded {MAX_WALK_ENTRIES} entries; "
+            "refusing a silently truncated fingerprint")
 collector = None
 scope = None
 for cand in ("workspace/memory-tools/collect_memory_snapshot.py",
@@ -847,13 +1026,17 @@ for cand in ("workspace/memory-tools/collect_memory_snapshot.py",
         if hasattr(mod, "is_inventoried"):
             collector = mod
             scope = mod.load_inventory_scope()
-    except BaseException:
-        # Import must never take the fingerprint down (a collector
-        # that raises/exits on import falls back to L0+memory).
-        collector = None
+    except BaseException as e:
+        # The collector was verified before the fingerprint ran;
+        # a verified collector that raises/exits on import is a
+        # real failure. Report it (deduped log + daily wake via
+        # the collect-failure path) instead of silently falling
+        # back to a partial fingerprint that misses changes.
+        raise RuntimeError(f"collector import failed: {e!r}") from e
     break
 h = hashlib.sha256(); seen = set()
 def add(rel):
+    _visit()
     # hooks/logs/* is inventoried for display but never part of
     # the change fingerprint (log appends churn every poll; the
     # collector snapshot fingerprint excludes them too). This
@@ -877,6 +1060,7 @@ if collector is not None:
                       | collector.POLICY_SCRIPT_EXTRA
                       | collector.POLICY_EXTRA_EXACT):
         add(rel)
+    _visit(len((scope or {}).get("added", [])))
     for entry in (scope or {}).get("added", []):
         # Owner-added scope: a .md file directly, a directory tree.
         if entry.lower().endswith(".md"):
@@ -895,9 +1079,24 @@ for tree, max_depth in trees:
         rel_dir = os.path.relpath(dirpath, home)
         depth = 0 if rel_dir == tree else \
             rel_dir[len(tree) + 1:].count("/") + 1
+        _visit(len(dirs) + len(files))
+        # Depth bound: trees whose inventory pattern is deeper
+        # than the global cap (unbounded memory/docs/dreams and
+        # owner-scope trees) error out instead of silently
+        # pruning — a pruned subtree's changes would never
+        # trigger a collect. Shallow-pattern trees (max_depth
+        # 1-3) prune by design and are exempt.
+        if (max_depth is None or max_depth > MAX_WALK_DEPTH) \
+                and depth >= MAX_WALK_DEPTH \
+                and any(not d.startswith(".") for d in dirs):
+            raise RuntimeError(
+                f"fingerprint walk exceeded depth "
+                f"{MAX_WALK_DEPTH} under {tree}; refusing a "
+                "silently truncated fingerprint")
         dirs[:] = sorted(d for d in dirs
                          if not d.startswith(".")
-                         and (max_depth is None or depth < max_depth))
+                         and (max_depth is None or depth < max_depth)
+                         and depth < MAX_WALK_DEPTH)
         for name in sorted(files):
             rel = os.path.relpath(os.path.join(dirpath, name), home)
             if wanted(rel):
@@ -916,7 +1115,9 @@ SECRET_NAME_RE = re.compile(
     r"|(^|[-_.])keys?($|[-_.]))", re.I)
 backups = os.path.join(home, "workspace/memory-tools/backups")
 try:
-    for name in sorted(os.listdir(backups)):
+    _backup_names = sorted(os.listdir(backups))
+    _visit(len(_backup_names))
+    for name in _backup_names:
         if not re.match(r"^\.?[\w][\w.-]*$", name) or ".." in name \
                 or SECRET_NAME_RE.search(name):
             continue
@@ -940,21 +1141,34 @@ PYEOF
 # collect is running), so it only gets the deduped log, no
 # wake. Returns normally; a successful wake exits the script
 # (platform runtime) and the EXIT trap records the wake date.
-collect_log_once() {
-  local key="$1" reason="$2" payload="$3" hash prev_key prev_at
-  hash="$(printf '%s' "$key" | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())' 2>/dev/null)"
+dedup_log_once() {
+  # $1 = dedup state file, $2 = key, $3 = reason, $4 = payload.
+  # Log once per distinct key per day. A future/garbage dedup
+  # timestamp is invalid and never suppresses the log.
+  local state_file="$1" key="$2" reason="$3" payload="$4"
+  local hash prev_key prev_at
+  hash="$(printf '%s' "$key" | python3 -I -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())' 2>/dev/null)"
   prev_key=""; prev_at=0
-  if [ -f "$LAST_COLLECT_LOG_FILE" ]; then
-    read -r prev_key prev_at < "$LAST_COLLECT_LOG_FILE" 2>/dev/null || true
+  if [ -f "$state_file" ]; then
+    read -r prev_key prev_at < "$state_file" 2>/dev/null || true
     case "$prev_at" in ''|*[!0-9]*) prev_at=0 ;; esac
+    if [ "${#prev_at}" -gt 10 ] \
+        || [ "$prev_at" -gt $((NOW_EPOCH + 300)) ]; then
+      prev_at=0
+    fi
   fi
   if [ "$DRY" = "1" ] || [ -z "$hash" ] || [ "$hash" != "$prev_key" ] \
+      || [ "$prev_at" -le 0 ] \
       || [ $((NOW_EPOCH - prev_at)) -ge 86400 ]; then
     log "$reason" "$payload" || true
     if [ "$DRY" != "1" ] && [ -n "$hash" ]; then
-      write_state_file "$LAST_COLLECT_LOG_FILE" "$hash $NOW_EPOCH" || true
+      write_state_file "$state_file" "$hash $NOW_EPOCH" || true
     fi
   fi
+  return 0
+}
+collect_log_once() {
+  dedup_log_once "$LAST_COLLECT_LOG_FILE" "$1" "$2" "$3"
 }
 report_collect_failure() {
   local key="$1" payload="$2" today
@@ -963,12 +1177,22 @@ report_collect_failure() {
   if [ "$DRY" = "1" ]; then
     wake "memory change collect failed" "$payload" || true
   elif [ -f "$LAST_COLLECT_WAKE_FILE" ] \
-      && [ "$(cat "$LAST_COLLECT_WAKE_FILE")" = "$today" ]; then
+      && [ "$(cat "$LAST_COLLECT_WAKE_FILE" 2>/dev/null)" = "$today" ]; then
     : # already woken today; retry next minute, no log spam
-  else
+  elif write_state_file "$LAST_COLLECT_WAKE_FILE" "$today"; then
+    # Dedup record pre-written (the EXIT trap rewrites it):
+    # if the state dir is unwritable (symlink/full) the daily
+    # dedup can never land, and waking here would block the
+    # pending-push wake below every single minute. In that
+    # case log-only and let the pending path run; the collect
+    # failure is still in the deduped log above.
     WAKE_RECORD_FN=record_collect_wake
     WAKE_RECORD_ARGS=("$today")
-    wake "memory change collect failed" "$payload" || { WAKE_RECORD_FN=""; log "memory change collect wake failed (will retry)" "$payload" || true; }
+    wake "memory change collect failed" "$payload" || { WAKE_RECORD_FN=""; rm -f "$LAST_COLLECT_WAKE_FILE" || true; log "memory change collect wake failed (will retry)" "$payload" || true; }
+  else
+    collect_log_once "collect-wake-dedup-unwritable:$key" \
+      "memory change collect failed (wake suppressed: dedup state unwritable, pending-push path continues)" \
+      "$payload" || true
   fi
   return 0
 }
@@ -998,18 +1222,54 @@ check_memory_changes() {
     report_collect_failure "collector-unverified:$verify_err" "$payload"
     return 0
   fi
+  # Fingerprint failure (collector throws, walk bound hit,
+  # timeout) is a collect failure like any other: deduped log
+  # + wake at most once per day, fingerprint not advanced —
+  # never the old silent empty-fp return. Every fallible step
+  # in this function is explicitly guarded so a collect-path
+  # failure can never set -e-exit the hook before the
+  # pending-push wake below.
+  local fp_out fp_status
+  fp_out="$(memory_fingerprint 2>&1)"; fp_status=$?
   read -r fp count <<EOF
-$(memory_fingerprint)
+$fp_out
 EOF
-  [ -n "$fp" ] || return 0
+  case "$fp" in ''|*[!0-9a-f]*) fp="" ;; esac
+  [ "${#fp}" -eq 64 ] || fp=""
+  case "${count:-}" in ''|*[!0-9]*) count=0 ;; esac
+  if [ "$fp_status" -ne 0 ] || [ -z "$fp" ]; then
+    local today payload
+    today="$(TZ=Asia/Shanghai date +%F)"
+    payload="$(jq -cn --arg date "$today" \
+      --arg error "memory fingerprint failed (exit $fp_status): $(printf '%s' "$fp_out" | tail -n 1 | head -c 300)" \
+      '{memoryChanged:false,collected:false,fingerprintFailed:true,collectFailed:true,date:$date,error:$error}')"
+    report_collect_failure "fingerprint-failed:$fp_status:$fp_out" "$payload"
+    return 0
+  fi
   if [ ! -f "$FINGERPRINT_FILE" ]; then
-    [ "$DRY" != "1" ] && write_state_file "$FINGERPRINT_FILE" "$fp"
+    if [ "$DRY" != "1" ] \
+        && ! write_state_file "$FINGERPRINT_FILE" "$fp"; then
+      local today payload
+      today="$(TZ=Asia/Shanghai date +%F)"
+      payload="$(jq -cn --arg date "$today" \
+        --arg error "fingerprint baseline state write failed (state dir symlink/full or target is a directory)" \
+        '{memoryChanged:false,collected:false,collectFailed:true,date:$date,error:$error}')"
+      report_collect_failure "fingerprint-baseline-write-failed" "$payload"
+    fi
     return 0
   fi
   prev="$(cat "$FINGERPRINT_FILE" 2>/dev/null || echo "")"
   [ "$prev" = "$fp" ] && return 0
   local snapshot="$HOME/workspace/memory-tools/memory-snapshot.json"
-  mkdir -p -m 700 "$HOME/workspace/memory-tools"
+  if ! mkdir -p -m 700 "$HOME/workspace/memory-tools" 2>/dev/null; then
+    local today payload
+    today="$(TZ=Asia/Shanghai date +%F)"
+    payload="$(jq -cn --arg date "$today" --argjson files "${count:-0}" \
+      --arg error "memory-tools dir unavailable, snapshot not collected" \
+      '{memoryChanged:true,files:$files,collected:false,collectFailed:true,date:$date,error:$error}')"
+    report_collect_failure "memory-tools-mkdir-failed" "$payload"
+    return 0
+  fi
   # Collect lock: the hourly snapshot hook (and a manual collect)
   # write the same snapshot file; never collect concurrently or an
   # older collect can rename over a newer one. Non-blocking here:
@@ -1042,7 +1302,7 @@ EOF
       return 0
     fi
     if [ -L "$HOME/workspace/memory-tools/.collect.lock" ] \
-        || ! python3 -c 'import os, stat, sys
+        || ! python3 -I -c 'import os, stat, sys
 st = os.fstat(9)
 lst = os.lstat(sys.argv[1])
 sys.exit(0 if stat.S_ISREG(st.st_mode) and st.st_nlink == 1
@@ -1066,17 +1326,27 @@ sys.exit(0 if stat.S_ISREG(st.st_mode) and st.st_nlink == 1
     fi
   fi
   local tmp_snap tmp_err status err files_count
-  tmp_snap="$(mktemp "$HOME/workspace/memory-tools/.memory-snapshot.json.tmp-XXXXXX")"
-  tmp_err="$(mktemp "$HOME/workspace/memory-tools/.collector-err-XXXXXX")"
-  set +e
+  tmp_snap="$(mktemp "$HOME/workspace/memory-tools/.memory-snapshot.json.tmp-XXXXXX" 2>/dev/null || echo "")"
+  tmp_err="$(mktemp "$HOME/workspace/memory-tools/.collector-err-XXXXXX" 2>/dev/null || echo "")"
+  if [ -z "$tmp_snap" ] || [ -z "$tmp_err" ]; then
+    [ -n "$tmp_snap" ] && rm -f "$tmp_snap"
+    [ -n "$tmp_err" ] && rm -f "$tmp_err"
+    local payload today
+    today="$(TZ=Asia/Shanghai date +%F)"
+    payload="$(jq -cn --arg date "$today" --argjson files "${count:-0}" \
+      --arg error "snapshot temp file creation failed (disk full or memory-tools unwritable)" \
+      '{memoryChanged:true,files:$files,collected:false,collectFailed:true,date:$date,error:$error}')"
+    report_collect_failure "snapshot-mktemp-failed" "$payload"
+    { [ "$DRY" != "1" ] && exec 9>&-; } || true
+    return 0
+  fi
   run_verified_script 35 "$collector" space/tools/collect_memory_snapshot.py > "$tmp_snap" 2> "$tmp_err"
   status=$?
-  err="$(cat "$tmp_err")"
-  set -e
+  err="$(cat "$tmp_err" 2>/dev/null || echo "")"
   files_count="$(jq -r 'if (.files | type) == "array" and (.memoryChars // 0) > 0 then (.files | length) else -1 end' "$tmp_snap" 2>/dev/null || echo -1)"
   case "$files_count" in ''|*[!0-9-]*) files_count=-1 ;; esac
   if [ "$status" -ne 0 ] || [ "$files_count" -le 0 ]; then
-    rm -f "$tmp_snap" "$tmp_err"
+    rm -f "$tmp_snap" "$tmp_err" || true
     local payload today
     today="$(TZ=Asia/Shanghai date +%F)"
     payload="$(jq -cn --arg date "$today" --argjson files "${count:-0}" \
@@ -1086,21 +1356,47 @@ sys.exit(0 if stat.S_ISREG(st.st_mode) and st.st_nlink == 1
     # log, wake at most once per day.
     report_collect_failure \
       "collector-exit:$status:$files_count:$err" "$payload"
-    [ "$DRY" != "1" ] && exec 9>&-
+    { [ "$DRY" != "1" ] && exec 9>&-; } || true
     return 0
   fi
-  rm -f "$tmp_err"
+  rm -f "$tmp_err" || true
   if [ "$DRY" != "1" ]; then
-    chmod 600 "$tmp_snap"
-    mv "$tmp_snap" "$snapshot"
-    write_state_file "$FINGERPRINT_FILE" "$fp"
+    # mv tmp snapshot where the snapshot path is a DIRECTORY
+    # moves tmp INTO it and exits 0 — the old code then
+    # advanced the fingerprint over a snapshot that never
+    # landed. Refuse the directory target, check the rename,
+    # and only then advance the fingerprint; a fingerprint
+    # write failure is reported, not set -e-fatal.
+    local land_error=""
+    if [ -d "$snapshot" ] && [ ! -L "$snapshot" ]; then
+      land_error="snapshot path is a directory, snapshot not collected"
+    elif ! chmod 600 "$tmp_snap" 2>/dev/null; then
+      land_error="snapshot chmod failed, snapshot not collected"
+    elif ! mv "$tmp_snap" "$snapshot" 2>/dev/null; then
+      land_error="snapshot rename failed, snapshot not collected"
+    elif [ ! -f "$snapshot" ] || [ -L "$snapshot" ]; then
+      land_error="snapshot did not land as a regular file"
+    elif ! write_state_file "$FINGERPRINT_FILE" "$fp"; then
+      land_error="fingerprint state write failed after collect (will recollect next minute)"
+    fi
+    if [ -n "$land_error" ]; then
+      rm -f "$tmp_snap" || true
+      local payload today
+      today="$(TZ=Asia/Shanghai date +%F)"
+      payload="$(jq -cn --arg date "$today" --argjson files "${count:-0}" \
+        --arg error "$land_error" \
+        '{memoryChanged:true,files:$files,collected:false,collectFailed:true,date:$date,error:$error}')"
+      report_collect_failure "snapshot-land-failed:$land_error" "$payload"
+      { [ "$DRY" != "1" ] && exec 9>&-; } || true
+      return 0
+    fi
   else
-    rm -f "$tmp_snap"
+    rm -f "$tmp_snap" || true
   fi
   log "memory files changed, snapshot collected" \
     "$(jq -cn --argjson files "${count:-0}" --argjson snapshotFiles "$files_count" \
-      '{memoryChanged:true,files:$files,snapshotFiles:$snapshotFiles,collected:true}')"
-  [ "$DRY" != "1" ] && exec 9>&-
+      '{memoryChanged:true,files:$files,snapshotFiles:$snapshotFiles,collected:true}')" || true
+  { [ "$DRY" != "1" ] && exec 9>&-; } || true
   return 0
 }
 
@@ -1139,7 +1435,7 @@ sys.exit(0 if stat.S_ISREG(st.st_mode) and st.st_nlink == 1
 # running bash (it keeps reading the old inode).
 self_heal_scripts() {
   local result healed
-  result="$(run_limited 25 python3 - "$HOME" <<'PYEOF' 2>/dev/null || echo '{"healed":[],"errors":["self-heal crashed"],"skipped":[]}'
+  result="$(run_limited 25 python3 -I - "$HOME" <<'PYEOF' 2>/dev/null || echo '{"healed":[],"errors":["self-heal crashed"],"skipped":[]}'
 import hashlib, json, os, re, stat, subprocess, sys, tempfile, time
 # Global deadline for the whole self-heal pass: the shell wraps
 # this in run_limited 25, so every git subprocess below shares
@@ -1342,33 +1638,92 @@ warnings = list(_repo_warnings)
 def digest_bytes(data):
     return hashlib.sha256(data).hexdigest()
 
-def _git_dir_ok():
-    """True when repo/.git is a real directory or a gitdir pointer
-    resolving inside the repo (check_update parity). A symlinked
-    .git or escaping pointer is never handed to git."""
-    git_path = os.path.join(repo, ".git")
+_git_dir_ok_cache = []
+def _small_regular_text(path, cap=4096):
+    lst = os.lstat(path)
+    if not stat.S_ISREG(lst.st_mode) or lst.st_nlink > 1 \
+            or lst.st_size > cap:
+        raise ValueError("not a small single-link regular file")
+    return _read_bounded(path, cap).decode("utf8")
+def _is_plain_dir(path):
     try:
-        lst = os.lstat(git_path)
+        return stat.S_ISDIR(os.lstat(path).st_mode)
     except OSError:
         return False
-    if stat.S_ISDIR(lst.st_mode):
+def _git_dir_ok():
+    """True when repo/.git is a git directory, or a gitdir FILE
+    (linked worktree / separate-git-dir) pointing at a
+    structurally valid gitdir — the same rule as the
+    deployed-script verifier / check_update / bootstrap. The
+    target legitimately lives OUTSIDE the repo for worktrees,
+    so containment is not required (the old inside-repo rule
+    meant a linked-worktree repo never self-healed); instead
+    HEAD must be sane, the common dir (commondir file when
+    present, else the target itself) must hold objects/ +
+    refs/, and a gitdir backlink file, when present, must
+    point back at this repo's .git file. Memoized: the minute
+    poll checks it from several places."""
+    if _git_dir_ok_cache:
+        return _git_dir_ok_cache[0]
+    result = _git_dir_ok_uncached()
+    _git_dir_ok_cache.append(result)
+    return result
+def _git_dir_ok_uncached():
+    git_path = os.path.join(repo, ".git")
+    try:
+        glst = os.lstat(git_path)
+    except OSError:
+        return False
+    if stat.S_ISDIR(glst.st_mode):
         return True
-    if not stat.S_ISREG(lst.st_mode) or lst.st_size > 4096:
+    if not stat.S_ISREG(glst.st_mode):
         return False
     try:
-        text = _read_bounded(git_path, 4096).decode("utf8").strip()
-    except Exception:
+        text = _small_regular_text(git_path).strip()
+    except (OSError, ValueError):
         return False
-    if not text.startswith("gitdir:"):
+    lines = text.splitlines()
+    if len(lines) != 1 or not lines[0].startswith("gitdir:"):
         return False
-    target = text[len("gitdir:"):].strip()
+    target = lines[0][len("gitdir:"):].strip()
+    if not target or any(ord(c) < 32 or ord(c) == 127
+                         for c in target):
+        return False
     if not os.path.isabs(target):
-        target = os.path.join(repo, target)
-    repo_real = os.path.realpath(repo)
-    target_real = os.path.realpath(target)
-    return target_real == repo_real or \
-        target_real.startswith(repo_real + os.sep)
-def _git(args, cap, text=True):
+        target = os.path.normpath(os.path.join(repo, target))
+    if not _is_plain_dir(target):
+        return False
+    try:
+        head = _small_regular_text(
+            os.path.join(target, "HEAD")).strip()
+        if not (re.fullmatch(r"ref: refs/[^\s]+", head)
+                or re.fullmatch(r"[0-9a-fA-F]{7,64}", head)):
+            return False
+        common = target
+        commondir_path = os.path.join(target, "commondir")
+        if os.path.lexists(commondir_path):
+            rel = _small_regular_text(commondir_path).strip()
+            if not rel or any(ord(c) < 32 or ord(c) == 127
+                              for c in rel):
+                return False
+            common = rel if os.path.isabs(rel) else \
+                os.path.normpath(os.path.join(target, rel))
+        if not _is_plain_dir(common) \
+                or not _is_plain_dir(os.path.join(common,
+                                                  "objects")) \
+                or not _is_plain_dir(os.path.join(common,
+                                                  "refs")):
+            return False
+        backlink_path = os.path.join(target, "gitdir")
+        if os.path.lexists(backlink_path):
+            back = _small_regular_text(backlink_path).strip()
+            if not back or os.path.realpath(back) != \
+                    os.path.realpath(git_path):
+                return False
+    except (OSError, ValueError):
+        return False
+    return True
+def _git(args, cap, text=True, input_data=None):
     """git with a sanitized environment and repo-config execution
     vectors pinned off (fsmonitor/hooks/pager/ssh/askpass from a
     poisoned .git/config or inherited GIT_* must not run during
@@ -1385,14 +1740,21 @@ def _git(args, cap, text=True):
          "-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null",
          "-c", "core.pager=cat", "-c", "core.sshCommand=",
          "-c", "protocol.allow=never", *args],
-        capture_output=True, text=text, timeout=_git_timeout(cap),
-        env=env)
+        capture_output=True, text=text, input=input_data,
+        timeout=_git_timeout(cap), env=env)
     except subprocess.TimeoutExpired:
         # A hung git is a true transient failure, unlike the
         # degraded guard/dirty skips it causes downstream.
         globals()["_git_timed_out"] = True
         raise
+_repo_commit_cache = []
 def repo_commit():
+    if _repo_commit_cache:
+        return _repo_commit_cache[0]
+    result = _repo_commit_uncached()
+    _repo_commit_cache.append(result)
+    return result
+def _repo_commit_uncached():
     # Archive extract dir carries the SHA12 suffix; a clone's HEAD
     # is read via git (read-only). Unknown -> None.
     m = re.search(r"muse-layered-memory-([0-9a-f]{7,40})$",
@@ -1410,7 +1772,14 @@ def repo_commit():
         pass
     return None
 
+_stamp_commit_cache = []
 def stamp_commit():
+    if _stamp_commit_cache:
+        return _stamp_commit_cache[0]
+    result = _stamp_commit_uncached()
+    _stamp_commit_cache.append(result)
+    return result
+def _stamp_commit_uncached():
     # Per-field fallback, same order as normalize_stamp (see
     # the verifier stamp_commit): invalid commit does not
     # shadow a valid legacy commitSha / SHA-in-version.
@@ -1498,35 +1867,84 @@ def canonical_contained(canonical):
         os.path.realpath(canonical).startswith(repo_real + os.sep)
 
 _head_blob_cache = {}
+_head_blobs_prefetched = [False]
+def _prefetch_head_blobs():
+    """All HEAD blobs in two git calls total (cat-file
+    --batch-check for sizes, then --batch for contents),
+    instead of two git processes per pair every minute.
+    Sizes are checked before contents are captured, per-blob
+    and in total, so a poisoned repo cannot blow the poll.
+    Missing/oversize/unproven blobs cache as False
+    (fail-closed, same as the per-pair reads)."""
+    if _head_blobs_prefetched[0]:
+        return
+    _head_blobs_prefetched[0] = True
+    if not os.path.lexists(os.path.join(repo, ".git")):
+        return  # archive extract: head_blob() returns None
+    rels = sorted({repo_rel for _rel, repo_rel, _req, _ro
+                   in pairs})
+    if not _git_dir_ok():
+        for rel in rels:
+            _head_blob_cache[rel] = False
+        return
+    try:
+        inp = "".join(f"HEAD:{rel}\n" for rel in rels)
+        rs = _git(["cat-file", "--batch-check"], 5, input_data=inp)
+        lines = rs.stdout.splitlines()
+        if rs.returncode != 0 or len(lines) != len(rels):
+            raise ValueError("batch-check failed")
+        sizes = {}
+        for rel, line in zip(rels, lines):
+            parts = line.split()
+            if len(parts) >= 3 and parts[1] == "blob" \
+                    and parts[2].isdigit() \
+                    and int(parts[2]) <= 8 * 1024 * 1024:
+                sizes[rel] = int(parts[2])
+            else:
+                _head_blob_cache[rel] = False
+        if sum(sizes.values()) > 64 * 1024 * 1024:
+            raise ValueError("HEAD blobs oversize in total")
+        if not sizes:
+            return
+        ordered = [rel for rel in rels if rel in sizes]
+        inp = "".join(f"HEAD:{rel}\n" for rel in ordered)
+        rb = _git(["cat-file", "--batch"], 5, text=False,
+                  input_data=inp.encode())
+        if rb.returncode != 0:
+            raise ValueError("batch failed")
+        data, pos = rb.stdout, 0
+        for rel in ordered:
+            nl = data.find(b"\n", pos)
+            if nl < 0:
+                raise ValueError("batch output truncated")
+            header = data[pos:nl].split()
+            pos = nl + 1
+            if len(header) < 3 or header[1] != b"blob" \
+                    or not header[2].isdigit() \
+                    or int(header[2]) != sizes[rel]:
+                _head_blob_cache[rel] = False
+                # Cannot resync the stream after a bad header.
+                for rest in ordered:
+                    _head_blob_cache.setdefault(rest, False)
+                return
+            size = sizes[rel]
+            blob = data[pos:pos + size]
+            pos += size + 1  # content + trailing LF
+            _head_blob_cache[rel] = blob \
+                if len(blob) == size else False
+    except Exception:
+        for rel in rels:
+            _head_blob_cache.setdefault(rel, False)
 def head_blob(repo_rel):
     """HEAD blob bytes for a git clone; None when the repo is not
     a git checkout (archive extract — no dirty-tree concept);
     False when it is a checkout but the blob cannot be read
     (unproven bytes, fail-closed)."""
+    _prefetch_head_blobs()
     if repo_rel in _head_blob_cache:
         return _head_blob_cache[repo_rel]
-    result = None
-    if os.path.lexists(os.path.join(repo, ".git")):
-        if not _git_dir_ok():
-            result = False
-        else:
-            try:
-                # Size first: capture_output of an unbounded blob
-                # (poisoned repo) must not blow the minute poll.
-                rs = _git(["cat-file", "-s", f"HEAD:{repo_rel}"], 5)
-                size = int(rs.stdout.strip()) \
-                    if rs.returncode == 0 else -1
-                if size < 0 or size > 8 * 1024 * 1024:
-                    result = False
-                else:
-                    r = _git(["show", f"HEAD:{repo_rel}"], 5,
-                             text=False)
-                    result = r.stdout if r.returncode == 0 \
-                        and len(r.stdout) == size else False
-            except Exception:
-                result = False
-    _head_blob_cache[repo_rel] = result
-    return result
+    return False if os.path.lexists(
+        os.path.join(repo, ".git")) else None
 
 def skill_slug_match(deployed_text, repo_text):
     # Mirror memory_audit.skill_matches_repo; returns captured slug
@@ -1744,33 +2162,42 @@ PYEOF
   case "$healed" in ''|*[!0-9]*) healed=0 ;; esac
   if [ "$healed" -gt 0 ]; then
     log "deployed scripts self-healed repo->deployed" "$result" || true
-  elif printf '%s' "$result" | jq -e '(.errors | length) > 0' >/dev/null 2>&1; then
-    log "deployed script self-heal failed (retry next minute)" "$result" || true
-  elif printf '%s' "$result" | jq -e '((.warnings // []) | length) > 0 or (.skipped | length) > 0' >/dev/null 2>&1; then
+  fi
+  if printf '%s' "$result" | jq -e '(.errors | length) > 0' >/dev/null 2>&1; then
+    # True heal failures: log once per distinct error set per
+    # day (this hook polls every minute), independently of
+    # any files that did heal in the same pass.
+    dedup_log_once "$LAST_SELFHEAL_ERROR_FILE" \
+      "selfheal-errors:$result" \
+      "deployed script self-heal failed (retry next minute)" "$result"
+  elif [ "$healed" -eq 0 ] \
+      && printf '%s' "$result" | jq -e '((.warnings // []) | length) > 0 or (.skipped | length) > 0' >/dev/null 2>&1; then
     # Degraded/operator state (stamp repoDir escape, version
     # guard, dirty tree, symlinked parent): skipping is the
     # correct outcome, not a heal failure. Log it as skipped,
     # and only when the warning set changes or once a day —
     # the same permanent state must not log every minute.
-    local skip_key prev_key prev_at
-    skip_key="$(printf '%s' "$result" | jq -c '{warnings:(.warnings // []),skipped}' 2>/dev/null | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())' 2>/dev/null)"
-    prev_key=""; prev_at=0
-    if [ -f "$LAST_SELFHEAL_SKIP_FILE" ]; then
-      read -r prev_key prev_at < "$LAST_SELFHEAL_SKIP_FILE" 2>/dev/null || true
-      case "$prev_at" in ''|*[!0-9]*) prev_at=0 ;; esac
-    fi
-    if [ "$DRY" = "1" ] || [ "$skip_key" != "$prev_key" ] || [ $((NOW_EPOCH - prev_at)) -ge 86400 ]; then
-      log "deployed script self-heal skipped (degraded state, retry next minute)" "$result" || true
-      if [ "$DRY" != "1" ] && [ -n "$skip_key" ]; then
-        write_state_file "$LAST_SELFHEAL_SKIP_FILE" "$skip_key $NOW_EPOCH" || true
-      fi
-    fi
+    dedup_log_once "$LAST_SELFHEAL_SKIP_FILE" \
+      "selfheal-skipped:$(printf '%s' "$result" | jq -c '{warnings:(.warnings // []),skipped}' 2>/dev/null)" \
+      "deployed script self-heal skipped (degraded state, retry next minute)" \
+      "$result"
   fi
   return 0
 }
 
-self_heal_scripts
-check_memory_changes
+# Neither step may block the pending-push wake below: a
+# collect/self-heal failure is dedup-logged and the mirror
+# logic still runs this minute.
+if ! self_heal_scripts; then
+  collect_log_once "self-heal-scripts-exit" \
+    "deployed script self-heal crashed (retry next minute)" \
+    '{"selfHealCrashed":true}' || true
+fi
+if ! check_memory_changes; then
+  collect_log_once "check-memory-changes-exit" \
+    "memory change collect crashed (retry next minute)" \
+    '{"collectCrashed":true}' || true
+fi
 
 if [ ! -f "$MIRROR" ]; then
   self_heal "missing"
@@ -1782,7 +2209,7 @@ fi
 # fresh forever and never self-heal) are all "invalid" and
 # route to the once-a-day self-heal wake instead of being
 # trusted by the minute poll.
-PARSED="$(python3 -c '
+PARSED="$(python3 -I -c '
 import json, os, stat, sys, time
 from datetime import datetime, timezone
 def invalid():
@@ -1822,6 +2249,7 @@ try:
             or isinstance(count, bool) or count != len(ids):
         invalid()
     updated = data.get("updatedAt") or ""
+    updated_epoch = 0
     if updated:
         if not isinstance(updated, str) or len(updated) > 64:
             invalid()
@@ -1831,6 +2259,7 @@ try:
             parsed = parsed.replace(tzinfo=timezone.utc)
         if parsed.timestamp() > time.time() + 300:
             invalid()
+        updated_epoch = int(parsed.timestamp())
     set_at = data.get("setAt")
     if set_at is not None:
         if not isinstance(set_at, str) or len(set_at) > 64:
@@ -1842,43 +2271,47 @@ try:
         if parsed.timestamp() > time.time() + 86400:
             invalid()
     print(json.dumps({"count": count, "ids": ids,
-                      "updatedAt": updated}))
+                      "updatedAt": updated,
+                      "updatedEpoch": updated_epoch}))
 except SystemExit:
     raise
 except Exception:
     invalid()
-' "$MIRROR")"
-COUNT="$(printf '%s' "$PARSED" | jq -r '.count')"
+' "$MIRROR")" || PARSED='{"count":0,"ids":[],"invalid":true}'
+COUNT="$(printf '%s' "$PARSED" | jq -r '.count // 0' 2>/dev/null || echo 0)"
 case "$COUNT" in ''|*[!0-9]*) COUNT=0 ;; esac
-IDS_JSON="$(printf '%s' "$PARSED" | jq -c '.ids')"
-INVALID="$(printf '%s' "$PARSED" | jq -r '.invalid // false')"
-UPDATED_AT="$(printf '%s' "$PARSED" | jq -r '.updatedAt // ""')"
+IDS_JSON="$(printf '%s' "$PARSED" | jq -c 'if (.ids | type) == "array" then .ids else [] end' 2>/dev/null || echo '[]')"
+INVALID="$(printf '%s' "$PARSED" | jq -r '.invalid // false' 2>/dev/null || echo true)"
+UPDATED_EPOCH="$(printf '%s' "$PARSED" | jq -r '.updatedEpoch // 0' 2>/dev/null || echo 0)"
+case "$UPDATED_EPOCH" in ''|*[!0-9]*) UPDATED_EPOCH=0 ;; esac
 
 if [ "$INVALID" = "true" ]; then
   self_heal "invalid"
 fi
 
-if [ "$COUNT" -le 0 ]; then
-  # Empty queue: silent, unless the mirror timestamp is stale (>24h),
-  # which means the server-side mirror sync may be broken and a queued
-  # push could be invisible. Old mirrors without updatedAt fall back
-  # to file mtime.
-  MIRROR_EPOCH=0
-  if [ -n "$UPDATED_AT" ]; then
-    MIRROR_EPOCH="$(date -d "$UPDATED_AT" +%s 2>/dev/null || echo 0)"
-  fi
+# Mirror freshness applies to non-empty mirrors too: a stale
+# non-empty mirror means the server-side sync is broken and
+# the queued ids may already be pushed/gone — re-waking every
+# 10 minutes forever never fixes it. Route it to the
+# once-a-day self-heal re-sync (carrying count/ids) instead.
+# Old mirrors without updatedAt fall back to file mtime.
+# updatedEpoch comes from the mirror parser itself (no GNU
+# date -d dependency); old mirrors without updatedAt fall
+# back to file mtime via python (no GNU stat either).
+MIRROR_EPOCH="$UPDATED_EPOCH"
+if [ "$MIRROR_EPOCH" -le 0 ]; then
+  MIRROR_EPOCH="$(python3 -I -c 'import os, sys
+print(int(os.path.getmtime(sys.argv[1])))' "$MIRROR" 2>/dev/null || echo 0)"
   case "$MIRROR_EPOCH" in ''|*[!0-9]*) MIRROR_EPOCH=0 ;; esac
-  if [ "$MIRROR_EPOCH" -le 0 ]; then
-    MIRROR_EPOCH="$(stat -c %Y "$MIRROR" 2>/dev/null || echo 0)"
-    case "$MIRROR_EPOCH" in ''|*[!0-9]*) MIRROR_EPOCH=0 ;; esac
-  fi
-  if [ "$MIRROR_EPOCH" -gt $((NOW_EPOCH + 300)) ]; then
-    # Future stamp/mtime: the mirror would look fresh forever.
-    self_heal "future"
-  fi
-  if [ "$MIRROR_EPOCH" -gt 0 ] && [ $((NOW_EPOCH - MIRROR_EPOCH)) -gt 86400 ]; then
-    self_heal "stale"
-  fi
+fi
+if [ "$MIRROR_EPOCH" -gt $((NOW_EPOCH + 300)) ]; then
+  # Future stamp/mtime: the mirror would look fresh forever.
+  self_heal "future" "$COUNT" "$IDS_JSON"
+fi
+if [ "$MIRROR_EPOCH" -gt 0 ] && [ $((NOW_EPOCH - MIRROR_EPOCH)) -gt 86400 ]; then
+  self_heal "stale" "$COUNT" "$IDS_JSON"
+fi
+if [ "$COUNT" -le 0 ]; then
   silent "no pending pushes" "$PARSED"
   exit 0
 fi
@@ -1889,13 +2322,19 @@ if [ -f "$LAST_WAKE_FILE" ]; then
   PREV_IDS="$(jq -c '.ids // []' "$LAST_WAKE_FILE" 2>/dev/null || echo '[]')"
   PREV_AT="$(jq -r '.at // 0' "$LAST_WAKE_FILE" 2>/dev/null || echo 0)"
   case "$PREV_AT" in ''|*[!0-9]*) PREV_AT=0 ;; esac
-  if [ "$PREV_IDS" = "$IDS_JSON" ] && [ $((NOW - PREV_AT)) -lt 600 ]; then
+  # A future at (corrupt/planted, e.g. 9999999999) is invalid
+  # and must not suppress the pending wake indefinitely.
+  if [ "${#PREV_AT}" -gt 10 ] || [ "$PREV_AT" -gt $((NOW + 300)) ]; then
+    PREV_AT=0
+  fi
+  if [ "$PREV_IDS" = "$IDS_JSON" ] && [ "$PREV_AT" -gt 0 ] \
+      && [ $((NOW - PREV_AT)) -lt 600 ]; then
     SHOULD_WAKE=0
   fi
 fi
 
 if [ "$SHOULD_WAKE" = "1" ]; then
-  log "pending pushes waiting" "$PARSED"
+  log "pending pushes waiting" "$PARSED" || true
   # Arm the 10-minute throttle record before wake (EXIT trap);
   # a failed wake disarms and retries next minute.
   WAKE_RECORD_FN=record_pending_wake

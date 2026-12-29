@@ -22,6 +22,8 @@ import {
 } from "./pathPolicy";
 import {
   AUDIT_OUTPUT_MAX_BYTES,
+  collectedFileTransfer,
+  duplicateSnapshotKey,
   auditChildEnv,
   auditVerdictFromRun,
   isValidCapturedAt,
@@ -231,6 +233,10 @@ export const Contracts = definePrivilegedContracts({
       knownHashes: z.array(z.object({
         path: z.string().max(300),
         hash: z.string().max(80),
+        // Stored-copy completeness: a budget-omitted stored file
+        // must re-transfer when the collect carries it complete,
+        // even though the hash never moved.
+        hasContent: z.boolean().default(false),
       })).max(2000),
       // {name,hash,hasContent}: same-name backup rewrites and
       // budget-truncated-then-available backups must re-transfer;
@@ -1727,9 +1733,9 @@ async function listManagedFiles(
         "hooks/logs/memory-pending-push-watch.jsonl",
         "hooks/logs/memory-snapshot-daily.jsonl",
         "hooks/logs/memory-repo-update-check.jsonl",
-        "hooks/state/baseline-hashes.txt",
+        "hooks/state/side-chat-memory-daily-cleanup-baseline-hashes.txt",
         "hooks/state/candidates.json",
-        "hooks/state/last-scan-date",
+        "hooks/state/side-chat-memory-daily-cleanup-last-scan-date", "hooks/state/memory-architecture-audit-last-scan-date",
         "workspace/memory-tools/pending-push.json",
       ],
     },
@@ -2186,10 +2192,57 @@ export const handlers = definePrivilegedHandlers(Contracts, {
     // sinceCapturedAt (legacy garbage already stored) never judges
     // this collect unchanged by string order — fall through to the
     // full import so the stored value heals.
+    // Stored-incomplete re-transfer defeats the unchanged
+    // verdict: the collect may be no newer, but if it now
+    // carries complete content for a file/backup whose stored
+    // copy is budget-omitted, that content must cross.
+    const knownIncompleteNeedsTransfer = ((): boolean => {
+      const knownByPath = new Map(knownHashes.map((k) => [k.path, k]));
+      for (const f of filesIn) {
+        if (!f || typeof f !== "object") continue;
+        const r = f as Record<string, unknown>;
+        const knownEntry =
+          typeof r.path === "string" ? knownByPath.get(r.path) : undefined;
+        if (!knownEntry || knownEntry.hasContent) continue;
+        const content = typeof r.content === "string" ? r.content : "";
+        if (
+          r.truncated !== true &&
+          typeof r.chars === "number" &&
+          r.chars === content.length &&
+          typeof r.contentHash === "string" &&
+          r.contentHash === knownEntry.hash
+        ) {
+          return true;
+        }
+      }
+      const knownBackupByName = new Map(
+        knownBackups.map((k) => [k.name, k]),
+      );
+      const backupsRaw = Array.isArray(data.backups) ? data.backups : [];
+      for (const b of backupsRaw) {
+        if (!b || typeof b !== "object") continue;
+        const r = b as Record<string, unknown>;
+        const knownEntry =
+          typeof r.name === "string"
+            ? knownBackupByName.get(r.name)
+            : undefined;
+        if (!knownEntry || knownEntry.hasContent) continue;
+        if (
+          r.truncated !== true &&
+          typeof r.content === "string" &&
+          r.content !== "" &&
+          r.contentHash === knownEntry.hash
+        ) {
+          return true;
+        }
+      }
+      return false;
+    })();
     if (
       sinceCapturedAt &&
       Number.isFinite(sinceMs) &&
-      capturedMs <= sinceMs
+      capturedMs <= sinceMs &&
+      !knownIncompleteNeedsTransfer
     ) {
       // No file payload crosses, but the audit slice does: a
       // fingerprint-equal import refreshes the audit_state mirror
@@ -2207,10 +2260,21 @@ export const handlers = definePrivilegedHandlers(Contracts, {
         hooks: parseCollectedHooks(data.hooks),
       };
     }
-    const known = new Map(knownHashes.map((k) => [k.path, k.hash]));
+    const known = new Map(knownHashes.map((k) => [k.path, k]));
     const knownBackupMap = new Map(knownBackups.map((k) => [k.name, k]));
     const str = (v: unknown) => (typeof v === "string" ? v : "");
     const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+    // Duplicate paths/names reject the whole collect: first/last
+    // wins differed between import maps and read scans.
+    const dupFile = duplicateSnapshotKey(
+      filesIn
+        .filter((f) => f && typeof f === "object")
+        .map((f) => str((f as Record<string, unknown>).path))
+        .filter(Boolean),
+    );
+    if (dupFile) {
+      return { ...empty, error: `脚本采集的快照含重复文件路径：${dupFile}，已拒绝导入。` };
+    }
     const files: typeof empty.files = [];
     let responseChars = 0;
     let droppedEntries = 0;
@@ -2229,23 +2293,48 @@ export const handlers = definePrivilegedHandlers(Contracts, {
         continue;
       }
       const contentHash = str(r.contentHash);
-      const changed = !contentHash || known.get(path) !== contentHash;
-      const content = changed ? str(r.content) : "";
+      const carried = str(r.content);
+      const knownEntry = known.get(path);
+      // Transfer verdict (serverLogic.collectedFileTransfer):
+      // hash moved, or stored copy incomplete and collect now
+      // complete; chars/content disagreement without a hash
+      // proof marks the entry truncated, never complete-empty.
+      const transfer = collectedFileTransfer({
+        knownHash: knownEntry?.hash,
+        knownHasContent: knownEntry?.hasContent ?? false,
+        contentHash,
+        chars: num(r.chars),
+        content: carried,
+        truncated: r.truncated === true,
+        contentHashMatchesContent:
+          /^[0-9a-f]{64}$/.test(contentHash) &&
+          createHash("sha256").update(carried).digest("hex") === contentHash,
+      });
+      const content = transfer.changed ? carried : "";
       responseChars += content.length;
       files.push({
         path, group: str(r.group), scene: str(r.scene),
-        sizeBytes: num(r.sizeBytes), chars: num(r.chars),
+        sizeBytes: num(r.sizeBytes), chars: transfer.chars,
         modifiedAt: str(r.modifiedAt),
         readonly: r.readonly === true || isReadonlyScriptPath(path),
-        truncated: r.truncated === true, contentHash,
+        truncated: transfer.truncated, contentHash,
         // Incremental: unchanged files carry no content across the channel.
         content,
-        changed,
+        changed: transfer.changed,
       });
     }
     const backupsIn = Array.isArray(data.backups) ? data.backups : [];
     if (backupsIn.length > 1000) {
       return { ...empty, error: `脚本采集的快照备份数 ${backupsIn.length} 超过上限 1000，已拒绝导入。` };
+    }
+    const dupBackup = duplicateSnapshotKey(
+      backupsIn
+        .filter((b) => b && typeof b === "object")
+        .map((b) => str((b as Record<string, unknown>).name))
+        .filter(Boolean),
+    );
+    if (dupBackup) {
+      return { ...empty, error: `脚本采集的快照含重复备份名：${dupBackup}，已拒绝导入。` };
     }
     const backups: typeof empty.backups = [];
     for (const b of backupsIn) {
@@ -2262,7 +2351,11 @@ export const handlers = definePrivilegedHandlers(Contracts, {
       }
       const contentHash = str(r.contentHash);
       const knownBackup = knownBackupMap.get(name);
-      const truncated = r.truncated === true;
+      // Non-empty backup with no carried content is incomplete
+      // even if the collect forgot the truncated flag.
+      const truncated =
+        r.truncated === true ||
+        (num(r.sizeBytes) > 0 && str(r.content) === "");
       // Changed when: unknown name, hash differs/missing on either
       // side (legacy), or content is now available untruncated
       // but the stored copy has none (budget-omitted earlier).

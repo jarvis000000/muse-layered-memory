@@ -131,9 +131,9 @@ export const EXTRA_EXACT = [
   "hooks/logs/memory-snapshot-daily.jsonl",
   "hooks/logs/memory-repo-update-check.jsonl",
   "workspace/memory-tools/pending-push.json",
-  "hooks/state/baseline-hashes.txt",
+  "hooks/state/side-chat-memory-daily-cleanup-baseline-hashes.txt",
   "hooks/state/candidates.json",
-  "hooks/state/last-scan-date",
+  "hooks/state/side-chat-memory-daily-cleanup-last-scan-date", "hooks/state/memory-architecture-audit-last-scan-date",
   ".hermes/memories/MEMORY.md",
   ".hermes/memories/USER.md",
   ".hermes/SOUL.md",
@@ -604,9 +604,10 @@ export const DEFAULT_INVENTORY_SCOPE: readonly DefaultScopeEntry[] = [
   scopeEntry("hooks/logs/memory-pending-push-watch.jsonl", "file", "钩子定义与状态"),
   scopeEntry("hooks/logs/memory-snapshot-daily.jsonl", "file", "钩子定义与状态"),
   scopeEntry("hooks/logs/memory-repo-update-check.jsonl", "file", "钩子定义与状态"),
-  scopeEntry("hooks/state/baseline-hashes.txt", "file", "钩子定义与状态"),
+  scopeEntry("hooks/state/side-chat-memory-daily-cleanup-baseline-hashes.txt", "file", "钩子定义与状态"),
   scopeEntry("hooks/state/candidates.json", "file", "钩子定义与状态"),
-  scopeEntry("hooks/state/last-scan-date", "file", "钩子定义与状态"),
+  scopeEntry("hooks/state/side-chat-memory-daily-cleanup-last-scan-date", "file", "钩子定义与状态"),
+  scopeEntry("hooks/state/memory-architecture-audit-last-scan-date", "file", "钩子定义与状态"),
   scopeEntry("workspace/memory-tools/pending-push.json", "file", "钩子定义与状态"),
   // 定时任务定义（EXTRA_PATTERNS cron.d）
   scopeEntry("workspace/cron.d/minutely/heartbeat*.md", "pattern", "定时任务定义（记忆相关）"),
@@ -780,6 +781,20 @@ export function validateInventoryScopeEdit(
   for (const id of removedDefaults) {
     if (!defaultIds.has(id)) return fail(`默认范围条目不存在：「${id}」。`);
   }
+  // Added/removed overlap parity with the Python collector/audit
+  // (_scope_matches both directions): added=["memory/"] with
+  // removed=["memory/topics/*.md"] used to pass here, sync to
+  // inventory-scope.json, and fail the collector closed (only
+  // MEMORY.md collected). Reject at edit time instead.
+  for (const entry of added) {
+    for (const id of removedDefaults) {
+      if (scopePathsOverlap(entry.path, id)) {
+        return fail(
+          `自定义条目「${entry.path}${entry.kind === "dir" ? "/" : ""}」与已删除的默认范围「${id}」重叠，采集器会拒绝整份盘点范围；请先恢复该默认条目或去掉自定义条目。`,
+        );
+      }
+    }
+  }
   if (removedDefaults.length > 0 && !confirmRemoveDefaults)
     return fail(
       `删除默认范围 ${removedDefaults.length} 条需确认：下次采集起这些文件不再盘点/显示（不删文件、不影响审计路由）。`,
@@ -896,4 +911,124 @@ export function partitionSnapshotEntries<
     else droppedBackups.push(b.name);
   }
   return { files: keptFiles, backups: keptBackups, droppedFiles, droppedBackups };
+}
+
+/** Python _scope_matches(rel, [entry]): exact, glob match, or a
+ * .md path under a directory entry. */
+function scopeEntryMatches(rel: string, entry: string): boolean {
+  if (rel === entry) return true;
+  if (entry.includes("*") || entry.includes("?")) {
+    return scopeGlobRegExp(entry).test(rel);
+  }
+  return rel.startsWith(`${entry}/`) && rel.toLowerCase().endsWith(".md");
+}
+
+/**
+ * Added/removed overlap exactly as the Python sides judge it:
+ * either path matches the other as a scope entry. Covers
+ * dir-ancestor vs removed pattern ("memory" vs
+ * "memory/topics/*.md"), added file under a removed pattern,
+ * and exact equality.
+ */
+export function scopePathsOverlap(a: string, b: string): boolean {
+  return scopeEntryMatches(a, b) || scopeEntryMatches(b, a);
+}
+
+/* ---------------- inventory desired-state parsing ---------------- */
+
+export interface ParsedInventoryScopeState {
+  added: CustomScopeEntry[];
+  removedDefaults: string[];
+  retiredCustom: Array<{
+    path: string;
+    kind: "file" | "dir";
+    removedAtMs: number;
+  }>;
+  settingId: string;
+  updatedAt: string;
+  /** Raw value exists but is not a well-formed desired state.
+   * Callers surface an error and preserve the raw value; the
+   * empty lists here are NOT authoritative and must never be
+   * synced home or used to filter a snapshot. */
+  corrupt: boolean;
+}
+
+const EMPTY_PARSED_INVENTORY: ParsedInventoryScopeState = {
+  added: [],
+  removedDefaults: [],
+  retiredCustom: [],
+  settingId: "",
+  updatedAt: "",
+  corrupt: false,
+};
+
+/**
+ * Strict parse of the app_state inventory_scope desired state.
+ * Absent = empty default. Present-but-malformed (bad JSON, wrong
+ * field types, invalid entries) = corrupt: the old parser
+ * silently filtered/coerced it to an empty scope, which then
+ * read as authoritative (custom files dropped from import, and
+ * a retry-sync would overwrite the real scope with empty).
+ * Missing optional fields (legacy states predating
+ * retiredCustom/settingId) still parse.
+ */
+export function parseInventoryScopeState(
+  raw: string,
+): ParsedInventoryScopeState {
+  if (!raw) return { ...EMPTY_PARSED_INVENTORY };
+  const corrupt = { ...EMPTY_PARSED_INVENTORY, corrupt: true };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return corrupt;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return corrupt;
+  }
+  const o = parsed as Record<string, unknown>;
+  const isEntry = (e: unknown): e is CustomScopeEntry =>
+    !!e &&
+    typeof e === "object" &&
+    typeof (e as Record<string, unknown>).path === "string" &&
+    ((e as Record<string, unknown>).kind === "file" ||
+      (e as Record<string, unknown>).kind === "dir");
+  if (o.added !== undefined && (!Array.isArray(o.added) || !o.added.every(isEntry))) {
+    return corrupt;
+  }
+  if (
+    o.removedDefaults !== undefined &&
+    (!Array.isArray(o.removedDefaults) ||
+      !o.removedDefaults.every((x) => typeof x === "string"))
+  ) {
+    return corrupt;
+  }
+  const isRetired = (
+    e: unknown,
+  ): e is ParsedInventoryScopeState["retiredCustom"][number] =>
+    isEntry(e) &&
+    typeof (e as unknown as Record<string, unknown>).removedAtMs === "number" &&
+    Number.isFinite((e as unknown as Record<string, unknown>).removedAtMs);
+  if (
+    o.retiredCustom !== undefined &&
+    (!Array.isArray(o.retiredCustom) || !o.retiredCustom.every(isRetired))
+  ) {
+    return corrupt;
+  }
+  if (o.settingId !== undefined && typeof o.settingId !== "string") {
+    return corrupt;
+  }
+  if (o.updatedAt !== undefined && typeof o.updatedAt !== "string") {
+    return corrupt;
+  }
+  return {
+    added: (o.added as CustomScopeEntry[] | undefined) ?? [],
+    removedDefaults: (o.removedDefaults as string[] | undefined) ?? [],
+    retiredCustom:
+      (o.retiredCustom as ParsedInventoryScopeState["retiredCustom"] | undefined) ??
+      [],
+    settingId: (o.settingId as string | undefined) ?? "",
+    updatedAt: (o.updatedAt as string | undefined) ?? "",
+    corrupt: false,
+  };
 }
