@@ -30,8 +30,12 @@ import {
 } from "./hotMerge";
 import { backupRestoreProblem } from "./restoreGuard";
 import {
+  applyScopeEdit,
+  clearPreservedScopeDraft,
   effectiveScopeAdded,
   isScopeDraftDirty,
+  peekPreservedScopeDraft,
+  preserveScopeDraft,
   type ScopeDraftState,
 } from "./inventoryScopeDraft";
 import {
@@ -3198,12 +3202,21 @@ function InventoryScopeManager() {
         : false,
   });
   const scope: InventoryScope | undefined = query.data;
-  // Draft edits; null = follow server state until the owner edits.
-  const [draftAdded, setDraftAdded] = useState<string[] | null>(null);
-  const [draftRemoved, setDraftRemoved] = useState<string[] | null>(null);
-  const [newEntry, setNewEntry] = useState("");
-  const [editIndex, setEditIndex] = useState(-1);
-  const [editValue, setEditValue] = useState("");
+  // Draft edits; null = follow server state until the owner
+  // edits. Seeded from the preserved draft: switching
+  // category/view unmounts this manager, and the unsaved
+  // draft must survive the round trip instead of being
+  // silently discarded (inventoryScopeDraft preservation).
+  const [preservedDraft] = useState(() => peekPreservedScopeDraft());
+  const [draftAdded, setDraftAdded] = useState<string[] | null>(
+    preservedDraft?.draftAdded ?? null,
+  );
+  const [draftRemoved, setDraftRemoved] = useState<string[] | null>(
+    preservedDraft?.draftRemoved ?? null,
+  );
+  const [newEntry, setNewEntry] = useState(preservedDraft?.newEntry ?? "");
+  const [editIndex, setEditIndex] = useState(preservedDraft?.editIndex ?? -1);
+  const [editValue, setEditValue] = useState(preservedDraft?.editValue ?? "");
   const [showDefaults, setShowDefaults] = useState(false);
   const [confirmSave, setConfirmSave] = useState("");
   const [notice, setNotice] = useState("");
@@ -3235,6 +3248,35 @@ function InventoryScopeManager() {
     removed: null,
   });
   draftRef.current = { added: draftAdded, removed: draftRemoved };
+  // Leave protection: mirror every dirty draft to the
+  // preserved store (in-app navigation unmounts this manager;
+  // remount re-seeds above) and prompt on page unload while
+  // dirty, like the file editor. Clean/saved/discarded state
+  // clears the preserved draft. Gated on the scope having
+  // loaded: before that, dirty is computed against an empty
+  // server state and must not clear a preserved draft.
+  useEffect(() => {
+    if (!scope) return;
+    if (dirty) {
+      preserveScopeDraft({
+        draftAdded,
+        draftRemoved,
+        newEntry,
+        editIndex,
+        editValue,
+      });
+    } else {
+      clearPreservedScopeDraft();
+    }
+  }, [scope, dirty, draftAdded, draftRemoved, newEntry, editIndex, editValue]);
+  useEffect(() => {
+    if (!dirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [dirty]);
 
   const save = useMutation({
     mutationFn: (vars: {
@@ -3444,10 +3486,12 @@ function InventoryScopeManager() {
                     type="button"
                     className={BTN_GHOST_SM}
                     onClick={() => {
-                      const next = [...added];
-                      next[i] = editValue.trim();
-                      setDraftAdded(next);
+                      // Clearing the box removes the entry
+                      // (applyScopeEdit), never commits an
+                      // empty row the server would reject.
+                      setDraftAdded(applyScopeEdit(added, i, editValue));
                       setEditIndex(-1);
+                      setEditValue("");
                     }}
                   >
                     确定

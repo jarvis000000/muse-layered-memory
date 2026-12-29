@@ -25,6 +25,7 @@ import {
   auditChildEnv,
   auditVerdictFromRun,
   isValidCapturedAt,
+  normalizeSchemeStamp,
   parseCapturedAtMs,
   repoDirWithinHome,
   resolveRepoDir,
@@ -2337,46 +2338,13 @@ export const handlers = definePrivilegedHandlers(Contracts, {
       const parsed: unknown = JSON.parse(stampText);
       if (!parsed || typeof parsed !== "object") return fail("版本戳不是 JSON 对象。");
       const stamp = parsed as Record<string, unknown>;
-      // Normalize legacy shapes exactly like check_update.py: canonical
-      // version must be int 1; legacy commitSha / SHA-in-version read
-      // compatibly (mode maintainer -> source clone, else archive).
-      const shaRe = /^[0-9a-fA-F]{7,64}$/;
-      const rawVersion = stamp.version;
-      if (
-        typeof rawVersion === "boolean" ||
-        typeof rawVersion === "number" && rawVersion !== 1
-      ) {
-        return fail("版本戳 version 不是 1。");
-      }
-      let commit = typeof stamp.commit === "string" ? stamp.commit : "";
-      let legacy = false;
-      if (!shaRe.test(commit)) {
-        commit = typeof stamp.commitSha === "string" ? stamp.commitSha : "";
-        if (!shaRe.test(commit)) {
-          commit = typeof rawVersion === "string" ? rawVersion : "";
-        }
-        legacy = true;
-      }
-      if (!shaRe.test(commit)) return fail("版本戳 commit 不是合法 SHA。");
-      if (!legacy && rawVersion !== 1) return fail("版本戳 version 不是 1。");
-      let source = typeof stamp.source === "string" ? stamp.source : "";
-      if (source !== "archive" && source !== "clone") {
-        if (stamp.mode === "maintainer") source = "clone";
-        else if (stamp.mode === "normal" || stamp.mode === "archive" || "commitSha" in stamp || typeof rawVersion === "string") source = "archive";
-        else return fail('版本戳 source 不是 "archive"/"clone"。');
-      }
-      const deployedAt = typeof stamp.deployedAt === "string" ? stamp.deployedAt : "";
-      if (!deployedAt.trim()) return fail("版本戳缺 deployedAt。");
-      const parsedAt = new Date(deployedAt);
-      if (
-        Number.isNaN(parsedAt.getTime()) ||
-        !/(Z|[+-]\d{2}:?\d{2})$/.test(deployedAt.trim())
-      ) {
-        return fail("版本戳 deployedAt 不是带时区的 ISO8601。");
-      }
-      const repoDir = typeof stamp.repoDir === "string" ? stamp.repoDir : "";
-      if (repoDir && (repoDir.length > 500 || !repoDir.trim()))
-        return fail("版本戳 repoDir 不可用。");
+      // Normalize legacy shapes exactly like check_update.py
+      // (normalizeSchemeStamp mirrors normalize_stamp, incl.
+      // tolerating legacy naive deployedAt): the About page
+      // and the update check must reach the same verdict.
+      const normalized = normalizeSchemeStamp(stamp);
+      if (!normalized.ok) return fail(normalized.error);
+      const { commit, deployedAt, source, repoDir } = normalized;
       return { ok: true, version: 1, commit, deployedAt, source, repoDir, error: "" };
     } catch (e) {
       return fail(`读不到版本戳：${e instanceof Error ? e.message : String(e)}`);

@@ -351,6 +351,80 @@ def _hash_drift(repo, repo_rel, deployed_bytes):
         hashlib.sha256(deployed_bytes).digest()
 
 
+def _plain_dir(path):
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _bounded_text(path, max_bytes=4096):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("not a regular file")
+        return _read_open_fd_bounded(fd, max_bytes).decode("utf8")
+    finally:
+        os.close(fd)
+
+
+def _git_dir_ok(repo):
+    """Same structural rule as check_update._git_dir_ok and the
+    hooks' verifier: .git dir, or a gitdir pointer file
+    (worktree / separate-git-dir, target legitimately outside
+    the clone) with sane HEAD, commondir holding objects/ +
+    refs/, and a backlink pointing at this .git when present.
+    Inventory only — misjudging here reports a to-do, it never
+    gates execution."""
+    git_path = Path(repo) / ".git"
+    try:
+        lst = os.lstat(git_path)
+    except OSError:
+        return False
+    if stat.S_ISDIR(lst.st_mode):
+        return True
+    if not stat.S_ISREG(lst.st_mode) or lst.st_size > 4096:
+        return False
+    try:
+        lines = _bounded_text(git_path).strip().splitlines()
+        if len(lines) != 1 or not lines[0].startswith("gitdir:"):
+            return False
+        target_text = lines[0][len("gitdir:"):].strip()
+        if not target_text or any(
+                ord(c) < 32 or ord(c) == 127 for c in target_text):
+            return False
+        target = Path(target_text)
+        if not target.is_absolute():
+            target = Path(os.path.normpath(Path(repo) / target))
+        if not _plain_dir(target):
+            return False
+        head = _bounded_text(target / "HEAD").strip()
+        if not (re.fullmatch(r"ref: refs/[^\s]+", head)
+                or re.fullmatch(r"[0-9a-fA-F]{7,64}", head)):
+            return False
+        common = target
+        if os.path.lexists(target / "commondir"):
+            rel = _bounded_text(target / "commondir").strip()
+            if not rel or any(ord(c) < 32 or ord(c) == 127
+                              for c in rel):
+                return False
+            common = Path(rel)
+            if not common.is_absolute():
+                common = Path(os.path.normpath(target / common))
+        if not (_plain_dir(common)
+                and _plain_dir(common / "objects")
+                and _plain_dir(common / "refs")):
+            return False
+        if os.path.lexists(target / "gitdir"):
+            back = _bounded_text(target / "gitdir").strip()
+            if not back or os.path.realpath(back) != \
+                    os.path.realpath(git_path):
+                return False
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
+    return True
+
+
 def inventory(home, repo):
     done, todo = [], []
     def check(label, ok, fix):
@@ -699,22 +773,7 @@ def inventory(home, repo):
             "（从克隆部署则 source 为 \"clone\"）；"
             "无版本戳时更新检查只能报 needs_deploy_stamp")
     git_lst = _rel_lstat(repo, ".git") if repo is not None else None
-    git_ok = False
-    if git_lst is not None and not stat.S_ISLNK(git_lst.st_mode):
-        if stat.S_ISDIR(git_lst.st_mode):
-            git_ok = True
-        elif stat.S_ISREG(git_lst.st_mode):
-            git_text = _rel_text(repo, ".git", 4096) or ""
-            if git_text.strip().startswith("gitdir:"):
-                target = git_text.strip()[len("gitdir:"):].strip()
-                target_path = Path(target) if Path(
-                    target).is_absolute() else Path(repo) / target
-                try:
-                    target_path.resolve().relative_to(
-                        Path(repo).resolve())
-                    git_ok = target_path.is_dir()
-                except (ValueError, OSError):
-                    git_ok = False
+    git_ok = repo is not None and _git_dir_ok(repo)
     if git_ok:
         done.append("仓库克隆存在（可选：更新检查比对本地 HEAD 与远端，不同即有更新）")
     elif git_lst is not None:

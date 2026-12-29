@@ -160,24 +160,38 @@ def _read_stamp_bounded(stamp_path, max_bytes):
     is): for a stamp under home the base is home; for the
     standard workspace/memory-tools/scheme-version.json layout
     anywhere (tests, special deployments) the base is the
-    directory above workspace/. An explicitly configured
-    non-standard path outside home keeps the final-component
-    check only — that location is the operator's declaration."""
+    directory above workspace/. A non-standard path outside
+    home fd-walks its parent directory the same way (base =
+    grandparent): the parent symlink is refused there too,
+    while ancestors above the base remain the operator/system
+    declaration (e.g. a symlinked home or /var). A ".."
+    component anywhere is refused outright — it would let the
+    walked chain escape the base it was checked against."""
     path = pathlib.Path(stamp_path)
     if not path.is_absolute():
         path = _canonical_expand(str(path))
+    if ".." in path.parts:
+        raise ValueError("stamp path contains '..' component")
     home = pathlib.Path.home()
     try:
         parts = path.relative_to(home).parts
         base = home
     except ValueError:
-        if path.parts[-3:] != ("workspace", "memory-tools",
+        if path.parts[-3:] == ("workspace", "memory-tools",
                                 "scheme-version.json"):
-            return _read_fd_bounded(path, max_bytes)
-        parts = path.parts[-3:]
-        base = pathlib.Path(*path.parts[:-3])
-    if not parts or any(part in ("", ".", "..") for part in parts):
-        return _read_fd_bounded(path, max_bytes)
+            parts = path.parts[-3:]
+            base = pathlib.Path(*path.parts[:-3])
+        elif len(path.parts) > 2:
+            # Non-standard location: walk the parent directory
+            # (refuse a symlinked parent) from the grandparent
+            # base, same O_NOFOLLOW chain as the standard path.
+            parts = path.parts[-2:]
+            base = pathlib.Path(*path.parts[:-2])
+        else:
+            parts = path.parts[1:]
+            base = pathlib.Path(path.anchor)
+    if not parts:
+        raise ValueError("stamp path has no file component")
     fd = os.open(base, os.O_RDONLY
                  | getattr(os, "O_DIRECTORY", 0))
     try:
@@ -559,11 +573,25 @@ def _check_clone(clone, stamp_path=None, local=None):
     return result
 
 
+def _plain_dir(path):
+    try:
+        return stat.S_ISDIR(path.lstat().st_mode)
+    except OSError:
+        return False
+
+
 def _git_dir_ok(clone):
     """True when clone/.git is a real directory, or a gitdir
-    pointer file resolving inside the clone. A symlink .git or
-    a pointer escaping the clone is treated as broken (stamp
-    fallback), never followed to an attacker-chosen repo."""
+    pointer file (linked worktree / separate-git-dir) naming a
+    structurally valid gitdir. The target legitimately lives
+    OUTSIDE the clone for worktrees, so containment is not
+    required; instead HEAD must be sane, the common dir
+    (commondir file when present, else the target itself) must
+    hold objects/ + refs/, and a gitdir backlink file, when
+    present, must point back at this clone's .git file. A
+    symlink .git or a pointer to a non-gitdir is treated as
+    broken (stamp fallback), never followed blindly. Same
+    rule as the hooks' deployed-script verifier."""
     git_path = clone / ".git"
     try:
         lst = git_path.lstat()
@@ -578,15 +606,50 @@ def _git_dir_ok(clone):
             "utf8").strip()
     except (OSError, ValueError, UnicodeDecodeError):
         return False
-    if not text.startswith("gitdir:"):
+    lines = text.splitlines()
+    if len(lines) != 1 or not lines[0].startswith("gitdir:"):
         return False
-    target = pathlib.Path(text[len("gitdir:"):].strip())
+    target_text = lines[0][len("gitdir:"):].strip()
+    if not target_text or any(ord(c) < 32 or ord(c) == 127
+                              for c in target_text):
+        return False
+    target = pathlib.Path(target_text)
     if not target.is_absolute():
-        target = clone / target
-    clone_real = pathlib.Path(os.path.realpath(clone))
-    target_real = pathlib.Path(os.path.realpath(target))
-    return target_real == clone_real \
-        or clone_real in target_real.parents
+        target = pathlib.Path(os.path.normpath(clone / target))
+    if not _plain_dir(target):
+        return False
+    try:
+        head = _read_fd_bounded(target / "HEAD", 4096).decode(
+            "utf8").strip()
+        if not (re.fullmatch(r"ref: refs/[^\s]+", head)
+                or re.fullmatch(r"[0-9a-fA-F]{7,64}", head)):
+            return False
+        common = target
+        if (target / "commondir").exists() \
+                or (target / "commondir").is_symlink():
+            rel = _read_fd_bounded(
+                target / "commondir", 4096).decode("utf8").strip()
+            if not rel or any(ord(c) < 32 or ord(c) == 127
+                              for c in rel):
+                return False
+            common = pathlib.Path(rel)
+            if not common.is_absolute():
+                common = pathlib.Path(
+                    os.path.normpath(target / common))
+        if not _plain_dir(common) \
+                or not _plain_dir(common / "objects") \
+                or not _plain_dir(common / "refs"):
+            return False
+        if (target / "gitdir").exists() \
+                or (target / "gitdir").is_symlink():
+            back = _read_fd_bounded(
+                target / "gitdir", 4096).decode("utf8").strip()
+            if not back or os.path.realpath(back) != \
+                    os.path.realpath(git_path):
+                return False
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
+    return True
 
 
 def check(clone, stamp_path=None):
@@ -595,7 +658,7 @@ def check(clone, stamp_path=None):
         if not _git_dir_ok(clone):
             result = _check_archive(stamp_path)
             note = (f"ignored broken .git at {clone} (symlink or "
-                    "gitdir pointer escaping the clone); "
+                    "invalid gitdir pointer); "
                     "fell back to deploy stamp")
             result["error"] = note + (
                 f"; {result['error']}" if result["error"] else "")

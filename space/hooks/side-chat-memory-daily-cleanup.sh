@@ -54,37 +54,70 @@ except subprocess.TimeoutExpired:
 # deployed Python script that is a symlink (or under a symlinked
 # parent), hardlinked, not chmod 444 (POSIX; see Windows note
 # below), empty/oversize, or hash-different from its trusted
-# anchor. The anchor is NEVER the repo working tree: a dirty
-# tree could be edited to match a tampered deployment (bypass)
-# or differ from the correct deployment (misreject), and
-# self-heal already refuses to deploy dirty bytes. Anchors, in
-# order: the deploy-stamp commit's blob in the repo (the exact
-# deployed version), else the HEAD blob. Explicit degradation
-# to the seal-only gate (regular/no-symlink/no-hardlink/444/
-# size), never a misreject, when no trusted anchor exists:
-# archive/no-git repo whose provenance does not match the
-# stamp (e.g. an archive upgrade beside an old clone that
-# lacks the stamp commit), a corrupt stamp (self-heal blocks
-# overwrites and the audit reports it; comparing against a
-# possibly-old repo would only misreject), or no repo at all.
+# anchor. The anchor is NEVER the repo working tree of a git
+# clone: a dirty tree could be edited to match a tampered
+# deployment (bypass) or differ from the correct deployment
+# (misreject), and self-heal already refuses to deploy dirty
+# bytes. Anchors, in order: the deploy-stamp commit's blob in
+# the repo (the exact deployed version), else the HEAD blob;
+# without git, the declared source directory's canonical file
+# (archive/plain-copy trust level, below).
+# Fail-closed vs seal-only degradation — the distinction is
+# whether an anchor was DECLARED/PROVEN and then found broken,
+# versus no anchor ever having been declared:
+#   * A stamp that exists but is corrupt/unreadable REFUSES
+#     execution (exit 126): destroying
+#     local state must not switch content verification off.
+#     (Self-heal already blocks content overwrite the same way;
+#     repair by rewriting a valid stamp or removing it.)
+#   * A declared repo ($MEMORY_REPO_DIR, or a contained stamp
+#     repoDir) whose stamp commit is absent from its git
+#     objects, whose stamp commit lacks this path, whose HEAD
+#     is unreadable (no stamp), or whose canonical file is
+#     missing (no git) REFUSES execution: the declared source
+#     is inconsistent with the deployment it claims to anchor.
+#     A clone-source stamp (source/mode says clone) whose
+#     commit is absent from the default clone refuses the same
+#     way — the stamp claims that clone as its source.
+#   * Seal-only degradation (regular/no-symlink/no-hardlink/
+#     444/size, no content comparison) applies ONLY where no
+#     anchor was ever declared or the declared source is
+#     legitimately absent as a whole: no stamp and no repo
+#     (pre-stamp first install), an archive stamp with no
+#     repoDir and no clone (ordinary no-clone deployment; the
+#     source directory is simply not recorded/kept), an
+#     archive stamp beside an UNDECLARED default clone/copy
+#     that lacks the stamp commit (stale neighbour, not the
+#     declared source — comparing would only misreject), or
+#     no git binary to read a git anchor with. Degraded is
+#     reported as downgraded, never as verified.
 # An archive extract whose SHA suffix matches the stamp is
-# stamp-anchored, so its canonical file is compared. With no
-# stamp and no git, the declared/default canonical is the
-# only source self-heal would deploy from, so it is compared
-# (documented degraded trust). Repo resolution mirrors
-# self-heal/audit: $MEMORY_REPO_DIR > stamp repoDir contained
-# under home (an escaping repoDir is untrusted, ignored in
-# favour of the default clone, mirroring self-heal) >
-# default clone. The rule is uniform: an available anchor is
-# enforced; an unavailable anchor (missing commit/path/
-# canonical, no git binary) degrades to the seal — repo
-# misconfiguration is surfaced by self-heal/audit, not by
-# refusing to run every deployed tool.
+# stamp-anchored, so its canonical file is compared; a
+# declared no-git source is canonical-compared whatever its
+# directory name (the declaration + in-directory hash is the
+# archive trust level). With no stamp and no git, a canonical
+# at the default path is compared when present.
+# Repo resolution mirrors self-heal/audit: $MEMORY_REPO_DIR >
+# stamp repoDir contained under home (an escaping repoDir is
+# untrusted, ignored in favour of the default clone, mirroring
+# self-heal) > default clone. A .git FILE (linked worktree /
+# separate-git-dir) is legitimate: the gitdir target may live
+# outside the repo, but must be a structurally valid gitdir
+# (HEAD, commondir/objects/refs, backlink when present); the
+# stamp-commit blob remains the content anchor, so a forged
+# gitdir still has to contain the stamped objects to pass.
 # Execution runs the verified bytes in-process (compile with
-# the deployed path as filename, __file__/argv[0] set to it):
-# the bytes hashed are the bytes run, with no verify-then-swap
-# window and no /dev/fd dependency, so __file__-relative logic
-# in deployed tools keeps working on every platform.
+# the deployed path as filename, __file__/argv[0] set to it,
+# sys.modules["__main__"] replaced by a module whose dict is
+# the tool globals, restored afterwards): the bytes hashed
+# are the bytes run, with no verify-then-swap window and no
+# /dev/fd dependency, so __file__-relative logic, import
+# __main__, pickle and typing in deployed tools keep working.
+# The verifier itself always runs under python3 -I (isolated:
+# no cwd/PYTHONPATH/user-site on sys.path), so a planted
+# json.py beside the hook's cwd cannot hijack its imports
+# before verification; the tool inherits that isolation (its
+# own directory is not added to sys.path).
 # Windows degradation, explicit: POSIX mode bits only encode
 # the readonly attribute there (ACLs are the real gate), so
 # the 444 check is skipped rather than rejecting every
@@ -245,7 +278,39 @@ try:
                 home, "workspace/muse-layered-memory")
     sc = stamp_commit()
     anchor_hash, anchor_desc = None, ""
+    def _small_regular_text(p, cap=4096):
+        lst = os.lstat(p)
+        if not stat.S_ISREG(lst.st_mode) or lst.st_nlink > 1 \
+                or lst.st_size > cap:
+            raise ValueError("not a small single-link regular file")
+        fd = os.open(p, os.O_RDONLY
+                     | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0))
+        try:
+            raw = os.read(fd, cap + 1)
+        finally:
+            os.close(fd)
+        if len(raw) > cap:
+            raise ValueError("oversize")
+        return raw.decode("utf8")
+    def _is_plain_dir(p):
+        try:
+            return stat.S_ISDIR(os.lstat(p).st_mode)
+        except OSError:
+            return False
     def git_dir_ok():
+        """True when repo/.git is a git directory, or a gitdir
+        FILE (linked worktree / separate-git-dir) pointing at a
+        structurally valid gitdir. The target legitimately
+        lives OUTSIDE the repo for worktrees, so containment
+        is not required; instead HEAD must be sane, the common
+        dir (commondir file when present, else the target
+        itself) must hold objects/ + refs/, and a gitdir
+        backlink file, when present, must point back at this
+        repo's .git file (a pointer into another repo's
+        worktree gitdir is refused). Content trust still comes
+        from the stamp-commit blob read through git, never
+        from the pointer alone."""
         git_path = os.path.join(repo, ".git")
         try:
             glst = os.lstat(git_path)
@@ -253,27 +318,53 @@ try:
             return False
         if stat.S_ISDIR(glst.st_mode):
             return True
-        if not stat.S_ISREG(glst.st_mode) or glst.st_size > 4096:
+        if not stat.S_ISREG(glst.st_mode):
             return False
         try:
-            gfd = os.open(git_path, os.O_RDONLY
-                          | getattr(os, "O_NOFOLLOW", 0)
-                          | getattr(os, "O_NONBLOCK", 0))
-            try:
-                text = os.read(gfd, 4096).decode("utf8").strip()
-            finally:
-                os.close(gfd)
+            text = _small_regular_text(git_path).strip()
         except (OSError, ValueError):
             return False
-        if not text.startswith("gitdir:"):
+        lines = text.splitlines()
+        if len(lines) != 1 or not lines[0].startswith("gitdir:"):
             return False
-        target = text[len("gitdir:"):].strip()
+        target = lines[0][len("gitdir:"):].strip()
+        if not target or any(ord(c) < 32 or ord(c) == 127
+                             for c in target):
+            return False
         if not os.path.isabs(target):
-            target = os.path.join(repo, target)
-        repo_real = os.path.realpath(repo)
-        target_real = os.path.realpath(target)
-        return target_real == repo_real or \
-            target_real.startswith(repo_real + os.sep)
+            target = os.path.normpath(os.path.join(repo, target))
+        if not _is_plain_dir(target):
+            return False
+        try:
+            head = _small_regular_text(
+                os.path.join(target, "HEAD")).strip()
+            if not (re.fullmatch(r"ref: refs/[^\s]+", head)
+                    or re.fullmatch(r"[0-9a-fA-F]{7,64}", head)):
+                return False
+            common = target
+            commondir_path = os.path.join(target, "commondir")
+            if os.path.lexists(commondir_path):
+                rel = _small_regular_text(commondir_path).strip()
+                if not rel or any(ord(c) < 32 or ord(c) == 127
+                                  for c in rel):
+                    return False
+                common = rel if os.path.isabs(rel) else \
+                    os.path.normpath(os.path.join(target, rel))
+            if not _is_plain_dir(common) \
+                    or not _is_plain_dir(os.path.join(common,
+                                                      "objects")) \
+                    or not _is_plain_dir(os.path.join(common,
+                                                      "refs")):
+                return False
+            backlink_path = os.path.join(target, "gitdir")
+            if os.path.lexists(backlink_path):
+                back = _small_regular_text(backlink_path).strip()
+                if not back or os.path.realpath(back) != \
+                        os.path.realpath(git_path):
+                    return False
+        except (OSError, ValueError):
+            return False
+        return True
     git_missing = [False]
     def git(args, text=True):
         # Sanitized env + repo-config execution vectors pinned
@@ -355,23 +446,51 @@ try:
             return cdigest.hexdigest()
         finally:
             os.close(cfd)
+    # Stamp source (canonical + legacy spellings): a clone
+    # stamp claims the clone as its source even without a
+    # repoDir; an archive stamp without repoDir claims no
+    # local source at all. Unknown legacy stamps claim
+    # neither and follow the archive rule.
+    stamp_source = None
+    if stamp:
+        if stamp.get("source") in ("archive", "clone"):
+            stamp_source = stamp["source"]
+        elif stamp.get("mode") == "maintainer":
+            stamp_source = "clone"
+        elif "mode" in stamp:
+            stamp_source = "archive"
     if stamp_corrupt:
-        pass  # explicit degradation: seal only (see header)
-    elif os.path.lexists(os.path.join(repo, ".git")):
+        fail("deploy stamp present but corrupt/unreadable; "
+             "refusing seal-only execution (rewrite a valid "
+             "stamp or remove it, then retry)")
+    # A stamp carrying no valid commit anchors like a
+    # pre-stamp deployment (HEAD / declared canonical still
+    # enforced below); it never widens seal-only beyond the
+    # no-stamp case, so it is not refused outright.
+    if os.path.lexists(os.path.join(repo, ".git")):
         if not git_dir_ok():
-            fail("repo .git is not a contained git directory; "
-                 "trusted blob unproven")
+            fail("repo .git is not a valid git directory or "
+                 "gitdir file; trusted blob unproven")
         elif sc:
             status, anchor_hash = blob_at(sc)
             anchor_desc = f"deploy-stamp commit {sc[:12]} blob"
-            if status == "missing_commit":
-                # Old clone beside a newer archive deployment:
-                # the deployed version is not in this repo, so
-                # comparing to its HEAD/worktree would only
-                # misreject. Degrade to the seal.
-                anchor_hash = None
+            if git_missing[0]:
+                anchor_hash = None  # no git binary: seal only
             elif status == "missing_path":
-                anchor_hash = None  # no anchor at stamp: seal
+                fail(f"deploy-stamp commit {sc[:12]} has no "
+                     f"{repo_rel}; deployment inconsistent "
+                     "with stamp, refusing seal-only execution")
+            elif status == "missing_commit":
+                if declared or stamp_source == "clone":
+                    fail(f"deploy-stamp commit {sc[:12]} not "
+                         f"in repo {repo}; declared/clone "
+                         "anchor inconsistent, refusing "
+                         "seal-only execution")
+                # Archive stamp, undeclared default clone
+                # beside the deployment lacking the stamp
+                # commit: stale neighbour, not the declared
+                # source. Seal only (see header).
+                anchor_hash = None
         else:
             r = git(["rev-parse", "HEAD"])
             head = r.stdout.strip() if r is not None else ""
@@ -380,10 +499,18 @@ try:
                 status, anchor_hash = blob_at(head)
                 anchor_desc = f"HEAD {head[:12]} blob"
                 if status != "ok":
+                    if declared and not git_missing[0]:
+                        fail(f"declared repo HEAD {head[:12]} "
+                             f"has no {repo_rel}; refusing "
+                             "seal-only execution")
                     anchor_hash = None
-            # else: no HEAD / no git binary — seal only.
+            elif declared and not git_missing[0]:
+                fail(f"declared repo {repo} has no readable "
+                     "HEAD; refusing seal-only execution")
+            # else: no git binary, or an undeclared empty/
+            # broken default .git with no stamp — seal only.
     else:
-        # Archive extract / plain copy: no git anchor exists.
+        # No git anchor: archive extract / plain copy / absent.
         m = re.search(r"muse-layered-memory-([0-9a-f]{7,40})$",
                       os.path.basename(repo.rstrip("/\\")))
         archive_sha = m.group(1) if m else None
@@ -392,13 +519,29 @@ try:
             anchor_hash = canonical_hash()
             anchor_desc = (f"archive canonical at deploy-stamp "
                            f"commit {sc[:12]}")
-            # Missing canonical: no anchor, seal only.
+            if anchor_hash is None:
+                fail("stamp-matched archive canonical missing: "
+                     f"{os.path.join(repo, repo_rel)}; "
+                     "refusing seal-only execution")
+        elif declared:
+            # Declared source without git: its canonical file
+            # is the anchor whatever the directory is named,
+            # and it must exist (declared-but-missing is a
+            # broken anchor, not a no-clone deployment).
+            anchor_hash = canonical_hash()
+            anchor_desc = "declared repo canonical (no git)"
+            if anchor_hash is None:
+                fail("declared repo canonical missing: "
+                     f"{os.path.join(repo, repo_rel)}; "
+                     "refusing seal-only execution")
         elif sc:
-            pass  # provenance unproven vs known stamp: seal only
+            pass  # archive stamp, source undeclared/absent:
+            # legitimate no-clone deployment, seal only.
         else:
             anchor_hash = canonical_hash()
             anchor_desc = "repo canonical (no stamp, no git)"
-            # Missing canonical: no anchor, seal only.
+            # Missing canonical: no stamp, no clone, first
+            # install — seal only.
     if anchor_hash is not None and anchor_hash != deployed_hash:
         fail(f"hash differs from {anchor_desc} {repo_rel} "
              "(drifted deployment; sync repo->deployed and "
@@ -415,17 +558,32 @@ try:
     sys.argv = [path, *rest]
     if "" in sys.path:
         sys.path.remove("")
-    import importlib.machinery
-    tool_globals = {
-        "__name__": "__main__",
+    import importlib.machinery, types
+    # Replace sys.modules["__main__"] with a module whose dict
+    # IS the tool globals: import __main__, pickle of classes
+    # defined by the tool (looked up as __main__.Class), and
+    # typing.get_type_hints forward references then resolve
+    # against the tool, exactly as under `python3 <path>`.
+    # The verifier's own __main__ is restored afterwards.
+    main_mod = types.ModuleType("__main__")
+    main_mod.__dict__.update({
         "__file__": path,
         "__package__": "",
+        "__cached__": None,
         "__loader__": importlib.machinery.SourceFileLoader(
             "__main__", path),
         "__spec__": None,
-    }
-    exec(compile(deployed, path, "exec", dont_inherit=True),
-         tool_globals)
+    })
+    prev_main = sys.modules.get("__main__")
+    sys.modules["__main__"] = main_mod
+    try:
+        exec(compile(deployed, path, "exec", dont_inherit=True),
+             main_mod.__dict__)
+    finally:
+        if prev_main is not None:
+            sys.modules["__main__"] = prev_main
+        else:
+            sys.modules.pop("__main__", None)
 except SystemExit:
     raise
 except OSError as e:
@@ -445,14 +603,6 @@ run_verified_script() {
   local secs="$1" script_path="$2" repo_rel="$3"
   shift 3
   run_limited "$secs" python3 -I -c "$DEPLOYED_SCRIPT_VERIFIER" \
-    --exec "$script_path" "$repo_rel" "$@"
-}
-# run_verified_script <secs> <path> <repo-rel> [args...]:
-# verify + execute the verified bytes under the time limiter.
-run_verified_script() {
-  local secs="$1" script_path="$2" repo_rel="$3"
-  shift 3
-  run_limited "$secs" python3 -c "$DEPLOYED_SCRIPT_VERIFIER" \
     --exec "$script_path" "$repo_rel" "$@"
 }
 

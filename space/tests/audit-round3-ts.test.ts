@@ -153,6 +153,11 @@ describe("cross-kind chained repair", () => {
     ).toBeNull();
   });
   test("altBaseHashes cap keeps most recent proven states", () => {
+    // Stored alt lists are most-recent first (apply caps
+    // raw[:4] on that basis): sibling alt [4,3,2,1] means 4
+    // is newest. The cap keeps the flushing result plus the
+    // newest three and drops the oldest (1) — reversing the
+    // stored list kept [f,1,2,3] and dropped 4 instead.
     const merged = mergeFlushingFailureSiblingPayload({
       kind: "save-file",
       flushingPayloadJson: JSON.stringify({
@@ -160,14 +165,11 @@ describe("cross-kind chained repair", () => {
       }),
       siblingPayloadJson: JSON.stringify({
         path: "~/a.md", content: "v2", baseHash: H("f"),
-        altBaseHashes: [H("1"), H("2"), H("3"), H("4")],
+        altBaseHashes: [H("4"), H("3"), H("2"), H("1")],
       }),
     });
     const payload = JSON.parse(merged!.payloadJson);
-    expect(payload.altBaseHashes[0]).toBe(H("f"));
-    expect(payload.altBaseHashes).toContain(H("4"));
-    expect(payload.altBaseHashes).not.toContain(H("1"));
-    expect(payload.altBaseHashes.length).toBe(4);
+    expect(payload.altBaseHashes).toEqual([H("f"), H("4"), H("3"), H("2")]);
   });
 });
 

@@ -37,9 +37,10 @@ import {
   isValidCapturedAt,
   markPushedDecision,
   mergeDeleteBackupsPayload,
+  NON_BLANK_SUMMARY_SQL,
+  buildDeleteFileOp,
   crossSiblingAlreadyRepaired,
-  deleteFileBaseFromPendingSave,
-  flushingDeleteLinesResidual,
+  flushingFailureCrossVerdict,
   mergeFlushingFailureSiblingPayload,
   parseAuditStateMirror,
   parseBoolSettingEnabled,
@@ -56,7 +57,6 @@ import {
   settleEnqueuedSummary,
   shouldPublishSnapshotVersion,
   sortOverlayOps,
-  supersededByQueuedError,
   SETTING_SUPERSEDED_ERROR,
   settingReconciliation,
   supersededSettingRowIds,
@@ -1571,43 +1571,40 @@ async function failFlushingWriteOps(
             entry.readonlyError ?? readonlyWriteError(readonlyTargets),
           error: entry.error,
         });
-        // Multi-file delete-lines superseded for only SOME
-        // files: strip the covered stages and keep the op
-        // failed/retained with the rest, in the same guarded
-        // statement — whole-op cancellation dropped the other
-        // files' deletions silently. A same-key sibling already
-        // carries every stage (prepended), so no residual then
-        // (becoming failed would also hit the unique index).
-        const residual =
-          crossCancel &&
-          !hasSameKeySibling &&
-          row.kind === "delete-lines"
-            ? flushingDeleteLinesResidual(
-                row.payloadJson,
-                crossCoveredPaths,
-              )
-            : null;
-        const residualHash = residual
-          ? await sha256Hex(residual.payloadJson)
-          : "";
+        // Cross-kind coverage verdict (flushingFailureCrossVerdict):
+        // multi-file delete-lines superseded for only SOME files
+        // keeps a residual op failed/retained with the rest, in
+        // the same guarded statement; full coverage cancels.
+        const verdict = flushingFailureCrossVerdict({
+          crossCancel,
+          hasSameKeySibling,
+          flushingKind: row.kind,
+          flushingPayloadJson: row.payloadJson,
+          crossCoveredPaths,
+          error: entry.error,
+        });
+        const residualHash =
+          verdict.mode === "residual"
+            ? await sha256Hex(verdict.payloadJson)
+            : "";
         const transitioned = await db
           .update(schema.writeQueue)
           .set({
-            status: residual
-              ? sql.raw(`'failed'`)
-              : crossCancel
-                ? sql.raw(`'cancelled'`)
-                : sql.raw(caseSql.statusSql),
-            error: residual
-              ? `${entry.error}（其中 ${crossCoveredPaths.length} 个文件已有更新排队接管，本项保留其余文件 stage 重试）`
-              : crossCancel
-                ? supersededByQueuedError(entry.error)
-                : sql.raw(caseSql.errorSql),
-            ...(residual
+            status:
+              verdict.mode === "residual"
+                ? sql.raw(`'failed'`)
+                : verdict.mode === "cancelled"
+                  ? sql.raw(`'cancelled'`)
+                  : sql.raw(caseSql.statusSql),
+            error:
+              verdict.mode === "case"
+                ? sql.raw(caseSql.errorSql)
+                : verdict.error,
+            ...(verdict.mode === "residual"
               ? {
-                  payloadJson: residual.payloadJson,
+                  payloadJson: verdict.payloadJson,
                   payloadHash: residualHash,
-                  summary: residual.summary,
+                  summary: verdict.summary,
                 }
               : {}),
             batchId: "",
@@ -4994,7 +4991,10 @@ async function sweepPendingPushes(ctx: Ctx) {
           ne(schema.taskRuns.kind, "repush"),
           ne(schema.taskRuns.kind, "update-main-chat"),
           sql`coalesce(${schema.taskRuns.finishedAt}, ${schema.taskRuns.createdAt}) >= ${weekAgo}`,
-          sql`length(trim(${schema.taskRuns.summary})) > 0`,
+          // Non-blank under JS-trim whitespace: SQLite trim()
+          // alone strips spaces only, letting "\n\t" summaries
+          // occupy sweep slots (NON_BLANK_SUMMARY_SQL).
+          sql.raw(NON_BLANK_SUMMARY_SQL),
           notExists(
             db
               .select({ one: sql`1` })
@@ -6946,23 +6946,16 @@ export const Actions = {
         // Inherit the queued save's full proven-state set
         // (base + altBaseHashes + landed newHash), not just its
         // baseHash: the cancelled save may have landed, or the
-        // disk may hold an earlier chain state it accepted.
-        const { baseHash, altBaseHashes } = deleteFileBaseFromPendingSave(
+        // disk may hold an earlier chain state it accepted
+        // (buildDeleteFileOp).
+        const deleteOp = buildDeleteFileOp(
+          path,
           pendingSave?.payloadJson ?? null,
           fallbackBaseHash,
         );
         // Deleting cancels any queued save for this file.
         cancelledSaves = await cancelPendingWriteOps(ctx, `save-file:${path}`);
-        writeQueue = await enqueueWriteOp(ctx, {
-          kind: "delete-file",
-          dedupeKey: `delete-file:${path}`,
-          payload: {
-            path,
-            baseHash,
-            ...(altBaseHashes.length > 0 ? { altBaseHashes } : {}),
-          },
-          summary: `删除文件 ${path}（落盘前先备份）`,
-        });
+        writeQueue = await enqueueWriteOp(ctx, deleteOp);
       } catch (e) {
         // Atomicity: restore the optimistic removal and any queued
         // save the delete cancelled; nothing was deleted.

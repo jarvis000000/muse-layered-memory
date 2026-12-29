@@ -1300,7 +1300,10 @@ export function mergeFlushingFailureSiblingPayload(input: {
   // flushing result dropped exactly the state the disk holds
   // when the first link landed and the second did not, wedging
   // the third op as a permanent conflict. Stored alt lists are
-  // oldest-first, so reversed = most recent first for the cap.
+  // MOST-RECENT first (capAlt's priority slice produces them
+  // that way and the apply script caps raw[:4] on that basis),
+  // so they feed the cap as-is: reversing them kept the oldest
+  // four and dropped the newest landed state on long chains.
   const flushingAlt = altOf(flushing);
   const unionAlt = (priority: string[], base: string): string[] =>
     capAlt(
@@ -1309,13 +1312,19 @@ export function mergeFlushingFailureSiblingPayload(input: {
         // Flushing alternates outrank the sibling's own: they
         // are the states the disk provably may hold if this
         // flushing op did not land.
-        ...[...flushingAlt].reverse(),
-        ...[...altOf(sibling)].reverse(),
+        ...flushingAlt,
+        ...altOf(sibling),
       ],
       base,
     );
-  const altCovers = (have: string[], want: string[]): boolean =>
-    want.every((h) => have.includes(h));
+  // "Already repaired" must be judged against the capped list
+  // a repair would actually produce, never the uncapped want
+  // set: once the proven states exceed the cap, no stored list
+  // can cover them all, so an uncapped check stayed false
+  // forever and every failure re-repaired the sibling
+  // (resetting its attempts) without changing it.
+  const altCovers = (have: string[], wantCapped: string[]): boolean =>
+    wantCapped.every((h) => have.includes(h));
   const validStages = (value: unknown): Array<Record<string, unknown>> | null => {
     if (!Array.isArray(value) || value.length === 0) return null;
     for (const stage of value) {
@@ -1357,7 +1366,16 @@ export function mergeFlushingFailureSiblingPayload(input: {
       // pre-flushing content and is not blindly re-based.
       const repairedBefore =
         flushingResult !== null && existingAlt.includes(flushingResult);
-      if (!repairedBefore || altCovers(existingAlt, flushingAlt)) return null;
+      if (
+        !repairedBefore ||
+        altCovers(
+          existingAlt,
+          unionAlt(
+            [siblingBase, ...(flushingResult ? [flushingResult] : [])],
+            flushing.baseHash,
+          ),
+        )
+      ) return null;
     } else if (
       flushingResult !== null &&
       siblingBase !== flushingResult &&
@@ -1410,7 +1428,7 @@ export function mergeFlushingFailureSiblingPayload(input: {
     if (
       siblingBase === flushing.baseHash &&
       altOf(sibling).includes(result) &&
-      altCovers(altOf(sibling), flushingAlt)
+      altCovers(altOf(sibling), unionAlt([result], flushing.baseHash))
     ) return null;
     if (siblingBase !== result && siblingBase !== flushing.baseHash) return null;
     return {
@@ -1434,7 +1452,7 @@ export function mergeFlushingFailureSiblingPayload(input: {
     if (
       siblingBase === deleteBase &&
       sibling.createIfMissing === true &&
-      altCovers(altOf(sibling), flushingAlt)
+      altCovers(altOf(sibling), unionAlt([], deleteBase))
     ) return null;
     if (siblingBase !== "" && siblingBase !== deleteBase) return null;
     // If the delete did not land, the disk holds its base OR
@@ -1472,13 +1490,16 @@ export function mergeFlushingFailureSiblingPayload(input: {
     // delete-lines op was itself repaired onto an earlier
     // save). All must survive into the sibling's alternates.
     const stageAlt = altOf(fileStages[0]!);
+    // Stages are chronological, so their afterHashes reversed
+    // are most-recent first; stored alt lists already are.
     const proven = [
       ...fileStages.map((st) => st.afterHash as string).reverse(),
-      ...[...stageAlt].reverse(),
+      ...stageAlt,
     ];
+    const candidateAlt = capAlt([...proven, ...altOf(sibling)], firstBase);
     if (
       siblingBase === firstBase &&
-      altCovers(altOf(sibling), proven.filter((h) => h !== firstBase))
+      altCovers(altOf(sibling), candidateAlt)
     ) return null;
     if (siblingBase !== lastAfter && siblingBase !== firstBase) return null;
     if (siblingKind === "save-file" && typeof sibling.content !== "string") return null;
@@ -1486,10 +1507,7 @@ export function mergeFlushingFailureSiblingPayload(input: {
       payloadJson: JSON.stringify({
         ...sibling,
         baseHash: firstBase,
-        altBaseHashes: capAlt(
-          [...proven, ...[...altOf(sibling)].reverse()],
-          firstBase,
-        ),
+        altBaseHashes: candidateAlt,
       }),
     };
   }
@@ -1516,7 +1534,7 @@ export function mergeFlushingFailureSiblingPayload(input: {
         st.baseHash === flushing.baseHash && stageAlt.includes(result);
       if (!chained && !repairedBefore) return st;
       const altBaseHashes = capAlt(
-        [result, ...[...flushingAlt].reverse(), ...[...stageAlt].reverse()],
+        [result, ...flushingAlt, ...stageAlt],
         flushing.baseHash as string,
       );
       if (
@@ -1699,12 +1717,225 @@ export function deleteFileBaseFromPendingSave(
     typeof prev.newHash === "string" && sha256Re.test(prev.newHash)
       ? prev.newHash
       : "";
-  const altBaseHashes = [
-    ...new Set([newHash, ...[...prevAlt].reverse()]),
-  ]
+  // prevAlt is stored most-recent first; the landed result
+  // outranks it, the cap then keeps the newest four.
+  const altBaseHashes = [...new Set([newHash, ...prevAlt])]
     .filter((h) => sha256Re.test(h) && h !== baseHash)
     .slice(0, 4);
   return { baseHash, altBaseHashes };
+}
+
+/**
+ * The delete-file write op for a file whose queued save (if
+ * any) is being cancelled: payload carries the save's full
+ * proven-state set (deleteFileBaseFromPendingSave), the alt
+ * key is omitted entirely when there are no alternates.
+ * Extracted so the enqueue conversion is behaviour-tested
+ * instead of pinned by actions.ts source text.
+ */
+export function buildDeleteFileOp(
+  path: string,
+  pendingSavePayloadJson: string | null,
+  fallbackBaseHash: string,
+): {
+  kind: "delete-file";
+  dedupeKey: string;
+  payload: { path: string; baseHash: string; altBaseHashes?: string[] };
+  summary: string;
+} {
+  const { baseHash, altBaseHashes } = deleteFileBaseFromPendingSave(
+    pendingSavePayloadJson,
+    fallbackBaseHash,
+  );
+  return {
+    kind: "delete-file",
+    dedupeKey: `delete-file:${path}`,
+    payload: {
+      path,
+      baseHash,
+      ...(altBaseHashes.length > 0 ? { altBaseHashes } : {}),
+    },
+    summary: `删除文件 ${path}（落盘前先备份）`,
+  };
+}
+
+/**
+ * Flushing-failure verdict when cross-kind siblings cover the
+ * flushing op: a multi-file delete-lines covered for only SOME
+ * files keeps a residual op (covered stages stripped, status
+ * failed/retained, error noting the takeover) instead of
+ * whole-op cancellation dropping the other files' deletions;
+ * full coverage (or a same-key sibling already carrying every
+ * stage, where becoming failed would also hit the unique
+ * index) cancels as superseded. No cross coverage = the plain
+ * CASE verdict decides. Extracted from failFlushingWriteOps so
+ * the persisted transition is behaviour-tested, not pinned.
+ */
+export function flushingFailureCrossVerdict(input: {
+  crossCancel: boolean;
+  hasSameKeySibling: boolean;
+  flushingKind: string;
+  flushingPayloadJson: string;
+  crossCoveredPaths: ReadonlyArray<string>;
+  error: string;
+}):
+  | { mode: "case" }
+  | { mode: "cancelled"; error: string }
+  | {
+      mode: "residual";
+      status: "failed";
+      error: string;
+      payloadJson: string;
+      summary: string;
+    } {
+  if (!input.crossCancel) return { mode: "case" };
+  const residual =
+    !input.hasSameKeySibling && input.flushingKind === "delete-lines"
+      ? flushingDeleteLinesResidual(
+          input.flushingPayloadJson,
+          input.crossCoveredPaths,
+        )
+      : null;
+  if (!residual) {
+    return { mode: "cancelled", error: supersededByQueuedError(input.error) };
+  }
+  return {
+    mode: "residual",
+    status: "failed",
+    error: `${input.error}（其中 ${input.crossCoveredPaths.length} 个文件已有更新排队接管，本项保留其余文件 stage 重试）`,
+    payloadJson: residual.payloadJson,
+    summary: residual.summary,
+  };
+}
+
+/**
+ * Legacy-sweep candidate predicate: summary non-blank under
+ * the same whitespace definition JS String.trim uses (the
+ * push composer trims with JS). SQLite trim(x) strips spaces
+ * only, so a summary of "\n\t" passed the old predicate,
+ * occupied one of the sweep's limit(5) slots, and then
+ * composed to nothing. char(...) lists every code point JS
+ * trim removes.
+ */
+export const NON_BLANK_SUMMARY_SQL =
+  "length(trim(summary, char(9, 10, 11, 12, 13, 32, 160, 5760, " +
+  "8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, " +
+  "8202, 8232, 8233, 8239, 8287, 12288, 65279))) > 0";
+
+/**
+ * Deploy-stamp normalization, mirroring tools/check_update.py
+ * normalize_stamp exactly (the About page read this through
+ * the privileged handler while update checks read it through
+ * the script; the two verdicts must not drift): canonical
+ * {version:1, commit, deployedAt, source}; legacy shapes
+ * (commitSha / SHA-in-version, source from mode) read
+ * compatibly. Legacy writers stamped naive local ISO8601
+ * deployedAt, so a timezone is required only on canonical
+ * stamps — the naive value is preserved verbatim, exactly as
+ * the script preserves it (the next deploy rewrites
+ * canonical). Any field needing normalization (commit OR
+ * source) makes the stamp legacy.
+ */
+export function normalizeSchemeStamp(
+  stamp: Record<string, unknown>,
+):
+  | {
+      ok: true;
+      version: 1;
+      commit: string;
+      deployedAt: string;
+      source: string;
+      repoDir: string;
+    }
+  | { ok: false; error: string } {
+  const fail = (error: string) => ({ ok: false as const, error });
+  const shaRe = /^[0-9a-fA-F]{7,64}$/;
+  const rawVersion = stamp.version;
+  if (
+    typeof rawVersion === "boolean" ||
+    (typeof rawVersion === "number" && rawVersion !== 1)
+  ) {
+    return fail("版本戳 version 不是 1。");
+  }
+  let legacy = false;
+  let commit = typeof stamp.commit === "string" ? stamp.commit : "";
+  if (!shaRe.test(commit)) {
+    legacy = true;
+    commit = typeof stamp.commitSha === "string" ? stamp.commitSha : "";
+    if (!shaRe.test(commit)) {
+      commit = typeof rawVersion === "string" ? rawVersion : "";
+    }
+    if (!shaRe.test(commit)) return fail("版本戳 commit 不是合法 SHA。");
+  } else if (rawVersion !== 1) {
+    return fail("版本戳 version 不是 1。");
+  }
+  let source = typeof stamp.source === "string" ? stamp.source : "";
+  if (source !== "archive" && source !== "clone") {
+    legacy = true;
+    if (stamp.mode === "maintainer") source = "clone";
+    else if (
+      stamp.mode === "normal" ||
+      stamp.mode === "archive" ||
+      "commitSha" in stamp ||
+      typeof rawVersion === "string"
+    ) source = "archive";
+    else return fail('版本戳 source 不是 "archive"/"clone"。');
+  }
+  const deployedAt =
+    typeof stamp.deployedAt === "string" ? stamp.deployedAt : "";
+  if (!deployedAt.trim()) return fail("版本戳缺 deployedAt。");
+  if (!isIso8601StampTime(deployedAt.trim(), legacy)) {
+    return fail(
+      legacy
+        ? "版本戳 deployedAt 不是 ISO8601。"
+        : "版本戳 deployedAt 不是带时区的 ISO8601。",
+    );
+  }
+  if (
+    stamp.repoDir !== undefined &&
+    stamp.repoDir !== null &&
+    typeof stamp.repoDir !== "string"
+  ) {
+    return fail("版本戳 repoDir 不可用。");
+  }
+  const repoDir = typeof stamp.repoDir === "string" ? stamp.repoDir : "";
+  if (
+    repoDir &&
+    (repoDir.length > 500 ||
+      !repoDir.trim() ||
+      [...repoDir].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127))
+  ) {
+    return fail("版本戳 repoDir 不可用。");
+  }
+  return { ok: true, version: 1, commit, deployedAt, source, repoDir };
+}
+
+/**
+ * datetime.fromisoformat parity for stamp times: ISO date,
+ * optional time (T or space separator, optional seconds and
+ * fraction), optional timezone (Z or ±HH:MM[:SS] / ±HHMM).
+ * Component overflow (Feb 30, hour 99) is rejected, not rolled
+ * over the way Date.parse rolls it. Naive values are accepted
+ * only for legacy stamps.
+ */
+function isIso8601StampTime(value: string, allowNaive: boolean): boolean {
+  const m =
+    /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?\s*(Z|[+-]\d{2}(?::?\d{2}(?::\d{2})?)?)?)?$/.exec(
+      value,
+    );
+  if (!m) return false;
+  const [, y, mo, d, h = "0", mi = "0", s = "0", tz] = m;
+  if (!tz && !allowNaive) return false;
+  const utc = Date.UTC(+y!, +mo! - 1, +d!, +h, +mi, +s);
+  const dt = new Date(utc);
+  return (
+    dt.getUTCFullYear() === +y! &&
+    dt.getUTCMonth() === +mo! - 1 &&
+    dt.getUTCDate() === +d! &&
+    dt.getUTCHours() === +h &&
+    dt.getUTCMinutes() === +mi &&
+    dt.getUTCSeconds() === +s
+  );
 }
 
 /* ---------------- pending-mirror dedupe identity ----------------- */

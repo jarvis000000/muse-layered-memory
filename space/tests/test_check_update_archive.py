@@ -582,6 +582,78 @@ class StampAcceptanceTest(unittest.TestCase):
         self.assertIsNone(cu)
         self.assertIsNone(bs)
 
+    def test_dotdot_stamp_path_rejected(self):
+        # A ".." component would let the fd-walked chain escape
+        # the base it was checked against; refused outright,
+        # in home-relative and standard-layout spellings alike.
+        write_stamp(self.stamp)
+        for bad in (
+                self.home / "workspace" / ".." / "workspace"
+                / "memory-tools" / "scheme-version.json",
+                Path(self.tmp.name) / "x" / ".." / "home"
+                / "workspace" / "memory-tools"
+                / "scheme-version.json"):
+            cu, cu_err = check_update.read_stamp(bad)
+            self.assertIsNone(cu, bad)
+            self.assertIn("..", cu_err)
+
+    def test_nonstandard_parent_symlink_rejected(self):
+        # Non-standard stamp location outside home: the parent
+        # directory is fd-walked too — a symlinked parent must
+        # not redirect the stamp read (previously only the
+        # final component was O_NOFOLLOW).
+        real = Path(self.tmp.name) / "real-dir"
+        real.mkdir()
+        write_stamp(real / "stamp.json")
+        link = Path(self.tmp.name) / "link-dir"
+        link.symlink_to(real, target_is_directory=True)
+        cu, cu_err = check_update.read_stamp(link / "stamp.json")
+        self.assertIsNone(cu)
+        self.assertIn("parent directory is a symlink", cu_err)
+        # The same stamp through a real parent reads fine.
+        cu, cu_err = check_update.read_stamp(real / "stamp.json")
+        self.assertEqual(cu["commit"], LOCAL_SHA, cu_err)
+
+    def test_worktree_clone_is_clone_mode(self):
+        # Linked worktree (.git file pointing outside the
+        # clone) is a legitimate clone, not a broken .git:
+        # HEAD decides, no stamp fallback.
+        import shutil as _shutil
+        if not _shutil.which("git"):
+            self.skipTest("git unavailable")
+        main = Path(self.tmp.name) / "main-clone"
+        main.mkdir()
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("GIT_")}
+        env.update({"GIT_CONFIG_GLOBAL": os.devnull,
+                    "GIT_CONFIG_SYSTEM": os.devnull,
+                    "HOME": str(self.home)})
+        def git(*args):
+            proc = subprocess.run(["git", *args],
+                                  capture_output=True, text=True,
+                                  env=env, timeout=30)
+            self.assertEqual(proc.returncode, 0,
+                             f"git {args}: {proc.stderr}")
+            return proc.stdout.strip()
+        git("-C", str(main), "init", "-q")
+        git("-C", str(main), "config", "user.email", "t@e.com")
+        git("-C", str(main), "config", "user.name", "t")
+        (main / "f.txt").write_text("x\n")
+        git("-C", str(main), "add", "f.txt")
+        git("-C", str(main), "commit", "-q", "-m", "init")
+        head = git("-C", str(main), "rev-parse", "HEAD")
+        wt = Path(self.tmp.name) / "wt-clone"
+        git("-C", str(main), "worktree", "add", "--detach",
+            "-q", str(wt), "HEAD")
+        self.assertTrue((wt / ".git").is_file())
+        write_stamp(self.stamp, commit="c" * 40)
+        with mock.patch.object(check_update, "remote_main",
+                               return_value=(head, "")):
+            result = check_update.check(wt, self.stamp)
+        self.assertEqual(result["mode"], "clone", result)
+        self.assertEqual(result["local"], head)
+        self.assertFalse(result["update_available"], result)
+
 
 if __name__ == "__main__":
     unittest.main()

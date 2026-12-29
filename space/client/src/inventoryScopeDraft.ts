@@ -47,21 +47,42 @@ export function scopeRemovedView(state: ScopeDraftState): string[] {
 }
 
 /**
+ * Apply an inline edit to the displayed list. Clearing the
+ * edit box removes the entry — the same outcome as its 删除
+ * button and the only saveable reading of an empty row: the
+ * server rejects empty entries, so folding a cleared edit
+ * back to the old value (the old behaviour) made dirty flip
+ * false and the save/放弃 buttons vanish mid-edit, while
+ * committing "" submitted a row validation always refused.
+ */
+export function applyScopeEdit(
+  added: string[],
+  editIndex: number,
+  editValue: string,
+): string[] {
+  if (editIndex < 0 || editIndex >= added.length) return [...added];
+  const edited = editValue.trim();
+  if (!edited) return added.filter((_, i) => i !== editIndex);
+  const next = [...added];
+  next[editIndex] = edited;
+  return next;
+}
+
+/**
  * The custom-entry list a save must submit: displayed list
- * with the in-progress inline edit applied and the typed
- * entry appended (trimmed; an exact duplicate of an existing
- * entry is not appended twice — the server would dedupe it
- * anyway, and appending it made the post-save draft compare
- * unequal to the saved state).
+ * with the in-progress inline edit applied (a cleared edit
+ * removes its entry, see applyScopeEdit) and the typed entry
+ * appended (trimmed; an exact duplicate of an existing entry
+ * is not appended twice — the server would dedupe it anyway,
+ * and appending it made the post-save draft compare unequal
+ * to the saved state).
  */
 export function effectiveScopeAdded(state: ScopeDraftState): string[] {
-  const next = [...scopeAddedView(state)];
-  if (state.editIndex >= 0 && state.editIndex < next.length) {
-    const edited = state.editValue.trim();
-    if (edited && edited !== next[state.editIndex]) {
-      next[state.editIndex] = edited;
-    }
-  }
+  const next = applyScopeEdit(
+    scopeAddedView(state),
+    state.editIndex,
+    state.editValue,
+  );
   const typed = state.newEntry.trim();
   if (typed && !next.includes(typed)) next.push(typed);
   return next;
@@ -78,4 +99,54 @@ export function isScopeDraftDirty(state: ScopeDraftState): boolean {
     !sameList(effectiveScopeAdded(state), state.serverAdded) ||
     !sameList(scopeRemovedView(state), state.serverRemoved)
   );
+}
+
+/**
+ * Unsaved-draft preservation across in-app navigation. The
+ * scope manager unmounts when the owner switches category /
+ * view, and its draft lived only in component state — leaving
+ * silently discarded unsaved scope edits (the file editor
+ * confirms discard; this panel had no guard at all). The
+ * manager now mirrors every dirty draft here and re-seeds
+ * from it on remount, so switching away and back restores
+ * the exact draft (including typed/inline-edit input) for
+ * save or explicit 放弃； a clean/save/discard state clears
+ * it. Page unload is guarded separately by the manager's
+ * beforeunload prompt while dirty. Module state only: a
+ * reload starts clean, matching the file editor's draft.
+ */
+export interface PreservedScopeDraft {
+  draftAdded: string[] | null;
+  draftRemoved: string[] | null;
+  newEntry: string;
+  editIndex: number;
+  editValue: string;
+}
+
+let preservedScopeDraft: PreservedScopeDraft | null = null;
+
+const copyPreserved = (
+  draft: PreservedScopeDraft,
+): PreservedScopeDraft => ({
+  draftAdded: draft.draftAdded ? [...draft.draftAdded] : null,
+  draftRemoved: draft.draftRemoved ? [...draft.draftRemoved] : null,
+  newEntry: draft.newEntry,
+  editIndex: draft.editIndex,
+  editValue: draft.editValue,
+});
+
+/** Mirror the current dirty draft (copied; later mutation of
+ *  the component arrays must not rewrite the preserved one). */
+export function preserveScopeDraft(draft: PreservedScopeDraft): void {
+  preservedScopeDraft = copyPreserved(draft);
+}
+
+/** The preserved draft to re-seed a remounted manager with. */
+export function peekPreservedScopeDraft(): PreservedScopeDraft | null {
+  return preservedScopeDraft ? copyPreserved(preservedScopeDraft) : null;
+}
+
+/** Drop the preserved draft (saved, discarded, or clean). */
+export function clearPreservedScopeDraft(): void {
+  preservedScopeDraft = null;
 }

@@ -701,6 +701,12 @@ class PendingPushChangeTest(HookShellTest):
         (repo / "space/hooks").mkdir(parents=True)
         (repo / "space/hooks/memory-snapshot-daily.sh") \
             .write_text("unproven\n")
+        # Declared repo must carry the collector canonical or
+        # the execution gate refuses the collector (declared
+        # canonical missing = broken anchor).
+        (repo / "space/tools").mkdir(parents=True)
+        (repo / "space/tools/collect_memory_snapshot.py") \
+            .write_text(COLLECTOR)
         (repo / "space/hooks/memory-repo-update-check.sh") \
             .write_text("unproven\n")
         tools = self.home / "workspace/memory-tools"
@@ -800,6 +806,9 @@ class PendingPushChangeTest(HookShellTest):
         (repo / "space/hooks").mkdir(parents=True)
         (repo / "space/hooks/memory-snapshot-daily.sh") \
             .write_text("repo\n")
+        (repo / "space/tools").mkdir(parents=True)
+        (repo / "space/tools/collect_memory_snapshot.py") \
+            .write_text(COLLECTOR)
         tools = self.home / "workspace/memory-tools"
         stamp = tools / "scheme-version.json"
         scripts = self.home / "hooks/scripts"; scripts.mkdir(parents=True)
@@ -850,6 +859,16 @@ class PendingPushChangeTest(HookShellTest):
                     stamp.rmdir()
             self.assertEqual(deployed.read_text(), "deployed\n", kind)
             self.assertEqual(deployed.stat().st_mode & 0o777, 0o444, kind)
+        # Corrupt stamp also refuses collector EXECUTION
+        # (fail-closed gate, not seal-only): destroying the
+        # stamp must not switch content verification off, and
+        # the refusal surfaces as a collect-failure wake naming
+        # the corrupt stamp (once per day, deduped).
+        wakes = [payload for _k, _r, payload in self.events("wake")]
+        self.assertTrue(
+            any("deploy stamp present but corrupt" in w
+                for w in wakes), wakes)
+        self.events_file.write_text("", encoding="utf8")
         # Missing stamp: pre-stamp deployment heals content.
         real.unlink()
         deployed.write_text("deployed\n"); deployed.chmod(0o660)
@@ -871,6 +890,9 @@ class PendingPushChangeTest(HookShellTest):
         (outside / "space/hooks").mkdir(parents=True)
         (outside / "space/hooks/memory-snapshot-daily.sh") \
             .write_text("evil\n")
+        (outside / "space/tools").mkdir(parents=True)
+        (outside / "space/tools/collect_memory_snapshot.py") \
+            .write_text(COLLECTOR)
         self._selfheal_repo({
             "space/hooks/memory-snapshot-daily.sh": "default\n"})
         tools = self.home / "workspace/memory-tools"
@@ -1267,20 +1289,20 @@ class VerifierAnchorTest(AuditHookTest):
         self.git("commit", "-q", "-m", "audit")
         return self.git("rev-parse", "HEAD")
 
-    def stamp(self, commit, repo_dir=None):
+    def stamp(self, commit, repo_dir=None, source="archive"):
         data = {"version": 1, "commit": commit,
-                "source": "archive"}
+                "source": source}
         if repo_dir:
             data["repoDir"] = repo_dir
         (self.tools / "scheme-version.json").write_text(
             json.dumps(data))
 
-    def run_audit(self):
+    def run_audit(self, **env_extra):
         state = self.state / "memory-architecture-audit"
         for name in ("last-scan-date", "last-wake.json"):
             (state / name).unlink(missing_ok=True)
         self.events_file.write_text("", encoding="utf8")
-        self.run_hook("memory-architecture-audit")
+        self.run_hook("memory-architecture-audit", **env_extra)
 
     @unittest.skipUnless(shutil.which("git"), "git unavailable")
     def test_dirty_worktree_is_not_the_anchor(self):
@@ -1334,21 +1356,33 @@ class VerifierAnchorTest(AuditHookTest):
         self.run_audit()
         self.assertEqual(self.events("wake"), [])
 
-    def test_archive_no_git_suffix_mismatch_degrades_match_enforces(self):
+    def test_archive_no_git_declared_canonical_enforced(self):
+        # Declared no-git source (stamp repoDir): its canonical
+        # file is the anchor whatever the directory name. A
+        # suffix/stamp mismatch no longer degrades to seal-only
+        # while a declared canonical sits right there differing
+        # from the deployment — that was a content-check bypass
+        # by renaming/misdeclaring the source directory.
         archive = (self.home
                    / "workspace/muse-layered-memory-aaaaaaaaaaaa")
         canonical = archive / "tools/memory_audit.py"
         canonical.parent.mkdir(parents=True)
         canonical.write_text("print('OK')  # archive\n")
         self.write_audit("print('OK')  # deployed newer\n")
-        # Stamp commit does not match the archive suffix:
-        # provenance unproven, degrade to the seal, no misreject.
         self.stamp("b" * 40,
                    "~/workspace/muse-layered-memory-aaaaaaaaaaaa")
         self.run_audit()
+        self.assertEqual(len(self.events("wake")), 1)
+        # Canonical matching the deployment passes even when
+        # the suffix does not match the stamp commit: the
+        # declaration + in-directory hash is the archive trust
+        # level, the name is not the anchor.
+        canonical.write_text("print('OK')  # deployed newer\n")
+        self.run_audit()
         self.assertEqual(self.events("wake"), [])
-        # Stamp matches the archive suffix: the canonical is
-        # stamp-anchored and drift is rejected.
+        # Stamp matches the archive suffix (stamp-anchored
+        # archive): drift against the canonical is rejected.
+        canonical.write_text("print('OK')  # archive\n")
         self.stamp("a" * 40,
                    "~/workspace/muse-layered-memory-aaaaaaaaaaaa")
         self.run_audit()
@@ -1426,6 +1460,254 @@ class VerifierAnchorTest(AuditHookTest):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual((clean / "state.txt").read_text(),
                          "content")
+
+    def test_corrupt_stamp_refuses_execution(self):
+        # Stamp exists but corrupt: fail-closed refusal, never
+        # seal-only degradation (destroying local state must
+        # not switch content verification off).
+        marker = self.home / "audit-ran"
+        self.write_audit(
+            f"open({str(marker)!r}, 'w').write('ran')\n"
+            "print('OK')\n")
+        (self.tools / "scheme-version.json").write_text("{broken")
+        self.run_audit()
+        self.assertFalse(marker.exists())
+        self.assertEqual(len(self.events("wake")), 1)
+        payload = self.last_payload("wake", "execution failed")
+        self.assertIn("deploy stamp present but corrupt",
+                      payload["error"])
+
+    def test_no_stamp_no_clone_seal_only_passes(self):
+        # Genuine pre-stamp first install: no stamp, no repo —
+        # the 444 seal alone gates execution (documented
+        # degradation), the tool runs.
+        self.write_audit("print('OK')\n")
+        self.run_audit()
+        self.assertEqual(self.events("wake"), [])
+
+    @unittest.skipUnless(shutil.which("git"), "git unavailable")
+    def test_stamp_commit_absent_clone_source_refuses(self):
+        # Clone-source stamp claims the default clone as its
+        # source; its commit absent from that clone is a broken
+        # anchor -> refuse. (Archive stamp in the same spot
+        # degrades: test_archive_upgrade_old_clone_degrades.)
+        self.commit_audit("print('OK')  # old clone\n")
+        self.stamp("f" * 40, source="clone")
+        self.write_audit("print('OK')  # deployed\n")
+        self.run_audit()
+        self.assertEqual(len(self.events("wake")), 1)
+        # Declared repo (env) lacking the stamp commit refuses
+        # even for an archive stamp: the declaration makes it
+        # the anchor source.
+        self.stamp("f" * 40, source="archive")
+        self.run_audit(MEMORY_REPO_DIR=str(self.repo))
+        self.assertEqual(len(self.events("wake")), 1)
+
+    @unittest.skipUnless(shutil.which("git"), "git unavailable")
+    def test_stamp_commit_missing_path_refuses(self):
+        # Stamp commit proven in the clone but has no such
+        # path: deployment inconsistent with the stamp.
+        (self.repo).mkdir(parents=True, exist_ok=True)
+        (self.repo / "README.md").write_text("x\n")
+        self.git("init", "-q")
+        self.git("config", "user.email", "t@example.com")
+        self.git("config", "user.name", "t")
+        self.git("add", "README.md")
+        self.git("commit", "-q", "-m", "readme")
+        sha = self.git("rev-parse", "HEAD")
+        self.stamp(sha, source="clone")
+        self.write_audit("print('OK')\n")
+        self.run_audit()
+        self.assertEqual(len(self.events("wake")), 1)
+
+    def test_declared_canonical_missing_refuses(self):
+        # Declared source directory without the canonical file:
+        # broken anchor, not a no-clone deployment.
+        empty = self.home / "workspace/empty-source"
+        empty.mkdir(parents=True)
+        self.stamp("b" * 40, "~/workspace/empty-source")
+        self.write_audit("print('OK')\n")
+        self.run_audit()
+        self.assertEqual(len(self.events("wake")), 1)
+
+    @unittest.skipUnless(shutil.which("git"), "git unavailable")
+    def test_worktree_gitdir_file_anchored(self):
+        # Linked worktree: .git is a FILE pointing outside the
+        # repo (main/.git/worktrees/<name>). Legitimate — the
+        # stamp blob anchors content through it.
+        good = "print('OK')  # wt\n"
+        sha = self.commit_audit(good)
+        wt = self.home / "workspace/wt"
+        self.git("worktree", "add", "--detach", "-q", str(wt),
+                 "HEAD")
+        self.assertTrue((wt / ".git").is_file())
+        self.stamp(sha, "~/workspace/wt", source="clone")
+        self.write_audit(good)
+        self.run_audit()
+        self.assertEqual(self.events("wake"), [])
+        self.write_audit("print('OK')  # tampered\n")
+        self.run_audit()
+        self.assertEqual(len(self.events("wake")), 1)
+
+    @unittest.skipUnless(shutil.which("git"), "git unavailable")
+    def test_separate_git_dir_and_relative_gitdir(self):
+        good = "print('OK')  # sep\n"
+        # separate-git-dir: gitdir outside the work tree.
+        sep = self.home / "workspace/sep"
+        real_git = self.home / "workspace/real.git"
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("GIT_")}
+        env.update({"GIT_CONFIG_GLOBAL": os.devnull,
+                    "GIT_CONFIG_SYSTEM": os.devnull,
+                    "HOME": str(self.home)})
+        def git(*args, cwd=None):
+            proc = subprocess.run(["git", *args], cwd=cwd,
+                                  capture_output=True, text=True,
+                                  env=env, timeout=30)
+            self.assertEqual(proc.returncode, 0,
+                             f"git {args}: {proc.stderr}")
+            return proc.stdout.strip()
+        git("init", "-q", f"--separate-git-dir={real_git}",
+            str(sep))
+        (sep / "tools").mkdir(parents=True)
+        (sep / "tools/memory_audit.py").write_text(good)
+        git("-C", str(sep), "config", "user.email", "t@e.com")
+        git("-C", str(sep), "config", "user.name", "t")
+        git("-C", str(sep), "add", "tools/memory_audit.py")
+        git("-C", str(sep), "commit", "-q", "-m", "audit")
+        sha = git("-C", str(sep), "rev-parse", "HEAD")
+        self.assertTrue((sep / ".git").is_file())
+        self.stamp(sha, "~/workspace/sep", source="clone")
+        self.write_audit(good)
+        self.run_audit()
+        self.assertEqual(self.events("wake"), [])
+        # Relative gitdir pointer in the default clone.
+        sha2 = self.commit_audit(good)
+        moved = self.home / "workspace/moved.git"
+        (self.repo / ".git").rename(moved)
+        (self.repo / ".git").write_text("gitdir: ../moved.git\n")
+        self.stamp(sha2, source="clone")
+        self.run_audit()
+        self.assertEqual(self.events("wake"), [])
+        self.write_audit("print('OK')  # tampered\n")
+        self.run_audit()
+        self.assertEqual(len(self.events("wake")), 1)
+
+    def test_malformed_gitdir_file_refuses(self):
+        # .git file pointing at a non-gitdir / garbage: refuse,
+        # even though the deployed script itself is sealed.
+        self.repo.mkdir(parents=True)
+        self.write_audit("print('OK')\n")
+        self.stamp("b" * 40, source="archive")
+        for content in ("garbage\n",
+                        "gitdir: /nonexistent-xyz\n",
+                        "gitdir: ../tools\n"):
+            (self.repo / ".git").write_text(content)
+            self.run_audit()
+            self.assertEqual(len(self.events("wake")), 1, content)
+
+    def test_exec_main_module_pickle_typing(self):
+        # In-process exec must install the tool as __main__:
+        # import __main__, pickle of tool-defined classes and
+        # typing forward references resolve against the tool,
+        # and the verifier's own __main__ is restored after.
+        hook = (HOOKS / "memory-snapshot-daily.sh").read_text(
+            encoding="utf8")
+        start = hook.index("<<'VERIFYPY'\n") + len("<<'VERIFYPY'\n")
+        code = hook[start:hook.index("\nVERIFYPY\n", start)]
+        tool = self.tools / "tool.py"
+        tool.write_text(
+            "import pickle, typing\n"
+            "import __main__\n"
+            "class Box:\n"
+            "    def __init__(self, v): self.v = v\n"
+            "def f(b: 'Box') -> 'Box': return b\n"
+            "assert __main__.Box is Box\n"
+            "assert __main__.__file__.endswith('tool.py')\n"
+            "assert typing.get_type_hints(f)['b'] is Box\n"
+            "box = pickle.loads(pickle.dumps(Box(7)))\n"
+            "assert box.v == 7 and type(box) is Box\n"
+            "print('tool-ok')\n")
+        tool.chmod(0o444)
+        argv = ["verifier", "--exec", str(tool),
+                "space/tools/tool.py"]
+        before = sys.modules.get("__main__")
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", argv), \
+                mock.patch.dict(os.environ,
+                                {"HOME": str(self.home)}), \
+                contextlib.redirect_stdout(out):
+            exec(compile(code, "verifier", "exec"),
+                 {"__name__": "__main__"})
+        self.assertIn("tool-ok", out.getvalue())
+        self.assertIs(sys.modules.get("__main__"), before)
+
+
+class HookDefinitionHygieneTest(unittest.TestCase):
+    """Static gate the duplicate-definition bug slipped past:
+    every hook defines each shell function exactly once, and
+    the deployed-script verifier only ever runs isolated
+    (python3 -I), so cwd/PYTHONPATH cannot hijack its imports
+    before verification."""
+
+    def test_no_duplicate_function_definitions(self):
+        import collections, re
+        for hook in sorted(HOOKS.glob("*.sh")):
+            names = re.findall(r"^([A-Za-z_][A-Za-z0-9_]*)\(\) \{",
+                               hook.read_text(encoding="utf8"),
+                               re.M)
+            dupes = [n for n, c in
+                     collections.Counter(names).items() if c > 1]
+            self.assertEqual(dupes, [], hook.name)
+            self.assertEqual(names.count("run_verified_script"),
+                             1, hook.name)
+            self.assertEqual(names.count("verify_deployed_script"),
+                             1, hook.name)
+
+    def test_verifier_always_isolated_python(self):
+        for hook in sorted(HOOKS.glob("*.sh")):
+            for line in hook.read_text(encoding="utf8").splitlines():
+                if "$DEPLOYED_SCRIPT_VERIFIER" in line \
+                        and "DEPLOYED_SCRIPT_VERIFIER=" not in line:
+                    self.assertIn("python3 -I", line,
+                                  f"{hook.name}: {line}")
+
+    def test_cwd_and_pythonpath_cannot_hijack_verifier(self):
+        # Behavioural: planted json.py in cwd and on PYTHONPATH
+        # must not be imported by the verifier or the tool.
+        import tempfile as _tf
+        with _tf.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            tools = home / "workspace/memory-tools"
+            tools.mkdir(parents=True)
+            tool = tools / "tool.py"
+            tool.write_text(
+                "import json\nprint(json.dumps({'ok': 1}))\n")
+            tool.chmod(0o444)
+            evil = root / "evil"
+            evil.mkdir()
+            marker = root / "hijacked"
+            (evil / "json.py").write_text(
+                f"open({str(marker)!r}, 'w').write('x')\n"
+                "raise RuntimeError('hijacked')\n")
+            hook = (HOOKS / "memory-snapshot-daily.sh").read_text(
+                encoding="utf8")
+            start = hook.index("DEPLOYED_SCRIPT_VERIFIER=")
+            end = hook.index("\n}\n", hook.index(
+                "run_verified_script() {")) + 3
+            snippet = hook[start:end] + (
+                '\nrun_limited() { shift; "$@"; }\n'
+                'run_verified_script 10 "$1" space/tools/tool.py\n')
+            env = dict(os.environ, HOME=str(home),
+                       PYTHONPATH=str(evil))
+            proc = subprocess.run(
+                ["bash", "-c", snippet, "bash", str(tool)],
+                cwd=str(evil), capture_output=True, text=True,
+                env=env, timeout=20)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn('{"ok": 1}', proc.stdout)
+            self.assertFalse(marker.exists())
 
 
 class RunLimitedAndFifoTest(PendingPushChangeTest):

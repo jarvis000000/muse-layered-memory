@@ -253,14 +253,11 @@ class BaseHashGuardTest(unittest.TestCase):
         self.assertIn("backups/", note)
         self.assertFalse(self.target.exists())
         # Server enqueues the version it showed the owner, plus
-        # any proven alt states inherited from a cancelled save
-        # (deleteFileBaseFromPendingSave); alt states are omitted
-        # entirely when there are none.
-        self.assertRegex(
-            ACTIONS,
-            r"payload: \{\s+path,\s+baseHash,\s+"
-            r"\.\.\.\(altBaseHashes\.length > 0 "
-            r"\? \{ altBaseHashes \} : \{\}\),\s+\}")
+        # any proven alt states inherited from a cancelled save,
+        # via buildDeleteFileOp (payload shape incl. omitting
+        # empty altBaseHashes is behavior-tested in the TS suite,
+        # audit-round4-ts); here only the wiring is pinned.
+        self.assertIn("buildDeleteFileOp(", ACTIONS)
         # altBaseHashes are proven states only: a matching alt
         # deletes, a non-matching alt still conflicts and keeps
         # the file (never a third, unproven version).

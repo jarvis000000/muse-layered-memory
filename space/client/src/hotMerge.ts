@@ -42,28 +42,95 @@
 export const HOT_MERGE_BACKOFF_BASE_MS = 6_000;
 export const HOT_MERGE_BACKOFF_MAX_MS = 300_000;
 
+/**
+ * Order two snapshot versions ("capturedAt|counter", composed
+ * server-side; the counter is the publish sequence and the
+ * primary key, capturedAt breaks counter ties). Returns
+ * negative/zero/positive, or null when the pair carries no
+ * comparable order (opaque strings with no shared numeric
+ * shape) — callers then fall back to plain inequality, the
+ * pre-ordering behaviour. A stale poll response (an older
+ * getRuns landing after a newer one) must never regress the
+ * merged version or clear failure backoff: without an order
+ * comparison, seed(V2) clearing backoff followed by a stale
+ * observe(V1) merged V1 back over the V2 cache.
+ */
+export function compareSnapshotVersions(
+  a: string,
+  b: string,
+): number | null {
+  if (a === b) return 0;
+  const parse = (v: string) => {
+    const m = /^(.*)\|(\d+)$/.exec(v);
+    return m ? { head: m[1]!, counter: Number(m[2]) } : null;
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  if (pa && pb) {
+    if (pa.counter !== pb.counter) return pa.counter - pb.counter;
+    const ma = capturedAtMs(pa.head);
+    const mb = capturedAtMs(pb.head);
+    if (Number.isFinite(ma) && Number.isFinite(mb)) return ma - mb;
+    return pa.head < pb.head ? -1 : pa.head > pb.head ? 1 : 0;
+  }
+  if (pa || pb) return null;
+  const ma = capturedAtMs(a);
+  const mb = capturedAtMs(b);
+  if (Number.isFinite(ma) && Number.isFinite(mb)) return ma - mb;
+  // Opaque versions sharing a prefix and differing only in a
+  // trailing number ("v1" / "v2") still order numerically.
+  const na = /^(.*?)(\d+)$/.exec(a);
+  const nb = /^(.*?)(\d+)$/.exec(b);
+  if (na && nb && na[1] === nb[1]) return Number(na[2]) - Number(nb[2]);
+  return null;
+}
+
+/** capturedAt instant: UTC ISO8601, or legacy Asia/Shanghai
+ *  "YYYY/MM/DD HH:mm:ss" wall time. NaN if neither. */
+function capturedAtMs(value: string): number {
+  if (!value) return Number.NaN;
+  if (value.includes("T")) return Date.parse(value);
+  const m = /^(\d{4})\/(\d{2})\/(\d{2}) (\d{2}):(\d{2}):(\d{2})$/.exec(value);
+  if (!m) return Number.NaN;
+  return (
+    Date.UTC(+m[1]!, +m[2]! - 1, +m[3]!, +m[4]!, +m[5]!, +m[6]!) -
+    8 * 3600_000
+  );
+}
+
+/** True when `candidate` is provably not newer than `standing`. */
+function notNewer(candidate: string, standing: string | null): boolean {
+  if (standing === null) return false;
+  if (candidate === standing) return true;
+  const cmp = compareSnapshotVersions(candidate, standing);
+  return cmp !== null && cmp <= 0;
+}
+
 export interface HotMergeTracker {
   /** Version last merged successfully (null = none yet). */
   mergedVersion(): string | null;
   /**
    * Seed from the cached overview version (called every poll):
-   * a version different from the merged one means another path
+   * a version newer than the merged one means another path
    * (manual sync, foreground refresh) already advanced the
    * cache — adopt it as merged and reset failure backoff.
-   * Seeding the merged version itself changes nothing.
+   * Seeding the merged version itself, or a stale older one,
+   * changes nothing (in particular it never resets backoff).
    */
   seed(version: string): void;
   /**
    * Observe a polled version. Returns the version to merge now,
-   * or null when already merged, a merge is busy (the target is
-   * queued in that case and returned by settle()), or failure
-   * backoff has not yet elapsed (a later poll re-offers it).
+   * or null when already merged (or stale — not newer than the
+   * merged version), a merge is busy (a newer target is queued
+   * in that case and returned by settle()), or failure backoff
+   * has not yet elapsed (a later poll re-offers it).
    */
   observe(polledVersion: string, now?: number): string | null;
   /**
    * Settle the in-flight merge for `version`. On success the
-   * merged version advances and backoff resets; on failure it
-   * does not, and the next attempt is delayed exponentially.
+   * merged version advances (never regresses past a newer
+   * seeded version) and backoff resets; on failure it does
+   * not, and the next attempt is delayed exponentially.
    * Returns the next queued version to merge immediately, or
    * null (on failure a queued target waits out the backoff and
    * is re-offered by the next poll).
@@ -74,48 +141,66 @@ export interface HotMergeTracker {
 export function createHotMergeTracker(): HotMergeTracker {
   let merged: string | null = null;
   let busy = false;
+  let inFlight: string | null = null;
   let queued: string | null = null;
   let failures = 0;
   let retryNotBefore = 0;
   // Cache advanced past the in-flight merge target via seed():
   // settle() must not regress merged back to its older target.
+  // (Kept alongside the order comparison for version pairs
+  // with no comparable order.)
   let seededWhileBusy: string | null = null;
   return {
     mergedVersion: () => merged,
     seed(version: string) {
-      if (!version || version === merged) return;
+      if (!version || notNewer(version, merged)) return;
       merged = version;
       failures = 0;
       retryNotBefore = 0;
-      if (queued === version) queued = null;
+      if (queued !== null && notNewer(queued, version)) queued = null;
       if (busy) seededWhileBusy = version;
     },
     observe(polledVersion: string, now: number = Date.now()) {
-      if (!polledVersion || polledVersion === merged) return null;
+      // Stale poll: ignore outright — never merge backwards,
+      // never queue over a newer target, never touch backoff.
+      if (!polledVersion || notNewer(polledVersion, merged)) return null;
       if (busy) {
-        queued = polledVersion;
+        if (
+          !notNewer(polledVersion, inFlight) &&
+          !notNewer(polledVersion, queued)
+        ) {
+          queued = polledVersion;
+        }
         return null;
       }
       if (now < retryNotBefore) return null;
       busy = true;
+      inFlight = polledVersion;
       return polledVersion;
     },
     settle(version: string, ok: boolean, now: number = Date.now()) {
       busy = false;
+      inFlight = null;
       const next = queued;
       queued = null;
       const seeded = seededWhileBusy;
       seededWhileBusy = null;
+      // The cache already advanced past this target by another
+      // path: this settle proves nothing about the current
+      // version — success must not regress merged, failure
+      // must not re-arm the backoff the seed just cleared.
+      const superseded =
+        (seeded !== null && merged === seeded) ||
+        (merged !== null &&
+          merged !== version &&
+          notNewer(version, merged));
       if (!ok) {
-        // The cache already advanced past this target by
-        // another path: this failure proves nothing about the
-        // current version and must not re-arm the backoff the
-        // seed just cleared.
-        if (seeded !== null && merged === seeded) {
+        if (superseded) {
           failures = 0;
           retryNotBefore = 0;
-          if (!next || next === merged) return null;
+          if (!next || notNewer(next, merged)) return null;
           busy = true;
+          inFlight = next;
           return next;
         }
         failures += 1;
@@ -126,15 +211,14 @@ export function createHotMergeTracker(): HotMergeTracker {
         retryNotBefore = now + delay;
         return null;
       }
-      // Do not regress past a version seed() adopted while
-      // this merge was in flight.
-      if (seeded === null || merged !== seeded) merged = version;
+      if (!superseded) merged = version;
       failures = 0;
       retryNotBefore = 0;
-      // A queued target that is already merged needs no
-      // immediate merge.
-      if (!next || next === merged || next === version) return null;
+      // A queued target that is already merged (or stale
+      // against it) needs no immediate merge.
+      if (!next || notNewer(next, merged)) return null;
       busy = true;
+      inFlight = next;
       return next;
     },
   };

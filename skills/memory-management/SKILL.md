@@ -320,7 +320,7 @@ is missing/escaping/stale, set MEMORY_REPO_DIR explicitly
 to the real repo/archive dir (once declared the canonical
 must exist and match — missing is fail-closed, no
 execution; undeclared with no repo at the default path
-leaves only the 444 seal, reported as downgraded); a
+leaves only the 444 seal, reported as downgraded; execution gate, fail-closed vs seal-only: a corrupt deploy stamp, or a declared/clone-source anchor inconsistent with the deployment (stamp commit absent from the declared clone, path absent at the stamp commit, declared canonical missing), refuses execution (exit 126, reason logged) — destroying local state never switches content verification off; seal-only degradation applies only where no anchor was ever declared (no stamp + no repo first install, archive stamp with no repoDir and no clone, archive stamp beside an undeclared stale default clone/copy, or no git binary); a .git file (linked worktree / separate-git-dir) pointing outside the repo is legitimate when the gitdir is structurally valid (HEAD/commondir/objects/refs/backlink), with the stamp-commit blob as the content anchor; the verifier runs under python3 -I and installs the tool as __main__ for in-process exec); a
 symlinked deployed/backup
 parent component skips that file, never writes through it outside
 home; writes are read back byte+mode verified; degraded
