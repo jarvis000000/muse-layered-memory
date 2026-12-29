@@ -5,6 +5,38 @@
  * actions.ts owns the effects, this module owns the verdicts.
  */
 
+/** Char count in Unicode code points — the ONE `chars` unit across
+ * the scheme. The Python collector counts len(decoded) (code
+ * points); JS String.length counts UTF-16 units, so an astral
+ * character (e.g. 🍷) made chars=1782 vs length=1783 and a
+ * complete file was misjudged truncated/uneditable. Every chars
+ * assignment and chars-vs-content comparison must use this. */
+export function codePointLength(s: string): number {
+  let n = 0;
+  for (const _ch of s) n += 1;
+  return n;
+}
+
+/** First `max` code points (never splits a surrogate pair). */
+export function sliceCodePoints(s: string, max: number): string {
+  if (s.length <= max) return s;
+  let n = 0;
+  let units = 0;
+  for (const ch of s) {
+    if (n === max) break;
+    n += 1;
+    units += ch.length;
+  }
+  return s.slice(0, units);
+}
+
+/** Last `max` code points (never splits a surrogate pair). */
+export function sliceCodePointsTail(s: string, max: number): string {
+  if (s.length <= max) return s;
+  const all = [...s];
+  return all.length <= max ? s : all.slice(-max).join("");
+}
+
 /* ---------------- keyed async serializer ------------------------ */
 
 /**
@@ -809,7 +841,7 @@ export function snapshotContentComplete(file: {
   carriedHash?: string;
 }): boolean {
   if (file.truncated) return false;
-  if (file.chars > file.content.length) return false;
+  if (file.chars > codePointLength(file.content)) return false;
   if (
     /^[0-9a-f]{64}$/.test(file.contentHash) &&
     file.carriedHash !== undefined &&
@@ -2434,7 +2466,7 @@ export function snapshotFileContentComplete(file: {
   chars: number;
   content: string;
 }): boolean {
-  return !file.truncated && file.chars === file.content.length;
+  return !file.truncated && file.chars === codePointLength(file.content);
 }
 
 /** First duplicated key in a snapshot entry list, or null.
@@ -2474,15 +2506,16 @@ export function collectedFileTransfer(input: {
   contentHashMatchesContent: boolean;
 }): { changed: boolean; truncated: boolean; chars: number } {
   let { chars, truncated } = input;
-  if (!truncated && chars !== input.content.length) {
+  const contentChars = codePointLength(input.content);
+  if (!truncated && chars !== contentChars) {
     if (input.contentHashMatchesContent) {
-      chars = input.content.length;
+      chars = contentChars;
     } else {
       truncated = true;
     }
   }
   const completeAvailable =
-    !truncated && chars === input.content.length;
+    !truncated && chars === contentChars;
   const changed =
     !input.contentHash ||
     input.knownHash !== input.contentHash ||

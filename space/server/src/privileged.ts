@@ -22,7 +22,10 @@ import {
 } from "./pathPolicy";
 import {
   AUDIT_OUTPUT_MAX_BYTES,
+  codePointLength,
   collectedFileTransfer,
+  sliceCodePoints,
+  sliceCodePointsTail,
   duplicateSnapshotKey,
   auditChildEnv,
   auditVerdictFromRun,
@@ -633,13 +636,13 @@ async function inventoriedMeta(
       pos += bytesRead;
       const chunk = buf.subarray(0, bytesRead);
       hash.update(chunk);
-      chars += decoder.decode(chunk, { stream: true }).length;
+      chars += codePointLength(decoder.decode(chunk, { stream: true }));
     }
     if (st.size > FILE_HASH_CAP_BYTES) {
       hash.update(`\0oversize\0${st.size}`);
       chars = st.size;
     } else {
-      chars += decoder.decode().length;
+      chars += codePointLength(decoder.decode());
     }
     return { size: st.size, mtimeMs: st.mtimeMs, chars, contentHash: hash.digest("hex"), hardlink: false };
   } catch {
@@ -1838,7 +1841,7 @@ async function listManagedFiles(
   return {
     files,
     groupOrder: presentGroups,
-    memoryChars: memoryText.length,
+    memoryChars: codePointLength(memoryText),
     topicCount: topics.length,
     dailyCount: daily.length,
     peopleCount: people.filter((n) => n !== "INDEX.md").length,
@@ -1950,8 +1953,8 @@ export const handlers = definePrivilegedHandlers(Contracts, {
         path: `~/${rel}`,
         content: truncated
           ? rel.endsWith(".jsonl")
-            ? marker + raw.slice(-CONTENT_CAP)
-            : raw.slice(0, CONTENT_CAP) + marker
+            ? marker + sliceCodePointsTail(raw, CONTENT_CAP)
+            : sliceCodePoints(raw, CONTENT_CAP) + marker
           : raw,
         sizeBytes: meta.size,
         modifiedAt: fmtShanghai(meta.mtimeMs),
@@ -2072,7 +2075,7 @@ export const handlers = definePrivilegedHandlers(Contracts, {
       const content = bounded.bytes.toString("utf8");
       return {
         name,
-        content: content.slice(0, 1_000_000),
+        content: sliceCodePoints(content, 1_000_000),
         sizeBytes: s.size,
         modifiedAt: fmtShanghai(s.mtimeMs),
         sourcePath: matchSourcePath(
@@ -2081,7 +2084,7 @@ export const handlers = definePrivilegedHandlers(Contracts, {
         ),
         // Consistent with the 1,000,000-char slice above: a larger
         // backup is truncated and must never be restored from here.
-        truncated: s.size > 1_000_000 || content.length > 1_000_000,
+        truncated: s.size > 1_000_000 || codePointLength(content) > 1_000_000,
         error: "",
       };
     } catch (e) {
@@ -2208,7 +2211,7 @@ export const handlers = definePrivilegedHandlers(Contracts, {
         if (
           r.truncated !== true &&
           typeof r.chars === "number" &&
-          r.chars === content.length &&
+          r.chars === codePointLength(content) &&
           typeof r.contentHash === "string" &&
           r.contentHash === knownEntry.hash
         ) {

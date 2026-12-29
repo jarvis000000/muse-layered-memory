@@ -35,6 +35,7 @@ import {
   snapshotSideEffectsFresh,
   strandedFlushEligible,
   cappedList,
+  codePointLength,
   casMutate,
   createKeyedSerializer,
   decideUpdateCheckClaim,
@@ -828,10 +829,10 @@ async function rollbackSnapshotFile(
         if (path === "~/MEMORY.md") snapshot.memoryChars = 0;
       } else if (idx >= 0) {
         snapshot.files[idx] = prevFile;
-        if (path === "~/MEMORY.md") snapshot.memoryChars = prevFile.content.length;
+        if (path === "~/MEMORY.md") snapshot.memoryChars = codePointLength(prevFile.content);
       } else {
         snapshot.files.push(prevFile);
-        if (path === "~/MEMORY.md") snapshot.memoryChars = prevFile.content.length;
+        if (path === "~/MEMORY.md") snapshot.memoryChars = codePointLength(prevFile.content);
       }
       return true;
     });
@@ -2954,10 +2955,10 @@ async function applyPendingWriteOpsToSnapshot(
       }
       if (!file.truncated) {
         file.content = content;
-        file.chars = content.length;
+        file.chars = codePointLength(content);
         file.sizeBytes = new TextEncoder().encode(content).length;
         file.contentHash = "";
-        if (path === "~/MEMORY.md") snapshot.memoryChars = content.length;
+        if (path === "~/MEMORY.md") snapshot.memoryChars = codePointLength(content);
       }
     } else if (row.kind === "delete-file") {
       const path = String(payload.path ?? "");
@@ -3045,11 +3046,11 @@ async function applyPendingWriteOpsToSnapshot(
         }
         if (removeIdx.size === 0) continue;
         file.content = lines.filter((_, i) => !removeIdx.has(i)).join("\n");
-        file.chars = file.content.length;
+        file.chars = codePointLength(file.content);
         file.sizeBytes = new TextEncoder().encode(file.content).length;
         file.contentHash = "";
         if (stage.path === "~/MEMORY.md")
-          snapshot.memoryChars = file.content.length;
+          snapshot.memoryChars = codePointLength(file.content);
       }
     } else if (row.kind === "hook-toggle") {
       const hook = snapshot.hooks.find((h) => h.id === String(payload.hookId ?? ""));
@@ -6866,10 +6867,10 @@ export const Actions = {
           ? null
           : (JSON.parse(JSON.stringify(file)) as SnapshotFile);
         file.content = args.content;
-        file.chars = args.content.length;
+        file.chars = codePointLength(args.content);
         file.sizeBytes = new TextEncoder().encode(args.content).length;
         file.contentHash = "";
-        if (path === "~/MEMORY.md") snapshot.memoryChars = args.content.length;
+        if (path === "~/MEMORY.md") snapshot.memoryChars = codePointLength(args.content);
         return true;
       });
       if (outcome !== "ok" || baseContent === null) {
@@ -8467,10 +8468,10 @@ export const Actions = {
             }
             if (removeIdx.size > 0) {
               file.content = lines.filter((_, i) => !removeIdx.has(i)).join("\n");
-              file.chars = file.content.length;
+              file.chars = codePointLength(file.content);
               file.sizeBytes = new TextEncoder().encode(file.content).length;
               file.contentHash = "";
-              if (path === "~/MEMORY.md") snapshot.memoryChars = file.content.length;
+              if (path === "~/MEMORY.md") snapshot.memoryChars = codePointLength(file.content);
               stageDrafts.push({
                 path,
                 before,
@@ -8604,10 +8605,10 @@ export const Actions = {
               const file = snapshot.files.find((f) => f.path === draft.path);
               if (!file || file.content !== draft.after) return false;
               file.content = draft.before;
-              file.chars = draft.before.length;
+              file.chars = codePointLength(draft.before);
               file.sizeBytes = new TextEncoder().encode(draft.before).length;
               file.contentHash = "";
-              if (draft.path === "~/MEMORY.md") snapshot.memoryChars = draft.before.length;
+              if (draft.path === "~/MEMORY.md") snapshot.memoryChars = codePointLength(draft.before);
               return true;
             });
           } catch { /* continue restoring other files */ }

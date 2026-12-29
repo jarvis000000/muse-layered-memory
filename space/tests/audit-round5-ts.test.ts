@@ -10,6 +10,7 @@ import { Database } from "bun:sqlite";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  codePointLength,
   collectedFileTransfer,
   duplicateSnapshotKey,
   failedFlushBackoffMs,
@@ -104,6 +105,42 @@ describe("高2 incremental import completeness", () => {
         contentHashMatchesContent: true,
       }),
     ).toEqual({ changed: true, truncated: false, chars: 5 });
+  });
+  test("astral chars: code-point chars is complete, real truncation still flags", () => {
+    // 🍷 is 1 code point / 2 UTF-16 units; collector chars counts
+    // code points (IDENTITY.md: chars 1782 vs JS length 1783).
+    const content = "薇拉🍷".repeat(10);
+    expect(codePointLength(content)).toBe(30);
+    expect(content.length).toBe(40);
+    expect(
+      snapshotFileContentComplete({ truncated: false, chars: 30, content }),
+    ).toBe(true);
+    expect(
+      collectedFileTransfer({
+        knownHash: hash,
+        knownHasContent: false,
+        contentHash: hash,
+        chars: 30,
+        content,
+        truncated: false,
+        contentHashMatchesContent: true,
+      }),
+    ).toEqual({ changed: true, truncated: false, chars: 30 });
+    // Genuinely short carried content still truncates.
+    expect(
+      snapshotFileContentComplete({ truncated: false, chars: 31, content }),
+    ).toBe(false);
+    expect(
+      collectedFileTransfer({
+        knownHash: hash,
+        knownHasContent: true,
+        contentHash: hash,
+        chars: 31,
+        content,
+        truncated: false,
+        contentHashMatchesContent: false,
+      }).truncated,
+    ).toBe(true);
   });
   test("wiring: known hasContent, fingerprint cannot swallow changed, unchanged bypass", () => {
     expect(ACTIONS).toContain("hasContent: snapshotFileContentComplete(f)");

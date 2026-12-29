@@ -50,6 +50,15 @@ import {
 
 const FIELDS = actionFields<typeof Actions>();
 
+/** `chars` is Unicode code points everywhere (Python collector
+ * parity); String.length is UTF-16 units and overcounts astral
+ * characters (🍷), which misjudged complete files as truncated. */
+function codePointLength(s: string): number {
+  let n = 0;
+  for (const _ch of s) n += 1;
+  return n;
+}
+
 export type Overview = ApiResponse<typeof api, "getOverview">;
 export type RunsPoll = ApiResponse<typeof api, "getRuns">;
 type MemFile = Overview["files"][number];
@@ -4585,13 +4594,13 @@ function FileDetail({
               ? {
                   ...f,
                   sizeBytes: result.sizeBytes,
-                  chars: content.length,
+                  chars: codePointLength(content),
                   modifiedAt: result.modifiedAt || f.modifiedAt,
                   contentHash: "",
                 }
               : f,
           ),
-          memoryChars: path === "~/MEMORY.md" ? content.length : old.memoryChars,
+          memoryChars: path === "~/MEMORY.md" ? codePointLength(content) : old.memoryChars,
           backups,
           backupTotalBytes: backups.reduce((sum, b) => sum + b.sizeBytes, 0),
           writeQueue: result.writeQueue,
@@ -6363,7 +6372,7 @@ function useRestoreBackup() {
               ? {
                   ...f,
                   sizeBytes: saved.sizeBytes,
-                  chars: content.length,
+                  chars: codePointLength(content),
                   modifiedAt: saved.modifiedAt || f.modifiedAt,
                   contentHash: "",
                 }
