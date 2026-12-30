@@ -35,7 +35,7 @@ import {
 } from "../client/src/hotMerge.ts";
 
 const ACTIONS = readSourceConcat("server/src/actions.ts", "server/src/actions", "server/src/domain");
-const APP = readFileSync(join(import.meta.dir, "../client/src/App.tsx"), "utf8");
+const APP = readSourceConcat("client/src/App.tsx", "client/src/types.ts", "client/src/lib", "client/src/components", "client/src/panels");
 const SCHEMA = readFileSync(
   join(import.meta.dir, "../server/src/schema.ts"),
   "utf8",

@@ -21,6 +21,21 @@ const FILE_ORDER: Record<string, string[]> = {
     "overview.ts", "snapshot.ts", "writeQueue.ts", "files.ts",
     "restrictions.ts", "settings.ts",
   ],
+  lib: [
+    "format.ts", "constants.ts", "hooks.ts", "sessions.ts",
+    "overviewSync.ts", "syncFailure.ts", "search.tsx",
+  ],
+  components: [
+    "icons.tsx", "Tip.tsx", "WriteQueue.tsx", "DetailBreadcrumb.tsx",
+    "SyncBanner.tsx", "AuditDialog.tsx", "chips.tsx",
+    "ConfirmDialog.tsx", "TaskDetailDialog.tsx",
+  ],
+  panels: [
+    "OverviewPanel.tsx", "nav.tsx", "InventoryScopeManager.tsx",
+    "files.tsx", "FileDetail.tsx", "AboutPanel.tsx", "hooks.tsx",
+    "backups.tsx", "RestrictPanel.tsx", "WhitelistPanel.tsx",
+    "RunsPanel.tsx", "WakeDialog.tsx",
+  ],
 };
 
 function readTree(abs: string): string {

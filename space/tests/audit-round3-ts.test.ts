@@ -29,7 +29,7 @@ const read = (rel: string) =>
   readFileSync(join(import.meta.dir, "..", rel), "utf8");
 const ACTIONS = readSourceConcat("server/src/actions.ts", "server/src/actions", "server/src/domain");
 const PRIVILEGED = readSourceConcat("server/src/privileged.ts", "server/src/privileged");
-const APP = read("client/src/App.tsx");
+const APP = readSourceConcat("client/src/App.tsx", "client/src/types.ts", "client/src/lib", "client/src/components", "client/src/panels");
 const H = (c: string) => c.repeat(64);
 
 describe("future capturedAt poison", () => {

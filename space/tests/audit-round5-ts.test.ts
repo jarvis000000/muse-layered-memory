@@ -40,7 +40,7 @@ import { runHotMergeSnapshot } from "../client/src/App.tsx";
 
 const ACTIONS = readSourceConcat("server/src/actions.ts", "server/src/actions", "server/src/domain");
 const PRIVILEGED = readSourceConcat("server/src/privileged.ts", "server/src/privileged");
-const APP = readFileSync(join(import.meta.dir, "../client/src/App.tsx"), "utf8");
+const APP = readSourceConcat("client/src/App.tsx", "client/src/types.ts", "client/src/lib", "client/src/components", "client/src/panels");
 
 describe("高2 incremental import completeness", () => {
   const hash = "a".repeat(64);

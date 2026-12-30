@@ -4,6 +4,7 @@
 // App.tsx wiring for the scope panel is pinned minimally
 // (component cannot be imported without the space runtime).
 import { describe, expect, test } from "bun:test";
+import { readSourceConcat } from "./sourceText";
 import { Database } from "bun:sqlite";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -26,10 +27,7 @@ import {
   normalizeSchemeStamp,
 } from "../server/src/serverLogic.ts";
 
-const APP = readFileSync(
-  join(import.meta.dir, "../client/src/App.tsx"),
-  "utf8",
-);
+const APP = readSourceConcat("client/src/App.tsx", "client/src/types.ts", "client/src/lib", "client/src/components", "client/src/panels");
 
 describe("hot-merge version order (stale poll never regresses)", () => {
   const V = (counter: number, at = "2026-12-29T00:00:00Z") =>

@@ -10,7 +10,7 @@ import { join } from "node:path";
 const root = join(import.meta.dir, "..", "..");
 const read = (rel: string) => readFileSync(join(root, rel), "utf8");
 const actions = readSourceConcat("server/src/actions.ts", "server/src/actions", "server/src/domain");
-const client = read("space/client/src/App.tsx");
+const client = readSourceConcat("client/src/App.tsx", "client/src/types.ts", "client/src/lib", "client/src/components", "client/src/panels");
 const privileged = readSourceConcat("server/src/privileged.ts", "server/src/privileged");
 
 describe("关于/更新文案: 只查不同 + 复制提示词去主聊天粘贴", () => {

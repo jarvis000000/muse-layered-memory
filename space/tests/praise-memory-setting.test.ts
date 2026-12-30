@@ -48,7 +48,7 @@ const SCHEMA = readFileSync(
   join(import.meta.dir, "../server/src/schema.ts"),
   "utf8",
 );
-const APP = readFileSync(join(import.meta.dir, "../client/src/App.tsx"), "utf8");
+const APP = readSourceConcat("client/src/App.tsx", "client/src/types.ts", "client/src/lib", "client/src/components", "client/src/panels");
 
 describe("parseBoolDesiredState (behaviour)", () => {
   test("absent falls back to each setting's own default", () => {

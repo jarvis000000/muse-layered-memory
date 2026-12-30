@@ -87,7 +87,7 @@ describe("snapshot import filtering", () => {
 
 describe("simplified update model (source pins)", () => {
   const actions = readSourceConcat("server/src/actions.ts", "server/src/actions", "server/src/domain");
-  const client = read("space/client/src/App.tsx");
+  const client = readSourceConcat("client/src/App.tsx", "client/src/types.ts", "client/src/lib", "client/src/components", "client/src/panels");
   const privileged = readSourceConcat("server/src/privileged.ts", "server/src/privileged");
 
   test("no two-step pull / divergence; copy-prompt update, no auto-dispatch", () => {

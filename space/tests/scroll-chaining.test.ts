@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import { readSourceConcat } from "./sourceText";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const root = join(import.meta.dir, "..", "..");
-const app = readFileSync(join(root, "space/client/src/App.tsx"), "utf8");
+const app = readSourceConcat("client/src/App.tsx", "client/src/types.ts", "client/src/lib", "client/src/components", "client/src/panels");
 const md = readFileSync(join(root, "space/client/src/markdown.tsx"), "utf8");
 
 // Wheel chaining: nested scroll areas (md preview, tables, code blocks,

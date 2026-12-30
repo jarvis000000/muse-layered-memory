@@ -28,7 +28,7 @@ import {
 } from "../client/src/inventoryScopeDraft.ts";
 
 const ACTIONS = readSourceConcat("server/src/actions.ts", "server/src/actions", "server/src/domain");
-const APP = readFileSync(join(import.meta.dir, "../client/src/App.tsx"), "utf8");
+const APP = readSourceConcat("client/src/App.tsx", "client/src/types.ts", "client/src/lib", "client/src/components", "client/src/panels");
 const APPLY = readFileSync(
   join(import.meta.dir, "../tools/apply_write_queue.py"),
   "utf8",

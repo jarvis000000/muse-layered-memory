@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const root = join(import.meta.dir, "..", "..");
-const app = readFileSync(join(root, "space/client/src/App.tsx"), "utf8");
+const app = readSourceConcat("client/src/App.tsx", "client/src/types.ts", "client/src/lib", "client/src/components", "client/src/panels");
 const priv = readSourceConcat("server/src/privileged.ts", "server/src/privileged");
 
 describe("任务记录查看详情", () => {

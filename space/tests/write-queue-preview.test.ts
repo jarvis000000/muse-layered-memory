@@ -19,7 +19,7 @@ import {
 } from "../server/src/serverLogic.ts";
 
 const ACTIONS = readSourceConcat("server/src/actions.ts", "server/src/actions", "server/src/domain");
-const APP = readFileSync(join(import.meta.dir, "../client/src/App.tsx"), "utf8");
+const APP = readSourceConcat("client/src/App.tsx", "client/src/types.ts", "client/src/lib", "client/src/components", "client/src/panels");
 const GUIDE_ZH = readFileSync(join(import.meta.dir, "../../GUIDE.zh-CN.md"), "utf8");
 const GUIDE_EN = readFileSync(join(import.meta.dir, "../../GUIDE.en.md"), "utf8");
 
