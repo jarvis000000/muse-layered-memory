@@ -8,13 +8,11 @@
 // generation (baseHash/afterHash/contextHash) and truncated-file
 // rejection. (delete-backups merge behaviour: server-behavior.test.ts.)
 import { describe, expect, test } from "bun:test";
+import { readSourceConcat } from "./sourceText";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-const ACTIONS = readFileSync(
-  join(import.meta.dir, "../server/src/actions.ts"),
-  "utf8",
-);
+const ACTIONS = readSourceConcat("server/src/actions.ts", "server/src/actions", "server/src/domain");
 
 /** Mirror of deleteLinesContextHash in actions.ts /
  *  delete_lines_context_hash in apply_write_queue.py. */

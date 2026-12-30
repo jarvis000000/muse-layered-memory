@@ -27,7 +27,7 @@ import { backupRestoreProblem } from "../client/src/restoreGuard";
 
 const read = (rel: string) =>
   readFileSync(join(import.meta.dir, "..", rel), "utf8");
-const ACTIONS = read("server/src/actions.ts");
+const ACTIONS = readSourceConcat("server/src/actions.ts", "server/src/actions", "server/src/domain");
 const PRIVILEGED = readSourceConcat("server/src/privileged.ts", "server/src/privileged");
 const APP = read("client/src/App.tsx");
 const H = (c: string) => c.repeat(64);

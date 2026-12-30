@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { readSourceConcat } from "./sourceText";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import React from "react";
@@ -15,7 +16,7 @@ import {
 } from "../client/src/App.tsx";
 
 const root = join(import.meta.dir, "..", "..");
-const actions = readFileSync(join(root, "space/server/src/actions.ts"), "utf8");
+const actions = readSourceConcat("server/src/actions.ts", "server/src/actions", "server/src/domain");
 
 function makeRun(partial: Partial<Run>): Run {
   return {

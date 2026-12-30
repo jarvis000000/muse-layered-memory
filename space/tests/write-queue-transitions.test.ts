@@ -19,6 +19,7 @@
 // actions.ts wiring that cannot be imported (space SDK) is
 // pinned by source assertions at the bottom.
 import { describe, expect, test } from "bun:test";
+import { readSourceConcat } from "./sourceText";
 import { Database } from "bun:sqlite";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -41,10 +42,7 @@ import {
   supersededByQueuedError,
 } from "../server/src/serverLogic.ts";
 
-const ACTIONS = readFileSync(
-  join(import.meta.dir, "../server/src/actions.ts"),
-  "utf8",
-);
+const ACTIONS = readSourceConcat("server/src/actions.ts", "server/src/actions", "server/src/domain");
 
 describe("flushing failure transition decision", () => {
   test("no queued sibling: failed, retained for retry", () => {

@@ -15,6 +15,7 @@
 // enum, delegation, receipt/dispatch text, About card) is pinned
 // by source assertions.
 import { describe, expect, test } from "bun:test";
+import { readSourceConcat } from "./sourceText";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -42,10 +43,7 @@ import {
   supersededPraiseRowIds,
 } from "../server/src/praiseMemorySetting";
 
-const ACTIONS = readFileSync(
-  join(import.meta.dir, "../server/src/actions.ts"),
-  "utf8",
-);
+const ACTIONS = readSourceConcat("server/src/actions.ts", "server/src/actions", "server/src/domain");
 const SCHEMA = readFileSync(
   join(import.meta.dir, "../server/src/schema.ts"),
   "utf8",

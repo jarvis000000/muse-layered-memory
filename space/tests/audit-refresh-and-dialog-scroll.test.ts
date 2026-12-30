@@ -20,7 +20,7 @@ import {
   type RunsPoll,
 } from "../client/src/App.tsx";
 
-const actions = readFileSync(new URL("../server/src/actions.ts", import.meta.url), "utf8");
+const actions = readSourceConcat("server/src/actions.ts", "server/src/actions", "server/src/domain");
 const privileged = readSourceConcat("server/src/privileged.ts", "server/src/privileged");
 
 function makeRun(partial: Partial<Run>): Run {

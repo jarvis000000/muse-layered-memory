@@ -9,6 +9,7 @@
 // text assertions, and the partial unique index semantics are
 // exercised against an in-memory SQLite database.
 import { describe, expect, test } from "bun:test";
+import { readSourceConcat } from "./sourceText";
 import { Database } from "bun:sqlite";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -33,10 +34,7 @@ import {
   createHotMergeTracker,
 } from "../client/src/hotMerge.ts";
 
-const ACTIONS = readFileSync(
-  join(import.meta.dir, "../server/src/actions.ts"),
-  "utf8",
-);
+const ACTIONS = readSourceConcat("server/src/actions.ts", "server/src/actions", "server/src/domain");
 const APP = readFileSync(join(import.meta.dir, "../client/src/App.tsx"), "utf8");
 const SCHEMA = readFileSync(
   join(import.meta.dir, "../server/src/schema.ts"),

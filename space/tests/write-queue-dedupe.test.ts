@@ -22,13 +22,11 @@
 // is then the latest done one; force/all markers are authorization,
 // not state, and a marker upgrade always queues.
 import { describe, expect, test } from "bun:test";
+import { readSourceConcat } from "./sourceText";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-const ACTIONS = readFileSync(
-  join(import.meta.dir, "../server/src/actions.ts"),
-  "utf8",
-);
+const ACTIONS = readSourceConcat("server/src/actions.ts", "server/src/actions", "server/src/domain");
 
 const DEDUPE_WINDOW_MS = 30 * 60 * 1000;
 

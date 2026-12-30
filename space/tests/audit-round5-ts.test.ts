@@ -38,10 +38,7 @@ import {
 } from "../client/src/hotMerge.ts";
 import { runHotMergeSnapshot } from "../client/src/App.tsx";
 
-const ACTIONS = readFileSync(
-  join(import.meta.dir, "../server/src/actions.ts"),
-  "utf8",
-);
+const ACTIONS = readSourceConcat("server/src/actions.ts", "server/src/actions", "server/src/domain");
 const PRIVILEGED = readSourceConcat("server/src/privileged.ts", "server/src/privileged");
 const APP = readFileSync(join(import.meta.dir, "../client/src/App.tsx"), "utf8");
 

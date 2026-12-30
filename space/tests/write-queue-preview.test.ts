@@ -10,6 +10,7 @@
 // pinned by text assertions — above all that the preview action
 // never returns payloadJson/batchId/token.
 import { describe, expect, test } from "bun:test";
+import { readSourceConcat } from "./sourceText";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -17,10 +18,7 @@ import {
   writeQueuePreviewTarget,
 } from "../server/src/serverLogic.ts";
 
-const ACTIONS = readFileSync(
-  join(import.meta.dir, "../server/src/actions.ts"),
-  "utf8",
-);
+const ACTIONS = readSourceConcat("server/src/actions.ts", "server/src/actions", "server/src/domain");
 const APP = readFileSync(join(import.meta.dir, "../client/src/App.tsx"), "utf8");
 const GUIDE_ZH = readFileSync(join(import.meta.dir, "../../GUIDE.zh-CN.md"), "utf8");
 const GUIDE_EN = readFileSync(join(import.meta.dir, "../../GUIDE.en.md"), "utf8");

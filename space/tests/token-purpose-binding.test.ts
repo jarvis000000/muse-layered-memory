@@ -9,7 +9,7 @@ import { join } from "node:path";
 
 const root = join(import.meta.dir, "..", "..");
 const read = (rel: string) => readFileSync(join(root, rel), "utf8");
-const actions = read("space/server/src/actions.ts");
+const actions = readSourceConcat("server/src/actions.ts", "server/src/actions", "server/src/domain");
 const client = read("space/client/src/App.tsx");
 const privileged = readSourceConcat("server/src/privileged.ts", "server/src/privileged");
 
