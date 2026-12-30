@@ -1,0 +1,84 @@
+name: CI
+on:
+  push:
+  pull_request:
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Python unit tests (space/tests)
+        # The suite is tracked in the repo and always runs
+        # (write-queue contract tests included, via discover);
+        # a missing/empty suite is a failure, never a skip.
+        run: python -m unittest discover -s space/tests -v
+      - name: Syntax-check shipped python tools
+        run: python -m py_compile tools/*.py space/tools/*.py
+  typescript:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          # Pinned to space/package.json "packageManager" (bun@1.3.10);
+          # bump both together, never float on latest.
+          bun-version: "1.3.10"
+      - name: Install (tolerate unavailable @hatch/space-sdk tarball)
+        # @hatch/space-sdk is an absolute-path file: dependency
+        # (file:/opt/hatch/.../space-sdk.tgz) that only exists on a Muse
+        # host. On public CI it is unavailable, so install/typecheck/build
+        # are best-effort: they run for real on a host that has the SDK
+        # (or once the dependency is vendored, see GUIDE.zh-CN.md
+        # "构建可复现与工程化"), and are
+        # reported as skipped — not silently green — elsewhere. The TS
+        # tests that import App.tsx/react/the SDK need that install and
+        # are skipped the same way (named in a warning below); the rest
+        # import only bun builtins + relative modules and always run.
+        working-directory: space
+        run: |
+          if [ -f /opt/hatch/skills/spaces/ts-runtime/dist/space-sdk.tgz ]; then
+            bun install --frozen-lockfile || bun install
+            echo "sdk_available=true" >> "$GITHUB_ENV"
+          else
+            echo "::warning::@hatch/space-sdk tarball not present; skipping install/typecheck/build"
+            echo "sdk_available=false" >> "$GITHUB_ENV"
+          fi
+      - name: Typecheck (tsc --noEmit, client + server)
+        if: env.sdk_available == 'true'
+        working-directory: space
+        run: bun run typecheck
+      - name: Build
+        if: env.sdk_available == 'true'
+        working-directory: space
+        run: bun run build
+      - name: TS unit tests (full suite, SDK installed)
+        if: env.sdk_available == 'true'
+        working-directory: space
+        run: bun test tests/
+      - name: TS unit tests (no-SDK subset; App/react/SDK-importing tests skipped)
+        # Without the install above there is no node_modules, so any
+        # test importing App.tsx (which imports @hatch/space-sdk and
+        # react), react/react-dom, or @hatch/* cannot even load and
+        # would turn the job red for an environment reason, not a code
+        # reason. Those files are excluded by import scan (a new
+        # App/react/SDK-importing test is excluded automatically) and
+        # named in warnings — skipped, never silently green. Every
+        # other test imports only bun builtins + relative modules and
+        # must pass here; the full suite runs in the step above
+        # whenever the SDK tarball is present.
+        if: env.sdk_available != 'true'
+        working-directory: space
+        run: |
+          files=""
+          for f in tests/*.test.ts; do
+            if grep -qE 'from "([^"]*/App(\.tsx)?|react|react-dom(/[^"]*)?|@hatch/[^"]*)"' "$f"; then
+              echo "::warning::skipping $f (imports App.tsx/react/@hatch; needs the SDK install)"
+            else
+              files="$files $f"
+            fi
+          done
+          echo "running no-SDK subset:$files"
+          bun test $files
