@@ -13,6 +13,7 @@ import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { readSourceConcat } from "./sourceText";
 import {
   isReadonlyScriptPath,
   readonlyWriteError,
@@ -31,9 +32,9 @@ const SCHEMA = readFileSync(
   join(import.meta.dir, "../server/src/schema.ts"),
   "utf8",
 );
-const SERVER_LOGIC = readFileSync(
-  join(import.meta.dir, "../server/src/serverLogic.ts"),
-  "utf8",
+const SERVER_LOGIC = readSourceConcat(
+  "server/src/serverLogic.ts",
+  "server/src/serverLogic",
 );
 const SKILL = readFileSync(
   join(import.meta.dir, "../../skills/memory-management/SKILL.md"),
