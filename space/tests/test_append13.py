@@ -4,6 +4,7 @@ repair race guards, MEMORY_REPO_DIR warning path, stamp TOCTOU,
 hook false-failure logs, and the low-severity batch (6-13).
 Temp homes only."""
 import importlib.util
+from source_text import read_source_concat
 import json
 import os
 import subprocess
@@ -188,7 +189,7 @@ class SourcePinsLowTest(unittest.TestCase):
             self.assertIn("write_state_file()", text, name)
 
     def test_privileged_meta_hardlink_and_cap_pins(self):
-        text = (SPACE / "server/src/privileged.ts").read_text()
+        text = read_source_concat(SPACE / "server/src/privileged.ts", SPACE / "server/src/privileged")
         self.assertIn("FILE_HASH_CAP_BYTES = 8_000_000", text)
         self.assertIn("meta.hardlink", text)
         # Env repo declaration is read on the warning path.

@@ -7,6 +7,7 @@ bootstrap / collector / apply), the space side (actions / client /
 privileged / pathPolicy) and the docs cannot drift apart again.
 """
 import importlib.util
+from source_text import read_source_concat
 import json
 import tempfile
 import unittest
@@ -246,12 +247,9 @@ class SpaceSourcePinTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.actions = (REPO / "space/server/src/actions.ts").read_text(
-            encoding="utf-8")
-        cls.client = (REPO / "space/client/src/App.tsx").read_text(
-            encoding="utf-8")
-        cls.privileged = (REPO / "space/server/src/privileged.ts").read_text(
-            encoding="utf-8")
+        cls.actions = read_source_concat(REPO / "space/server/src/actions.ts", REPO / "space/server/src/actions", REPO / "space/server/src/domain")
+        cls.client = read_source_concat(REPO / "space/client/src/App.tsx", REPO / "space/client/src/types.ts", REPO / "space/client/src/lib", REPO / "space/client/src/components", REPO / "space/client/src/panels")
+        cls.privileged = read_source_concat(REPO / "space/server/src/privileged.ts", REPO / "space/server/src/privileged")
         cls.policy = (REPO / "space/server/src/pathPolicy.ts").read_text(
             encoding="utf-8")
 

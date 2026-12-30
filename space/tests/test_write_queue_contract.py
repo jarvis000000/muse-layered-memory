@@ -9,6 +9,7 @@ restrictionHash mirror (vectors produced by the JS implementation).
 Temp homes only; no network (git is stubbed where needed).
 """
 import hashlib
+from source_text import read_source_concat
 import importlib.util
 import json
 import os
@@ -496,7 +497,7 @@ class DeleteDataGuardsContractTest(unittest.TestCase):
                 "keep1", "- dup line", "keep3"))
 
     def test_actions_generates_guarded_stages(self):
-        actions = (REPO / "space/server/src/actions.ts").read_text()
+        actions = read_source_concat(REPO / "space/server/src/actions.ts", REPO / "space/server/src/actions", REPO / "space/server/src/domain")
         for marker in [
             "deleteLinesContextHash",
             "baseHash: await sha256Hex(draft.before)",
@@ -510,7 +511,7 @@ class DeleteDataGuardsContractTest(unittest.TestCase):
             self.assertIn(marker, actions)
 
     def test_delete_backups_names_only_both_sides(self):
-        actions = (REPO / "space/server/src/actions.ts").read_text()
+        actions = read_source_concat(REPO / "space/server/src/actions.ts", REPO / "space/server/src/actions", REPO / "space/server/src/domain")
         # Pending-snapshot display must not sweep all backups on
         # all=true; only the expanded names list is filtered out.
         self.assertNotIn("snapshot.backups = []", actions)
@@ -623,8 +624,7 @@ class CollectorContractTest(unittest.TestCase):
         hook = next(h for h in collector.HOOKS
                     if h["id"] == "memory-snapshot-daily")
         self.assertIs(hook.get("hourlyCollect"), True)
-        privileged = (REPO / "space/server/src/privileged.ts") \
-            .read_text(encoding="utf8")
+        privileged = read_source_concat(REPO / "space/server/src/privileged.ts", REPO / "space/server/src/privileged")
         self.assertIn("hourlyCollect: true", privileged)
 
     def test_snapshot_trigger_desc_states_retention_opt_in(self):
@@ -957,7 +957,7 @@ class PermissionFallbackContractTest(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "conflict")
 
     def test_dispatch_prompt_has_file_tool_fallback(self):
-        actions = (REPO / "space/server/src/actions.ts").read_text()
+        actions = read_source_concat(REPO / "space/server/src/actions.ts", REPO / "space/server/src/actions", REPO / "space/server/src/domain")
         for marker in ["errorCode", "permission", "muse.write",
                        "backups/<备份名>.bak", "不得强写"]:
             self.assertIn(marker, actions)

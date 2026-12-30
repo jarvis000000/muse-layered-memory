@@ -2,6 +2,7 @@
 """Batch-3 contract tests: consistency + P1 hardening + evidence scan
 exclusion. Temp homes only; no network, no real memory files."""
 import hashlib
+from source_text import read_source_concat
 import importlib.util
 import json
 import os
@@ -33,7 +34,7 @@ GUIDE_ZH = (REPO / "GUIDE.zh-CN.md").read_text(encoding="utf8")
 GUIDE_EN = (REPO / "GUIDE.en.md").read_text(encoding="utf8")
 README = (REPO / "README.md").read_text(encoding="utf8")
 SKILL = (REPO / "skills/memory-management/SKILL.md").read_text(encoding="utf8")
-ACTIONS = (REPO / "space/server/src/actions.ts").read_text(encoding="utf8")
+ACTIONS = read_source_concat(REPO / "space/server/src/actions.ts", REPO / "space/server/src/actions", REPO / "space/server/src/domain")
 
 
 def sha(text):
