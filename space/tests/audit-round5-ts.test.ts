@@ -6,6 +6,7 @@
 // storeSnapshot side-effect freshness, inventory added/removed
 // overlap parity, and the low-severity batch.
 import { describe, expect, test } from "bun:test";
+import { readSourceConcat } from "./sourceText";
 import { Database } from "bun:sqlite";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -41,10 +42,7 @@ const ACTIONS = readFileSync(
   join(import.meta.dir, "../server/src/actions.ts"),
   "utf8",
 );
-const PRIVILEGED = readFileSync(
-  join(import.meta.dir, "../server/src/privileged.ts"),
-  "utf8",
-);
+const PRIVILEGED = readSourceConcat("server/src/privileged.ts", "server/src/privileged");
 const APP = readFileSync(join(import.meta.dir, "../client/src/App.tsx"), "utf8");
 
 describe("高2 incremental import completeness", () => {

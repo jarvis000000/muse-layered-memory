@@ -1,6 +1,7 @@
 // Round-3 TS self-audit fixes: behaviour tests for the pure
 // decision helpers plus wiring pins for actions/privileged/client.
 import { describe, expect, test } from "bun:test";
+import { readSourceConcat } from "./sourceText";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -27,7 +28,7 @@ import { backupRestoreProblem } from "../client/src/restoreGuard";
 const read = (rel: string) =>
   readFileSync(join(import.meta.dir, "..", rel), "utf8");
 const ACTIONS = read("server/src/actions.ts");
-const PRIVILEGED = read("server/src/privileged.ts");
+const PRIVILEGED = readSourceConcat("server/src/privileged.ts", "server/src/privileged");
 const APP = read("client/src/App.tsx");
 const H = (c: string) => c.repeat(64);
 

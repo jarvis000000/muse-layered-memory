@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { readSourceConcat } from "./sourceText";
 import { readFileSync } from "node:fs";
 import React from "react";
 import { renderToString } from "react-dom/server";
@@ -20,7 +21,7 @@ import {
 } from "../client/src/App.tsx";
 
 const actions = readFileSync(new URL("../server/src/actions.ts", import.meta.url), "utf8");
-const privileged = readFileSync(new URL("../server/src/privileged.ts", import.meta.url), "utf8");
+const privileged = readSourceConcat("server/src/privileged.ts", "server/src/privileged");
 
 function makeRun(partial: Partial<Run>): Run {
   return {

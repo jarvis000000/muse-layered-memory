@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
+import { readSourceConcat } from "./sourceText";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const root = join(import.meta.dir, "..", "..");
 const app = readFileSync(join(root, "space/client/src/App.tsx"), "utf8");
-const priv = readFileSync(join(root, "space/server/src/privileged.ts"), "utf8");
+const priv = readSourceConcat("server/src/privileged.ts", "server/src/privileged");
 
 describe("任务记录查看详情", () => {
   test("每条会话有查看详情按钮并打开详情弹窗", () => {

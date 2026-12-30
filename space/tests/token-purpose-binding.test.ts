@@ -3,6 +3,7 @@
 // privileged need the space runtime to execute, so these are source
 // pins in the same style as update-contract.test.ts.
 import { describe, expect, test } from "bun:test";
+import { readSourceConcat } from "./sourceText";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -10,7 +11,7 @@ const root = join(import.meta.dir, "..", "..");
 const read = (rel: string) => readFileSync(join(root, rel), "utf8");
 const actions = read("space/server/src/actions.ts");
 const client = read("space/client/src/App.tsx");
-const privileged = read("space/server/src/privileged.ts");
+const privileged = readSourceConcat("server/src/privileged.ts", "server/src/privileged");
 
 describe("关于/更新文案: 只查不同 + 复制提示词去主聊天粘贴", () => {
   test("about card tip no longer describes a two-step pull", () => {

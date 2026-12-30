@@ -2,6 +2,7 @@
 // pathPolicy behavior is imported directly; actions/client/privileged
 // are source-pinned (they need the space runtime to execute).
 import { describe, expect, test } from "bun:test";
+import { readSourceConcat } from "./sourceText";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -87,7 +88,7 @@ describe("snapshot import filtering", () => {
 describe("simplified update model (source pins)", () => {
   const actions = read("space/server/src/actions.ts");
   const client = read("space/client/src/App.tsx");
-  const privileged = read("space/server/src/privileged.ts");
+  const privileged = readSourceConcat("server/src/privileged.ts", "server/src/privileged");
 
   test("no two-step pull / divergence; copy-prompt update, no auto-dispatch", () => {
     expect(actions).not.toContain("pullUpdate");
