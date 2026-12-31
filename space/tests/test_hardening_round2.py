@@ -374,7 +374,19 @@ class ToctouTest(HomeCase):
         inode = target.lstat().st_ino
         # Swap in a different file after preflight.
         target.unlink()
-        target.write_text("swapped")
+        # Linux 文件系统可能复用刚释放的 inode，重建出的“新”
+        # 文件会与旧 inode 相同而使测试前提失效；复用时就建一个
+        # 占位文件把该 inode 占住再重建 target，直到 inode 不同。
+        attempt = 0
+        while True:
+            target.write_text("swapped")
+            if target.lstat().st_ino != inode or attempt >= 16:
+                break
+            target.unlink()
+            (self.home / "memory/topics" / f"filler-{attempt}.md") \
+                .write_text("filler")
+            attempt += 1
+        self.assertNotEqual(target.lstat().st_ino, inode)
         applier = apply_q.Applier(self.home, dry_run=False)
         with self.assertRaises(apply_q.OpError):
             applier.quarantine_delete(target, expected_inode=inode)

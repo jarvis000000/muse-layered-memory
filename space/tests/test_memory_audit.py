@@ -17,6 +17,19 @@ audit_mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(audit_mod)
 
 
+def overwrite(path, text, mode=None):
+    """改写测试夹具文件；目标若为只读部署文件先恢复可写。
+
+    deploy_all 会把部署脚本 chmod 0o444，Linux 上直接 write_text
+    会抛 PermissionError；需要改写已部署文件的用例统一走这里。
+    """
+    if path.exists() or path.is_symlink():
+        path.chmod(0o644)
+    path.write_text(text, encoding="utf8")
+    if mode is not None:
+        path.chmod(mode)
+
+
 def deploy_all(home):
     """Every deployed file audit checks for existence (7 tools +
     skill + 5 hook scripts), plus 700 on memory-tools."""
@@ -422,8 +435,8 @@ class AuditHealthTest(AuditHealthFixture, unittest.TestCase):
         (repo / "space/tools").mkdir(parents=True)
         (repo / "space/tools/collect_memory_snapshot.py").write_text(
             "# canonical\n")
-        (self.home / "workspace/memory-tools"
-         / "collect_memory_snapshot.py").write_text("# canonical\n")
+        overwrite(self.home / "workspace/memory-tools"
+                  / "collect_memory_snapshot.py", "# canonical\n")
         # Absent fallback copy: note only, no warning about it.
         warnings, notes = audit_mod.audit(self.home, repo)
         self.assertFalse(any("ts-spaces" in w for w in warnings), warnings)
@@ -447,7 +460,7 @@ class AuditHealthTest(AuditHealthFixture, unittest.TestCase):
         # memory-tools deployment.
         primary = (self.home / "workspace/memory-tools"
                    / "collect_memory_snapshot.py")
-        primary.write_text("# canonical\n")
+        overwrite(primary, "# canonical\n")
         warnings, _ = audit_mod.audit(self.home, self.home / "no-repo")
         self.assertTrue(any("ts-spaces fallback copy differs" in w
                             for w in warnings), warnings)
@@ -688,7 +701,7 @@ class AuditHealthTest(AuditHealthFixture, unittest.TestCase):
         (repo / "tools").mkdir(parents=True)
         (repo / "tools/memory_audit.py").write_text("# canonical\n")
         deployed = self.home / "workspace/memory-tools/memory_audit.py"
-        deployed.write_text("# drifted\n")
+        overwrite(deployed, "# drifted\n")
         warnings, _ = audit_mod.audit(self.home, repo)
         self.assertTrue(any("differs from repo" in w for w in warnings))
 

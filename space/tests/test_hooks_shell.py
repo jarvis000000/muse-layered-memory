@@ -140,14 +140,25 @@ class HookShellTest(unittest.TestCase):
         return proc
 
     @staticmethod
-    def write_deployed(path, text):
-        """Deployed scripts are chmod 444; hooks refuse to
-        execute anything else (symlink/mode/hash gate)."""
+    def write_fixture(path, text, mode=None):
+        """改写测试夹具文件；若已存在只读部署文件先恢复可写。
+
+        部署脚本会被 chmod 0o444 封住，Linux 上直接 write_text
+        会抛 PermissionError；循环/多阶段用例先解除只读再写，
+        并在指定 mode 时恢复期望权限。
+        """
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists() or path.is_symlink():
             path.chmod(0o644)
         path.write_text(text, encoding="utf8")
-        path.chmod(0o444)
+        if mode is not None:
+            path.chmod(mode)
+
+    @classmethod
+    def write_deployed(cls, path, text):
+        """Deployed scripts are chmod 444; hooks refuse to
+        execute anything else (symlink/mode/hash gate)."""
+        cls.write_fixture(path, text, 0o444)
 
     def events(self, kind=None):
         rows = []
@@ -534,11 +545,9 @@ class PendingPushChangeTest(HookShellTest):
         scripts = self.home / "hooks/scripts"
         scripts.mkdir(parents=True)
         deployed = scripts / "memory-snapshot-daily.sh"
-        deployed.write_text("old stale\n")
-        deployed.chmod(0o660)
+        self.write_fixture(deployed, "old stale\n", 0o660)
         variant = scripts / "memory-snapshot-daily-2.sh"
-        variant.write_text("old stale\n")
-        variant.chmod(0o660)
+        self.write_fixture(variant, "old stale\n", 0o660)
         self.run_hook("memory-pending-push-watch")
         self.assertEqual(deployed.read_text(), "new\n")
         self.assertEqual(deployed.stat().st_mode & 0o777, 0o444)
@@ -585,7 +594,7 @@ class PendingPushChangeTest(HookShellTest):
         scripts = self.home / "hooks/scripts"
         scripts.mkdir(parents=True)
         deployed = scripts / "memory-snapshot-daily.sh"
-        deployed.write_text("old\n"); deployed.chmod(0o660)
+        self.write_fixture(deployed, "old\n", 0o660)
         # symlink deployed tool -> replaced itself, target untouched
         target = self.home / "elsewhere.py"; target.write_text("keep\n")
         link = self.home / "workspace/memory-tools/memory_audit.py"
@@ -638,7 +647,7 @@ class PendingPushChangeTest(HookShellTest):
             "repoDir": "~/workspace/muse-layered-memory-aaaaaaaaaaaa"}))
         scripts = self.home / "hooks/scripts"; scripts.mkdir(parents=True)
         deployed = scripts / "memory-snapshot-daily.sh"
-        deployed.write_text("newer deployed\n"); deployed.chmod(0o660)
+        self.write_fixture(deployed, "newer deployed\n", 0o660)
         self.run_hook("memory-pending-push-watch",
                       MEMORY_REPO_DIR="~/workspace/muse-layered-memory-aaaaaaaaaaaa")
         self.assertEqual(deployed.read_text(), "newer deployed\n")
@@ -648,7 +657,7 @@ class PendingPushChangeTest(HookShellTest):
         (tools / "scheme-version.json").write_text(json.dumps({
             "version": 1, "commit": "a" * 40,
             "deployedAt": "2026-12-28T00:00:00Z", "source": "archive"}))
-        deployed.chmod(0o644); deployed.write_text("drift\n")
+        self.write_fixture(deployed, "drift\n", 0o644)
         self.run_hook("memory-pending-push-watch",
                       MEMORY_REPO_DIR="~/workspace/muse-layered-memory-aaaaaaaaaaaa")
         self.assertEqual(deployed.read_text(), "stale\n")
@@ -671,7 +680,7 @@ class PendingPushChangeTest(HookShellTest):
             "source": "archive",
             "repoDir":
                 "~root/workspace/muse-layered-memory-aaaaaaaaaaaa"}))
-        deployed.chmod(0o644); deployed.write_text("drift\n")
+        self.write_fixture(deployed, "drift\n", 0o644)
         # Self-heal backup names are second-resolution: clear the
         # previous heal's backup so this heal (same second) does
         # not collide with it and error out instead of healing.
@@ -683,7 +692,7 @@ class PendingPushChangeTest(HookShellTest):
     def test_self_heal_no_clone_mode_only(self):
         scripts = self.home / "hooks/scripts"; scripts.mkdir(parents=True)
         deployed = scripts / "memory-snapshot-daily.sh"
-        deployed.write_text("whatever\n"); deployed.chmod(0o660)
+        self.write_fixture(deployed, "whatever\n", 0o660)
         # Residual env pointing at a real repo must be cleaned by
         # run_hook, or this would content-heal from that repo.
         with mock.patch.dict(os.environ, {
@@ -727,7 +736,7 @@ class PendingPushChangeTest(HookShellTest):
             "repoDir": "~/workspace/custom-repo"}))
         scripts = self.home / "hooks/scripts"; scripts.mkdir(parents=True)
         deployed = scripts / "memory-snapshot-daily.sh"
-        deployed.write_text("deployed\n"); deployed.chmod(0o660)
+        self.write_fixture(deployed, "deployed\n", 0o660)
         self.run_hook("memory-pending-push-watch")
         self.assertEqual(deployed.read_text(), "deployed\n")
         self.assertEqual(deployed.stat().st_mode & 0o777, 0o444)
@@ -752,9 +761,9 @@ class PendingPushChangeTest(HookShellTest):
         scripts = self.home / "hooks/scripts"; scripts.mkdir(parents=True)
         (scripts / "memory-snapshot-daily.sh").mkdir()
         later = scripts / "memory-repo-update-check.sh"
-        later.write_text("old\n"); later.chmod(0o660)
+        self.write_fixture(later, "old\n", 0o660)
         tool = self.home / "workspace/memory-tools/memory_audit.py"
-        tool.write_text("tool\n"); tool.chmod(0o660)
+        self.write_fixture(tool, "tool\n", 0o660)
         self.run_hook("memory-pending-push-watch")
         self.assertTrue((scripts / "memory-snapshot-daily.sh").is_dir())
         self.assertEqual(later.read_text(), "new\n")
@@ -775,10 +784,10 @@ class PendingPushChangeTest(HookShellTest):
         import io
         tools = self.home / "workspace/memory-tools"
         first = tools / "memory_audit.py"
-        first.write_text("tool\n"); first.chmod(0o660)
+        self.write_fixture(first, "tool\n", 0o660)
         scripts = self.home / "hooks/scripts"; scripts.mkdir(parents=True)
         later = scripts / "memory-snapshot-daily.sh"
-        later.write_text("hook\n"); later.chmod(0o660)
+        self.write_fixture(later, "hook\n", 0o660)
         hook = (HOOKS / "memory-pending-push-watch.sh").read_text(
             encoding="utf8")
         start = hook.index("self_heal_scripts()")
@@ -827,7 +836,7 @@ class PendingPushChangeTest(HookShellTest):
         env = {"MEMORY_REPO_DIR": str(repo)}
         for corrupt in ("{broken json", "[1,2]", "{}", "x" * 70000):
             stamp.write_text(corrupt)
-            deployed.write_text("deployed\n"); deployed.chmod(0o660)
+            self.write_fixture(deployed, "deployed\n", 0o660)
             self.run_hook("memory-pending-push-watch", **env)
             self.assertEqual(deployed.read_text(), "deployed\n", corrupt[:20])
             self.assertEqual(deployed.stat().st_mode & 0o777, 0o444)
@@ -846,7 +855,7 @@ class PendingPushChangeTest(HookShellTest):
         real = tools / "real-stamp.json"
         real.write_text(json.dumps({"version": 1}))
         stamp.symlink_to(real)
-        deployed.write_text("deployed\n"); deployed.chmod(0o660)
+        self.write_fixture(deployed, "deployed\n", 0o660)
         self.run_hook("memory-pending-push-watch", **env)
         self.assertEqual(deployed.read_text(), "deployed\n")
         self.assertEqual(deployed.stat().st_mode & 0o777, 0o444)
@@ -861,7 +870,7 @@ class PendingPushChangeTest(HookShellTest):
             else:
                 stamp.mkdir()
             try:
-                deployed.write_text("deployed\n"); deployed.chmod(0o660)
+                self.write_fixture(deployed, "deployed\n", 0o660)
                 self.run_hook("memory-pending-push-watch", **env)
             finally:
                 if kind == "fifo":
@@ -882,7 +891,7 @@ class PendingPushChangeTest(HookShellTest):
         self.events_file.write_text("", encoding="utf8")
         # Missing stamp: pre-stamp deployment heals content.
         real.unlink()
-        deployed.write_text("deployed\n"); deployed.chmod(0o660)
+        self.write_fixture(deployed, "deployed\n", 0o660)
         self.run_hook("memory-pending-push-watch", **env)
         self.assertEqual(deployed.read_text(), "repo\n")
         self.assertEqual(deployed.stat().st_mode & 0o777, 0o444)
@@ -914,8 +923,7 @@ class PendingPushChangeTest(HookShellTest):
                 "source": source,
                 "repoDir":
                     "~/workspace/muse-layered-memory-aaaaaaaaaaaa"}))
-            deployed.write_text("deployed\n")
-            deployed.chmod(0o660)
+            self.write_fixture(deployed, "deployed\n", 0o660)
             for bak in (tools / "backups").glob("self-heal-*.bak"):
                 bak.unlink()
             self.run_hook("memory-pending-push-watch")
@@ -952,7 +960,7 @@ class PendingPushChangeTest(HookShellTest):
         scripts = self.home / "hooks/scripts"
         scripts.mkdir(parents=True)
         deployed = scripts / "memory-snapshot-daily.sh"
-        deployed.write_text("deployed\n"); deployed.chmod(0o660)
+        self.write_fixture(deployed, "deployed\n", 0o660)
         self.run_hook("memory-pending-push-watch")
         self.assertEqual(deployed.read_text(), "canonical\n")
         self.assertEqual(deployed.stat().st_mode & 0o777, 0o444)
@@ -1019,7 +1027,7 @@ class PendingPushChangeTest(HookShellTest):
                 {"version": 1, "commit": default_sha,
                  "deployedAt": "2026-12-26T00:00:00+08:00",
                  "source": "archive", "repoDir": repo_dir}))
-            deployed.write_text("drift\n"); deployed.chmod(0o644)
+            self.write_fixture(deployed, "drift\n", 0o644)
             for bak in (tools / "backups").glob("self-heal-*.bak"):
                 bak.unlink()
             self.run_hook("memory-pending-push-watch")
@@ -1039,7 +1047,7 @@ class PendingPushChangeTest(HookShellTest):
              "deployedAt": "2026-12-26T00:00:00+08:00",
              "source": "archive",
              "repoDir": str(outside)}))
-        deployed.write_text("drift\n"); deployed.chmod(0o644)
+        self.write_fixture(deployed, "drift\n", 0o644)
         for bak in (tools / "backups").glob("self-heal-*.bak"):
             bak.unlink()
         self.run_hook("memory-pending-push-watch",
@@ -1062,7 +1070,7 @@ class PendingPushChangeTest(HookShellTest):
              "source": "archive", "repoDir": "/etc/evil-repo"}))
         scripts = self.home / "hooks/scripts"; scripts.mkdir(parents=True)
         deployed = scripts / "memory-snapshot-daily.sh"
-        deployed.write_text("default\n"); deployed.chmod(0o444)
+        self.write_fixture(deployed, "default\n", 0o444)
         for name in ("collect_memory_snapshot.py",
                      "backup_retention.py"):
             (tools / name).chmod(0o444)
@@ -1103,7 +1111,7 @@ class PendingPushChangeTest(HookShellTest):
         for h in hooks:
             (repo / f"space/hooks/{h}.sh").write_text("new\n")
             deployed = scripts / f"{h}.sh"
-            deployed.write_text("old\n"); deployed.chmod(0o644)
+            self.write_fixture(deployed, "old\n", 0o644)
         tools = self.home / "workspace/memory-tools"
         (tools / "scheme-version.json").write_text(json.dumps(
             {"version": 1, "commit": "b" * 40, "source": "archive"}))
@@ -2260,8 +2268,7 @@ class HookHardeningRegressionTest(HookShellTest):
         scripts = self.home / "hooks/scripts"
         scripts.mkdir(parents=True)
         deployed = scripts / "memory-snapshot-daily.sh"
-        deployed.write_text("old\n")
-        deployed.chmod(0o660)
+        self.write_fixture(deployed, "old\n", 0o660)
         self.run_hook("memory-pending-push-watch",
                       MEMORY_REPO_DIR=str(wt))
         self.assertEqual(deployed.read_text(), "new\n")
@@ -2324,8 +2331,7 @@ class HookHardeningRegressionTest(HookShellTest):
         scripts = self.home / "hooks/scripts"
         scripts.mkdir(parents=True)
         deployed = scripts / "memory-snapshot-daily.sh"
-        deployed.write_text("old\n")
-        deployed.chmod(0o660)
+        self.write_fixture(deployed, "old\n", 0o660)
         # Backups path is a file: backup_existing fails per poll.
         (self.home / "workspace/memory-tools/backups").write_text("x")
         self.run_hook("memory-pending-push-watch")
@@ -2563,7 +2569,7 @@ class RunLimitedAndFifoTest(PendingPushChangeTest):
         scripts.mkdir(parents=True)
         os.mkfifo(scripts / "memory-snapshot-daily.sh")
         other = scripts / "memory-architecture-audit.sh"
-        other.write_text("old\n"); other.chmod(0o660)
+        self.write_fixture(other, "old\n", 0o660)
         self.run_hook("memory-pending-push-watch")
         import stat as _stat
         self.assertTrue(_stat.S_ISFIFO(
