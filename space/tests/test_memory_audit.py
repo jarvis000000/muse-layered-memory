@@ -18,16 +18,20 @@ spec.loader.exec_module(audit_mod)
 
 
 def overwrite(path, text, mode=None):
-    """改写测试夹具文件；目标若为只读部署文件先恢复可写。
+    """改写测试夹具文件；目标若为只读部署文件先恢复可写，写完恢复原权限。
 
     deploy_all 会把部署脚本 chmod 0o444，Linux 上直接 write_text
-    会抛 PermissionError；需要改写已部署文件的用例统一走这里。
+    会抛 PermissionError；恢复原权限（默认保留原 mode）可避免测试
+    夹具残留 0o644 触发 audit 的 not-read-only 警告。
     """
+    original_mode = None
     if path.exists() or path.is_symlink():
+        original_mode = path.stat().st_mode & 0o777
         path.chmod(0o644)
     path.write_text(text, encoding="utf8")
-    if mode is not None:
-        path.chmod(mode)
+    target_mode = mode if mode is not None else original_mode
+    if target_mode is not None:
+        path.chmod(target_mode)
 
 
 def deploy_all(home):
